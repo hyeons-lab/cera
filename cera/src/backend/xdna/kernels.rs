@@ -4044,4 +4044,151 @@ mod tests {
             rel_rms(&yn1, &cpu1, "dec_attn_c1_swa16");
         }
     }
+
+    /// Time `q4layer_lfm3` decode KV streams on NPU2 hardware with and without the attention math.
+    #[test]
+    #[ignore = "requires AMD XDNA NPU hardware (/dev/accel or xrt_coreutil.dll)"]
+    fn hw_time_q4layer_lfm3_fa_part() {
+        use crate::backend::xdna::device::{XdnaDevice, XdnaKernel};
+        use half::bf16;
+
+        const WARMUP: usize = 20;
+        const ITERS: usize = 200;
+        // 8 columns (two per KV head) each stream one whole 4608-word tile per KV chunk: DMA bytes,
+        // twice the unique KV.
+        const CHUNK_BYTES: usize = 8 * Q4LAYER_TILE_F32 * 4;
+        let eps = 1e-5f32;
+        let gb_s = |bytes: usize, us: f64| bytes as f64 / (us * 1e3);
+
+        // Every 16-bit half is a finite bf16, so packed bf16 and f32 slots both hold sane values.
+        let fill = |buf: &mut [u8], seed: u64| {
+            buf.as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .enumerate()
+                .for_each(|(i, h)| {
+                    let mut z = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        ^ (i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    z ^= z >> 31;
+                    let u = ((z >> 40) as f32) * (1.0 / ((1u64 << 24) as f32)) - 0.5;
+                    *h = bf16::from_f32(u).to_le_bytes();
+                });
+        };
+
+        let dev = XdnaDevice::open(0).expect("open XDNA device");
+        let k_part = dev
+            .load_kernel(
+                Q4LAYER_LFM3_XCLBIN,
+                &inst_words(Q4LAYER_LFM3_FA_PART_C256_INSTS),
+            )
+            .expect("load q4layer_lfm3 fa_part c256");
+        let mut bo_w = k_part.alloc_bo(LFM3_W_BYTES, 3).unwrap();
+        let mut bo_y = k_part.alloc_bo(LFM3_DEC_ACT_BYTES, 4).unwrap();
+        let mut bo_yn = k_part.alloc_bo(LFM3_DEC_YN_BYTES, 5).unwrap();
+        // Launches take three KV buffers in turn (57 MB), so none finds its KV in a memory-side
+        // cache (32 MB on Strix Halo); in decode each attention layer reads its own KV.
+        let mut bo_kvs: Vec<_> = (0..3)
+            .map(|_| k_part.alloc_bo(LFM3_KV_BYTES, 6).unwrap())
+            .collect();
+        let mut bo_kvo = k_part.alloc_bo(LFM3_KVO_BYTES, 7).unwrap();
+        [&mut bo_w, &mut bo_y, &mut bo_yn, &mut bo_kvo]
+            .into_iter()
+            .chain(bo_kvs.iter_mut())
+            .zip(1u64..)
+            .for_each(|(bo, seed)| {
+                fill(bo.as_mut_slice(), seed);
+                bo.sync_to_device().unwrap();
+            });
+
+        let mut time_p50 = |tag: &str,
+                            k: &XdnaKernel,
+                            p_off: usize,
+                            mode: i32,
+                            kv_chunks: usize,
+                            n_past: usize| {
+            // KV chunk 0 and no FA state to reload, as the decoder sends for a step's first block.
+            write_lfm3_params_at(
+                bo_y.as_mut_slice(),
+                p_off,
+                n_past,
+                1,
+                kv_chunks,
+                n_past,
+                true,
+                0,
+                mode,
+                eps,
+                0,
+                false,
+                false,
+            );
+            bo_y.sync_to_device().unwrap();
+            let runs: Vec<_> = bo_kvs
+                .iter()
+                .map(|kv| {
+                    k.create_run(&[&bo_w, &bo_y, &bo_yn, kv, &bo_kvo, kv])
+                        .unwrap()
+                })
+                .collect();
+            let launch = |i: usize| {
+                let run = &runs[i % runs.len()];
+                run.start().unwrap();
+                run.wait(15_000).unwrap();
+            };
+            (0..WARMUP).for_each(launch);
+            let mut us: Vec<f64> = (0..ITERS)
+                .map(|i| {
+                    let t0 = std::time::Instant::now();
+                    launch(i);
+                    t0.elapsed().as_secs_f64() * 1e6
+                })
+                .collect();
+            us.sort_by(f64::total_cmp);
+            let [p10, p50, p90] = [10, 50, 90].map(|p| us[(ITERS - 1) * p / 100]);
+            println!("{tag} n_past={n_past}: p10={p10:.1} p50={p50:.1} p90={p90:.1} us");
+            p50
+        };
+
+        let part_bytes = LFM3_MAX_KV_CHUNKS * CHUNK_BYTES;
+        let part_off = LFM3_DEC_SLOT_NORM_1 + 4096;
+        let full = time_p50(
+            "fa_part c256",
+            &k_part,
+            part_off,
+            3,
+            LFM3_MAX_KV_CHUNKS,
+            LFM3_BLOCK_TOKENS,
+        );
+        // n_past = 0 still streams every chunk; the FA op returns at t0 >= t1 before any math.
+        let empty = time_p50("fa_part c256", &k_part, part_off, 3, LFM3_MAX_KV_CHUNKS, 0);
+        println!(
+            "fa_part c256 timing: n_past={LFM3_BLOCK_TOKENS} p50={full:.1} us; n_past=0 p50={empty:.1} us; ratio={:.2}; DMA GB/s incl. launch={:.1} (n_past={LFM3_BLOCK_TOKENS}), {:.1} (n_past=0)",
+            full / empty,
+            gb_s(part_bytes, full),
+            gb_s(part_bytes, empty),
+        );
+
+        // Mode-1 attention also streams the layer weights; only the c128 -> c256 step isolates KV.
+        let [c128, c256] = [
+            (128, Q4LAYER_LFM3_ATTN_INSTS_C128),
+            (256, Q4LAYER_LFM3_ATTN_INSTS_C256),
+        ]
+        .map(|(chunks, insts)| {
+            let k = dev
+                .load_kernel(Q4LAYER_LFM3_XCLBIN, &inst_words(insts))
+                .expect("load q4layer_lfm3 attn");
+            let tag = format!("attn c{chunks}");
+            let off = LFM3_DEC_SLOT_NORM_0 + 4096;
+            [chunks * LFM3_KV_CHUNK_T, 0].map(|n_past| time_p50(&tag, &k, off, 1, chunks, n_past))
+        });
+        let step_bytes = 128 * CHUNK_BYTES;
+        let [d_math, d_empty] = [c256[0] - c128[0], c256[1] - c128[1]];
+        println!(
+            "attn c128->c256 step: math d_p50={d_math:.1} us ({:.1} DMA GB/s); n_past=0 d_p50={d_empty:.1} us ({:.1} DMA GB/s)",
+            gb_s(step_bytes, d_math),
+            gb_s(step_bytes, d_empty),
+        );
+    }
 }
