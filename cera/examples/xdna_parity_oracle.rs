@@ -105,14 +105,14 @@ fn main() -> ExitCode {
 
     let ctx_len = (prompt_len + n_forced + 64).max(1024);
     let is_llama = gguf.get_str("general.architecture") == Some("llama");
-    let cpu_model = match cera::model::load_model(gguf.clone(), None, ctx_len) {
+    let cpu_model = match cera::model::load_model(gguf.clone(), Some(&model_path), ctx_len) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("Failed to load CPU model: {e:#}");
             return ExitCode::FAILURE;
         }
     };
-    let npu_model = match cera::model::load_model_xdna(gguf.clone(), None, ctx_len) {
+    let npu_model = match cera::model::load_model_xdna(gguf.clone(), Some(&model_path), ctx_len) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("Failed to load XDNA NPU model: {e:#}");
@@ -151,15 +151,10 @@ fn main() -> ExitCode {
             }
         }
     };
-    let prompt_tokens: Vec<u32> = (0..prompt_len)
-        .map(|i| {
-            if i == 0 {
-                base_prompt[0]
-            } else {
-                base_prompt[1 + ((i - 1) % (base_prompt.len() - 1))]
-            }
-        })
-        .collect();
+    let Some(prompt_tokens) = build_prompt_tokens(&base_prompt, prompt_len) else {
+        eprintln!("Failed to construct non-empty base prompt from tokenizer");
+        return ExitCode::FAILURE;
+    };
 
     let vocab_size = cpu_model.config().vocab_size;
     if vocab_size < 2 {
@@ -167,8 +162,9 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if let Some(&bad_tok) = prompt_tokens.iter().find(|&&t| (t as usize) >= vocab_size) {
+        let expected_tok = if is_llama { "Llama-3" } else { "LFM" };
         eprintln!(
-            "Prompt token {bad_tok} exceeds model vocab_size {vocab_size}; expected Llama-3 tokenizer"
+            "Prompt token {bad_tok} exceeds model vocab_size {vocab_size}; expected {expected_tok} tokenizer"
         );
         return ExitCode::FAILURE;
     }
@@ -245,6 +241,11 @@ fn main() -> ExitCode {
     let mut top10_overlaps: Vec<usize> = Vec::with_capacity(n_forced);
     let mut cosines: Vec<f64> = Vec::with_capacity(n_forced);
     let mut tally = ParityTally::default();
+    tally.record(
+        prompt_tokens.len() - 1,
+        &cpu_prefill_logits,
+        &npu_prefill_logits,
+    );
 
     let mut cpu_dec_secs = 0.0f64;
     let mut npu_dec_secs = 0.0f64;
@@ -364,4 +365,37 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// Repeat `base_prompt[1..]` after keeping `base_prompt[0]` as BOS, falling back cleanly
+/// if the tokenizer produced a single-token prompt and returning `None` if empty.
+fn build_prompt_tokens(base_prompt: &[u32], prompt_len: usize) -> Option<Vec<u32>> {
+    let &first = base_prompt.first()?;
+    let tail = &base_prompt[1..];
+    Some(
+        (0..prompt_len)
+            .map(|i| {
+                if i == 0 || tail.is_empty() {
+                    first
+                } else {
+                    tail[(i - 1) % tail.len()]
+                }
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_prompt_tokens;
+
+    #[test]
+    fn build_prompt_tokens_handles_empty_single_and_multi_token_bases() {
+        assert_eq!(build_prompt_tokens(&[], 4), None);
+        assert_eq!(build_prompt_tokens(&[42], 4), Some(vec![42, 42, 42, 42]));
+        assert_eq!(
+            build_prompt_tokens(&[1, 10, 20], 6),
+            Some(vec![1, 10, 20, 10, 20, 10])
+        );
+    }
 }

@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -29,6 +30,7 @@ from decimal import Decimal
 from pathlib import Path
 
 TEST_URL = "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl"
+DOWNLOAD_TIMEOUT_S = 30
 INSTRUCTION = "Please reason step by step, and put your final answer within \\boxed{}."
 NUMBER = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?")
 BOXED = re.compile(r"\\boxed\{((?:[^{}]|\{[^{}]*\})*)\}")
@@ -69,8 +71,14 @@ def load_questions(path: Path, limit: int) -> list[dict]:
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         part = path.with_name(path.name + ".part")
-        urllib.request.urlretrieve(TEST_URL, part)
-        part.replace(path)
+        try:
+            with urllib.request.urlopen(TEST_URL, timeout=DOWNLOAD_TIMEOUT_S) as resp:
+                with part.open("wb") as dst:
+                    shutil.copyfileobj(resp, dst)
+            part.replace(path)
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise
     with path.open(encoding="utf-8") as f:
         rows = [json.loads(line) for line in f if line.strip()]
     if len(rows) < limit:
@@ -79,7 +87,7 @@ def load_questions(path: Path, limit: int) -> list[dict]:
 
 
 def generate(cera: Path, model: Path, device: str, max_new_tokens: int, prompt: str) -> tuple[str, bool]:
-    """The generated text, and whether it stopped at the `max_new_tokens` cap."""
+    """The generated text, and whether generation hit `max_new_tokens` (conservatively treating exact-cap EOS as truncated)."""
     cmd = [
         str(cera), "run",
         "--model", str(model),
@@ -120,6 +128,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.limit < 1:
         parser.error("--limit must be at least 1")
+    if args.max_new_tokens < 1:
+        parser.error("--max-new-tokens must be at least 1")
 
     cera = args.cera_bin
     if os.name == "nt" and not cera.exists() and cera.with_suffix(".exe").exists():
