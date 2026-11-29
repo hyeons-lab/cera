@@ -3432,7 +3432,6 @@ impl XdnaLfm3Model {
         let mut swa_bidx = attn_bidx;
         let mut seen_swa: Option<(usize, usize, usize)> = None;
         for (l, layer) in self.layers.iter().enumerate() {
-            let mut sync_ext_part = false;
             let mut sync_ext_fin = false;
             let rope_cs = (!layer.is_conv).then(|| {
                 compute_lfm3_rope_cs(pos, layer.rope_theta, layer.rope_freq_factors.as_deref())
@@ -3532,24 +3531,10 @@ impl XdnaLfm3Model {
                         eps,
                         rope_slice,
                     );
-                    if num_full == 1 {
-                        write_lfm3_params_at(
-                            yb,
-                            LFM3_DEC_SLOT_NORM_1 + 4096,
-                            pos,
-                            1,
-                            LFM3_MAX_KV_CHUNKS,
-                            pos,
-                            is_causal,
-                            0,
-                            3,
-                            eps,
-                            0,
-                            true,
-                            false,
-                        );
-                        sync_ext_part = true;
-                    }
+                    debug_assert!(
+                        num_full >= 2,
+                        "decode extended path requires num_full >= 2, got {num_full}"
+                    );
                     write_lfm3_params_at(
                         yb,
                         LFM3_DEC_SLOT_FIN_NORM + 4096,
@@ -3581,11 +3566,6 @@ impl XdnaLfm3Model {
             dec_bo_y[l]
                 .sync_range_to_device(sync_bytes, step_params_byte_off)
                 .map_err(|e| format!("layer {l} step_params sync: {e}"))?;
-            if sync_ext_part {
-                dec_bo_y[l]
-                    .sync_range_to_device(STEP_PARAMS_BYTES, DEC_NORM1_PARAMS_BYTE_OFF)
-                    .map_err(|e| format!("layer {l} fa_part step_params sync: {e}"))?;
-            }
             if sync_ext_fin {
                 dec_bo_y[l]
                     .sync_range_to_device(STEP_PARAMS_BYTES, DEC_FIN_PARAMS_BYTE_OFF)
@@ -3595,7 +3575,7 @@ impl XdnaLfm3Model {
 
         let t_prep_us = t_prep0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e6);
         let t_npu0 = prof.then(crate::time::Instant::now);
-        let mut pending_next = if use_fast_plan || num_full <= 1 {
+        let mut pending_next = if use_fast_plan {
             let (plan, active_run) = if use_fast_plan {
                 let key = (attn_bidx, swa_bidx);
                 let p = dec_bucket_plans.get_or_insert_with(parity, key, || {
@@ -3914,6 +3894,10 @@ impl XdnaLfm3Model {
             .iter()
             .map(|&(c, _)| c)
             .collect();
+        let fin_caps: Vec<usize> = Q4PREFILL_LFM3_FA_FIN_BUCKETS
+            .iter()
+            .map(|&(c, _)| c)
+            .collect();
 
         if is_causal {
             if npu.prefill.is_none() {
@@ -4008,7 +3992,7 @@ impl XdnaLfm3Model {
                         needed_past % LFM3_MAX_KV_CHUNKS,
                     );
                     let (fin_bidx, fin_cap) = if !use_fast_pre {
-                        try_select_lfm3_kv_bucket(&attn_caps, rem)?
+                        try_select_lfm3_kv_bucket(&fin_caps, rem)?
                     } else {
                         (0, 0)
                     };
@@ -4947,7 +4931,7 @@ impl XdnaLfm3Model {
                                 ..
                             } = *npu;
                             let (fin_bidx, fin_cap) =
-                                match try_select_lfm3_kv_bucket(&attn_caps, rem) {
+                                match try_select_lfm3_kv_bucket(&fin_caps, rem) {
                                     Ok(v) => v,
                                     Err(e) => return self.record_device_fault(e, out_len),
                                 };
