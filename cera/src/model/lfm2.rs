@@ -2888,7 +2888,7 @@ impl LfmModel {
             });
 
         #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
-        if batched_ok {
+        if batched_ok && n >= 2 && moe_scratch.buckets[..ne].iter().any(|hits| hits.len() >= 2) {
             transformer::quantize_rows(
                 &scratch.ffn_input[..n * hs],
                 hs,

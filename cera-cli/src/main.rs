@@ -1600,7 +1600,13 @@ fn resolve_manifest_file_for_download(
     if path.is_absolute() {
         Ok(path.to_path_buf())
     } else if let Some(dir) = manifest_dir {
-        Ok(dir.join(path))
+        let resolved = dir.join(path);
+        anyhow::ensure!(
+            resolved.exists(),
+            "relative manifest file `{value}` not found at `{}`",
+            resolved.display()
+        );
+        Ok(resolved)
     } else {
         let in_store = repo.store_dir().join(path);
         if in_store.exists() {
@@ -9566,6 +9572,9 @@ mod tests {
         );
 
         let manifest_dir = dir.path().join("bundle");
+        let weights_dir = manifest_dir.join("weights");
+        std::fs::create_dir_all(&weights_dir).unwrap();
+        std::fs::write(weights_dir.join("model.gguf"), b"gguf").unwrap();
         assert_eq!(
             super::resolve_manifest_file_for_download(
                 &repo,
@@ -9575,6 +9584,18 @@ mod tests {
             )
             .unwrap(),
             manifest_dir.join("weights/model.gguf")
+        );
+
+        let missing_companion_err = super::resolve_manifest_file_for_download(
+            &repo,
+            &progress,
+            "weights/missing.gguf",
+            Some(&manifest_dir),
+        )
+        .expect_err("missing relative companion file under manifest_dir must error");
+        assert!(
+            missing_companion_err.to_string().contains("not found at"),
+            "unexpected error: {missing_companion_err}"
         );
 
         assert_eq!(
