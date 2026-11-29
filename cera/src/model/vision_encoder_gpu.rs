@@ -914,6 +914,51 @@ impl VitProfiler {
     }
 }
 
+/// Validate trained 2D position embeddings and compute/borrow `[grid_h * grid_w * n_embd]`
+/// embeddings before calling `ops.begin_encode()`, so rejected inputs leave the GPU context
+/// untouched.
+fn prepare_vision_pos_embed<'a>(
+    position_embed: &'a [f32],
+    cfg: &VisionEncoderConfig,
+    grid_w: usize,
+    grid_h: usize,
+) -> Result<std::borrow::Cow<'a, [f32]>> {
+    anyhow::ensure!(
+        cfg.n_trained_patches > 0,
+        "n_trained_patches must be greater than 0"
+    );
+    // The trained grid is square; guard that in release too (the CPU encoder only
+    // `debug_assert`s it), since a non-square `n_trained_patches` would make
+    // `interpolate_pos_embed_2d` index out of bounds. Borrow (not clone) the trained
+    // embedding on the common matching-grid path.
+    let trained_side = (cfg.n_trained_patches as f64).sqrt().round() as usize;
+    anyhow::ensure!(
+        trained_side * trained_side == cfg.n_trained_patches,
+        "non-square trained pos-embed grid ({} patches) is not supported",
+        cfg.n_trained_patches,
+    );
+    let pos: std::borrow::Cow<'a, [f32]> = if grid_w == trained_side && grid_h == trained_side {
+        std::borrow::Cow::Borrowed(position_embed)
+    } else {
+        std::borrow::Cow::Owned(interpolate_pos_embed_2d(
+            position_embed,
+            trained_side,
+            trained_side,
+            grid_h,
+            grid_w,
+            cfg.n_embd,
+        ))
+    };
+    let expected_len = grid_w * grid_h * cfg.n_embd;
+    anyhow::ensure!(
+        pos.len() == expected_len,
+        "failed to prepare 2D position embeddings (dimension mismatch: got {}, expected {})",
+        pos.len(),
+        expected_len,
+    );
+    Ok(pos)
+}
+
 /// Run the ViT encoder + projector on the GPU. Backend-agnostic: `ops` provides
 /// the kernels, `gpu_w` the uploaded weights. Output is identical in shape to
 /// [`VisionEncoderWeights::encode_image`]: `[n_image_tokens * projection_dim]`.
@@ -971,6 +1016,11 @@ pub fn encode_image_gpu<O: VitGpuOps>(
     if cfg.is_lfm3() {
         return encode_lfm3_gpu(ops, gpu_w, pixels, grid_w, grid_h);
     }
+    let pos_t0 = VitProfiler::enabled().then(crate::time::Instant::now);
+    let pos = prepare_vision_pos_embed(&gpu_w.position_embed, cfg, grid_w, grid_h)?;
+    let pos_interp_dur = matches!(pos, std::borrow::Cow::Owned(_))
+        .then(|| pos_t0.map(|t| t.elapsed()))
+        .flatten();
     // Only now touch the GPU context (flush the pending encoder, reset the profiler): a rejected
     // input must leave it as it was.
     ops.begin_encode();
@@ -1027,32 +1077,10 @@ pub fn encode_image_gpu<O: VitGpuOps>(
         }
     });
 
-    // 2. Add (interpolated) position embeddings. The trained grid is square;
-    // guard that in release too (the CPU encoder only `debug_assert`s it), since
-    // a non-square `n_trained_patches` would make `interpolate_pos_embed_2d`
-    // index out of bounds. Borrow (not clone) the trained embedding on the
-    // common matching-grid path.
-    let trained_side = (cfg.n_trained_patches as f64).sqrt().round() as usize;
-    anyhow::ensure!(
-        trained_side * trained_side == cfg.n_trained_patches,
-        "non-square trained pos-embed grid ({} patches) is not supported",
-        cfg.n_trained_patches,
-    );
-    let pos: std::borrow::Cow<[f32]> = if grid_w == trained_side && grid_h == trained_side {
-        std::borrow::Cow::Borrowed(&gpu_w.position_embed)
-    } else {
-        timed_cpu!(
-            "posembed_interp",
-            std::borrow::Cow::Owned(interpolate_pos_embed_2d(
-                &gpu_w.position_embed,
-                trained_side,
-                trained_side,
-                grid_h,
-                grid_w,
-                n_embd,
-            ))
-        )
-    };
+    // 2. Add (interpolated) position embeddings prepared prior to `begin_encode`.
+    if let (Some(p), Some(d)) = (&prof, pos_interp_dur) {
+        p.record("posembed_interp", d);
+    }
     let pos_buf = timed!("upload", ops.upload(&pos));
     timed!("add", ops.add(&tokens, &pos_buf, n_patches * n_embd));
 
@@ -1217,6 +1245,9 @@ fn encode_lfm3_gpu<O: VitGpuOps>(
     let n_ff = cfg.n_ff;
     let n_patches = grid_w * grid_h;
     let eps = cfg.eps;
+    let pos = (!gpu_w.position_embed.is_empty())
+        .then(|| prepare_vision_pos_embed(&gpu_w.position_embed, cfg, grid_w, grid_h))
+        .transpose()?;
 
     ops.begin_encode();
 
@@ -1242,33 +1273,7 @@ fn encode_lfm3_gpu<O: VitGpuOps>(
     ) {
         tokens = normed;
     }
-    if !gpu_w.position_embed.is_empty() {
-        anyhow::ensure!(
-            cfg.n_trained_patches > 0,
-            "n_trained_patches must be greater than 0"
-        );
-        let trained_side = (cfg.n_trained_patches as f64).sqrt().round() as usize;
-        anyhow::ensure!(
-            trained_side * trained_side == cfg.n_trained_patches,
-            "non-square trained pos-embed grid ({} patches) is not supported",
-            cfg.n_trained_patches,
-        );
-        let pos: std::borrow::Cow<[f32]> = if grid_w == trained_side && grid_h == trained_side {
-            std::borrow::Cow::Borrowed(&gpu_w.position_embed)
-        } else {
-            std::borrow::Cow::Owned(interpolate_pos_embed_2d(
-                &gpu_w.position_embed,
-                trained_side,
-                trained_side,
-                grid_h,
-                grid_w,
-                n_embd,
-            ))
-        };
-        anyhow::ensure!(
-            !pos.is_empty(),
-            "failed to interpolate 2D position embeddings (dimension mismatch)"
-        );
+    if let Some(pos) = pos {
         let pos_buf = ops.upload(&pos);
         ops.add(&tokens, &pos_buf, n_patches * n_embd);
     }
@@ -1474,6 +1479,7 @@ pub async fn encode_image_gpu_wgpu_async(
          caller should fall back to CPU",
     );
 
+    let pos = prepare_vision_pos_embed(&gpu_w.position_embed, cfg, grid_w, grid_h)?;
     // Only now touch the GPU context (flush the pending encoder, reset the profiler): a rejected
     // input must leave it as it was.
     ops.begin_encode();
@@ -1492,33 +1498,7 @@ pub async fn encode_image_gpu_wgpu_async(
         ops.bias_add(&tokens, b, n_patches, n_embd);
     }
 
-    // 2. Add (interpolated) position embeddings.
-    anyhow::ensure!(
-        cfg.n_trained_patches > 0,
-        "n_trained_patches must be greater than 0"
-    );
-    let trained_side = (cfg.n_trained_patches as f64).sqrt().round() as usize;
-    anyhow::ensure!(
-        trained_side * trained_side == cfg.n_trained_patches,
-        "non-square trained pos-embed grid ({} patches) is not supported",
-        cfg.n_trained_patches,
-    );
-    let pos: std::borrow::Cow<[f32]> = if grid_w == trained_side && grid_h == trained_side {
-        std::borrow::Cow::Borrowed(&gpu_w.position_embed)
-    } else {
-        std::borrow::Cow::Owned(interpolate_pos_embed_2d(
-            &gpu_w.position_embed,
-            trained_side,
-            trained_side,
-            grid_h,
-            grid_w,
-            n_embd,
-        ))
-    };
-    anyhow::ensure!(
-        !pos.is_empty(),
-        "failed to interpolate 2D position embeddings (dimension mismatch)"
-    );
+    // 2. Add (interpolated) position embeddings prepared prior to `begin_encode`.
     let pos_buf = ops.upload(&pos);
     ops.add(&tokens, &pos_buf, n_patches * n_embd);
 
@@ -4286,6 +4266,206 @@ mod routing_tests {
                 "LFM3 vision encoder must return None for {backend:?}"
             );
         }
+    }
+
+    #[test]
+    fn encode_image_gpu_validates_pos_embed_before_begin_encode() {
+        use std::cell::Cell;
+
+        struct CountingOps {
+            begin_calls: Cell<usize>,
+            lfm3: bool,
+        }
+
+        impl VitGpuOps for CountingOps {
+            type Buf = ();
+            type Weight = ();
+            fn upload(&self, _data: &[f32]) -> Self::Buf {}
+            fn download(&self, _buf: &Self::Buf, _len: usize) -> Vec<f32> {
+                unreachable!("unexpected download after rejected pos embed")
+            }
+            fn upload_weight(&self, _w: &MmapWeight) -> Self::Weight {}
+            fn upload_weight_f32(&self, _data: &[f32], _out_dim: usize, _in_dim: usize) {}
+            fn linear(
+                &self,
+                _x: &Self::Buf,
+                _w: &Self::Weight,
+                _tokens: usize,
+                _out_dim: usize,
+                _in_dim: usize,
+            ) -> Self::Buf {
+                unreachable!("unexpected linear after rejected pos embed")
+            }
+            fn bias_add(&self, _x: &Self::Buf, _bias: &Self::Buf, _rows: usize, _dim: usize) {
+                unreachable!("unexpected bias_add after rejected pos embed")
+            }
+            fn layernorm(
+                &self,
+                _src: &Self::Buf,
+                _weight: &Self::Buf,
+                _bias: &Self::Buf,
+                _eps: f32,
+                _rows: usize,
+                _dim: usize,
+            ) -> Self::Buf {
+                unreachable!("unexpected layernorm after rejected pos embed")
+            }
+            fn gelu(&self, _x: &Self::Buf, _len: usize) {
+                unreachable!("unexpected gelu after rejected pos embed")
+            }
+            fn attention(
+                &self,
+                _q: &Self::Buf,
+                _k: &Self::Buf,
+                _v: &Self::Buf,
+                _tokens: usize,
+                _n_head: usize,
+                _head_dim: usize,
+            ) -> Self::Buf {
+                unreachable!("unexpected attention after rejected pos embed")
+            }
+            fn add(&self, _dst: &Self::Buf, _src: &Self::Buf, _len: usize) {
+                unreachable!("unexpected add after rejected pos embed")
+            }
+            fn max_buffer_bytes(&self) -> u64 {
+                u64::MAX
+            }
+            fn begin_encode(&self) {
+                self.begin_calls.set(self.begin_calls.get() + 1);
+            }
+            fn supports_lfm3(&self) -> bool {
+                self.lfm3
+            }
+        }
+
+        let (p, d) = (8usize, 16usize);
+        let f32_w = |r: usize, c: usize| MmapWeight::from_owned_f32(vec![0.0; r * c], r, c);
+        let norm = |len: usize| Lfm3NormWeights {
+            weight: vec![1.0; len],
+            bias: None,
+        };
+        let mk_weights = |projector_type: VisionProjectorType,
+                          n_trained_patches: usize,
+                          position_embed: Vec<f32>,
+                          lfm3_blocks: Vec<Lfm3VisionBlockWeights>| {
+            VisionEncoderWeights {
+                config: VisionEncoderConfig {
+                    projector_type,
+                    n_layer: 1,
+                    n_embd: d,
+                    n_ff: 32,
+                    n_head: 4,
+                    n_head_kv: 2,
+                    patch_size: p,
+                    image_size: 16,
+                    n_trained_patches,
+                    projection_dim: 16,
+                    scale_factor: 2,
+                    ..Default::default()
+                },
+                patch_embed: PatchEmbedWeights {
+                    conv_w: vec![0.0; 3 * p * p * d],
+                    conv_b: vec![0.0; d],
+                },
+                patch_embed_1: None,
+                embedding_norm: None,
+                position_embed,
+                blocks: Vec::new(),
+                lfm3_blocks,
+                post_ln_w: vec![1.0; d],
+                post_ln_b: vec![0.0; d],
+                mm_input_norm: None,
+                projector: ProjectorWeights {
+                    mm1_w: f32_w(32, d * 4),
+                    mm1_b: vec![0.0; 32],
+                    mm2_w: f32_w(16, 32),
+                    mm2_b: vec![0.0; 16],
+                },
+            }
+        };
+        let pixels = vec![0.0f32; 2 * 2 * 3 * p * p];
+
+        for (bad_patches, pos_len, expected_msg) in [
+            (5usize, 5 * d, "non-square trained pos-embed"),
+            (0usize, d, "n_trained_patches must be greater than 0"),
+            (4usize, 0usize, "dimension mismatch"),
+        ] {
+            let vw = mk_weights(
+                VisionProjectorType::Lfm2,
+                bad_patches,
+                vec![0.0; pos_len],
+                Vec::new(),
+            );
+            let ops = CountingOps {
+                begin_calls: Cell::new(0),
+                lfm3: false,
+            };
+            let gpu_w = GpuVitWeights::try_build(&ops, &vw).expect("standard weights build");
+            let err = encode_image_gpu(&ops, &gpu_w, &pixels, 2, 2)
+                .expect_err("invalid standard pos-embed config must fail");
+            assert!(
+                err.to_string().contains(expected_msg),
+                "unexpected error for bad_patches={bad_patches}: {err}"
+            );
+            assert_eq!(
+                ops.begin_calls.get(),
+                0,
+                "standard ViT called begin_encode before pos-embed check"
+            );
+        }
+
+        let kv_dim = 2 * (d / 4);
+        let lfm3_block = Lfm3VisionBlockWeights {
+            ln1: norm(d),
+            op: Lfm3BlockOp::Attn(Lfm3AttnBlockWeights {
+                q_w: f32_w(d, d),
+                q_b: None,
+                k_w: f32_w(kv_dim, d),
+                k_b: None,
+                v_w: f32_w(kv_dim, d),
+                v_b: None,
+                q_norm: norm(d / 4),
+                k_norm: norm(d / 4),
+                o_w: f32_w(d, d),
+                o_b: None,
+                n_head: 4,
+                n_head_kv: 2,
+                head_dim: d / 4,
+            }),
+            ln2: norm(d),
+            ffn: Lfm3FfnWeights {
+                gate_w: None,
+                gate_b: None,
+                up_w: f32_w(32, d),
+                up_b: None,
+                down_w: f32_w(d, 32),
+                down_b: None,
+            },
+        };
+        let mut lfm3_vw = mk_weights(
+            VisionProjectorType::Lfm3Vl,
+            5,
+            vec![0.0; 5 * d],
+            vec![lfm3_block],
+        );
+        lfm3_vw.post_ln_w.clear();
+        lfm3_vw.post_ln_b.clear();
+        let ops = CountingOps {
+            begin_calls: Cell::new(0),
+            lfm3: true,
+        };
+        let gpu_w = GpuVitWeights::try_build(&ops, &lfm3_vw).expect("lfm3 weights build");
+        let err = encode_image_gpu(&ops, &gpu_w, &pixels, 2, 2)
+            .expect_err("non-square lfm3 pos-embed must fail");
+        assert!(
+            err.to_string().contains("non-square trained pos-embed"),
+            "unexpected lfm3 error: {err}"
+        );
+        assert_eq!(
+            ops.begin_calls.get(),
+            0,
+            "LFM3 ViT called begin_encode before pos-embed check"
+        );
     }
 }
 

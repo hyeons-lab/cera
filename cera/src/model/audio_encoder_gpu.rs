@@ -1687,6 +1687,12 @@ fn encode_audio_lfm3a_gpu<O: AudioEncoderGpuOps>(
     if t == 0 {
         return Ok((Vec::new(), 0));
     }
+    let cap = ops.max_audio_tokens();
+    anyhow::ensure!(
+        t <= cap,
+        "LFM3A post-stem length {t} exceeds backend token limit ({cap}); \
+         caller should fall back to the CPU encoder"
+    );
     let mut x = ops.linear(
         &flat_seq,
         &gpu_w.pre_encode_out_w,
@@ -3242,9 +3248,7 @@ mod routing_tests {
         assert!(super::xdna_worthwhile_for_auto(4, 768));
     }
 
-    #[test]
-    fn build_gpu_audio_encoder_lfm3a_refuses_non_xdna_backends() {
-        use crate::engine::BackendPreference as BP;
+    fn synth_lfm3a_weights() -> std::sync::Arc<AudioEncoderWeights> {
         let (n_embd, n_ff, n_head, n_head_kv, n_mel_bins, llm_hidden_size) =
             (16usize, 32usize, 4usize, 2usize, 32usize, 16usize);
         let d_head = n_embd / n_head;
@@ -3317,7 +3321,7 @@ mod routing_tests {
                 sliding_window: 32,
             }),
         };
-        let aw = std::sync::Arc::new(AudioEncoderWeights {
+        std::sync::Arc::new(AudioEncoderWeights {
             config: AudioEncoderConfig {
                 n_layer: 1,
                 n_embd,
@@ -3341,13 +3345,157 @@ mod routing_tests {
                 down_w: f32_w(llm_hidden_size, 32),
                 down_b: vec![0.0; llm_hidden_size],
             },
-        });
+        })
+    }
+
+    #[test]
+    fn build_gpu_audio_encoder_lfm3a_refuses_non_xdna_backends() {
+        use crate::engine::BackendPreference as BP;
+        let aw = synth_lfm3a_weights();
         for backend in [BP::Cpu, BP::Gpu, BP::Hexagon, BP::Metal] {
             assert!(
                 build_gpu_audio_encoder(&aw, backend).is_none(),
                 "LFM3A audio encoder must return None for {backend:?}"
             );
         }
+    }
+
+    #[test]
+    fn encode_audio_lfm3a_gpu_refuses_over_capacity_before_linear() {
+        struct CapOps {
+            token_limit: usize,
+            stem_t: usize,
+        }
+
+        impl AudioEncoderGpuOps for CapOps {
+            type Buf = ();
+            type Weight = ();
+            fn upload(&self, _data: &[f32]) -> Self::Buf {}
+            fn download(&self, _buf: &Self::Buf, _len: usize) -> Vec<f32> {
+                unreachable!("unexpected download past post-stem capacity limit")
+            }
+            fn upload_weight(&self, _w: &MmapWeight) -> Self::Weight {}
+            fn linear(
+                &self,
+                _x: &Self::Buf,
+                _w: &Self::Weight,
+                _rows: usize,
+                _out_dim: usize,
+                _in_dim: usize,
+            ) -> Self::Buf {
+                unreachable!("linear must not run when post-stem length exceeds capacity")
+            }
+            fn bias_add(&self, _x: &Self::Buf, _bias: &Self::Buf, _rows: usize, _dim: usize) {}
+            fn layernorm(
+                &self,
+                _src: &Self::Buf,
+                _weight: &Self::Buf,
+                _bias: &Self::Buf,
+                _eps: f32,
+                _rows: usize,
+                _dim: usize,
+            ) -> Self::Buf {
+            }
+            fn relu(&self, _x: &Self::Buf, _len: usize) {}
+            fn silu(&self, _x: &Self::Buf, _len: usize) {}
+            fn gelu_erf(&self, _x: &Self::Buf, _len: usize) {}
+            fn add(&self, _dst: &Self::Buf, _src: &Self::Buf, _len: usize) {}
+            fn scaled_add(&self, _dst: &Self::Buf, _src: &Self::Buf, _len: usize, _scale: f32) {}
+            fn conv2d(
+                &self,
+                _input: &Self::Buf,
+                _weight: &Self::Buf,
+                _bias: &Self::Buf,
+                _spec: &Conv2dSpec,
+            ) -> Self::Buf {
+            }
+            fn transpose_blocked(
+                &self,
+                _src: &Self::Buf,
+                _a: usize,
+                _b: usize,
+                _k: usize,
+            ) -> Self::Buf {
+            }
+            fn glu_split(&self, _src: &Self::Buf, _rows: usize, _n: usize) -> Self::Buf {}
+            fn chan_affine_silu(
+                &self,
+                _x: &Self::Buf,
+                _w: &Self::Buf,
+                _b: &Self::Buf,
+                _channels: usize,
+                _t: usize,
+            ) {
+            }
+            fn xl_attention(
+                &self,
+                _q: &Self::Buf,
+                _k: &Self::Buf,
+                _v: &Self::Buf,
+                _p: &Self::Buf,
+                _bias_u: &Self::Buf,
+                _bias_v: &Self::Buf,
+                _tokens: usize,
+                _n_head: usize,
+                _head_dim: usize,
+            ) -> Self::Buf {
+            }
+            fn stft_frames(
+                &self,
+                _pcm: &Self::Buf,
+                _hann: &Self::Buf,
+                _n_samples: usize,
+                _n_frames: usize,
+            ) -> Self::Buf {
+            }
+            fn power_spec(&self, _frames: &Self::Buf, _twiddle: &Self::Buf, _n_frames: usize) {}
+            fn mel_project(
+                &self,
+                _power: &Self::Buf,
+                _filters: &Self::Buf,
+                _n_mel: usize,
+                _n_frames: usize,
+            ) -> Self::Buf {
+            }
+            fn mel_norm(
+                &self,
+                _mel: &Self::Buf,
+                _n_mel: usize,
+                _n_frames: usize,
+                _effective_n_len: usize,
+            ) -> Self::Buf {
+            }
+            fn supports_lfm3a(&self) -> bool {
+                true
+            }
+            fn max_audio_tokens(&self) -> usize {
+                self.token_limit
+            }
+            fn lfm3a_conv_stem(
+                &self,
+                _mel: &Self::Buf,
+                _n_frames: usize,
+                _n_mel: usize,
+                _layers: &[ConvLayerWeights],
+            ) -> (Self::Buf, usize) {
+                ((), self.stem_t)
+            }
+        }
+
+        let aw = synth_lfm3a_weights();
+        let ops = CapOps {
+            token_limit: 2,
+            stem_t: 4,
+        };
+        let gpu_w = GpuAudioWeights::build(&ops, &aw).expect("lfm3a weights build");
+        let n_frames = 10usize;
+        let mel = vec![0.0f32; n_frames * aw.config.n_mel_bins];
+        let err = encode_audio_mel_gpu(&ops, &gpu_w, &mel, n_frames)
+            .expect_err("post-stem t > max_audio_tokens must refuse");
+        assert!(
+            err.to_string().contains("exceeds backend token limit"),
+            "unexpected error: {err}"
+        );
     }
 }
 
