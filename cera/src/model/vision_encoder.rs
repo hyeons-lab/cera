@@ -2171,6 +2171,12 @@ pub(crate) fn vit_attention_gqa(
     scale: f32,
 ) {
     let n_embd = n_head * head_dim;
+    let out_len = n_tokens * n_embd;
+    if n_tokens == 0 || n_head == 0 || n_head_kv == 0 || head_dim == 0 {
+        let n = out.len().min(out_len);
+        out[..n].fill(0.0);
+        return;
+    }
     let kv_dim = n_head_kv * head_dim;
     let n_rep = (n_head / n_head_kv).max(1);
     let chunk_q = attn_q_chunk(n_embd);
@@ -4275,5 +4281,28 @@ mod tests {
         assert!(parse(base_builder().kv_str(KEY_IMAGE_SIZE, "bad")).is_err());
         assert!(parse(base_builder().kv_u32(KEY_VISION_PROJ_TYPE, 123)).is_err());
         assert!(parse(base_builder().kv_i32_array(KEY_N_HEAD_KV, vec![0, 0])).is_err());
+    }
+
+    #[test]
+    fn vit_attention_gqa_guards_zero_dims_without_panicking() {
+        let mut out = vec![99.0f32; 8];
+        let mut heads = vec![0.0f32; 8];
+        vit_attention_gqa(&[], &[], &[], &mut out, &mut heads, 2, 2, 0, 2, 1.0);
+        assert_eq!(out, vec![0.0f32; 8]);
+
+        let mut out_zero_tok = vec![7.0f32; 4];
+        vit_attention_gqa(
+            &[],
+            &[],
+            &[],
+            &mut out_zero_tok,
+            &mut heads,
+            0,
+            2,
+            1,
+            2,
+            1.0,
+        );
+        assert_eq!(out_zero_tok, vec![7.0f32; 4]);
     }
 }

@@ -1200,6 +1200,8 @@ fn swap_rebuilt_pool(
     );
     #[cfg(any(feature = "xdna", test))]
     if new.shared.active_barrier {
+        // `RowPool::build` reads `PREFILL_WARM_LEASES` (`Ordering::SeqCst`) under `slot.lock()`,
+        // matching the serialization used here when resetting `PREFILL_SLOT`.
         apply_prefill_spin_target(
             &new,
             PREFILL_WARM_LEASES.load(Ordering::SeqCst),

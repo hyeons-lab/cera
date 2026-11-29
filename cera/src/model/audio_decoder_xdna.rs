@@ -291,6 +291,7 @@ impl XdnaDepthformer {
                 cb.norm.len(),
                 cfg.n_embd
             );
+            // Empty `to_logits` (`rows == 0`) is permitted and handled cleanly in sampling.
             anyhow::ensure!(
                 cb.to_logits.cols == cfg.n_embd,
                 "XDNA depthformer codebook {j} to_logits cols ({}) != n_embd ({})",
@@ -966,11 +967,32 @@ struct XdnaDetokLayer {
     w_attn_gate: Option<(XdnaGemmWeight, usize)>,
 }
 
-#[derive(Clone)]
+#[derive(Default)]
+struct XdnaDetokScratch {
+    hidden: Vec<f32>,
+    norm_mat: Vec<f32>,
+    conv_y_mat: Vec<f32>,
+    op_out_mat: Vec<f32>,
+    bx: Vec<f32>,
+    bcx_mat: Vec<f32>,
+    all_q: Vec<f32>,
+    all_k: Vec<f32>,
+    all_v: Vec<f32>,
+    all_gate: Vec<f32>,
+    attn_out_mat: Vec<f32>,
+    scores: Vec<f32>,
+    gate_mat: Vec<f32>,
+    up_mat: Vec<f32>,
+    down_mat: Vec<f32>,
+    backup_conv: Vec<Vec<f32>>,
+    backup_attn: Vec<Option<(Vec<f32>, Vec<f32>)>>,
+}
+
 struct XdnaDetokState {
     conv_bufs: Vec<Vec<f32>>,
     attn_kv: Vec<Option<(Vec<f32>, Vec<f32>)>>,
     n_past: usize,
+    scratch: XdnaDetokScratch,
 }
 
 impl XdnaDetokState {
@@ -991,6 +1013,7 @@ impl XdnaDetokState {
             conv_bufs,
             attn_kv,
             n_past: 0,
+            scratch: XdnaDetokScratch::default(),
         }
     }
 
@@ -1003,6 +1026,72 @@ impl XdnaDetokState {
             v.fill(0.0);
         }
         self.n_past = 0;
+    }
+}
+
+fn backup_detok_state(
+    conv_bufs: &[Vec<f32>],
+    attn_kv: &[Option<(Vec<f32>, Vec<f32>)>],
+    scratch: &mut XdnaDetokScratch,
+    swa_window_size: usize,
+    kv_stride: usize,
+    n_past_base: usize,
+    attn_slots: usize,
+) {
+    scratch.backup_conv.resize_with(conv_bufs.len(), Vec::new);
+    for (dst, src) in scratch.backup_conv.iter_mut().zip(conv_bufs.iter()) {
+        dst.resize(src.len(), 0.0);
+        dst.copy_from_slice(src);
+    }
+    scratch.backup_attn.resize_with(attn_kv.len(), || None);
+    for (dst_slot, src_slot) in scratch.backup_attn.iter_mut().zip(attn_kv.iter()) {
+        let Some((sk, sv)) = src_slot else {
+            *dst_slot = None;
+            continue;
+        };
+        if attn_slots == 0 || kv_stride == 0 || swa_window_size == 0 {
+            continue;
+        }
+        let (bk, bv) = dst_slot.get_or_insert_with(|| (Vec::new(), Vec::new()));
+        let total = attn_slots * kv_stride;
+        bk.resize(total, 0.0);
+        bv.resize(total, 0.0);
+        for s in 0..attn_slots {
+            let wp = (n_past_base + s) % swa_window_size;
+            let ring_off = wp * kv_stride;
+            let dst_off = s * kv_stride;
+            bk[dst_off..dst_off + kv_stride].copy_from_slice(&sk[ring_off..ring_off + kv_stride]);
+            bv[dst_off..dst_off + kv_stride].copy_from_slice(&sv[ring_off..ring_off + kv_stride]);
+        }
+    }
+}
+
+fn restore_detok_state(
+    conv_bufs: &mut [Vec<f32>],
+    attn_kv: &mut [Option<(Vec<f32>, Vec<f32>)>],
+    scratch: &XdnaDetokScratch,
+    swa_window_size: usize,
+    kv_stride: usize,
+    n_past_base: usize,
+    attn_slots: usize,
+) {
+    for (dst, src) in conv_bufs.iter_mut().zip(scratch.backup_conv.iter()) {
+        dst.copy_from_slice(src);
+    }
+    for (dst_slot, src_slot) in attn_kv.iter_mut().zip(scratch.backup_attn.iter()) {
+        let (Some((dk, dv)), Some((bk, bv))) = (dst_slot.as_mut(), src_slot.as_ref()) else {
+            continue;
+        };
+        if attn_slots == 0 || kv_stride == 0 || swa_window_size == 0 {
+            continue;
+        }
+        for s in 0..attn_slots {
+            let wp = (n_past_base + s) % swa_window_size;
+            let ring_off = wp * kv_stride;
+            let src_off = s * kv_stride;
+            dk[ring_off..ring_off + kv_stride].copy_from_slice(&bk[src_off..src_off + kv_stride]);
+            dv[ring_off..ring_off + kv_stride].copy_from_slice(&bv[src_off..src_off + kv_stride]);
+        }
     }
 }
 
@@ -1312,6 +1401,15 @@ impl XdnaDetokenizer {
             "XDNA detokenizer cpu_weights n_embd ({}) != loaded n_embd ({n_embd})",
             cpu_weights.config.n_embd
         );
+        if self.layers.iter().any(|lw| !lw.is_conv && lw.w_q.is_some()) {
+            anyhow::ensure!(
+                cfg.swa_window_size > 0
+                    && cfg.n_head > 0
+                    && cfg.n_head_kv > 0
+                    && cfg.n_embd_head > 0,
+                "XDNA detokenizer attention layer requires positive swa_window_size and head dimensions"
+            );
+        }
 
         let embedding = detok_embed_codes(cpu_weights, codes);
         let single_frame_bins = (cfg.n_fft / 2 + 1) * 2;
@@ -1326,20 +1424,83 @@ impl XdnaDetokenizer {
             tokens.len()
         );
         let n_tokens = tokens.len() / n_embd;
-        let mut hidden = tokens;
-        let mut norm_mat = vec![0.0f32; n_tokens * n_embd];
-        let mut conv_y_mat = vec![0.0f32; n_tokens * n_embd];
-        let mut op_out_mat = vec![0.0f32; n_tokens * n_embd];
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next_st = st.clone();
-        let n_past_base = next_st.n_past;
+        let XdnaDetokState {
+            conv_bufs,
+            attn_kv,
+            n_past,
+            scratch,
+        } = &mut *st;
+        scratch.hidden.resize(tokens.len(), 0.0);
+        scratch.hidden.copy_from_slice(&tokens);
+        scratch.norm_mat.resize(n_tokens * n_embd, 0.0);
+        scratch.conv_y_mat.resize(n_tokens * n_embd, 0.0);
+        scratch.op_out_mat.resize(n_tokens * n_embd, 0.0);
+        scratch.bx.resize(n_embd, 0.0);
+
+        let n_past_base = *n_past;
+        let kv_stride = cfg.n_head_kv * cfg.n_embd_head;
+        let attn_slots = if cfg.swa_window_size > 0 {
+            n_tokens.min(cfg.swa_window_size)
+        } else {
+            0
+        };
+        backup_detok_state(
+            conv_bufs,
+            attn_kv,
+            scratch,
+            cfg.swa_window_size,
+            kv_stride,
+            n_past_base,
+            attn_slots,
+        );
+
+        let res = self.run_detok_layers_with_scratch(
+            runner,
+            conv_bufs,
+            attn_kv,
+            scratch,
+            n_past_base,
+            n_tokens,
+        );
+        match res {
+            Ok(spectrum) => {
+                *n_past = n_past_base + n_tokens;
+                Ok(spectrum)
+            }
+            Err(e) => {
+                restore_detok_state(
+                    conv_bufs,
+                    attn_kv,
+                    scratch,
+                    cfg.swa_window_size,
+                    kv_stride,
+                    n_past_base,
+                    attn_slots,
+                );
+                Err(e)
+            }
+        }
+    }
+
+    fn run_detok_layers_with_scratch(
+        &self,
+        runner: &XdnaGemmRunner,
+        conv_bufs: &mut [Vec<f32>],
+        attn_kv: &mut [Option<(Vec<f32>, Vec<f32>)>],
+        scratch: &mut XdnaDetokScratch,
+        n_past_base: usize,
+        n_tokens: usize,
+    ) -> Result<Vec<f32>> {
+        let cfg = &self.config;
+        let n_embd = cfg.n_embd;
 
         for (il, lw) in self.layers.iter().enumerate() {
-            norm_mat.copy_from_slice(&hidden);
+            scratch.norm_mat.copy_from_slice(&scratch.hidden);
             for t in 0..n_tokens {
                 rmsnorm(
-                    &mut norm_mat[t * n_embd..(t + 1) * n_embd],
+                    &mut scratch.norm_mat[t * n_embd..(t + 1) * n_embd],
                     &lw.operator_norm,
                     cfg.rms_norm_eps,
                 );
@@ -1349,27 +1510,32 @@ impl XdnaDetokenizer {
                 if let (Some(in_proj), Some(conv_w), Some(out_proj)) =
                     (&lw.conv_in_proj, &lw.conv_weight, &lw.conv_out_proj)
                 {
-                    let bcx_mat =
-                        runner.matmul_f32(&norm_mat, in_proj, n_tokens, 3 * n_embd, n_embd)?;
-                    let conv_buf = &mut next_st.conv_bufs[il];
+                    runner.matmul_f32_into(
+                        &scratch.norm_mat,
+                        in_proj,
+                        n_tokens,
+                        3 * n_embd,
+                        n_embd,
+                        &mut scratch.bcx_mat,
+                    )?;
+                    let conv_buf = &mut conv_bufs[il];
                     let d_conv = cfg.d_conv;
                     let kernel_size = d_conv + 1;
-                    let mut bx = vec![0.0f32; n_embd];
                     for t in 0..n_tokens {
-                        let bcx = &bcx_mat[t * 3 * n_embd..(t + 1) * 3 * n_embd];
+                        let bcx = &scratch.bcx_mat[t * 3 * n_embd..(t + 1) * 3 * n_embd];
                         let b = &bcx[..n_embd];
                         let c = &bcx[n_embd..2 * n_embd];
                         let x = &bcx[2 * n_embd..];
                         for ch in 0..n_embd {
-                            bx[ch] = b[ch] * x[ch];
+                            scratch.bx[ch] = b[ch] * x[ch];
                         }
-                        let y_row = &mut conv_y_mat[t * n_embd..(t + 1) * n_embd];
+                        let y_row = &mut scratch.conv_y_mat[t * n_embd..(t + 1) * n_embd];
                         for ch in 0..n_embd {
                             let mut sum = 0.0f32;
                             for k in 0..d_conv {
                                 sum += conv_buf[k * n_embd + ch] * conv_w[ch * kernel_size + k];
                             }
-                            sum += bx[ch] * conv_w[ch * kernel_size + d_conv];
+                            sum += scratch.bx[ch] * conv_w[ch * kernel_size + d_conv];
                             y_row[ch] = c[ch] * sum;
                         }
                         if d_conv > 1 {
@@ -1380,13 +1546,20 @@ impl XdnaDetokenizer {
                             }
                         }
                         if d_conv > 0 {
-                            conv_buf[(d_conv - 1) * n_embd..d_conv * n_embd].copy_from_slice(&bx);
+                            conv_buf[(d_conv - 1) * n_embd..d_conv * n_embd]
+                                .copy_from_slice(&scratch.bx);
                         }
                     }
-                    op_out_mat =
-                        runner.matmul_f32(&conv_y_mat, out_proj, n_tokens, n_embd, n_embd)?;
+                    runner.matmul_f32_into(
+                        &scratch.conv_y_mat,
+                        out_proj,
+                        n_tokens,
+                        n_embd,
+                        n_embd,
+                        &mut scratch.op_out_mat,
+                    )?;
                 } else {
-                    op_out_mat.copy_from_slice(&norm_mat);
+                    scratch.op_out_mat.copy_from_slice(&scratch.norm_mat);
                 }
             } else if let (
                 Some(wq),
@@ -1403,7 +1576,7 @@ impl XdnaDetokenizer {
                 &lw.w_o,
                 &lw.q_norm,
                 &lw.k_norm,
-                next_st.attn_kv.get_mut(il).and_then(|o| o.as_mut()),
+                attn_kv.get_mut(il).and_then(|o| o.as_mut()),
             ) {
                 let n_head = cfg.n_head;
                 let n_kv = cfg.n_head_kv;
@@ -1417,24 +1590,50 @@ impl XdnaDetokenizer {
                 let group_size = (n_head / n_kv.max(1)).max(1);
                 let scale = 1.0f32 / (hd as f32).sqrt();
 
-                let mut all_q = runner.matmul_f32(&norm_mat, wq, n_tokens, q_dim, n_embd)?;
-                let mut all_k = runner.matmul_f32(&norm_mat, wk, n_tokens, kv_stride, n_embd)?;
-                let all_v = runner.matmul_f32(&norm_mat, wv, n_tokens, kv_stride, n_embd)?;
+                runner.matmul_f32_into(
+                    &scratch.norm_mat,
+                    wq,
+                    n_tokens,
+                    q_dim,
+                    n_embd,
+                    &mut scratch.all_q,
+                )?;
+                runner.matmul_f32_into(
+                    &scratch.norm_mat,
+                    wk,
+                    n_tokens,
+                    kv_stride,
+                    n_embd,
+                    &mut scratch.all_k,
+                )?;
+                runner.matmul_f32_into(
+                    &scratch.norm_mat,
+                    wv,
+                    n_tokens,
+                    kv_stride,
+                    n_embd,
+                    &mut scratch.all_v,
+                )?;
 
-                let (gate_rows, mut all_gate) = if let Some((gw, gr)) = &lw.w_attn_gate {
-                    (
+                let gate_rows = if let Some((gw, gr)) = &lw.w_attn_gate {
+                    runner.matmul_f32_into(
+                        &scratch.norm_mat,
+                        gw,
+                        n_tokens,
                         *gr,
-                        runner.matmul_f32(&norm_mat, gw, n_tokens, *gr, n_embd)?,
-                    )
+                        n_embd,
+                        &mut scratch.all_gate,
+                    )?;
+                    *gr
                 } else {
-                    (0, Vec::new())
+                    0
                 };
 
                 for t in 0..n_tokens {
                     let pos = n_past_base + t;
-                    let q = &mut all_q[t * q_dim..(t + 1) * q_dim];
-                    let k = &mut all_k[t * kv_stride..(t + 1) * kv_stride];
-                    let v = &all_v[t * kv_stride..(t + 1) * kv_stride];
+                    let q = &mut scratch.all_q[t * q_dim..(t + 1) * q_dim];
+                    let k = &mut scratch.all_k[t * kv_stride..(t + 1) * kv_stride];
+                    let v = &scratch.all_v[t * kv_stride..(t + 1) * kv_stride];
                     for h in 0..n_head {
                         rmsnorm(&mut q[h * hd..(h + 1) * hd], q_norm, cfg.rms_norm_eps);
                         apply_rope_neox(&mut q[h * hd..(h + 1) * hd], pos, hd, cfg.rope_freq_base);
@@ -1450,16 +1649,17 @@ impl XdnaDetokenizer {
                     }
                 }
 
-                let mut attn_out_mat = vec![0.0f32; n_tokens * q_dim];
+                scratch.attn_out_mat.resize(n_tokens * q_dim, 0.0);
+                scratch.attn_out_mat.fill(0.0);
                 for t in 0..n_tokens {
                     if self.lfm3_gen {
                         let wp = (n_past_base + t) % cfg.swa_window_size;
                         kv.0[wp * kv_stride..(wp + 1) * kv_stride]
-                            .copy_from_slice(&all_k[t * kv_stride..(t + 1) * kv_stride]);
+                            .copy_from_slice(&scratch.all_k[t * kv_stride..(t + 1) * kv_stride]);
                         kv.1[wp * kv_stride..(wp + 1) * kv_stride]
-                            .copy_from_slice(&all_v[t * kv_stride..(t + 1) * kv_stride]);
+                            .copy_from_slice(&scratch.all_v[t * kv_stride..(t + 1) * kv_stride]);
                     }
-                    let q = &all_q[t * q_dim..(t + 1) * q_dim];
+                    let q = &scratch.all_q[t * q_dim..(t + 1) * q_dim];
                     let eff_end = if self.lfm3_gen {
                         n_past_base + t + 1
                     } else {
@@ -1467,19 +1667,19 @@ impl XdnaDetokenizer {
                     };
                     let kv_start = eff_end.saturating_sub(cfg.swa_window_size);
                     let kv_len = eff_end - kv_start;
-                    let attn_out = &mut attn_out_mat[t * q_dim..(t + 1) * q_dim];
-                    let mut scores = vec![0.0f32; kv_len];
+                    let attn_out = &mut scratch.attn_out_mat[t * q_dim..(t + 1) * q_dim];
+                    scratch.scores.resize(kv_len, 0.0);
                     for h in 0..n_head {
                         let kv_h = h / group_size;
                         let qh = &q[h * hd..(h + 1) * hd];
-                        for (tt, s) in scores.iter_mut().enumerate() {
+                        for (tt, s) in scratch.scores.iter_mut().enumerate() {
                             let cp = (kv_start + tt) % cfg.swa_window_size;
                             let ko = cp * kv_stride + kv_h * hd;
                             *s = dot_f32(qh, &kv.0[ko..ko + hd]) * scale;
                         }
-                        softmax_inplace(&mut scores);
+                        softmax_inplace(&mut scratch.scores);
                         let out = &mut attn_out[h * hd..(h + 1) * hd];
-                        for (tt, &s) in scores.iter().enumerate() {
+                        for (tt, &s) in scratch.scores.iter().enumerate() {
                             let cp = (kv_start + tt) % cfg.swa_window_size;
                             let vo = cp * kv_stride + kv_h * hd;
                             for (dst, &val) in out.iter_mut().zip(&kv.1[vo..vo + hd]) {
@@ -1488,7 +1688,7 @@ impl XdnaDetokenizer {
                         }
                     }
                     if gate_rows > 0 {
-                        let g_row = &mut all_gate[t * gate_rows..(t + 1) * gate_rows];
+                        let g_row = &scratch.all_gate[t * gate_rows..(t + 1) * gate_rows];
                         if gate_rows == n_head {
                             for h in 0..n_head {
                                 let s = 1.0f32 / (1.0f32 + (-g_row[h]).exp());
@@ -1503,7 +1703,14 @@ impl XdnaDetokenizer {
                         }
                     }
                 }
-                op_out_mat = runner.matmul_f32(&attn_out_mat, wo, n_tokens, n_embd, q_dim)?;
+                runner.matmul_f32_into(
+                    &scratch.attn_out_mat,
+                    wo,
+                    n_tokens,
+                    n_embd,
+                    q_dim,
+                    &mut scratch.op_out_mat,
+                )?;
             } else {
                 continue;
             }
@@ -1511,61 +1718,84 @@ impl XdnaDetokenizer {
             if let Some(pn) = &lw.attn_post_norm {
                 for t in 0..n_tokens {
                     rmsnorm(
-                        &mut op_out_mat[t * n_embd..(t + 1) * n_embd],
+                        &mut scratch.op_out_mat[t * n_embd..(t + 1) * n_embd],
                         pn,
                         cfg.rms_norm_eps,
                     );
                 }
             }
-            add_inplace(&mut hidden, &op_out_mat);
+            add_inplace(&mut scratch.hidden, &scratch.op_out_mat);
 
             // Batched SwiGLU FFN on XDNA.
-            norm_mat.copy_from_slice(&hidden);
+            scratch.norm_mat.copy_from_slice(&scratch.hidden);
             for t in 0..n_tokens {
                 rmsnorm(
-                    &mut norm_mat[t * n_embd..(t + 1) * n_embd],
+                    &mut scratch.norm_mat[t * n_embd..(t + 1) * n_embd],
                     &lw.ffn_norm,
                     cfg.rms_norm_eps,
                 );
             }
-            let mut gate_mat =
-                runner.matmul_f32(&norm_mat, &lw.w_ffn_w1, n_tokens, cfg.ffn_dim, n_embd)?;
-            let up_mat =
-                runner.matmul_f32(&norm_mat, &lw.w_ffn_w3, n_tokens, cfg.ffn_dim, n_embd)?;
-            silu_mul_inplace(&mut gate_mat, &up_mat);
-            let mut down_mat =
-                runner.matmul_f32(&gate_mat, &lw.w_ffn_w2, n_tokens, n_embd, cfg.ffn_dim)?;
+            runner.matmul_f32_into(
+                &scratch.norm_mat,
+                &lw.w_ffn_w1,
+                n_tokens,
+                cfg.ffn_dim,
+                n_embd,
+                &mut scratch.gate_mat,
+            )?;
+            runner.matmul_f32_into(
+                &scratch.norm_mat,
+                &lw.w_ffn_w3,
+                n_tokens,
+                cfg.ffn_dim,
+                n_embd,
+                &mut scratch.up_mat,
+            )?;
+            silu_mul_inplace(
+                &mut scratch.gate_mat[..n_tokens * cfg.ffn_dim],
+                &scratch.up_mat[..n_tokens * cfg.ffn_dim],
+            );
+            runner.matmul_f32_into(
+                &scratch.gate_mat,
+                &lw.w_ffn_w2,
+                n_tokens,
+                n_embd,
+                cfg.ffn_dim,
+                &mut scratch.down_mat,
+            )?;
             if let Some(pn) = &lw.ffn_post_norm {
                 for t in 0..n_tokens {
                     rmsnorm(
-                        &mut down_mat[t * n_embd..(t + 1) * n_embd],
+                        &mut scratch.down_mat[t * n_embd..(t + 1) * n_embd],
                         pn,
                         cfg.rms_norm_eps,
                     );
                 }
             }
-            add_inplace(&mut hidden, &down_mat);
+            add_inplace(&mut scratch.hidden, &scratch.down_mat);
         }
-
-        next_st.n_past += n_tokens;
 
         for t in 0..n_tokens {
             rmsnorm(
-                &mut hidden[t * n_embd..(t + 1) * n_embd],
+                &mut scratch.hidden[t * n_embd..(t + 1) * n_embd],
                 &self.output_norm,
                 cfg.rms_norm_eps,
             );
         }
 
-        let mut spectrum =
-            runner.matmul_f32(&hidden, &self.w_lin, n_tokens, self.lin_rows, self.lin_cols)?;
+        let mut spectrum = runner.matmul_f32(
+            &scratch.hidden,
+            &self.w_lin,
+            n_tokens,
+            self.lin_rows,
+            self.lin_cols,
+        )?;
         for t in 0..n_tokens {
             add_inplace(
                 &mut spectrum[t * self.lin_rows..(t + 1) * self.lin_rows],
                 &self.lin_b,
             );
         }
-        *st = next_st;
         Ok(spectrum)
     }
 }
@@ -1630,19 +1860,12 @@ impl AudioAccelerator for XdnaAudioDecoder {
             return [0; 8];
         };
         if df.lfm3a_gen {
-            match df.sample_frame_lfm3a(&self.runner, embedding, temperature, top_k) {
-                Ok(v) => {
-                    let mut out = [0i32; 8];
-                    for (dst, &src) in out.iter_mut().zip(v.iter()) {
-                        *dst = src;
-                    }
-                    return out;
-                }
-                Err(e) => {
-                    self.record_error(CeraError::Backend(format!("XDNA depthformer: {e:#}")));
-                    return [0; 8];
-                }
-            }
+            self.record_error(CeraError::Backend(
+                "XDNA depthformer is configured for 12-codebook lfm3a_gen; \
+                 use sample_audio_frame_lfm3a instead of fixed 8-codebook sample_audio_frame"
+                    .to_string(),
+            ));
+            return [0; 8];
         }
         match df.sample_frame_lfm2a(&self.runner, embedding, temperature, top_k) {
             Ok(codes) => codes,
@@ -1711,11 +1934,11 @@ impl AudioAccelerator for XdnaAudioDecoder {
     }
 
     fn supports_depthformer(&self) -> bool {
-        self.depthformer.is_some()
+        self.depthformer.as_ref().is_some_and(|df| !df.lfm3a_gen)
     }
 
     fn supports_lfm3a_gen_detokenizer(&self) -> bool {
-        self.detokenizer.is_some()
+        self.detokenizer.as_ref().is_some_and(|d| d.lfm3_gen)
     }
 
     fn depthformer_default_on(&self) -> bool {
@@ -2127,7 +2350,7 @@ mod tests {
             assert!(xdna.supports_depthformer());
             assert!(xdna.depthformer_default_on());
             assert!(!xdna.supports_lfm3a_gen_depthformer());
-            assert!(xdna.supports_lfm3a_gen_detokenizer());
+            assert!(!xdna.supports_lfm3a_gen_detokenizer());
 
             let embed = det_vec(dec_w.decoder_config.n_embd, 7, 0.5);
             let mut df_state = DepthformerState::new(&dec_w.depthformer_config);
@@ -2159,11 +2382,26 @@ mod tests {
             let runner = XdnaGemmRunner::open_shared().expect("open_shared");
             let xdna = XdnaAudioDecoder::from_parts(runner, Some(&dec_w), Some(&detok_w))
                 .expect("XdnaAudioDecoder lfm3a");
-            assert!(xdna.supports_depthformer());
+            assert!(!xdna.supports_depthformer());
             assert!(xdna.supports_lfm3a_gen_depthformer());
             assert!(xdna.supports_lfm3a_gen_detokenizer());
 
             let embed = det_vec(dec_w.decoder_config.n_embd, 19, 0.4);
+            assert_eq!(xdna.sample_audio_frame(&embed, 0.0, 1), [0; 8]);
+            let df_err = xdna
+                .take_audio_error()
+                .expect("8-codebook sample_audio_frame must error on lfm3a_gen");
+            assert!(df_err.to_string().contains("lfm3a_gen"));
+            assert!(
+                xdna.depthformer
+                    .as_ref()
+                    .unwrap()
+                    .state
+                    .lock()
+                    .unwrap()
+                    .code_history
+                    .is_empty()
+            );
             let mut df_state = DepthformerState::new(&dec_w.depthformer_config);
             for _ in 0..2 {
                 let npu_codes = xdna
@@ -2978,6 +3216,7 @@ mod tests {
             let acc2 = build_audio_accelerator(&lfm2a, BP::Npu).expect("lfm2a Npu accelerator");
             assert!(acc2.supports_depthformer());
             assert!(!acc2.supports_lfm3a_gen_depthformer());
+            assert!(!acc2.supports_lfm3a_gen_detokenizer());
             assert!(acc2.depthformer_default_on());
             let acc2_auto =
                 build_audio_accelerator(&lfm2a, BP::Auto).expect("lfm2a Auto accelerator");
@@ -2990,7 +3229,7 @@ mod tests {
             assert!(build_audio_accelerator(&lfm3a, BP::Gpu).is_none());
             assert!(build_audio_accelerator(&lfm3a, BP::Metal).is_none());
             let acc3 = build_audio_accelerator(&lfm3a, BP::Npu).expect("lfm3a Npu accelerator");
-            assert!(acc3.supports_depthformer());
+            assert!(!acc3.supports_depthformer());
             assert!(acc3.supports_lfm3a_gen_depthformer());
             assert!(acc3.supports_lfm3a_gen_detokenizer());
             let codes = acc3
@@ -3289,17 +3528,66 @@ mod tests {
         fake::with_shim(FakeConfig::default(), || {
             let runner = XdnaGemmRunner::open_shared().expect("open_shared");
 
+            let detok_caps = |xdna: &XdnaAudioDecoder| -> Vec<usize> {
+                let detok = xdna.detokenizer.as_ref().unwrap();
+                let st = detok.state.lock().unwrap();
+                let s = &st.scratch;
+                vec![
+                    s.hidden.capacity(),
+                    s.norm_mat.capacity(),
+                    s.conv_y_mat.capacity(),
+                    s.op_out_mat.capacity(),
+                    s.bx.capacity(),
+                    s.bcx_mat.capacity(),
+                    s.all_q.capacity(),
+                    s.all_k.capacity(),
+                    s.all_v.capacity(),
+                    s.attn_out_mat.capacity(),
+                    s.scores.capacity(),
+                    s.gate_mat.capacity(),
+                    s.up_mat.capacity(),
+                    s.down_mat.capacity(),
+                ]
+            };
+
             // LFM2A: 6 tokens/frame, swa_window_size=16 -> 5 frames reaches n_past=30 >= 16.
             let (dec2, detok2) = synth_lfm2a_weights();
-            let xdna2 = XdnaAudioDecoder::from_parts(runner.clone(), Some(&dec2), Some(&detok2))
-                .expect("lfm2a");
+            let mut xdna2 =
+                XdnaAudioDecoder::from_parts(runner.clone(), Some(&dec2), Some(&detok2))
+                    .expect("lfm2a");
             let spec0 = xdna2.detokenize_to_spectrum(&detok2, &[1; 8]);
+            let mut caps1 = Vec::new();
             for f in 1..5 {
                 let s = xdna2.detokenize_to_spectrum(&detok2, &[f; 8]);
                 assert!(xdna2.take_audio_error().is_none());
                 assert_eq!(s.len(), spec0.len());
                 assert!(s.iter().all(|v| v.is_finite()));
+                if f == 3 {
+                    // Frame 3 reaches n_past=24 (> swa_window_size=16), stabilizing `scores`.
+                    caps1 = detok_caps(&xdna2);
+                } else if f == 4 {
+                    assert_eq!(detok_caps(&xdna2), caps1);
+                }
             }
+            assert!(caps1.iter().all(|&c| c > 0));
+            // Also verify mid-pass fault *across* SWA wrap-around preserves exact ring + conv state.
+            let wrap_snap = {
+                let detok = xdna2.detokenizer.as_ref().unwrap();
+                let st = detok.state.lock().unwrap();
+                (st.n_past, st.conv_bufs.clone(), st.attn_kv.clone())
+            };
+            let saved_lin_cols = xdna2.detokenizer.as_ref().unwrap().lin_cols;
+            xdna2.detokenizer.as_mut().unwrap().lin_cols += 1;
+            assert!(xdna2.detokenize_to_spectrum(&detok2, &[9; 8]).is_empty());
+            assert!(xdna2.take_audio_error().is_some());
+            {
+                let detok = xdna2.detokenizer.as_ref().unwrap();
+                let st = detok.state.lock().unwrap();
+                assert_eq!(st.n_past, wrap_snap.0);
+                assert_eq!(st.conv_bufs, wrap_snap.1);
+                assert_eq!(st.attn_kv, wrap_snap.2);
+            }
+            xdna2.detokenizer.as_mut().unwrap().lin_cols = saved_lin_cols;
             assert_eq!(
                 xdna2
                     .detokenizer
@@ -3326,8 +3614,27 @@ mod tests {
             assert_eq!(xdna2.detokenize_to_spectrum(&detok2, &[1; 8]), spec0);
             drop(xdna2);
 
-            // LFM3A: 1 token/frame, swa_window_size=16 -> 20 frames reaches n_past=20 >= 16.
+            // LFM3A depthformer paired with LFM2A detokenizer refuses lfm3a_gen detokenizer path.
             let (dec3, detok3) = synth_lfm3a_weights();
+            let mixed = XdnaAudioDecoder::from_parts(runner.clone(), Some(&dec3), Some(&detok2))
+                .expect("mixed lfm3a df + lfm2a detok");
+            assert!(!mixed.supports_depthformer());
+            assert!(mixed.supports_lfm3a_gen_depthformer());
+            assert!(!mixed.supports_lfm3a_gen_detokenizer());
+            {
+                let mixed_aod = crate::audio_engine::AudioOutputDecoder::new(
+                    &dec3,
+                    &detok3,
+                    Some(&mixed),
+                    0.0,
+                    1,
+                    false,
+                );
+                assert!(!mixed_aod.supports_accelerated_depthformer());
+            }
+            drop(mixed);
+
+            // LFM3A: 1 token/frame, swa_window_size=16 -> 20 frames reaches n_past=20 >= 16.
             let xdna3 =
                 XdnaAudioDecoder::from_parts(runner, Some(&dec3), Some(&detok3)).expect("lfm3a");
             let spec3_0 = xdna3.detokenize_to_spectrum(&detok3, &[3; 12]);

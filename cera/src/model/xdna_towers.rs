@@ -395,15 +395,17 @@ impl XdnaGemmRunner {
         )
     }
 
-    /// Execute `Y[rows, out_dim] = X[rows, in_dim] @ W[out_dim, in_dim]^T` on XDNA2.
-    pub fn matmul_f32(
+    /// Execute `Y[rows, out_dim] = X[rows, in_dim] @ W[out_dim, in_dim]^T` on XDNA2,
+    /// resizing and overwriting `out` in place to reuse buffer capacity across calls.
+    pub fn matmul_f32_into(
         &self,
         x: &[f32],
         w: &XdnaGemmWeight,
         rows: usize,
         out_dim: usize,
         in_dim: usize,
-    ) -> Result<Vec<f32>> {
+        out: &mut Vec<f32>,
+    ) -> Result<()> {
         anyhow::ensure!(
             out_dim == w.out_dim && in_dim == w.in_dim,
             "gemm_bf16 weight shape [{}, {}] does not match linear [{out_dim}, {in_dim}]",
@@ -421,9 +423,10 @@ impl XdnaGemmRunner {
             "gemm_bf16 input length {} < {rows} * {in_dim}",
             x.len()
         );
-        let mut out = vec![0.0f32; out_len];
+        out.resize(out_len, 0.0);
         if rows == 0 || out_dim == 0 || in_dim == 0 || w.k_slices.is_empty() {
-            return Ok(out);
+            out.fill(0.0);
+            return Ok(());
         }
 
         let m_tiles = rows.div_ceil(GEMM_BF16_M_TILE);
@@ -521,7 +524,7 @@ impl XdnaGemmRunner {
                     let c_count = (out_dim - c_start).min(GEMM_BF16_N_TILE);
                     unpack_output_tile(
                         bo_c.as_slice(),
-                        &mut out,
+                        out,
                         out_dim,
                         r_start,
                         r_count,
@@ -533,6 +536,20 @@ impl XdnaGemmRunner {
             }
         }
 
+        Ok(())
+    }
+
+    /// Execute `Y[rows, out_dim] = X[rows, in_dim] @ W[out_dim, in_dim]^T` on XDNA2.
+    pub fn matmul_f32(
+        &self,
+        x: &[f32],
+        w: &XdnaGemmWeight,
+        rows: usize,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        self.matmul_f32_into(x, w, rows, out_dim, in_dim, &mut out)?;
         Ok(out)
     }
 }

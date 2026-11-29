@@ -2579,7 +2579,8 @@ impl LfmModel {
         q8_scratch: Option<(&mut Vec<f32>, &mut Vec<i8>)>,
     ) {
         if hidden.len() != self.config.hidden_size {
-            logits[..self.config.vocab_size].fill(0.0);
+            let n = logits.len().min(self.config.vocab_size);
+            logits[..n].fill(0.0);
             return;
         }
         let max_active = Self::xdna_head_threads();
@@ -3277,7 +3278,7 @@ impl LfmModel {
             let t_d = crate::time::Instant::now();
             if transformer::try_repacked_f32_gemm_rowmajor(
                 &dense.down,
-                gate_mat,
+                &gate_mat[..n * is],
                 &mut ffn_out[..hs * n],
                 n,
                 hs,
@@ -3290,7 +3291,7 @@ impl LfmModel {
                 let dq_scales = &mut dq_scales[..n * (is / 32)];
                 let dq_quants = &mut dq_quants[..n * is];
                 let t_q = crate::time::Instant::now();
-                transformer::quantize_rows(gate_mat, is, n, dq_scales, dq_quants);
+                transformer::quantize_rows(&gate_mat[..n * is], is, n, dq_scales, dq_quants);
                 if let Some(d) = prof_quant {
                     *d += t_q.elapsed();
                 }

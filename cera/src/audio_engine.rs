@@ -607,6 +607,10 @@ impl<'a> AudioOutputDecoder<'a> {
         &mut self,
         hidden_buf: &wgpu::Buffer,
     ) -> anyhow::Result<FrameOutcome> {
+        anyhow::ensure!(
+            !self.weights.is_lfm3a_gen(),
+            "GPU hidden buffer handoff is not supported for 12-codebook lfm3a_gen models"
+        );
         let t0 = Instant::now();
         let codes = if let (true, Some(a)) = (self.use_accelerated_df, self.accelerator) {
             a.sample_audio_frame_from_gpu_hidden_async(
