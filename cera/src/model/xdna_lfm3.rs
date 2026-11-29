@@ -84,9 +84,28 @@ const PREFILL_FA_STATE0_FLOATS: usize = 8 * 4 * 2304;
 const PREFILL_FA_STATE_BYTES: usize = (PREFILL_FA_STATE1_FLOATS + PREFILL_FA_STATE0_FLOATS) * 4;
 
 #[cfg(test)]
+type DecTraceEntry = (&'static str, bool, Option<(i32, i32, i32)>);
+
+#[cfg(test)]
 std::thread_local! {
     static RECORDED_RUN_ARGS: std::cell::RefCell<Vec<(&'static str, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static RECORDED_DEC_TRACE: std::cell::RefCell<Vec<DecTraceEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn read_dec_ext_params(bo: &XdnaBo, byte_off: usize) -> Option<(i32, i32, i32)> {
+    let s = bo.as_slice();
+    let end = byte_off.checked_add(10 * 4)?;
+    if s.len() < end {
+        return None;
+    }
+    let word = |w: usize| -> Option<i32> {
+        let off = byte_off + w * 4;
+        Some(i32::from_le_bytes(s[off..off + 4].try_into().ok()?))
+    };
+    Some((word(2)?, word(8)?, word(9)?))
 }
 
 fn create_lfm3_run(
@@ -103,7 +122,18 @@ fn create_lfm3_run(
         ));
     }
     #[cfg(test)]
-    RECORDED_RUN_ARGS.with(|r| r.borrow_mut().push((kind, bos.len())));
+    {
+        RECORDED_RUN_ARGS.with(|r| r.borrow_mut().push((kind, bos.len())));
+        if matches!(kind, "dec_attn" | "ext_dec_fa_part" | "ext_dec_fa_fin") && bos.len() >= 6 {
+            let same_kv0 = std::ptr::eq(bos[3].as_slice().as_ptr(), bos[5].as_slice().as_ptr());
+            let params = match kind {
+                "ext_dec_fa_part" => read_dec_ext_params(bos[1], DEC_NORM1_PARAMS_BYTE_OFF),
+                "ext_dec_fa_fin" => read_dec_ext_params(bos[1], DEC_FIN_PARAMS_BYTE_OFF),
+                _ => None,
+            };
+            RECORDED_DEC_TRACE.with(|t| t.borrow_mut().push((kind, same_kv0, params)));
+        }
+    }
     kernel.create_run(bos)
 }
 
@@ -890,10 +920,6 @@ enum InFlightLfm3Run {
         parity: bool,
         key: (usize, usize),
     },
-    DecExt {
-        parity: bool,
-        key: (usize, usize, bool, usize),
-    },
     PreFast {
         parity: bool,
         key: (usize, usize),
@@ -907,7 +933,6 @@ enum InFlightLfm3Run {
 struct XdnaLfm3DecodeBuffers {
     // Drop compiled runlists before the BOs and kernels they reference.
     bucket_plans: Lfm3FastPlanMap,
-    ext_plans: Lfm3ExtPlanMap,
     layer_bo_y: Vec<XdnaBo>,
     layer_bo_kvo: Vec<XdnaBo>,
     bo_yn: XdnaBo,
@@ -958,11 +983,6 @@ impl XdnaLfm3State {
                 .decode
                 .as_ref()
                 .and_then(|d| d.bucket_plans.peek(*parity, key))
-                .map(|p| &p.runlist),
-            InFlightLfm3Run::DecExt { parity, key } => self
-                .decode
-                .as_ref()
-                .and_then(|d| d.ext_plans.peek(*parity, key))
                 .map(|p| &p.runlist),
             InFlightLfm3Run::PreFast { parity, key } => self
                 .prefill
@@ -1262,7 +1282,6 @@ impl XdnaLfm3Model {
             layer_bo_kvo,
             bo_yn,
             bucket_plans: Lfm3ParityPlanCache::new(16),
-            ext_plans: Lfm3ParityPlanCache::new(8),
             conv_kv_in_kvo: false,
         })
     }
@@ -1993,7 +2012,6 @@ impl XdnaLfm3Model {
         npu.force_conv_sync = false;
         if let Some(dec) = npu.decode.as_mut() {
             dec.conv_kv_in_kvo = false;
-            dec.ext_plans.clear();
         }
         if let Some(pre) = npu.prefill.as_mut() {
             pre.conv_kv_in_kvo = false;
@@ -2846,138 +2864,6 @@ impl XdnaLfm3Model {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_decode_ext_plan(
-        layers: &[Lfm3LayerStatic],
-        kernels: &mut Lfm3Kernels,
-        layer_bo_w: &[XdnaBo],
-        layer_kv_blocks: &[Vec<XdnaBo>],
-        dec_bo_y: &[XdnaBo],
-        dec_bo_kvo: &[XdnaBo],
-        dec_bo_yn: &XdnaBo,
-        swa_bidx: usize,
-        num_full: usize,
-        has_rem: bool,
-        fin_bidx: usize,
-        conv_kv_in_kvo: bool,
-    ) -> Result<Lfm3DecodeBucketPlan, String> {
-        if num_full != 1 {
-            return Err(format!(
-                "decode ext cached plan requires num_full == 1, got {num_full}"
-            ));
-        }
-        kernels.dec_conv()?;
-        kernels.dec_attn(swa_bidx)?;
-        kernels.dec_phase_a()?;
-        kernels.dec_fa_part()?;
-        kernels.dec_fa_fin(fin_bidx)?;
-        let n_layers = layers.len();
-        let fin_blk = usize::from(has_rem);
-        let mut runs = Vec::with_capacity(n_layers * 3);
-        let k_conv = kernels.dec_conv.as_ref().expect("loaded");
-        let k_swa = kernels.dec_attn[swa_bidx].as_ref().expect("loaded");
-        let k_a = kernels.dec_phase_a.as_ref().expect("loaded");
-        let k_part = kernels.dec_fa_part.as_ref().expect("loaded");
-        let k_fin = kernels.dec_fa_fin[fin_bidx].as_ref().expect("loaded");
-        for (l, layer) in layers.iter().enumerate() {
-            let y_next = if l + 1 < n_layers {
-                &dec_bo_y[l + 1]
-            } else {
-                dec_bo_yn
-            };
-            if layer.is_conv {
-                let (kv_in, kv_out) = if conv_kv_in_kvo {
-                    (&dec_bo_kvo[l], &layer_kv_blocks[l][0])
-                } else {
-                    (&layer_kv_blocks[l][0], &dec_bo_kvo[l])
-                };
-                runs.push(
-                    create_lfm3_run(
-                        k_conv,
-                        &[
-                            &layer_bo_w[l],
-                            &dec_bo_y[l],
-                            y_next,
-                            kv_in,
-                            kv_out,
-                            &layer_kv_blocks[l][0],
-                        ],
-                        LFM3_DEC_BO_ARGS,
-                        "dec_ext_conv",
-                    )
-                    .map_err(|e| format!("layer {l} dec ext conv create_run: {e}"))?,
-                );
-            } else if layer.swa_window > 0 {
-                runs.push(
-                    create_lfm3_run(
-                        k_swa,
-                        &[
-                            &layer_bo_w[l],
-                            &dec_bo_y[l],
-                            y_next,
-                            &layer_kv_blocks[l][0],
-                            &dec_bo_kvo[l],
-                            &layer_kv_blocks[l][0],
-                        ],
-                        LFM3_DEC_BO_ARGS,
-                        "dec_ext_swa",
-                    )
-                    .map_err(|e| format!("layer {l} dec ext swa create_run: {e}"))?,
-                );
-            } else {
-                runs.push(
-                    create_lfm3_run(
-                        k_a,
-                        &[
-                            &layer_bo_w[l],
-                            &dec_bo_y[l],
-                            y_next,
-                            &layer_kv_blocks[l][0],
-                            &dec_bo_kvo[l],
-                            &layer_kv_blocks[l][0],
-                        ],
-                        LFM3_DEC_BO_ARGS,
-                        "dec_ext_phase_a",
-                    )
-                    .map_err(|e| format!("layer {l} dec ext phase_a create_run: {e}"))?,
-                );
-                runs.push(
-                    create_lfm3_run(
-                        k_part,
-                        &[
-                            &layer_bo_w[l],
-                            &dec_bo_y[l],
-                            y_next,
-                            &layer_kv_blocks[l][0],
-                            &dec_bo_kvo[l],
-                            &layer_kv_blocks[l][0],
-                        ],
-                        LFM3_DEC_BO_ARGS,
-                        "dec_ext_fa_part",
-                    )
-                    .map_err(|e| format!("layer {l} dec ext fa_part blk=0 create_run: {e}"))?,
-                );
-                runs.push(
-                    create_lfm3_run(
-                        k_fin,
-                        &[
-                            &layer_bo_w[l],
-                            &dec_bo_y[l],
-                            y_next,
-                            &layer_kv_blocks[l][fin_blk],
-                            &dec_bo_kvo[l],
-                            &layer_kv_blocks[l][0],
-                        ],
-                        LFM3_DEC_BO_ARGS,
-                        "dec_ext_fa_fin",
-                    )
-                    .map_err(|e| format!("layer {l} dec ext fa_fin create_run: {e}"))?,
-                );
-            }
-        }
-        Self::assemble_runlist(k_conv, runs, "dec_ext")
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn run_decode_ext_multi_block_step(
         layers: &[Lfm3LayerStatic],
         kernels: &mut Lfm3Kernels,
@@ -3075,7 +2961,7 @@ impl XdnaLfm3Model {
                         3,
                         eps,
                         blk * LFM3_MAX_KV_CHUNKS,
-                        true,
+                        blk > 0,
                         false,
                     );
                     cur_bo_y
@@ -3420,7 +3306,6 @@ impl XdnaLfm3Model {
             layer_bo_kvo: dec_bo_kvo,
             bo_yn: dec_bo_yn,
             bucket_plans: dec_bucket_plans,
-            ext_plans: dec_ext_plans,
             ..
         } = dec;
 
@@ -3576,43 +3461,33 @@ impl XdnaLfm3Model {
         let t_prep_us = t_prep0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e6);
         let t_npu0 = prof.then(crate::time::Instant::now);
         let mut pending_next = if use_fast_plan {
-            let (plan, active_run) = if use_fast_plan {
-                let key = (attn_bidx, swa_bidx);
-                let p = dec_bucket_plans.get_or_insert_with(parity, key, || {
-                    Self::build_decode_bucket_plan(
-                        &self.layers,
-                        kernels,
-                        layer_bo_w,
-                        layer_kv_blocks,
-                        dec_bo_y,
-                        dec_bo_kvo,
-                        dec_bo_yn,
-                        attn_bidx,
-                        swa_bidx,
-                        parity,
-                    )
-                })?;
-                (p, InFlightLfm3Run::DecFast { parity, key })
-            } else {
-                let key = (swa_bidx, num_full, has_rem, fin_bidx);
-                let p = dec_ext_plans.get_or_insert_with(parity, key, || {
-                    Self::build_decode_ext_plan(
-                        &self.layers,
-                        kernels,
-                        layer_bo_w,
-                        layer_kv_blocks,
-                        dec_bo_y,
-                        dec_bo_kvo,
-                        dec_bo_yn,
-                        swa_bidx,
-                        num_full,
-                        has_rem,
-                        fin_bidx,
-                        parity,
-                    )
-                })?;
-                (p, InFlightLfm3Run::DecExt { parity, key })
-            };
+            if attn_kv_cap > LFM3_MAX_KV_CHUNKS {
+                for (l, layer) in self.layers.iter().enumerate() {
+                    if !layer.is_conv && layer.swa_window == 0 {
+                        Self::ensure_paged_block(
+                            &mut layer_kv_blocks[l],
+                            &kernels.prefill_conv,
+                            1,
+                        )?;
+                    }
+                }
+            }
+            let key = (attn_bidx, swa_bidx);
+            let plan = dec_bucket_plans.get_or_insert_with(parity, key, || {
+                Self::build_decode_bucket_plan(
+                    &self.layers,
+                    kernels,
+                    layer_bo_w,
+                    layer_kv_blocks,
+                    dec_bo_y,
+                    dec_bo_kvo,
+                    dec_bo_yn,
+                    attn_bidx,
+                    swa_bidx,
+                    parity,
+                )
+            })?;
+            let active_run = InFlightLfm3Run::DecFast { parity, key };
 
             *in_flight = Some(active_run);
             if let Err(e) = plan.runlist.execute() {
@@ -6562,10 +6437,15 @@ mod tests {
 
     fn clear_recorded_run_args() {
         RECORDED_RUN_ARGS.with(|r| r.borrow_mut().clear());
+        RECORDED_DEC_TRACE.with(|t| t.borrow_mut().clear());
     }
 
     fn take_recorded_run_args() -> Vec<(&'static str, usize)> {
         RECORDED_RUN_ARGS.with(|r| std::mem::take(&mut *r.borrow_mut()))
+    }
+
+    fn take_recorded_dec_trace() -> Vec<DecTraceEntry> {
+        RECORDED_DEC_TRACE.with(|t| std::mem::take(&mut *t.borrow_mut()))
     }
 
     fn xclbin_bo_arg_count(xclbin: &[u8]) -> usize {
@@ -6963,51 +6843,6 @@ mod tests {
                 );
             }
             for (kind, count) in &ext_dec_calls {
-                assert_eq!(*count, dec_bos, "{kind} BO count mismatch");
-            }
-
-            // Directly exercise `build_decode_ext_plan` (`k_part` included) and check all 6-BO counts.
-            clear_recorded_run_args();
-            {
-                let mut guard = npu_model.lock_npu();
-                let XdnaLfm3State {
-                    ref mut kernels,
-                    ref layer_bo_w,
-                    ref layer_kv_blocks,
-                    ref mut decode,
-                    ..
-                } = *guard;
-                let dec = decode.as_mut().expect("decode buffers initialized");
-                let _plan = XdnaLfm3Model::build_decode_ext_plan(
-                    &npu_model.layers,
-                    kernels,
-                    layer_bo_w,
-                    layer_kv_blocks,
-                    &dec.layer_bo_y,
-                    &dec.layer_bo_kvo,
-                    &dec.bo_yn,
-                    0,
-                    1,
-                    true,
-                    0,
-                    false,
-                )
-                .expect("build_decode_ext_plan");
-            }
-            let plan_calls = take_recorded_run_args();
-            for expected in [
-                "dec_ext_conv",
-                "dec_ext_swa",
-                "dec_ext_phase_a",
-                "dec_ext_fa_part",
-                "dec_ext_fa_fin",
-            ] {
-                assert!(
-                    plan_calls.iter().any(|(k, _)| *k == expected),
-                    "build_decode_ext_plan must record {expected}, got {plan_calls:?}"
-                );
-            }
-            for (kind, count) in &plan_calls {
                 assert_eq!(*count, dec_bos, "{kind} BO count mismatch");
             }
 
@@ -7793,6 +7628,83 @@ mod tests {
                     );
                 }
             }
+        });
+    }
+
+    #[test]
+    fn decode_8k_to_16k_eagerly_allocates_kv_hi_and_512_chunk_resets_blk0_fa_state() {
+        with_shim(FakeConfig::default(), || {
+            let gguf = tiny_lfm3_gguf_with_ctx(true, 32768);
+            let npu_model = XdnaLfm3Model::from_gguf_with_id(gguf, 16512, "kv-hi-512".to_string())
+                .expect("load causal LFM3");
+            let model: &dyn Model = &npu_model;
+            let mut state = InferenceState::from_config_capped(
+                model.config(),
+                &crate::kv_cache::KvCompression::F16,
+                16512,
+            )
+            .unwrap();
+            let emb = model.embed_token_rows(&[1]).unwrap();
+            let mut logits = vec![0.0f32; model.config().vocab_size];
+
+            // 1. Entering a `> 256` chunk fast bucket (`pos = 8193`, `attn_kv_cap = 264`) while
+            //    `layer_kv_blocks[1].len() == 1` must allocate block 1 *before* caching `dec_attn`
+            //    so `kv_hi` does not alias `layer_kv_blocks[1][0]`.
+            seed_lfm3_attention_and_conv(&mut state, 8192, 1.0, -1.0);
+            {
+                let mut guard = npu_model.lock_npu();
+                npu_model
+                    .sync_cpu_state_to_npu(&mut guard, &mut state, 8192)
+                    .expect("sync 8192 tokens");
+                // Shrink to 1 block so we directly verify `ensure_paged_block` allocates block 1
+                // *before* caching `dec_attn` when entering a `> 256` chunk bucket (`pos = 8193`).
+                guard.layer_kv_blocks[1].truncate(1);
+                assert_eq!(guard.layer_kv_blocks[1].len(), 1);
+                clear_recorded_run_args();
+                npu_model
+                    .run_npu_decode_embedding_step_inner(
+                        &mut guard,
+                        &emb,
+                        8193,
+                        &mut state,
+                        true,
+                        &mut logits,
+                    )
+                    .expect("decode at pos=8193");
+                assert_eq!(guard.layer_kv_blocks[1].len(), 2);
+            }
+            let trace_8193 = take_recorded_dec_trace();
+            assert_eq!(
+                trace_8193.as_slice(),
+                &[("dec_attn", false, None)],
+                "8K..16K plan build must bind kv_hi to distinct block 1 (got {trace_8193:?})"
+            );
+
+            // 2. Sequential 8192 -> 8193 step preserves valid logits and reuses distinct `kv_hi`.
+            seed_lfm3_attention_and_conv(&mut state, 8192, 0.5, -0.5);
+            let out_8192 = model.forward_from_embedding(&emb, 8192, &mut state);
+            assert!(out_8192.iter().all(|v| v.is_finite()));
+            let out_8193 = model.forward_from_embedding(&emb, 8193, &mut state);
+            assert!(out_8193.iter().all(|v| v.is_finite()));
+
+            // 3. Exact 512-chunk boundary (`pos = 16353`: `num_full = 2`, `rem = 0`):
+            //    `blk = 0` must write `has_fa_state = 0`, `blk = 1` `has_fa_state = 1`, and
+            //    `ext_dec_fa_fin` must bind `fin_blk = 0` (`same_kv0 = true`) with `kv_chunks = 0`.
+            seed_lfm3_attention_and_conv(&mut state, 16353, 1.0, -1.0);
+            clear_recorded_run_args();
+            let out_512 = model.forward_from_embedding(&emb, 16353, &mut state);
+            assert_eq!(out_512.len(), model.config().vocab_size);
+            assert!(model.take_decode_error().is_none());
+            let trace_512 = take_recorded_dec_trace();
+            assert_eq!(
+                trace_512.as_slice(),
+                &[
+                    ("ext_dec_fa_part", true, Some((256, 0, 0))),
+                    ("ext_dec_fa_part", false, Some((256, 256, 1))),
+                    ("ext_dec_fa_fin", true, Some((0, 512, 1))),
+                ],
+                "unexpected 512-chunk ext decode trace: {trace_512:?}"
+            );
         });
     }
 }
