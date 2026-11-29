@@ -2733,42 +2733,56 @@ impl XdnaLfm2Model {
         Ok(())
     }
 
+    fn flush_conv_pingpong_bos(
+        layers: &[Lfm2LayerStatic],
+        src_bos: &mut [XdnaBo],
+        kv_blocks: &mut [Vec<XdnaBo>],
+        pingpong_in_kvo: &mut bool,
+        label: &str,
+    ) -> Result<(), String> {
+        if !*pingpong_in_kvo {
+            return Ok(());
+        }
+        for (l, layer) in layers.iter().enumerate() {
+            if layer.is_conv {
+                src_bos[l]
+                    .sync_range_from_device(CONV_SYNC_BYTES, 0)
+                    .map_err(|e| format!("layer {l} readback {label} conv ping-pong: {e}"))?;
+                let src = &src_bos[l].as_slice()[..CONV_SYNC_BYTES];
+                kv_blocks[l][0].as_mut_slice()[..CONV_SYNC_BYTES].copy_from_slice(src);
+                kv_blocks[l][0]
+                    .sync_range_to_device(CONV_SYNC_BYTES, 0)
+                    .map_err(|e| format!("layer {l} flush {label} conv ping-pong: {e}"))?;
+            }
+        }
+        *pingpong_in_kvo = false;
+        Ok(())
+    }
+
     fn flush_dec_conv_pingpong(&self, npu: &mut XdnaLfm2State) -> Result<(), String> {
         let Some(dec) = npu.decode.as_mut() else {
             return Ok(());
         };
-        if dec.conv_kv_in_kvo {
-            for (l, layer) in self.layers.iter().enumerate() {
-                if layer.is_conv {
-                    let src = &dec.layer_bo_kvo[l].as_slice()[..LFM2_KVO_BYTES];
-                    npu.layer_kv_blocks[l][0].as_mut_slice()[..LFM2_KVO_BYTES].copy_from_slice(src);
-                    npu.layer_kv_blocks[l][0]
-                        .sync_range_to_device(LFM2_KVO_BYTES, 0)
-                        .map_err(|e| format!("layer {l} flush dec conv ping-pong: {e}"))?;
-                }
-            }
-            dec.conv_kv_in_kvo = false;
-        }
-        Ok(())
+        Self::flush_conv_pingpong_bos(
+            &self.layers,
+            &mut dec.layer_bo_kvo,
+            &mut npu.layer_kv_blocks,
+            &mut dec.conv_kv_in_kvo,
+            "dec",
+        )
     }
 
     fn flush_prefill_conv_pingpong(&self, npu: &mut XdnaLfm2State) -> Result<(), String> {
         let Some(pre) = npu.prefill.as_mut() else {
             return Ok(());
         };
-        if pre.conv_kv_in_kvo {
-            for (l, layer) in self.layers.iter().enumerate() {
-                if layer.is_conv {
-                    let src = &pre.layer_bo_kvo[l].as_slice()[..LFM2_KVO_BYTES];
-                    npu.layer_kv_blocks[l][0].as_mut_slice()[..LFM2_KVO_BYTES].copy_from_slice(src);
-                    npu.layer_kv_blocks[l][0]
-                        .sync_range_to_device(LFM2_KVO_BYTES, 0)
-                        .map_err(|e| format!("layer {l} flush prefill conv ping-pong: {e}"))?;
-                }
-            }
-            pre.conv_kv_in_kvo = false;
-        }
-        Ok(())
+        Self::flush_conv_pingpong_bos(
+            &self.layers,
+            &mut pre.layer_bo_kvo,
+            &mut npu.layer_kv_blocks,
+            &mut pre.conv_kv_in_kvo,
+            "prefill",
+        )
     }
 
     fn run_npu_decode_embedding_step(

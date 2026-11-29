@@ -26,7 +26,7 @@ import shutil
 import subprocess
 import sys
 import urllib.request
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 TEST_URL = "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl"
@@ -60,7 +60,12 @@ def gold_answer(answer: str) -> str:
 
 
 def is_correct(prediction: str | None, gold: str) -> bool:
-    return prediction is not None and Decimal(prediction) == Decimal(gold)
+    if prediction is None:
+        return False
+    try:
+        return Decimal(prediction) == Decimal(gold)
+    except InvalidOperation:
+        return False
 
 
 def ratio(hits: int, total: int) -> str:

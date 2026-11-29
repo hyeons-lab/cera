@@ -41,6 +41,8 @@ class TestGsm8kEval(unittest.TestCase):
         self.assertTrue(gsm8k.is_correct("10.00", "10"))
         self.assertFalse(gsm8k.is_correct("11", "10"))
         self.assertFalse(gsm8k.is_correct(None, "10"))
+        self.assertFalse(gsm8k.is_correct("not-a-number", "10"))
+        self.assertFalse(gsm8k.is_correct("10", "not-a-number"))
 
     def test_prompt_turns_thinking_off(self) -> None:
         prompt = gsm8k.build_prompt("What is 2 + 3?")
