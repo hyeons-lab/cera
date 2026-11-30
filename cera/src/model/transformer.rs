@@ -2577,7 +2577,8 @@ fn decode_attn_par_min_work() -> usize {
     })
 }
 
-/// One query head: scores over the cache, softmax, value accumulation.
+/// One query head over every row of `kv`: scores, softmax, value accumulation.
+/// `decode_attention` slices the window off first.
 fn decode_attn_head(
     q: &[f32],
     kv: &KvView<'_>,
@@ -2586,6 +2587,7 @@ fn decode_attn_head(
     scores: &mut [f32],
     head_out: &mut [f32],
 ) {
+    debug_assert!(d.sliding_window.is_none());
     let q_head = &q[h * d.head_dim..(h + 1) * d.head_dim];
     let kv_h_offset = (h / d.group_size()) * d.head_dim;
     match kv {
@@ -2727,8 +2729,8 @@ pub(crate) fn decode_attention(
     }
 
     // With fewer KV heads than workers, the per-head split below has every query head of a group
-    // stream the same K/V rows; split the keys instead once a work item there (the group over one
-    // key block) is no larger than one here (one head over every key).
+    // stream the same K/V rows. Split the keys instead once a split item (the group over one key
+    // block) is no larger than a per-head item (one head over every key).
     let group = d.group_size();
     if group > 1
         && d.n_kv_heads < cpu::decode_par_threads()
@@ -2782,9 +2784,9 @@ pub(crate) fn decode_attention(
 /// `seq_len` the score and value kernels see, and the aarch64 f16 kernels
 /// prefetch only from `ATTN_PREFETCH_MIN_SEQ` positions up, so a shorter block
 /// runs every block without prefetch. On an M3 Max (10 decode workers, 16/4 and
-/// 32/8 heads), 256 was within 5 points of the best of 64/128/256/512 from 8K to
-/// 32K context; with 16/4 heads, 128 was slower than the per-head path at 32K and
-/// 512 at 1K.
+/// 32/8 heads), 256 cut attention time to within 5 percentage points of the best
+/// of 64/128/256/512 from 8K to 32K context; with 16/4 heads, block 128 was
+/// slower than the per-head path at 32K, and block 512 was slower at 1K.
 const DECODE_ATTN_KEY_BLOCK: usize = 256;
 #[cfg(target_arch = "aarch64")]
 const _: () = assert!(
@@ -2808,13 +2810,17 @@ fn decode_attention_split_keys(
     attn_out: &mut [f32],
     scratch: &mut Vec<f32>,
 ) {
+    debug_assert!(d.sliding_window.is_none());
     let block = DECODE_ATTN_KEY_BLOCK;
     let (hd, group, kv_dim) = (d.head_dim, d.group_size(), d.kv_dim());
     let n_blocks = d.seq_len.div_ceil(block);
     // Per row: the group's block scores, then per query head its block max, exp sum and output.
     let part = 2 + hd;
     let stride = group * (block + part);
-    scratch.resize(d.n_kv_heads * n_blocks * stride, 0.0);
+    scratch.resize(
+        d.n_kv_heads.saturating_mul(n_blocks).saturating_mul(stride),
+        0.0,
+    );
     cpu::par_rows_n_chunked_decode(scratch, stride, 1, 1, |(r, row)| {
         let (kv_h, t0) = (r / n_blocks, (r % n_blocks) * block);
         let len = block.min(d.seq_len - t0);
@@ -2889,7 +2895,9 @@ fn decode_attention_split_keys(
         });
         let m = parts.clone().fold(f32::NEG_INFINITY, |a, p| a.max(p[0]));
         head_out.fill(0.0);
+        // A block whose scores are all -inf has NaN partials; its keys get weight 0, so skip it.
         let l: f32 = parts
+            .filter(|p| p[0] > f32::NEG_INFINITY)
             .map(|p| {
                 let c = cpu::ggml_expf(p[0] - m);
                 cpu::axpy_inplace(head_out, &p[2..], c);
@@ -4050,7 +4058,8 @@ mod decode_attn_tests {
                 run_case(n_heads, n_kv_heads, 64, seq_len, Some(256), true);
             }
         }
-        // The small window on the pool (16 * 7 * 128 = 14336 MACs), the large one serial.
+        // Window 7 reaches the pool at head_dim 128 (16 * 7 * 128 = 14336 MACs); window 256 with
+        // one head stays serial.
         run_case(16, 4, 128, 1500, Some(7), true);
         run_case(1, 1, 64, 1500, Some(256), false);
     }
@@ -4161,6 +4170,45 @@ mod decode_attn_tests {
                 }
             }
         }
+    }
+
+    /// A key block whose scores are all -inf (an inf in K) drops out of the merge, as its
+    /// keys get weight 0 in the per-head softmax, instead of turning the heads into NaN.
+    #[test]
+    fn decode_attention_split_keys_skips_neg_inf_block() {
+        let (n_heads, head_dim, seq_len) = (4, 8, 2 * DECODE_ATTN_KEY_BLOCK);
+        let q = vec![1.0f32; n_heads * head_dim];
+        let k: Vec<f32> = (0..seq_len * head_dim)
+            .map(|i| {
+                if i < DECODE_ATTN_KEY_BLOCK * head_dim {
+                    f32::NEG_INFINITY
+                } else {
+                    (i % 7) as f32 * 0.1
+                }
+            })
+            .collect();
+        let v: Vec<f32> = (0..seq_len * head_dim)
+            .map(|i| (i % 5) as f32 * 0.2)
+            .collect();
+        let kv = KvView::F32 { k: &k, v: &v };
+        let d = DecodeAttnDims {
+            n_heads,
+            n_kv_heads: 1,
+            head_dim,
+            scale: 1.0 / (head_dim as f32).sqrt(),
+            seq_len,
+            attn_logit_softcapping: None,
+            sliding_window: None,
+        };
+        let want = masked_reference(&q, &kv, &d);
+        assert!(want.iter().all(|x| x.is_finite()));
+        let mut got = vec![0.0f32; n_heads * head_dim];
+        decode_attention_split_keys(&q, &kv, &d, &mut got, &mut Vec::new());
+        let tol = 1e-5 * want.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        assert!(
+            got.iter().zip(&want).all(|(g, w)| (g - w).abs() <= tol),
+            "split keys {got:?} vs reference {want:?}"
+        );
     }
 
     /// Below the gate the same call must take the serial branch and agree too —
