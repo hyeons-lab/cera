@@ -209,6 +209,15 @@ def _make_mock_modules() -> tuple[dict[str, types.ModuleType], list[dict[str, ob
             self.strides = strides
 
     class _FakeTaskGroup:
+        def __init__(self) -> None:
+            self.channel_ops: dict[tuple[str, str], int] = {}
+
+        def record(self, name: str, op: str) -> int:
+            key = (name, op)
+            count = self.channel_ops.get(key, 0) + 1
+            self.channel_ops[key] = count
+            return count
+
         def finish(self) -> None:
             pass
 
@@ -217,14 +226,23 @@ def _make_mock_modules() -> tuple[dict[str, types.ModuleType], list[dict[str, ob
             self.name = name
             self.kind = kind
             self.events: list[tuple[str, int]] = []
+            self.max_group_ops = 0
+            self.ungrouped_ops = 0
+
+        def _record(self, op: str, tap: _FakeTap, group) -> None:
+            self.events.append((op, math.prod(tap.sizes)))
+            if group is None:
+                self.ungrouped_ops += 1
+            else:
+                self.max_group_ops = max(self.max_group_ops, group.record(self.name, op))
 
         def fill(self, _buf, *, tap: _FakeTap, wait: bool = False, group=None) -> None:
-            del wait, group
-            self.events.append(("fill", math.prod(tap.sizes)))
+            del wait
+            self._record("fill", tap, group)
 
         def drain(self, _buf, *, tap: _FakeTap, wait: bool = False, group=None) -> None:
-            del wait, group
-            self.events.append(("drain", math.prod(tap.sizes)))
+            del wait
+            self._record("drain", tap, group)
 
     class _FakeFifoView:
         def __init__(self, name: str, role: str) -> None:
@@ -463,6 +481,20 @@ def _check_seq_vs_sched_balance(
         w_fills = [sum(n for ev, n in fifos[c].events if ev == "fill") for c in range(8)]
         x_fills = [sum(n for ev, n in fifos[8 + x].events if ev == "fill") for x in range(2)]
         y_drains = [sum(n for ev, n in fifos[10 + c].events if ev == "drain") for c in range(8)]
+
+    # AIE2/AIE2P Shim DMA hardware task queue depth is 4 per channel; queuing >=5 BDs in one
+    # TaskGroup overflows Task_Queue and deadlocks with ERT_CMD_STATE_TIMEOUT under memory contention.
+    for fifo in fifos:
+        tc.assertEqual(
+            fifo.ungrouped_ops,
+            0,
+            f"{subdir} mode={mode} kv={kv_chunks} fifo={fifo.name} issued ungrouped DMA ops",
+        )
+        tc.assertLessEqual(
+            fifo.max_group_ops,
+            4,
+            f"{subdir} mode={mode} kv={kv_chunks} fifo={fifo.name} queued {fifo.max_group_ops} ops in one TaskGroup (>4)",
+        )
 
     w_elems = mod.W_ELEMS  # type: ignore[attr-defined]
     y_core_elems = mod.Y_CORE_ELEMS  # type: ignore[attr-defined]

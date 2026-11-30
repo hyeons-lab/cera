@@ -516,21 +516,34 @@ def q4layer_lfm2(
                     group=tg,
                 )
 
-        def emit_std_gemm(tg, w_base, n_passes, xq_slot, out_slot, load_x=True, do_drain=True, wait=True, dst_buf=None, dst_tdims=None):
-            if load_x:
-                fill_bcast(y_buf, [ACT_TOTAL], xq_slot, tg)
-            for p in range(n_passes):
+        def emit_std_gemm_4(w_base, xq_slot, out_slot, dst_buf=None, dst_tdims=None):
+            tg_a = TaskGroup()
+            fill_bcast(y_buf, [ACT_TOTAL], xq_slot, tg_a)
+            for p in range(2):
                 fill_w_tap(
                     w_buf,
                     [W_TOTAL],
                     [w_base + (c * 4 + p * 32) * W_ELEMS for c in range(N_COLS)],
                     [2, 2, 18, 256],
                     [W_ELEMS, 2 * W_ELEMS, 256, 1],
-                    tg,
-                    wait=(wait and not do_drain and p == n_passes - 1),
+                    tg_a,
+                    wait=(p == 1),
                 )
-            if do_drain:
-                drain_strided(out_slot, tg, wait=wait, dst_buf=dst_buf, dst_tdims=dst_tdims)
+            tg_a.finish()
+
+            tg_b = TaskGroup()
+            for p in range(2, 4):
+                fill_w_tap(
+                    w_buf,
+                    [W_TOTAL],
+                    [w_base + (c * 4 + p * 32) * W_ELEMS for c in range(N_COLS)],
+                    [2, 2, 18, 256],
+                    [W_ELEMS, 2 * W_ELEMS, 256, 1],
+                    tg_b,
+                    wait=False,
+                )
+            drain_strided(out_slot, tg_b, wait=True, dst_buf=dst_buf, dst_tdims=dst_tdims)
+            tg_b.finish()
 
         # Peeled step 0 (+ initial RMSNorm+Q8 in Modes 0, 1, 2, 5, 6)
         tg0_slot = (
@@ -546,25 +559,38 @@ def q4layer_lfm2(
 
         if layer_mode in (0, 5):
             # Merged Conv: XQ + fused B/C/X + W_CONV_WT + kv_buf -> Conv + Q8 -> SLOT_XQ + conv_state[0..1]
-            tgc = TaskGroup()
-            fill_bcast(y_buf, [ACT_TOTAL], SLOT_XQ, tgc)
-            for p in range(3):
+            # Split across 2 TaskGroups so W_L3L2 never queues >3 MM2S BDs (Shim DMA task queue depth is 4).
+            tgc_0 = TaskGroup()
+            fill_bcast(y_buf, [ACT_TOTAL], SLOT_XQ, tgc_0)
+            for p in range(2):
                 fill_w_tap(
                     w_buf,
                     [W_TOTAL],
                     [W_CONV_IN_B + (c * 16 + p * 128) * W_ELEMS for c in range(N_COLS)],
                     [8, 2, 18, 256],
                     [W_ELEMS, 8 * W_ELEMS, 256, 1],
-                    tgc,
+                    tgc_0,
+                    wait=(p == 1),
                 )
+            tgc_0.finish()
+
+            tgc_1 = TaskGroup()
+            fill_w_tap(
+                w_buf,
+                [W_TOTAL],
+                [W_CONV_IN_B + (c * 16 + 2 * 128) * W_ELEMS for c in range(N_COLS)],
+                [8, 2, 18, 256],
+                [W_ELEMS, 8 * W_ELEMS, 256, 1],
+                tgc_1,
+            )
             fill_per_col_bcast(
                 w_buf,
                 [W_TOTAL],
                 [W_CONV_WT + c * W_ELEMS for c in range(N_COLS)],
-                tgc,
+                tgc_1,
             )
-            fill_per_col_bcast(kv_buf, [KV_TOTAL], [c * W_ELEMS for c in range(N_COLS)], tgc, wait=True)
-            drain_linear(y_buf, [ACT_TOTAL], SLOT_XQ, tgc, wait=False)
+            fill_per_col_bcast(kv_buf, [KV_TOTAL], [c * W_ELEMS for c in range(N_COLS)], tgc_1, wait=True)
+            drain_linear(y_buf, [ACT_TOTAL], SLOT_XQ, tgc_1, wait=False)
             for kk in range(2):
                 for c in range(N_COLS):
                     yc_h[c].drain(
@@ -576,23 +602,20 @@ def q4layer_lfm2(
                             strides=[0, 1],
                         ),
                         wait=(kk == 1),
-                        group=tgc,
+                        group=tgc_1,
                     )
-            tgc.finish()
+            tgc_1.finish()
 
-            tg_cout = TaskGroup()
             if layer_mode == 5:
-                emit_std_gemm(tg_cout, W_CONV_OUT, 4, SLOT_XQ, 0, wait=True, dst_buf=yn_buf, dst_tdims=[2048])
-                tg_cout.finish()
+                emit_std_gemm_4(W_CONV_OUT, SLOT_XQ, 0, dst_buf=yn_buf, dst_tdims=[2048])
                 return
-            emit_std_gemm(tg_cout, W_CONV_OUT, 4, SLOT_XQ, SLOT_H1, wait=True)
-            fill_bcast(y_buf, [ACT_TOTAL], SLOT_NORM_1, tg_cout, wait=True)
-            tg_cout.finish()
+            emit_std_gemm_4(W_CONV_OUT, SLOT_XQ, SLOT_H1)
         else:
             if layer_mode in (1, 2, 6):
-                # Merge XQ + Q + (K+V) in 1 TaskGroup (3 MM2S BDs <= 4, 3 S2MM BDs <= 4)
-                tg_qkv = TaskGroup()
-                emit_std_gemm(tg_qkv, W_ATTN_Q, 4, SLOT_XQ, SLOT_Q, load_x=True, do_drain=True, wait=False)
+                # Keep <=3 MM2S BDs per TaskGroup on W_L3L2 (Shim DMA task queue depth is 4).
+                emit_std_gemm_4(W_ATTN_Q, SLOT_XQ, SLOT_Q)
+
+                tg_kv = TaskGroup()
                 for p in range(2):
                     fill_w_tap(
                         w_buf,
@@ -600,12 +623,12 @@ def q4layer_lfm2(
                         [W_ATTN_K + (c * 4 + p * 32) * W_ELEMS for c in range(N_COLS)],
                         [2, 2, 18, 256],
                         [W_ELEMS, 2 * W_ELEMS, 256, 1],
-                        tg_qkv,
+                        tg_kv,
                         wait=False,
                     )
-                drain_strided(SLOT_K, tg_qkv, wait=False)
-                drain_strided(SLOT_V, tg_qkv, wait=True)
-                tg_qkv.finish()
+                drain_strided(SLOT_K, tg_kv, wait=False)
+                drain_strided(SLOT_V, tg_kv, wait=True)
+                tg_kv.finish()
 
                 # Q[2048] + (K+V)[1024] in 1 bcast (rope+q/k norms already loaded in tg0!) -> kvo_buf (+ Mode 2 q_bf16 + fa_state)
                 tgr = TaskGroup()
@@ -666,8 +689,8 @@ def q4layer_lfm2(
                     [0, 0, 0, 1],
                 ))
 
-            for b0 in range(0, len(kv_tasks), 4):
-                b1 = min(b0 + 4, len(kv_tasks))
+            for b0 in range(0, len(kv_tasks), 3):
+                b1 = min(b0 + 3, len(kv_tasks))
                 is_last_b = b1 == len(kv_tasks)
                 tgf = TaskGroup()
                 for wi in range(b0, b1):
@@ -703,17 +726,14 @@ def q4layer_lfm2(
             if layer_mode == 3:
                 return
 
-            tg_o = TaskGroup()
             if layer_mode in (6, 7):
-                emit_std_gemm(tg_o, W_ATTN_O, 4, SLOT_ATTN_OUT, 0, wait=True, dst_buf=yn_buf, dst_tdims=[2048])
-                tg_o.finish()
+                emit_std_gemm_4(W_ATTN_O, SLOT_ATTN_OUT, 0, dst_buf=yn_buf, dst_tdims=[2048])
                 return
-            emit_std_gemm(tg_o, W_ATTN_O, 4, SLOT_ATTN_OUT, SLOT_H1, wait=True)
-            fill_bcast(y_buf, [ACT_TOTAL], SLOT_NORM_1, tg_o, wait=True)
-            tg_o.finish()
+            emit_std_gemm_4(W_ATTN_O, SLOT_ATTN_OUT, SLOT_H1)
 
-        # Shared tail (Modes 0, 1, 4): rms1 (preloaded NORM_1 + H1 -> XQ) -> unified FFN Gate+Up -> fused FFN_DOWN+res2 (-> yn_buf)
+        # Shared tail (Modes 0, 1, 4): rms1 (NORM_1 + H1 -> XQ) -> unified FFN Gate+Up -> fused FFN_DOWN+res2 (-> yn_buf)
         tg_rms1 = TaskGroup()
+        fill_bcast(y_buf, [ACT_TOTAL], SLOT_NORM_1, tg_rms1)
         fill_bcast(y_buf, [ACT_TOTAL], SLOT_H1, tg_rms1, wait=True)
         drain_linear(y_buf, [ACT_TOTAL], SLOT_XQ, tg_rms1)
         tg_rms1.finish()
@@ -722,20 +742,33 @@ def q4layer_lfm2(
         ffn_u_base = W_CONV_FFN_UP if layer_mode == 0 else W_ATTN_FFN_UP
         ffn_d_base = W_CONV_FFN_DOWN if layer_mode == 0 else W_ATTN_FFN_DOWN
 
-        # Unified FFN Gate+Up across kc=0..3 split into Gate + Up TaskGroups (<=5 MM2S tasks/TG) -> SLOT_FFN_XQ
-        tg_ffn_g = TaskGroup()
-        fill_bcast(y_buf, [ACT_TOTAL], SLOT_XQ, tg_ffn_g)
-        for p in range(4):
+        # Unified FFN Gate+Up across kc=0..3 with <=3 MM2S tasks/TG on W_L3L2 -> SLOT_FFN_XQ
+        tg_ffn_g0 = TaskGroup()
+        fill_bcast(y_buf, [ACT_TOTAL], SLOT_XQ, tg_ffn_g0)
+        for p in range(2):
             fill_w_tap(
                 w_buf,
                 [W_TOTAL],
                 [ffn_g_base + (c * 16 + p * 128) * W_ELEMS for c in range(N_COLS)],
                 [8, 2, 18, 256],
                 [W_ELEMS, 8 * W_ELEMS, 256, 1],
-                tg_ffn_g,
+                tg_ffn_g0,
+                wait=(p == 1),
+            )
+        tg_ffn_g0.finish()
+
+        tg_ffn_g1 = TaskGroup()
+        for p in range(2, 4):
+            fill_w_tap(
+                w_buf,
+                [W_TOTAL],
+                [ffn_g_base + (c * 16 + p * 128) * W_ELEMS for c in range(N_COLS)],
+                [8, 2, 18, 256],
+                [W_ELEMS, 8 * W_ELEMS, 256, 1],
+                tg_ffn_g1,
                 wait=(p == 3),
             )
-        tg_ffn_g.finish()
+        tg_ffn_g1.finish()
 
         tg_ffn_u = TaskGroup()
         for p in range(4):
@@ -762,24 +795,37 @@ def q4layer_lfm2(
             )
         tg_ffn_u.finish()
 
-        # Fused FFN_DOWN (packed 4XQ in 1 bcast + all 4 W chunks in 1 BD) + inline residual -> yn_buf
-        tg_down = TaskGroup()
+        # Fused FFN_DOWN (packed 4XQ + 4 W chunks across 2 TaskGroups) + inline residual -> yn_buf
+        tg_down0 = TaskGroup()
         fill_w_tap(
             y_buf,
             [ACT_TOTAL],
             [SLOT_FFN_XQ] * N_COLS,
             [4, 32, 36],
             [2048, 64, 1],
-            tg_down,
+            tg_down0,
         )
-        for p in range(4):
+        for p in range(2):
             fill_w_tap(
                 w_buf,
                 [W_TOTAL],
                 [ffn_d_base + (c * 16 + p * 128) * W_ELEMS for c in range(N_COLS)],
                 [8, 2, 18, 256],
                 [W_ELEMS, 8 * W_ELEMS, 256, 1],
-                tg_down,
+                tg_down0,
+                wait=(p == 1),
+            )
+        tg_down0.finish()
+
+        tg_down1 = TaskGroup()
+        for p in range(2, 4):
+            fill_w_tap(
+                w_buf,
+                [W_TOTAL],
+                [ffn_d_base + (c * 16 + p * 128) * W_ELEMS for c in range(N_COLS)],
+                [8, 2, 18, 256],
+                [W_ELEMS, 8 * W_ELEMS, 256, 1],
+                tg_down1,
                 wait=False,
             )
         for c in range(N_COLS):
@@ -792,9 +838,9 @@ def q4layer_lfm2(
                     strides=[16, 512, 1],
                 ),
                 wait=True,
-                group=tg_down,
+                group=tg_down1,
             )
-        tg_down.finish()
+        tg_down1.finish()
 
     rt = Runtime(seq_fn, fn_args=[w_ty, y_ty, yn_ty, kv_ty, kvo_ty, *w_prods, *y_cons, *kv_prods])
     return Program(get_current_device(), rt, workers).resolve_program()
