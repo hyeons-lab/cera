@@ -25,7 +25,7 @@ LFM2/LFM2.5-1.2B, and LFM3-1.7B / d1-2B prefill and decode:
   Mode 0 ShortConv (`insts_lfm3_pre_conv.bin`), Mode 1 causal/SWA attention
   (`insts_lfm3_pre_attn_c0..c255.bin`), Modes 2–3 global bidirectional attention
   (`insts_lfm3_pre_phase_a.bin`, `insts_lfm3_pre_bidir_b_c1..c256.bin`), and
-  Modes 4–5 >8K paged online-softmax attention
+  Modes 4–6 >8K paged online-softmax attention
   (`insts_lfm3_pre_fa_part0_c256.bin`, `insts_lfm3_pre_fa_part_c256.bin`,
   `insts_lfm3_pre_fa_fin_c0..c255.bin`) under `q4prefill_lfm3.xclbin`. (Legacy
   `B=32` `q4prefill_lfm3_conv` / `q4prefill_lfm3_attn` sources remain in `iron/`.)
@@ -36,8 +36,9 @@ LFM2/LFM2.5-1.2B, and LFM3-1.7B / d1-2B prefill and decode:
   `insts_lfm3_dec_fa_fin_c0..c255.bin`) sharing `q4layer_lfm3.xclbin`
   (single `SLOT_NORM_0` parameter+RoPE packet, merged `Q+K+V+ATTN_GATE`
   broadcasts, packed 4-chunk `FFN_DOWN` activations, and overlaid `DecState`).
-- `q4prefill_lfm2` / `q4layer_lfm2`: unified LFM2/LFM2.5 prefill (`B=64`) and
-  decode (`B=1`) kernels covering ShortConv, SWA/causal attention, and >8K
+- `q4prefill_lfm2` / `q4layer_lfm2`: unified LFM2/LFM2.5 prefill (`B=64`,
+  Modes 0/1/5/6) and decode (`B=1`, Modes 0–7) kernels covering ShortConv,
+  SWA/causal attention, and (in `q4layer_lfm2` and `q4prefill_lfm2_ext`) >32K
   paged online-softmax modes (`q4prefill_lfm2.xclbin` + `insts_lfm2_pre_*.bin`,
   `q4layer_lfm2.xclbin` + `insts_lfm2_dec_*.bin` with merged `SLOT_NORM_0`
   parameter+RoPE packet, merged `Q+K+V` broadcasts, packed 4-chunk `FFN_DOWN`
@@ -473,7 +474,7 @@ full copyright lines and license texts are in `NOTICE.md` (see
 | `q4prefill_layer.xclbin` | `f5430e023ddc61af7b64aa2686a717a9ac7a21694ab3e352e617b2fa3bd24051` |
 | `q4prefill_lfm2.xclbin` | `56c54db77c245fe4e4297e6300a2ed83ffac09da0ba57d4e6a828614f786938d` |
 | `q4prefill_lfm2_ext.xclbin` | `b2f198c62dca1e68afd2f4b85ea7913b230fde289e1a55b3a72653f1b49f1693` |
-| `q4prefill_lfm3.xclbin` | `66c3878b3574d155b167561b47a5249009e8a2bb5967155b6a1e7570df018faf` |
+| `q4prefill_lfm3.xclbin` | `6a1bdf6e34d67cef91ea238bc91beb3560196f78edb98c22e6defeae94978385` |
 
 Weight and activation formats are the decision record's
 (`docs/XDNA_PHASE0_RESULTS.md` section 4): signed int4 weights (Q4_0's

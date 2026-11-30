@@ -112,6 +112,25 @@ pub trait AudioAccelerator: Send + Sync {
         None
     }
 
+    /// Async version of [`Self::sample_audio_frame_lfm3a`] for WebGPU / browser wasm.
+    #[allow(clippy::type_complexity)]
+    fn sample_audio_frame_lfm3a_async<'a>(
+        &'a self,
+        embedding: &'a [f32],
+        temperature: f32,
+        top_k: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Vec<i32>>>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let _ = self.take_audio_error();
+            let out = self.sample_audio_frame_lfm3a(embedding, temperature, top_k);
+            if let Some(e) = self.take_audio_error() {
+                return Err(e.into());
+            }
+            Ok(out)
+        })
+    }
+
     /// Whether [`Self::detokenize_to_spectrum`] supports `lfm3a_gen` 12-codebook FSQ detokenizers.
     fn supports_lfm3a_gen_detokenizer(&self) -> bool {
         false
@@ -209,9 +228,12 @@ pub fn is_lfm3a_gen_gguf(gguf: &GgufFile) -> bool {
 
 /// Try to construct an accelerated audio decoder backend for the given vocoder GGUF file.
 ///
-/// For `lfm3a_gen` models, only the Hexagon NPU detokenizer path (`Hexagon`, `Npu`, or `Auto`)
-/// is probed; `Metal`, `Gpu`, and `Cpu` return `None`. Returns `None` when the chosen backend's
-/// feature is not compiled or when the device/context cannot be created.
+/// For `lfm3a_gen` models, only NPU backends (`Npu` and `Auto` probing AMD XDNA then Qualcomm
+/// Hexagon, and `Hexagon` probing Hexagon) are used; `Metal`, `Gpu`, and `Cpu` return `None`.
+/// For `lfm2a` models, `Auto` probes Metal -> XDNA -> Hexagon -> WGPU, while explicit
+/// preferences probe their corresponding backend (`Npu` probes XDNA -> Hexagon, `Cpu` returns
+/// `None`). Returns `None` when the chosen backend's feature is not compiled or when the
+/// device/context cannot be created.
 pub fn build_audio_accelerator(
     gguf: &Arc<GgufFile>,
     backend: crate::engine::BackendPreference,
