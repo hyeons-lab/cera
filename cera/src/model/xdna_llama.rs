@@ -282,8 +282,6 @@ pub(crate) fn npu_decode_on_cpu() -> bool {
     }
 }
 
-/// `cpu` (trimmed, any case) selects CPU decode. Unset, empty and `npu` keep NPU decode, and any
-/// other value logs a warning and keeps NPU decode.
 fn npu_decode_on_cpu_from_lookup(lookup: impl FnOnce(&str) -> Option<String>) -> bool {
     let Some(raw) = lookup("CERA_NPU_DECODE") else {
         return false;

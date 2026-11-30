@@ -5683,6 +5683,8 @@ mod tests {
         let npu: Box<dyn Model> = if cpu_decode {
             let mut m = XdnaLfm2Model::from_gguf_with_id(gguf, 2048, path.display().to_string())
                 .expect("load LFM2.5 on XDNA");
+            // Parity only: unlike CERA_NPU_DECODE=cpu, the model keeps its PrefillWarmGuard and
+            // skips load_model_xdna's decode shape, so the printed ms/tok is not that mode's speed.
             m.cpu_decode = true;
             Box::new(m)
         } else {
