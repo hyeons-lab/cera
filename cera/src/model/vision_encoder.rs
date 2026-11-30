@@ -2140,7 +2140,7 @@ fn attn_kt_len(n_tokens: usize, n_head: usize, head_dim: usize) -> usize {
 }
 
 /// `[heads][padded tokens][head_dim]` scratch length for [`vit_attention`].
-fn attn_heads_len(n_tokens: usize, n_head: usize, head_dim: usize) -> usize {
+pub(crate) fn attn_heads_len(n_tokens: usize, n_head: usize, head_dim: usize) -> usize {
     n_head * n_tokens.next_multiple_of(attn_q_chunk(n_head * head_dim)) * head_dim
 }
 

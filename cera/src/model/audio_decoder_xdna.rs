@@ -401,6 +401,9 @@ impl XdnaDepthformer {
     }
 
     /// Run one autoregressive LFM2A frame (`8` codebooks).
+    ///
+    /// Uses greedy argmax when `top_k <= 1`, or when `temperature` is non-positive
+    /// or non-finite; otherwise samples from the top-`k` temperature-scaled distribution.
     fn sample_frame_lfm2a(
         &self,
         runner: &XdnaGemmRunner,

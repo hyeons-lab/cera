@@ -115,6 +115,8 @@ pub struct MoeFfnRefs {
     pub up: Vec<WeightRef>,
     pub down: Vec<WeightRef>,
     #[allow(dead_code)]
+    pub router_f32: std::sync::Arc<std::sync::OnceLock<Vec<f32>>>,
+    #[allow(dead_code)]
     pub gate_up_f32: Vec<std::sync::Arc<std::sync::OnceLock<Vec<f32>>>>,
 }
 
@@ -573,20 +575,21 @@ impl RepackScope {
 #[cfg(feature = "xdna")]
 #[derive(Default)]
 pub(crate) struct XdnaMoePrefillScratch {
-    router_f32: Vec<f32>,
     router_logits: Vec<f32>,
     probs: Vec<f32>,
     tok_sel: Vec<(usize, f32)>,
     buckets: Vec<Vec<(usize, f32)>>,
+    #[cfg(has_blas)]
+    gather_f32: Vec<f32>,
     #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
     gather_scales: Vec<f32>,
     #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
     gather_quants: Vec<i8>,
-    #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
     exp_gate: Vec<f32>,
-    #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
     exp_up: Vec<f32>,
-    #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
     exp_down: Vec<f32>,
     #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
     down_scales: Vec<f32>,
@@ -1108,6 +1111,7 @@ impl LfmModel {
                     gate: expert_refs("ffn_gate_exps.weight")?,
                     up: expert_refs("ffn_up_exps.weight")?,
                     down: expert_refs("ffn_down_exps.weight")?,
+                    router_f32: std::sync::Arc::new(std::sync::OnceLock::new()),
                     gate_up_f32: (0..n_expert)
                         .map(|_| std::sync::Arc::new(std::sync::OnceLock::new()))
                         .collect(),
@@ -2782,6 +2786,48 @@ impl LfmModel {
         state.prefill_scratch = scratch;
     }
 
+    #[cfg(all(
+        feature = "xdna",
+        any(target_arch = "aarch64", target_arch = "x86_64", has_blas)
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_expert_gate_up_lora_and_silu(
+        lora: Option<&crate::lora::LoraAdapterWeights>,
+        layer: usize,
+        expert: usize,
+        hits: &[(usize, f32)],
+        hs: usize,
+        ff: usize,
+        ffn_input: &[f32],
+        exp_gate: &mut [f32],
+        exp_up: &mut [f32],
+        lora_tmp: &mut Vec<f32>,
+    ) {
+        if let Some(l) = lora {
+            if let Some(t) = l.get_expert(layer, crate::lora::LoraTarget::FfnGateExps, expert) {
+                for (idx, &(tok_j, _)) in hits.iter().enumerate() {
+                    crate::lora::apply_decode(
+                        t,
+                        &ffn_input[tok_j * hs..(tok_j + 1) * hs],
+                        &mut exp_gate[idx * ff..(idx + 1) * ff],
+                        lora_tmp,
+                    );
+                }
+            }
+            if let Some(t) = l.get_expert(layer, crate::lora::LoraTarget::FfnUpExps, expert) {
+                for (idx, &(tok_j, _)) in hits.iter().enumerate() {
+                    crate::lora::apply_decode(
+                        t,
+                        &ffn_input[tok_j * hs..(tok_j + 1) * hs],
+                        &mut exp_up[idx * ff..(idx + 1) * ff],
+                        lora_tmp,
+                    );
+                }
+            }
+        }
+        cpu::silu_mul_inplace(exp_gate, exp_up);
+    }
+
     #[cfg(feature = "xdna")]
     #[allow(clippy::too_many_arguments)]
     fn xdna_prefill_moe_ffn_grouped(
@@ -2813,16 +2859,30 @@ impl LfmModel {
         }
 
         if moe.router.dtype == DType::F32 && lora.is_none() {
-            let raw = self.weight_data(&moe.router);
-            moe_scratch.router_f32.clear();
-            moe_scratch.router_f32.extend(
+            let rf_vec = moe.router_f32.get_or_init(|| {
+                let raw = self.weight_data(&moe.router);
                 raw.as_chunks::<4>()
                     .0
                     .iter()
-                    .map(|c| f32::from_le_bytes(*c)),
-            );
-            let rf = &moe_scratch.router_f32[..ne * hs];
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect()
+            });
+            let rf = &rf_vec[..ne * hs];
             let inp = &scratch.ffn_input[..n * hs];
+            let mut router_batched = false;
+            #[cfg(has_blas)]
+            if n >= 2 {
+                crate::backend::blas::sgemm_rowmajor_nt_parallel(
+                    n,
+                    ne,
+                    hs,
+                    inp,
+                    rf,
+                    &mut moe_scratch.router_logits[..n * ne],
+                );
+                router_batched = true;
+            }
+            #[cfg(not(has_blas))]
             if n >= 8 {
                 cpu::par_rows_n(
                     &mut moe_scratch.router_logits[..n * ne],
@@ -2835,7 +2895,9 @@ impl LfmModel {
                         }
                     },
                 );
-            } else {
+                router_batched = true;
+            }
+            if !router_batched {
                 for j in 0..n {
                     let xj = &inp[j * hs..(j + 1) * hs];
                     let dst = &mut moe_scratch.router_logits[j * ne..(j + 1) * ne];
@@ -2875,20 +2937,21 @@ impl LfmModel {
 
         scratch.ffn_out[..n * hs].fill(0.0);
 
-        #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
-        let batched_ok = moe
-            .gate
-            .first()
-            .zip(moe.up.first())
-            .zip(moe.down.first())
-            .is_some_and(|((g, u), d)| {
-                transformer::batched_gemm_supports(g.dtype, g.k)
-                    && transformer::batched_gemm_supports(u.dtype, u.k)
-                    && transformer::batched_gemm_supports(d.dtype, d.k)
-            });
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
+        let expert_batched_ok = |e: usize| {
+            moe.gate
+                .get(e)
+                .zip(moe.up.get(e))
+                .zip(moe.down.get(e))
+                .is_some_and(|((g, u), d)| {
+                    transformer::batched_gemm_supports(g.dtype, g.k)
+                        && transformer::batched_gemm_supports(u.dtype, u.k)
+                        && transformer::batched_gemm_supports(d.dtype, d.k)
+                })
+        };
 
         #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
-        if batched_ok && n >= 2 && moe_scratch.buckets[..ne].iter().any(|hits| hits.len() >= 2) {
+        if n >= 2 && (0..ne).any(|e| moe_scratch.buckets[e].len() >= 2 && expert_batched_ok(e)) {
             transformer::quantize_rows(
                 &scratch.ffn_input[..n * hs],
                 hs,
@@ -2903,125 +2966,184 @@ impl LfmModel {
             if hits.is_empty() {
                 continue;
             }
-            #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
-            if hits.len() >= 2 && batched_ok {
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
+            if hits.len() >= 2 && expert_batched_ok(e) {
                 let k_e = hits.len();
-                moe_scratch.gather_scales.resize(k_e * nb_hs, 0.0);
-                moe_scratch.gather_quants.resize(k_e * hs, 0);
-                for (idx, &(tok_j, _)) in hits.iter().enumerate() {
-                    moe_scratch.gather_scales[idx * nb_hs..(idx + 1) * nb_hs]
-                        .copy_from_slice(&scratch.bq_scales[tok_j * nb_hs..(tok_j + 1) * nb_hs]);
-                    moe_scratch.gather_quants[idx * hs..(idx + 1) * hs]
-                        .copy_from_slice(&scratch.bq_quants[tok_j * hs..(tok_j + 1) * hs]);
-                }
                 moe_scratch.exp_gate.resize(k_e * ff, 0.0);
                 moe_scratch.exp_up.resize(k_e * ff, 0.0);
                 moe_scratch.exp_down.resize(k_e * hs, 0.0);
-                moe_scratch.down_scales.resize(k_e * nb_ff, 0.0);
-                moe_scratch.down_quants.resize(k_e * ff, 0);
 
-                let g_sc = &moe_scratch.gather_scales[..k_e * nb_hs];
-                let g_qu = &moe_scratch.gather_quants[..k_e * hs];
-                let fused_ok = lora.is_none()
-                    && transformer::try_repacked_gate_up_silu_rowmajor(
-                        &moe.gate[e],
-                        &moe.up[e],
-                        g_sc,
-                        g_qu,
-                        &mut moe_scratch.exp_gate[..k_e * ff],
-                        k_e,
-                        ff,
-                        hs,
-                    );
-                if !fused_ok {
-                    transformer::gemm_preq_rowmajor(
-                        &self.gguf,
-                        &moe.gate[e],
-                        g_sc,
-                        g_qu,
-                        &mut moe_scratch.exp_gate[..k_e * ff],
-                        k_e,
-                        ff,
-                        hs,
-                    );
-                    transformer::gemm_preq_rowmajor(
-                        &self.gguf,
-                        &moe.up[e],
-                        g_sc,
-                        g_qu,
-                        &mut moe_scratch.exp_up[..k_e * ff],
-                        k_e,
-                        ff,
-                        hs,
-                    );
-                    if let Some(l) = lora {
-                        if let Some(t) =
-                            l.get_expert(layer, crate::lora::LoraTarget::FfnGateExps, e)
-                        {
-                            for (idx, &(tok_j, _)) in hits.iter().enumerate() {
-                                crate::lora::apply_decode(
-                                    t,
-                                    &scratch.ffn_input[tok_j * hs..(tok_j + 1) * hs],
-                                    &mut moe_scratch.exp_gate[idx * ff..(idx + 1) * ff],
-                                    &mut state.scratch.lora_tmp,
-                                );
-                            }
-                        }
-                        if let Some(t) = l.get_expert(layer, crate::lora::LoraTarget::FfnUpExps, e)
-                        {
-                            for (idx, &(tok_j, _)) in hits.iter().enumerate() {
-                                crate::lora::apply_decode(
-                                    t,
-                                    &scratch.ffn_input[tok_j * hs..(tok_j + 1) * hs],
-                                    &mut moe_scratch.exp_up[idx * ff..(idx + 1) * ff],
-                                    &mut state.scratch.lora_tmp,
-                                );
-                            }
-                        }
+                #[cfg(has_blas)]
+                let batched_done = {
+                    moe_scratch.gather_f32.resize(k_e * hs, 0.0);
+                    for (idx, &(tok_j, _)) in hits.iter().enumerate() {
+                        moe_scratch.gather_f32[idx * hs..(idx + 1) * hs]
+                            .copy_from_slice(&scratch.ffn_input[tok_j * hs..(tok_j + 1) * hs]);
                     }
-                    cpu::silu_mul_inplace(
+                    let exp_in = &moe_scratch.gather_f32[..k_e * hs];
+                    let gate_ok = transformer::try_blas_prefill_gemm_rowmajor(
+                        &self.gguf,
+                        &moe.gate[e],
+                        exp_in,
                         &mut moe_scratch.exp_gate[..k_e * ff],
-                        &moe_scratch.exp_up[..k_e * ff],
+                        k_e,
+                        ff,
+                        hs,
+                        &mut state.scratch.dequant_weight_scratch,
                     );
-                }
-
-                transformer::quantize_rows(
-                    &moe_scratch.exp_gate[..k_e * ff],
-                    ff,
-                    k_e,
-                    &mut moe_scratch.down_scales[..k_e * nb_ff],
-                    &mut moe_scratch.down_quants[..k_e * ff],
-                );
-                transformer::gemm_preq_rowmajor(
-                    &self.gguf,
-                    &moe.down[e],
-                    &moe_scratch.down_scales[..k_e * nb_ff],
-                    &moe_scratch.down_quants[..k_e * ff],
-                    &mut moe_scratch.exp_down[..k_e * hs],
-                    k_e,
-                    hs,
-                    ff,
-                );
-                if let Some(l) = lora
-                    && let Some(t) = l.get_expert(layer, crate::lora::LoraTarget::FfnDownExps, e)
-                {
-                    for idx in 0..k_e {
-                        crate::lora::apply_decode(
-                            t,
-                            &moe_scratch.exp_gate[idx * ff..(idx + 1) * ff],
-                            &mut moe_scratch.exp_down[idx * hs..(idx + 1) * hs],
+                    let up_ok = gate_ok
+                        && transformer::try_blas_prefill_gemm_rowmajor(
+                            &self.gguf,
+                            &moe.up[e],
+                            exp_in,
+                            &mut moe_scratch.exp_up[..k_e * ff],
+                            k_e,
+                            ff,
+                            hs,
+                            &mut state.scratch.dequant_weight_scratch,
+                        );
+                    if up_ok {
+                        Self::apply_expert_gate_up_lora_and_silu(
+                            lora,
+                            layer,
+                            e,
+                            hits,
+                            hs,
+                            ff,
+                            &scratch.ffn_input,
+                            &mut moe_scratch.exp_gate[..k_e * ff],
+                            &mut moe_scratch.exp_up[..k_e * ff],
                             &mut state.scratch.lora_tmp,
                         );
+                        transformer::try_blas_prefill_gemm_rowmajor(
+                            &self.gguf,
+                            &moe.down[e],
+                            &moe_scratch.exp_gate[..k_e * ff],
+                            &mut moe_scratch.exp_down[..k_e * hs],
+                            k_e,
+                            hs,
+                            ff,
+                            &mut state.scratch.dequant_weight_scratch,
+                        )
+                    } else {
+                        false
                     }
+                };
+
+                #[cfg(not(has_blas))]
+                let batched_done = {
+                    moe_scratch.gather_scales.resize(k_e * nb_hs, 0.0);
+                    moe_scratch.gather_quants.resize(k_e * hs, 0);
+                    for (idx, &(tok_j, _)) in hits.iter().enumerate() {
+                        moe_scratch.gather_scales[idx * nb_hs..(idx + 1) * nb_hs].copy_from_slice(
+                            &scratch.bq_scales[tok_j * nb_hs..(tok_j + 1) * nb_hs],
+                        );
+                        moe_scratch.gather_quants[idx * hs..(idx + 1) * hs]
+                            .copy_from_slice(&scratch.bq_quants[tok_j * hs..(tok_j + 1) * hs]);
+                    }
+                    moe_scratch.down_scales.resize(k_e * nb_ff, 0.0);
+                    moe_scratch.down_quants.resize(k_e * ff, 0);
+
+                    let g_sc = &moe_scratch.gather_scales[..k_e * nb_hs];
+                    let g_qu = &moe_scratch.gather_quants[..k_e * hs];
+                    let fused_ok = lora.is_none()
+                        && transformer::try_repacked_gate_up_silu_rowmajor(
+                            &moe.gate[e],
+                            &moe.up[e],
+                            g_sc,
+                            g_qu,
+                            &mut moe_scratch.exp_gate[..k_e * ff],
+                            k_e,
+                            ff,
+                            hs,
+                        );
+                    let gu_ok = if fused_ok {
+                        true
+                    } else {
+                        let gate_ok = transformer::gemm_preq_rowmajor(
+                            &self.gguf,
+                            &moe.gate[e],
+                            g_sc,
+                            g_qu,
+                            &mut moe_scratch.exp_gate[..k_e * ff],
+                            k_e,
+                            ff,
+                            hs,
+                        );
+                        let up_ok = gate_ok
+                            && transformer::gemm_preq_rowmajor(
+                                &self.gguf,
+                                &moe.up[e],
+                                g_sc,
+                                g_qu,
+                                &mut moe_scratch.exp_up[..k_e * ff],
+                                k_e,
+                                ff,
+                                hs,
+                            );
+                        if up_ok {
+                            Self::apply_expert_gate_up_lora_and_silu(
+                                lora,
+                                layer,
+                                e,
+                                hits,
+                                hs,
+                                ff,
+                                &scratch.ffn_input,
+                                &mut moe_scratch.exp_gate[..k_e * ff],
+                                &mut moe_scratch.exp_up[..k_e * ff],
+                                &mut state.scratch.lora_tmp,
+                            );
+                        }
+                        up_ok
+                    };
+
+                    if gu_ok {
+                        transformer::quantize_rows(
+                            &moe_scratch.exp_gate[..k_e * ff],
+                            ff,
+                            k_e,
+                            &mut moe_scratch.down_scales[..k_e * nb_ff],
+                            &mut moe_scratch.down_quants[..k_e * ff],
+                        );
+                        transformer::gemm_preq_rowmajor(
+                            &self.gguf,
+                            &moe.down[e],
+                            &moe_scratch.down_scales[..k_e * nb_ff],
+                            &moe_scratch.down_quants[..k_e * ff],
+                            &mut moe_scratch.exp_down[..k_e * hs],
+                            k_e,
+                            hs,
+                            ff,
+                        )
+                    } else {
+                        false
+                    }
+                };
+
+                if batched_done {
+                    if let Some(l) = lora
+                        && let Some(t) =
+                            l.get_expert(layer, crate::lora::LoraTarget::FfnDownExps, e)
+                    {
+                        for idx in 0..k_e {
+                            crate::lora::apply_decode(
+                                t,
+                                &moe_scratch.exp_gate[idx * ff..(idx + 1) * ff],
+                                &mut moe_scratch.exp_down[idx * hs..(idx + 1) * hs],
+                                &mut state.scratch.lora_tmp,
+                            );
+                        }
+                    }
+                    for (idx, &(tok_j, weight)) in hits.iter().enumerate() {
+                        cpu::axpy_inplace(
+                            &mut scratch.ffn_out[tok_j * hs..(tok_j + 1) * hs],
+                            &moe_scratch.exp_down[idx * hs..(idx + 1) * hs],
+                            weight,
+                        );
+                    }
+                    continue;
                 }
-                for (idx, &(tok_j, weight)) in hits.iter().enumerate() {
-                    cpu::axpy_inplace(
-                        &mut scratch.ffn_out[tok_j * hs..(tok_j + 1) * hs],
-                        &moe_scratch.exp_down[idx * hs..(idx + 1) * hs],
-                        weight,
-                    );
-                }
-                continue;
             }
 
             for &(tok_j, weight) in hits {
@@ -9826,6 +9948,21 @@ pub(crate) mod bidirectional_float_tests {
                                 &[MOE_EXPERT_FF, MOE_HS, N_EXPERT],
                                 GGML_TYPE_Q4_0,
                                 make_q4_0_tensor(&down_w),
+                            )
+                            .tensor_f32(
+                                "blk.1.test_f32_gate.weight",
+                                &[MOE_HS, MOE_EXPERT_FF],
+                                &gate_w[MOE_EXPERT_FF * MOE_HS..2 * MOE_EXPERT_FF * MOE_HS],
+                            )
+                            .tensor_f32(
+                                "blk.1.test_f32_up.weight",
+                                &[MOE_HS, MOE_EXPERT_FF],
+                                &up_w[MOE_EXPERT_FF * MOE_HS..2 * MOE_EXPERT_FF * MOE_HS],
+                            )
+                            .tensor_f32(
+                                "blk.1.test_f32_down.weight",
+                                &[MOE_EXPERT_FF, MOE_HS],
+                                &down_w[MOE_HS * MOE_EXPERT_FF..2 * MOE_HS * MOE_EXPERT_FF],
                             );
                     } else {
                         b = b
@@ -9873,17 +10010,45 @@ pub(crate) mod bidirectional_float_tests {
             row[3] = 1.0;
         }
 
-        let check_parity = |model: LfmModel, label: &str| {
-            let moe = model.xdna_moe_refs(1).expect("layer 1 must be MoE");
+        let check_parity = |model: &LfmModel, moe: &MoeFfnRefs, scalar_ref: bool, label: &str| {
             let mut dec_state = InferenceState::from_config(&model.config).unwrap();
             dec_state.scratch.q8_scales.resize(MOE_HS / 32, 0.0);
             dec_state.scratch.q8_quants.resize(MOE_HS, 0);
             let mut want = vec![0.0f32; n * MOE_HS];
             for j in 0..n {
                 let x = &ffn_input[j * MOE_HS..(j + 1) * MOE_HS];
-                #[cfg(target_arch = "aarch64")]
-                LfmModel::quantize_to_scratch(x, &mut dec_state);
-                model.forward_moe_ffn(1, moe, MOE_HS, x, &mut dec_state);
+                if scalar_ref {
+                    model.route_experts(1, moe, None, x, &mut dec_state);
+                    dec_state.scratch.out[..MOE_HS].fill(0.0);
+                    let sel = std::mem::take(&mut dec_state.scratch.moe_selected);
+                    for &(e, w) in &sel {
+                        model.gemv(
+                            &moe.gate[e],
+                            x,
+                            &mut dec_state.scratch.gate[..MOE_EXPERT_FF],
+                        );
+                        model.gemv(&moe.up[e], x, &mut dec_state.scratch.up[..MOE_EXPERT_FF]);
+                        cpu::silu_mul_inplace(
+                            &mut dec_state.scratch.gate[..MOE_EXPERT_FF],
+                            &dec_state.scratch.up[..MOE_EXPERT_FF],
+                        );
+                        model.gemv(
+                            &moe.down[e],
+                            &dec_state.scratch.gate[..MOE_EXPERT_FF],
+                            &mut dec_state.scratch.moe_expert_out[..MOE_HS],
+                        );
+                        cpu::axpy_inplace(
+                            &mut dec_state.scratch.out[..MOE_HS],
+                            &dec_state.scratch.moe_expert_out[..MOE_HS],
+                            w,
+                        );
+                    }
+                    dec_state.scratch.moe_selected = sel;
+                } else {
+                    #[cfg(target_arch = "aarch64")]
+                    LfmModel::quantize_to_scratch(x, &mut dec_state);
+                    model.forward_moe_ffn(1, moe, MOE_HS, x, &mut dec_state);
+                }
                 want[j * MOE_HS..(j + 1) * MOE_HS]
                     .copy_from_slice(&dec_state.scratch.out[..MOE_HS]);
             }
@@ -9957,16 +10122,53 @@ pub(crate) mod bidirectional_float_tests {
             String::new(),
         )
         .unwrap();
-        check_parity(repacked, "q4_0-ffn-repack");
+        check_parity(
+            &repacked,
+            repacked.xdna_moe_refs(1).expect("layer 1 must be MoE"),
+            false,
+            "q4_0-ffn-repack",
+        );
 
         let unrepacked = LfmModel::from_gguf_no_repack(build_moe_gguf(true, &router), 128).unwrap();
-        check_parity(unrepacked, "q4_0-no-repack");
+        check_parity(
+            &unrepacked,
+            unrepacked.xdna_moe_refs(1).expect("layer 1 must be MoE"),
+            false,
+            "q4_0-no-repack",
+        );
+        // Re-running exercises the cached `MoeFfnRefs::router_f32` OnceLock path.
+        check_parity(
+            &unrepacked,
+            unrepacked.xdna_moe_refs(1).expect("layer 1 must be MoE"),
+            false,
+            "q4_0-no-repack-cached-router",
+        );
+
+        // Mixed-quant experts: expert 0 stays Q4_0 (`k_e >= 2`), expert 1 is F32
+        // (`k_e >= 2`) and must fall back cleanly to scalar `gemv` rather than
+        // mis-dispatching or leaving zeros in batched output.
+        let mut mixed_moe = unrepacked
+            .xdna_moe_refs(1)
+            .expect("layer 1 must be MoE")
+            .clone();
+        mixed_moe.gate[1] =
+            LfmModel::resolve_weight(&unrepacked.gguf, "blk.1.test_f32_gate.weight").unwrap();
+        mixed_moe.up[1] =
+            LfmModel::resolve_weight(&unrepacked.gguf, "blk.1.test_f32_up.weight").unwrap();
+        mixed_moe.down[1] =
+            LfmModel::resolve_weight(&unrepacked.gguf, "blk.1.test_f32_down.weight").unwrap();
+        check_parity(&unrepacked, &mixed_moe, true, "mixed-q4_0-f32-experts");
 
         #[cfg(not(target_arch = "aarch64"))]
         {
             let float_exps =
                 LfmModel::from_gguf_no_repack(build_moe_gguf(false, &router), 128).unwrap();
-            check_parity(float_exps, "f32-non-batched");
+            check_parity(
+                &float_exps,
+                float_exps.xdna_moe_refs(1).expect("layer 1 must be MoE"),
+                false,
+                "f32-non-batched",
+            );
         }
     }
 }

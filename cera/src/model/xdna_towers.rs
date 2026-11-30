@@ -43,7 +43,8 @@ use crate::model::audio_encoder_gpu::{
 };
 use crate::model::audio_preprocessor::N_FFT_BINS;
 use crate::model::vision_encoder::{
-    VisionEncoderWeights, apply_2d_vision_mrope_qk, depthwise_conv2d_same_into, vit_attention_gqa,
+    VisionEncoderWeights, apply_2d_vision_mrope_qk, attn_heads_len, depthwise_conv2d_same_into,
+    vit_attention_gqa,
 };
 use crate::model::vision_encoder_gpu::{
     GpuStack, GpuVitWeights, VisionGpuEncode, VitGpuOps, VitStack, VitStackSpec, encode_image_gpu,
@@ -1059,9 +1060,25 @@ impl VitGpuOps for XdnaVitOps {
         );
 
         let scale = 1.0f32 / (head_dim as f32).sqrt();
-        let chunk_q = q_dim.saturating_sub(1).clamp(1, 32);
-        let padded = tokens.next_multiple_of(chunk_q);
-        let mut heads = vec![0.0f32; n_head * padded * head_dim];
+        if q_dim == 1 {
+            // `vit_attention_gqa` asserts `n_embd > 1` in `attn_q_chunk`.
+            let mut out = vec![0.0f32; tokens];
+            let mut scores = vec![0.0f32; tokens];
+            for qt in 0..tokens {
+                let qv = q_vec[qt];
+                for kt in 0..tokens {
+                    scores[kt] = qv * k_vec[kt * kv_dim] * scale;
+                }
+                softmax_inplace(&mut scores);
+                let mut acc = 0.0f32;
+                for kt in 0..tokens {
+                    acc += scores[kt] * v_vec[kt * kv_dim];
+                }
+                out[qt] = acc;
+            }
+            return XdnaBuf::from_vec(out);
+        }
+        let mut heads = vec![0.0f32; attn_heads_len(tokens, n_head, head_dim)];
         let mut out = vec![0.0f32; tokens * q_dim];
         vit_attention_gqa(
             &q_vec, &k_vec, &v_vec, &mut out, &mut heads, tokens, n_head, n_head_kv, head_dim,
@@ -1769,11 +1786,24 @@ impl AudioEncoderGpuOps for XdnaAudioOps {
         t: usize,
         n_embd: usize,
     ) -> Self::Buf {
-        if t == 0 || n_embd == 0 {
-            return XdnaBuf::from_vec(Vec::new());
+        if t == 0 || n_embd == 0 || kernel_size == 0 {
+            if kernel_size == 0 && t > 0 && n_embd > 0 {
+                self.vit.runner.record_err(anyhow::anyhow!(
+                    "lfm3a_shortconv_dw: kernel_size must be non-zero"
+                ));
+            }
+            return XdnaBuf::zeroed(t * n_embd);
         }
+        let need_bcx = t * 3 * n_embd;
         let bcx_guard = bcx.0.lock().unwrap_or_else(|e| e.into_inner());
-        let bcx_slice = &bcx_guard[..t * 3 * n_embd];
+        if bcx_guard.len() < need_bcx {
+            self.vit.runner.record_err(anyhow::anyhow!(
+                "lfm3a_shortconv_dw: bcx buffer too short ({} < {need_bcx})",
+                bcx_guard.len()
+            ));
+            return XdnaBuf::zeroed(t * n_embd);
+        }
+        let bcx_slice = &bcx_guard[..need_bcx];
         let pad_left = kernel_size - 1;
         let t_padded = t + pad_left;
 
@@ -3905,6 +3935,71 @@ mod tests {
             drop(enc_wide);
             drop(aenc_auto);
             assert_eq!(fake::live_bo_count(), 0);
+        });
+    }
+
+    #[test]
+    fn xdna_lfm3_attention_qdim_one_and_shortconv_bounds_guards() {
+        fake::with_shim(FakeConfig::default(), || {
+            let runner = XdnaGemmRunner::open().expect("open");
+            let vops = XdnaVitOps::new(runner.clone());
+            let aops = XdnaAudioOps::new(runner);
+
+            // `q_dim == 1` (`n_head = 1, head_dim = 1`) must not panic in `attn_q_chunk`.
+            let (gw, gh) = (3usize, 1usize);
+            let q = vec![0.5f32, -0.25, 1.0];
+            let k = vec![1.0f32, 0.0, -1.0];
+            let v = vec![1.0f32, 2.0, 4.0];
+            let got = vops.download(
+                &vops.lfm3_gqa_mrope_attention(
+                    &vops.upload(&q),
+                    &vops.upload(&k),
+                    &vops.upload(&v),
+                    gw,
+                    gh,
+                    1,
+                    1,
+                    1,
+                    1_000_000.0,
+                ),
+                3,
+            );
+            assert!(vops.runner.take_err().is_none());
+            for qt in 0..3 {
+                let mut scores = [q[qt] * k[0], q[qt] * k[1], q[qt] * k[2]];
+                softmax_inplace(&mut scores);
+                let want = scores[0] * v[0] + scores[1] * v[1] + scores[2] * v[2];
+                assert!(
+                    (got[qt] - want).abs() < 1e-6,
+                    "tok {qt}: got {} want {want}",
+                    got[qt]
+                );
+            }
+
+            // `kernel_size == 0` must record an error and return zeros instead of underflowing.
+            let bcx = aops.upload(&[1.0f32; 3 * 3 * 4]);
+            let zero_k_out = aops.download(&aops.lfm3a_shortconv_dw(&bcx, &[], &[], 0, 3, 4), 12);
+            assert_eq!(zero_k_out, vec![0.0f32; 12]);
+            let err = aops
+                .vit
+                .runner
+                .take_err()
+                .expect("kernel_size == 0 should record an error");
+            assert!(err.to_string().contains("kernel_size"));
+
+            // Short `bcx` buffer must record an error and return zeros instead of slicing OOB.
+            let short_bcx = aops.upload(&[1.0f32; 5]);
+            let short_out = aops.download(
+                &aops.lfm3a_shortconv_dw(&short_bcx, &[0.1; 12], &[], 3, 3, 4),
+                12,
+            );
+            assert_eq!(short_out, vec![0.0f32; 12]);
+            let err = aops
+                .vit
+                .runner
+                .take_err()
+                .expect("short bcx buffer should record an error");
+            assert!(err.to_string().contains("bcx buffer too short"));
         });
     }
 }

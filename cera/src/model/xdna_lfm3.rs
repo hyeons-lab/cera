@@ -4508,7 +4508,6 @@ impl XdnaLfm3Model {
                         let n_valid = (total_tokens - pos0).min(LFM3_PREFILL_B);
                         {
                             let yb = npu.pre_bo_y.as_mut_slice();
-                            yb.fill(0);
                             yb[LFM3_PREFILL_SLOT_Q_BF16 * 4..][..PHASE_A_Q_BYTES]
                                 .copy_from_slice(&saved[..PHASE_A_Q_BYTES]);
                         }
