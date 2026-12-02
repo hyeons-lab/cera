@@ -12556,10 +12556,21 @@ pub(crate) mod neon {
                     );
                 }
                 // Below four tokens the dispatch must decline, leaving the GEMV-identical path.
+                // Size the activation buffers for `n = 3` (the outer loop also tests `n = 0`).
+                let b_scales_3 = vec![0.0f32; 3 * nb];
+                let b_quants_3 = vec![0i8; 3 * k];
                 let mut sink = vec![0.0f32; m * 3];
                 assert!(
                     !crate::backend::cpu::gemm_preq_repacked_q4_1_smmla_dispatch(
-                        &packed, &scales, &mprime, &b_scales, &b_quants, &mut sink, m, 3, k
+                        &packed,
+                        &scales,
+                        &mprime,
+                        &b_scales_3,
+                        &b_quants_3,
+                        &mut sink,
+                        m,
+                        3,
+                        k
                     )
                 );
             }

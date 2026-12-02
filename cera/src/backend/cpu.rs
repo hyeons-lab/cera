@@ -1247,6 +1247,7 @@ pub fn gemv_q4_0_f32(
 
     #[cfg(target_arch = "aarch64")]
     {
+        let _ = blocks_per_row;
         unsafe {
             crate::backend::simd::neon::gemv_q4_0_f32_neon(
                 a_quant, x, y, m, k, q8_scales, q8_quants,
@@ -4997,6 +4998,7 @@ fn assert_gemv_quant_bounds(
     (blocks_per_row, need_bytes)
 }
 
+/// Checked byte length of a quantized GEMV weight matrix (`m` rows of `k` elements), or `None` on invalid dimensions or overflow.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn checked_gemv_mat_bytes(
@@ -5013,6 +5015,7 @@ fn checked_gemv_mat_bytes(
         .and_then(|row_bytes| m.checked_mul(row_bytes))
 }
 
+/// Checked byte length of a `Q4_0` dec4-repacked matrix (`m / 4` row groups by `nb` blocks), or `None` on overflow.
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(has_blas, allow(dead_code))]
 #[inline]
@@ -5022,6 +5025,7 @@ fn checked_dec4_bytes(m: usize, nb: usize) -> Option<usize> {
         .and_then(|recs| recs.checked_mul(Q4_0_DEC4_RECORD))
 }
 
+/// Validates `k` alignment and pre-quantized Q8_0 activation slices (`x_scales`, `x_quants`) before a NEON GEMV call.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn assert_gemv_q8_x(
@@ -5044,6 +5048,7 @@ fn assert_gemv_q8_x(
     );
 }
 
+/// Validates quantized weight matrix and output slice lengths for an `m x k` NEON GEMV call.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn assert_gemv_q8_mat(
@@ -5065,6 +5070,7 @@ fn assert_gemv_q8_mat(
     );
 }
 
+/// Validates dimensions (`m % 16 == 0`, `k % 32 == 0`) and buffer lengths for a dec4-repacked `Q4_0` NEON GEMV call.
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(has_blas, allow(dead_code))]
 #[inline]
@@ -5703,6 +5709,7 @@ pub fn gemv_q8_0_f32(
 
     #[cfg(target_arch = "aarch64")]
     {
+        let _ = blocks_per_row;
         unsafe {
             crate::backend::simd::neon::gemv_q8_0_f32_neon(
                 a_quant, x, y, m, k, q8_scales, q8_quants,
