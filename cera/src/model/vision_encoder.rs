@@ -278,6 +278,10 @@ impl VisionEncoderConfig {
         let n_layer = gguf
             .get_u32(KEY_N_LAYER)
             .with_context(|| format!("missing `{KEY_N_LAYER}`"))? as usize;
+        anyhow::ensure!(
+            (1..=256).contains(&n_layer),
+            "`{KEY_N_LAYER}` ({n_layer}) must be in 1..=256"
+        );
         let n_embd = gguf
             .get_u32(KEY_N_EMBD)
             .with_context(|| format!("missing `{KEY_N_EMBD}`"))? as usize;
@@ -331,7 +335,10 @@ impl VisionEncoderConfig {
             image_size > 0 && patch_size > 0 && image_size.is_multiple_of(patch_size),
             "image_size ({image_size}) must be a positive multiple of patch_size ({patch_size})"
         );
-        let n_trained_patches = (image_size / patch_size).pow(2);
+        let grid_patches = image_size / patch_size;
+        let n_trained_patches = grid_patches
+            .checked_mul(grid_patches)
+            .ok_or_else(|| anyhow::anyhow!("clip.vision n_trained_patches overflows usize"))?;
 
         let projection_dim =
             gguf.get_u32(KEY_PROJECTION_DIM)
@@ -354,13 +361,22 @@ impl VisionEncoderConfig {
 
         let n_tokens_min: usize = 64;
         let n_tokens_max: usize = 256;
-        let pixels_per_token = (patch_size * scale_factor).pow(2);
-        let image_min_pixels = get_opt_u32(gguf, "clip.vision.image_min_pixels")?
-            .map(|v| v as usize)
-            .unwrap_or(n_tokens_min * pixels_per_token);
-        let image_max_pixels = get_opt_u32(gguf, "clip.vision.image_max_pixels")?
-            .map(|v| v as usize)
-            .unwrap_or(n_tokens_max * pixels_per_token);
+        let pixels_per_token = patch_size
+            .checked_mul(scale_factor)
+            .and_then(|v| v.checked_mul(v))
+            .ok_or_else(|| anyhow::anyhow!("clip.vision pixels_per_token overflows usize"))?;
+        let image_min_pixels = match get_opt_u32(gguf, "clip.vision.image_min_pixels")? {
+            Some(v) => v as usize,
+            None => n_tokens_min
+                .checked_mul(pixels_per_token)
+                .ok_or_else(|| anyhow::anyhow!("clip.vision image_min_pixels overflows usize"))?,
+        };
+        let image_max_pixels = match get_opt_u32(gguf, "clip.vision.image_max_pixels")? {
+            Some(v) => v as usize,
+            None => n_tokens_max
+                .checked_mul(pixels_per_token)
+                .ok_or_else(|| anyhow::anyhow!("clip.vision image_max_pixels overflows usize"))?,
+        };
         // they steer the resize target (and so an allocation): a range that is empty, inverted
         // or larger than any real image is a corrupt file
         anyhow::ensure!(
@@ -680,10 +696,25 @@ impl VisionEncoderWeights {
             .resolve_boundary_token_ids(lookup)
     }
 
+    fn checked_mm1_in_dim(config: &VisionEncoderConfig) -> Result<usize> {
+        config
+            .scale_factor
+            .checked_mul(config.scale_factor)
+            .and_then(|sq| config.n_embd.checked_mul(sq))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "vision mm1_in_dim overflows usize for n_embd={}, scale_factor={}",
+                    config.n_embd,
+                    config.scale_factor
+                )
+            })
+    }
+
     /// Load every vision-encoder tensor from a multimodal_projector
     /// GGUF without eagerly building CPU `smmla` repacks.
     pub(crate) fn from_gguf_unprepared(gguf: &Arc<GgufFile>) -> Result<Self> {
         let config = VisionEncoderConfig::from_gguf(gguf)?;
+        let _ = Self::checked_mm1_in_dim(&config)?;
         if config.is_lfm3() {
             return Self::from_gguf_lfm3_unprepared(gguf, config);
         }
@@ -732,7 +763,7 @@ impl VisionEncoderWeights {
         let mm1_b = load_vec_f32(gguf, "mm.1.bias")?;
         let mm2_w = wt_f32(gguf, "mm.2.weight")?;
         let mm2_b = load_vec_f32(gguf, "mm.2.bias")?;
-        let mm1_in_dim = config.n_embd * config.scale_factor.pow(2);
+        let mm1_in_dim = Self::checked_mm1_in_dim(&config)?;
         let intermediate_dim = mm1_w.rows;
         anyhow::ensure!(
             mm1_w.cols == mm1_in_dim,
@@ -870,7 +901,7 @@ impl VisionEncoderWeights {
             Vec::new()
         };
 
-        let mm1_in_dim = config.n_embd * config.scale_factor.pow(2);
+        let mm1_in_dim = Self::checked_mm1_in_dim(&config)?;
         let mm_input_norm = if gguf.tensors.contains_key("mm.input_norm.weight") {
             let w = load_vec_f32(gguf, "mm.input_norm.weight")?;
             anyhow::ensure!(
@@ -4304,5 +4335,98 @@ mod tests {
             1.0,
         );
         assert_eq!(out_zero_tok, vec![7.0f32; 4]);
+    }
+
+    #[test]
+    fn from_gguf_rejects_overflowing_pixels_per_token() {
+        let overflow_gguf = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "clip")
+                .kv_bool(KEY_HAS_VISION, true)
+                .kv_str(KEY_VISION_PROJ_TYPE, "lfm3o")
+                .kv_u32(KEY_N_LAYER, 1)
+                .kv_u32(KEY_N_EMBD, 16)
+                .kv_u32(KEY_N_FF, 32)
+                .kv_u32(KEY_N_HEAD, 4)
+                .kv_i32_array(KEY_N_HEAD_KV, vec![2])
+                .kv_f32(KEY_LN_EPS, 1e-6)
+                .kv_u32(KEY_PATCH_SIZE, 1 << 20)
+                .kv_u32(KEY_IMAGE_SIZE, 1 << 20)
+                .kv_u32(KEY_PROJECTION_DIM, 12)
+                .kv_u32(KEY_SCALE_FACTOR, 1 << 20)
+                .kv_f32_array(KEY_IMAGE_MEAN, vec![0.5, 0.5, 0.5])
+                .kv_f32_array(KEY_IMAGE_STD, vec![0.5, 0.5, 0.5])
+                .build(),
+        );
+        let Err(err) = VisionEncoderConfig::from_gguf(&overflow_gguf) else {
+            panic!("overflowing patch_size * scale_factor squared must fail");
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("pixels_per_token overflows"), "{msg}");
+    }
+
+    #[test]
+    fn from_gguf_rejects_overflowing_mm1_in_dim() {
+        let shift = if usize::BITS >= 64 { 22 } else { 12 };
+        let scale_factor = 1u32 << shift;
+        let n_embd = 1u32 << shift;
+        for proj_type in ["lfm2", "lfm3o"] {
+            let overflow_gguf = Arc::new(
+                crate::gguf::GgufBuilder::new()
+                    .kv_str("general.architecture", "clip")
+                    .kv_bool(KEY_HAS_VISION, true)
+                    .kv_str(KEY_VISION_PROJ_TYPE, proj_type)
+                    .kv_u32(KEY_N_LAYER, 1)
+                    .kv_u32(KEY_N_EMBD, n_embd)
+                    .kv_u32(KEY_N_FF, 32)
+                    .kv_u32(KEY_N_HEAD, 1)
+                    .kv_f32(KEY_LN_EPS, 1e-6)
+                    .kv_u32(KEY_PATCH_SIZE, 1)
+                    .kv_u32(KEY_IMAGE_SIZE, 1)
+                    .kv_u32(KEY_PROJECTION_DIM, 12)
+                    .kv_u32(KEY_SCALE_FACTOR, scale_factor)
+                    .kv_u32("clip.vision.image_min_pixels", 64)
+                    .kv_u32("clip.vision.image_max_pixels", 256)
+                    .kv_f32_array(KEY_IMAGE_MEAN, vec![0.5, 0.5, 0.5])
+                    .kv_f32_array(KEY_IMAGE_STD, vec![0.5, 0.5, 0.5])
+                    .build(),
+            );
+            let Err(err) = VisionEncoderWeights::from_gguf(&overflow_gguf) else {
+                panic!("{proj_type}: overflowing mm1_in_dim must fail");
+            };
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("vision mm1_in_dim overflows usize"),
+                "{proj_type}: {msg}"
+            );
+        }
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn from_gguf_rejects_overflowing_n_trained_patches_on_32bit() {
+        let overflow_gguf = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "clip")
+                .kv_bool(KEY_HAS_VISION, true)
+                .kv_str(KEY_VISION_PROJ_TYPE, "lfm3o")
+                .kv_u32(KEY_N_LAYER, 1)
+                .kv_u32(KEY_N_EMBD, 16)
+                .kv_u32(KEY_N_FF, 32)
+                .kv_u32(KEY_N_HEAD, 4)
+                .kv_f32(KEY_LN_EPS, 1e-6)
+                .kv_u32(KEY_PATCH_SIZE, 1)
+                .kv_u32(KEY_IMAGE_SIZE, 1 << 17)
+                .kv_u32(KEY_PROJECTION_DIM, 12)
+                .kv_u32(KEY_SCALE_FACTOR, 2)
+                .kv_f32_array(KEY_IMAGE_MEAN, vec![0.5, 0.5, 0.5])
+                .kv_f32_array(KEY_IMAGE_STD, vec![0.5, 0.5, 0.5])
+                .build(),
+        );
+        let Err(err) = VisionEncoderConfig::from_gguf(&overflow_gguf) else {
+            panic!("overflowing n_trained_patches must fail on 32-bit");
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("n_trained_patches overflows"), "{msg}");
     }
 }

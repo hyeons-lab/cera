@@ -40,10 +40,14 @@ use crate::gguf::GgufFile;
 use crate::kv_cache::{InferenceState, KvCompression, KvRewindError, LayerState};
 use crate::model::lfm2::{LfmModel, XdnaMoePrefillScratch};
 use crate::model::xdna_llama::{
-    HybridPendingSlot, QUIESCE_TIMEOUT_MS, check_hybrid_kv_rewind_state, npu_decode_on_cpu,
-    validate_xdna_kv_compression,
+    ConvRollbackScratch, HybridPendingSlot, QUIESCE_TIMEOUT_MS, check_gguf_tensor_byte_len,
+    check_hybrid_kv_rewind_state, checked_hidden_out_len, fallible_zero_vec, npu_decode_on_cpu,
+    rollback_attention_state, validate_xdna_kv_compression,
 };
-use crate::model::{BlockType, Model, ModelConfig, ModelSessionGate, ModelSessionLease, WeightRef};
+use crate::model::{
+    BlockType, Model, ModelConfig, ModelSessionGate, ModelSessionLease, WeightRef,
+    context_overflow_error, record_first_fault, take_fault,
+};
 use crate::tensor::DType;
 
 const TILE_BYTES: usize = Q4LAYER_TILE_F32 * 4;
@@ -51,7 +55,7 @@ const CONV_SYNC_BYTES: usize = 7 * TILE_BYTES + LFM2_D_CONV * 256 * 4;
 
 #[derive(Debug)]
 enum SyncErr {
-    Input(String),
+    Input(CeraError),
     Device(String),
 }
 
@@ -86,13 +90,6 @@ fn exec_cached_run_slot(
     Ok(())
 }
 
-fn take_fault(slot: &Mutex<Option<String>>) -> Option<CeraError> {
-    slot.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .map(CeraError::Backend)
-}
-
 fn validate_xdna_lfm2_cpu(cpu: &LfmModel) -> Result<()> {
     let cfg = cpu.config();
     ensure!(
@@ -101,6 +98,10 @@ fn validate_xdna_lfm2_cpu(cpu: &LfmModel) -> Result<()> {
         cfg.architecture
     );
     ensure!(cfg.is_causal, "XDNA LFM2 backend requires causal attention");
+    ensure!(
+        !cpu.is_classifier(),
+        "XDNA LFM2 backend does not support token classification models (`classifier.weight`)"
+    );
     let is_moe = cfg.moe.is_some();
     if let Some(moe_cfg) = &cfg.moe {
         ensure!(
@@ -186,16 +187,6 @@ fn validate_xdna_lfm2_cpu(cpu: &LfmModel) -> Result<()> {
             );
             Ok(())
         };
-    let check_shape =
-        |label: &str, layer: usize, w: &WeightRef, m: usize, k: usize| -> Result<()> {
-            ensure!(
-                w.m == m && w.k == k,
-                "layer {layer} {label}: shape {}x{} != expected {m}x{k}",
-                w.m,
-                w.k
-            );
-            Ok(())
-        };
 
     for l in 0..cfg.n_layers {
         ensure!(
@@ -206,7 +197,7 @@ fn validate_xdna_lfm2_cpu(cpu: &LfmModel) -> Result<()> {
         );
         if host_ffn {
             if let Some(moe) = cpu.xdna_moe_refs(l) {
-                check_shape("ffn_gate_inp", l, &moe.router, moe.n_expert, LFM2_H)?;
+                check_weight("ffn_gate_inp", l, &moe.router, moe.n_expert, LFM2_H)?;
                 ensure!(
                     moe.gate.len() == moe.n_expert
                         && moe.up.len() == moe.n_expert
@@ -214,9 +205,9 @@ fn validate_xdna_lfm2_cpu(cpu: &LfmModel) -> Result<()> {
                     "layer {l}: MoE expert tensor count mismatch"
                 );
                 for e in 0..moe.n_expert {
-                    check_shape("ffn_gate_exps", l, &moe.gate[e], moe.expert_ff_len, LFM2_H)?;
-                    check_shape("ffn_up_exps", l, &moe.up[e], moe.expert_ff_len, LFM2_H)?;
-                    check_shape("ffn_down_exps", l, &moe.down[e], LFM2_H, moe.expert_ff_len)?;
+                    check_weight("ffn_gate_exps", l, &moe.gate[e], moe.expert_ff_len, LFM2_H)?;
+                    check_weight("ffn_up_exps", l, &moe.up[e], moe.expert_ff_len, LFM2_H)?;
+                    check_weight("ffn_down_exps", l, &moe.down[e], LFM2_H, moe.expert_ff_len)?;
                 }
             } else {
                 let (fg, fu, fd) = cpu.xdna_layer_ffn_refs(l)?;
@@ -713,12 +704,14 @@ struct XdnaLfm2State {
     layer_kv_blocks: Vec<Vec<XdnaBo>>,
     pending_kv: HybridPendingSlot,
     synced_len: usize,
+    rewind_epoch: u64,
     force_conv_sync: bool,
     head_q8_scratch: (Vec<f32>, Vec<i8>),
     prefill_embs_scratch: (Vec<f32>, Vec<f32>),
     moe_ffn_input: Vec<f32>,
     moe_hidden_scratch: Vec<f32>,
     moe_prefill_scratch: XdnaMoePrefillScratch,
+    conv_rollback_scratch: ConvRollbackScratch,
     kernels: Lfm2Kernels,
 }
 
@@ -840,11 +833,27 @@ fn pack_weight_stage(
 }
 
 fn pack_conv_in_proj(cpu: &LfmModel, wb: &mut [u8], in_proj: &WeightRef) -> Result<()> {
+    ensure!(
+        in_proj.m == 3 * LFM2_H && in_proj.k == LFM2_H,
+        "conv in_proj shape {}x{} != {}x{}",
+        in_proj.m,
+        in_proj.k,
+        3 * LFM2_H,
+        LFM2_H
+    );
     if in_proj.dtype == DType::Q4_0 {
         let raw = cpu.weight_bytes(in_proj);
-        let part_bytes = raw.len() / 3;
+        let blk_elems = DType::Q4_0.block_size();
+        let blk_bytes = DType::Q4_0.block_bytes();
+        let expected_part_bytes = (LFM2_H / blk_elems) * blk_bytes * LFM2_H;
+        ensure!(
+            raw.len() == 3 * expected_part_bytes,
+            "conv in_proj Q4_0 byte length {} != expected {}",
+            raw.len(),
+            3 * expected_part_bytes
+        );
         for (part, tile_off) in [(0usize, 0usize), (1, 128), (2, 256)] {
-            let slice = &raw[part * part_bytes..(part + 1) * part_bytes];
+            let slice = &raw[part * expected_part_bytes..(part + 1) * expected_part_bytes];
             pack_q4_0_stage_k1024(&mut wb[tile_off * TILE_BYTES..], slice, LFM2_H, LFM2_H)
                 .map_err(|e| anyhow::anyhow!("pack conv in_proj part {part}: {e}"))?;
         }
@@ -919,7 +928,7 @@ pub struct XdnaLfm2Model {
     host_ffn: bool,
     layers: Vec<Lfm2LayerStatic>,
     npu: Mutex<XdnaLfm2State>,
-    decode_error: Mutex<Option<String>>,
+    decode_error: Mutex<Option<CeraError>>,
     state_torn: AtomicBool,
     session_gate: ModelSessionGate,
     profile_decode: bool,
@@ -941,19 +950,327 @@ impl Drop for XdnaLfm2Model {
 }
 
 fn host_ffn_hint_from_gguf(gguf: &GgufFile) -> bool {
-    let arch = gguf.get_str("general.architecture");
-    let is_moe_arch = arch.is_some_and(|a| a.eq_ignore_ascii_case("lfm2moe"));
+    let arch = gguf
+        .get_str("general.architecture")
+        .map(|a| a.to_ascii_lowercase());
+    let is_moe_arch = arch.as_deref() == Some("lfm2moe");
     let ffn_len = gguf
         .tensors
         .get("blk.0.ffn_gate.weight")
         .and_then(|info| info.shape.get(1).copied())
         .or_else(|| {
-            arch.and_then(|a| {
+            arch.as_deref().and_then(|a| {
                 gguf.get_u32(&format!("{a}.feed_forward_length"))
                     .map(|n| n as usize)
             })
         });
     is_moe_arch || ffn_len.is_some_and(|n| n != LFM2_FFN)
+}
+
+fn preflight_xdna_lfm2(gguf: &GgufFile, context_size: usize) -> Result<()> {
+    ensure!(context_size > 0, "context_size must be > 0");
+    let arch = gguf
+        .get_str("general.architecture")
+        .context("missing general.architecture")?
+        .to_ascii_lowercase();
+    ensure!(
+        matches!(arch.as_str(), "lfm2" | "lfm2moe"),
+        "expected architecture `lfm2` or `lfm2moe`, got `{arch}`"
+    );
+    let has_swa = gguf
+        .get_u32(&format!("{arch}.attention.sliding_window"))
+        .or_else(|| gguf.get_u32("attention.sliding_window"))
+        .is_some_and(|w| w > 0)
+        || gguf
+            .get_bool_array(&format!("{arch}.attention.sliding_window_pattern"))
+            .or_else(|| gguf.get_bool_array("attention.sliding_window_pattern"))
+            .is_some_and(|p| p.iter().any(|&v| v));
+    ensure!(
+        !has_swa,
+        "XDNA LFM2 backend does not support sliding window attention"
+    );
+    let cfg = LfmModel::parse_config(gguf, context_size)?;
+    ensure!(cfg.is_causal, "XDNA LFM2 backend requires causal attention");
+    let is_moe = cfg.moe.is_some();
+    if let Some(moe_cfg) = &cfg.moe {
+        ensure!(
+            cfg.architecture == "lfm2moe",
+            "unexpected MoE config on architecture `{}`",
+            cfg.architecture
+        );
+        ensure!(
+            moe_cfg.n_expert > 0
+                && moe_cfg.n_expert_used > 0
+                && moe_cfg.n_expert_used <= moe_cfg.n_expert
+                && moe_cfg.expert_ff_len > 0,
+            "invalid MoE config for XDNA LFM2-MoE: n_expert={}, n_expert_used={}, expert_ff_len={}",
+            moe_cfg.n_expert,
+            moe_cfg.n_expert_used,
+            moe_cfg.expert_ff_len
+        );
+    } else {
+        ensure!(
+            cfg.intermediate_size > 0,
+            "XDNA LFM2 requires positive intermediate_size, got {}",
+            cfg.intermediate_size
+        );
+    }
+    let host_ffn = is_moe || cfg.intermediate_size != LFM2_FFN;
+    ensure!(
+        cfg.hidden_size == LFM2_H
+            && cfg.n_heads == LFM2_N_HEADS
+            && cfg.head_dim == LFM2_HEAD_DIM
+            && cfg.n_kv_heads == LFM2_N_KV_HEADS,
+        "XDNA LFM2 requires H={LFM2_H}, heads={LFM2_N_HEADS}/{LFM2_N_KV_HEADS}, head_dim={LFM2_HEAD_DIM}; \
+         got H={}, heads={}/{}, head_dim={}",
+        cfg.hidden_size,
+        cfg.n_heads,
+        cfg.n_kv_heads,
+        cfg.head_dim
+    );
+    ensure!(
+        cfg.max_seq_len > 0 && cfg.max_seq_len <= LFM2_MAX_TOKENS,
+        "unsupported context length {}: XDNA LFM2 supports 1..={LFM2_MAX_TOKENS}",
+        cfg.max_seq_len
+    );
+    ensure!(cfg.n_layers > 0, "model has 0 layers");
+    if cfg.block_types.contains(&BlockType::GatedConv) {
+        ensure!(
+            cfg.conv_kernel_size == Some(LFM2_CONV_TAPS),
+            "XDNA LFM2 requires conv_kernel_size={LFM2_CONV_TAPS}, got {:?}",
+            cfg.conv_kernel_size
+        );
+    }
+
+    let check_vec = |name: &str, expected: usize| -> Result<()> {
+        let w = crate::model::transformer::resolve_weight(gguf, name)?;
+        ensure!(
+            crate::model::transformer::supports_row_dequant(w.dtype),
+            "XDNA LFM2 weight {name} has unsupported dtype {:?}",
+            w.dtype
+        );
+        ensure!(
+            w.m * w.k == expected && (w.m == 1 || w.k == 1),
+            "{name} has shape {}x{}, expected length {expected}",
+            w.m,
+            w.k
+        );
+        check_gguf_tensor_byte_len(gguf, name, w.m, w.k, w.dtype)?;
+        Ok(())
+    };
+    let check_mat = |label: &str, name: &str, m: usize, k: usize, min_rows: bool| -> Result<()> {
+        let w = crate::model::transformer::resolve_weight(gguf, name)?;
+        ensure!(
+            crate::model::transformer::supports_row_dequant(w.dtype),
+            "{label}: XDNA LFM2 does not support weight dtype {:?}",
+            w.dtype
+        );
+        let rows_ok = if min_rows { w.m >= m } else { w.m == m };
+        ensure!(
+            rows_ok && w.k == k,
+            "{label}: shape {}x{} != expected {}{}x{k}",
+            w.m,
+            w.k,
+            if min_rows { ">=" } else { "" },
+            m
+        );
+        check_gguf_tensor_byte_len(gguf, name, w.m, w.k, w.dtype)?;
+        Ok(())
+    };
+
+    check_mat(
+        "token_embd",
+        "token_embd.weight",
+        cfg.vocab_size,
+        LFM2_H,
+        true,
+    )?;
+    // Tied LFM2/LFM2-MoE ignore `output.weight` in `LfmModel::from_gguf_impl`; do not
+    // reject auxiliary `output.weight` tensors on tied GGUFs.
+    let output_norm_name = if gguf.tensors.contains_key("token_embd_norm.weight")
+        || !gguf.tensors.contains_key("output_norm.weight")
+    {
+        "token_embd_norm.weight"
+    } else {
+        "output_norm.weight"
+    };
+    check_vec(output_norm_name, LFM2_H)?;
+
+    for l in 0..cfg.n_layers {
+        for forbidden in [
+            "post_attention_norm.weight",
+            "post_ffw_norm.weight",
+            "attn_gate.weight",
+        ] {
+            ensure!(
+                !gguf.tensors.contains_key(&format!("blk.{l}.{forbidden}")),
+                "layer {l}: XDNA LFM2 does not support {forbidden}"
+            );
+        }
+        check_vec(&format!("blk.{l}.attn_norm.weight"), LFM2_H)?;
+        check_vec(&format!("blk.{l}.ffn_norm.weight"), LFM2_H)?;
+
+        let is_moe_layer = cfg
+            .moe
+            .as_ref()
+            .and_then(|m| m.is_moe_layer.get(l).copied())
+            .unwrap_or(false);
+        if host_ffn && is_moe_layer {
+            let moe = cfg.moe.as_ref().expect("is_moe_layer requires moe config");
+            check_mat(
+                &format!("layer {l} ffn_gate_inp"),
+                &format!("blk.{l}.ffn_gate_inp.weight"),
+                moe.n_expert,
+                LFM2_H,
+                false,
+            )?;
+            check_vec(&format!("blk.{l}.exp_probs_b.bias"), moe.n_expert)?;
+            let gate_exps = format!("blk.{l}.ffn_gate_exps.weight");
+            let up_exps = format!("blk.{l}.ffn_up_exps.weight");
+            let down_exps = format!("blk.{l}.ffn_down_exps.weight");
+            for (name, em, ek) in [
+                (&gate_exps, moe.expert_ff_len, LFM2_H),
+                (&up_exps, moe.expert_ff_len, LFM2_H),
+                (&down_exps, LFM2_H, moe.expert_ff_len),
+            ] {
+                let mut tensor_checked = false;
+                for e in 0..moe.n_expert {
+                    let w = crate::model::transformer::resolve_expert_weight(gguf, name, e)?;
+                    ensure!(
+                        crate::model::transformer::supports_row_dequant(w.dtype),
+                        "layer {l} {name} expert {e}: unsupported dtype {:?}",
+                        w.dtype
+                    );
+                    ensure!(
+                        w.m == em && w.k == ek,
+                        "layer {l} {name} expert {e}: shape {}x{} != expected {em}x{ek}",
+                        w.m,
+                        w.k
+                    );
+                    if !tensor_checked {
+                        let total_rows = moe
+                            .n_expert
+                            .checked_mul(em)
+                            .with_context(|| format!("{name}: expert rows overflow usize"))?;
+                        check_gguf_tensor_byte_len(gguf, name, total_rows, ek, w.dtype)?;
+                        tensor_checked = true;
+                    }
+                }
+            }
+        } else {
+            let is = if host_ffn {
+                cfg.intermediate_size
+            } else {
+                LFM2_FFN
+            };
+            check_mat(
+                &format!("layer {l} ffn_gate"),
+                &format!("blk.{l}.ffn_gate.weight"),
+                is,
+                LFM2_H,
+                false,
+            )?;
+            check_mat(
+                &format!("layer {l} ffn_up"),
+                &format!("blk.{l}.ffn_up.weight"),
+                is,
+                LFM2_H,
+                false,
+            )?;
+            check_mat(
+                &format!("layer {l} ffn_down"),
+                &format!("blk.{l}.ffn_down.weight"),
+                LFM2_H,
+                is,
+                false,
+            )?;
+        }
+
+        match cfg.block_types[l] {
+            BlockType::GatedConv => {
+                check_mat(
+                    &format!("layer {l} shortconv.in_proj"),
+                    &format!("blk.{l}.shortconv.in_proj.weight"),
+                    3 * LFM2_H,
+                    LFM2_H,
+                    false,
+                )?;
+                check_mat(
+                    &format!("layer {l} shortconv.out_proj"),
+                    &format!("blk.{l}.shortconv.out_proj.weight"),
+                    LFM2_H,
+                    LFM2_H,
+                    false,
+                )?;
+                let conv_name = format!("blk.{l}.shortconv.conv.weight");
+                let conv_w = crate::model::transformer::resolve_weight(gguf, &conv_name)?;
+                ensure!(
+                    crate::model::transformer::supports_row_dequant(conv_w.dtype),
+                    "{conv_name}: XDNA LFM2 does not support weight dtype {:?}",
+                    conv_w.dtype
+                );
+                ensure!(
+                    (conv_w.m == LFM2_CONV_TAPS && conv_w.k == LFM2_H)
+                        || (conv_w.m == LFM2_H && conv_w.k == LFM2_CONV_TAPS),
+                    "{conv_name} has shape {}x{}, expected {LFM2_CONV_TAPS}x{LFM2_H} or {LFM2_H}x{LFM2_CONV_TAPS}",
+                    conv_w.m,
+                    conv_w.k
+                );
+                check_gguf_tensor_byte_len(gguf, &conv_name, conv_w.m, conv_w.k, conv_w.dtype)?;
+            }
+            BlockType::Attention => {
+                ensure!(
+                    cfg.kv_heads_per_layer[l] == LFM2_N_KV_HEADS,
+                    "layer {l}: kv_heads {} != {LFM2_N_KV_HEADS}",
+                    cfg.kv_heads_per_layer[l]
+                );
+                check_mat(
+                    &format!("layer {l} attn_q"),
+                    &format!("blk.{l}.attn_q.weight"),
+                    LFM2_Q_DIM,
+                    LFM2_H,
+                    false,
+                )?;
+                check_mat(
+                    &format!("layer {l} attn_k"),
+                    &format!("blk.{l}.attn_k.weight"),
+                    LFM2_KV_DIM,
+                    LFM2_H,
+                    false,
+                )?;
+                check_mat(
+                    &format!("layer {l} attn_v"),
+                    &format!("blk.{l}.attn_v.weight"),
+                    LFM2_KV_DIM,
+                    LFM2_H,
+                    false,
+                )?;
+                check_mat(
+                    &format!("layer {l} attn_output"),
+                    &format!("blk.{l}.attn_output.weight"),
+                    LFM2_H,
+                    LFM2_Q_DIM,
+                    false,
+                )?;
+                check_vec(&format!("blk.{l}.attn_q_norm.weight"), LFM2_HEAD_DIM)?;
+                check_vec(&format!("blk.{l}.attn_k_norm.weight"), LFM2_HEAD_DIM)?;
+            }
+            other => bail!("layer {l}: unsupported block type {other:?} for XDNA LFM2"),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lfm2SyncMatch {
+    Exact,
+    Pending,
+}
+
+enum StepReadback<'a> {
+    None,
+    Logits(&'a mut [f32]),
+    PostNormHidden(&'a mut [f32]),
 }
 
 impl XdnaLfm2Model {
@@ -962,13 +1279,15 @@ impl XdnaLfm2Model {
         context_size: usize,
         model_id: String,
     ) -> Result<Self> {
+        preflight_xdna_lfm2(&gguf, context_size)?;
         let host_ffn_hint = host_ffn_hint_from_gguf(&gguf);
         let cpu = if host_ffn_hint {
-            LfmModel::from_gguf_with_id_ffn_repack(gguf, context_size, model_id)?
+            LfmModel::from_gguf_with_id_ffn_repack(gguf, context_size, model_id)
         } else {
-            LfmModel::from_gguf_with_id_no_repack(gguf, context_size, model_id)?
-        };
-        validate_xdna_lfm2_cpu(&cpu)?;
+            LfmModel::from_gguf_with_id_no_repack(gguf, context_size, model_id)
+        }
+        .context("failed to load CPU LFM2 weights for XDNA")?;
+        validate_xdna_lfm2_cpu(&cpu).context("unsupported LFM2 model for XDNA")?;
         let cfg = cpu.config();
         let host_ffn = cfg.moe.is_some() || cfg.intermediate_size != LFM2_FFN;
         let n_layers = cfg.n_layers;
@@ -1056,12 +1375,14 @@ impl XdnaLfm2Model {
             decode: None,
             pending_kv: HybridPendingSlot::default(),
             synced_len: 0,
+            rewind_epoch: 0,
             force_conv_sync: false,
             head_q8_scratch: (Vec::new(), Vec::new()),
             prefill_embs_scratch: (Vec::new(), Vec::new()),
             moe_ffn_input: Vec::new(),
             moe_hidden_scratch: Vec::new(),
             moe_prefill_scratch: XdnaMoePrefillScratch::default(),
+            conv_rollback_scratch: ConvRollbackScratch::default(),
         };
 
         let cpu_decode = npu_decode_on_cpu();
@@ -1089,12 +1410,16 @@ impl XdnaLfm2Model {
                 tracing::warn!(
                     "cera::xdna: LFM2 NPU mutex poisoned after prior panic; discarding pending KV and tearing state"
                 );
+                eprintln!(
+                    "cera::xdna: LFM2 NPU mutex poisoned after prior panic; discarding pending KV and tearing state"
+                );
                 self.state_torn.store(true, Ordering::SeqCst);
-                let mut err_guard = self.decode_error.lock().unwrap_or_else(|e| e.into_inner());
-                if err_guard.is_none() {
-                    *err_guard =
-                        Some("XDNA NPU lock poisoned after a fault; call try_reset_kv".to_string());
-                }
+                record_first_fault(
+                    &self.decode_error,
+                    CeraError::Backend(
+                        "XDNA NPU lock poisoned after a fault; call try_reset_kv".to_string(),
+                    ),
+                );
                 let mut guard = poisoned.into_inner();
                 guard.pending_kv.discard();
                 self.npu.clear_poison();
@@ -1109,6 +1434,9 @@ impl XdnaLfm2Model {
             return Err(CeraError::Backend(e));
         }
         npu.pending_kv.discard();
+        npu.rewind_epoch = npu.rewind_epoch.wrapping_add(1);
+        npu.synced_len = 0;
+        npu.force_conv_sync = true;
         for (l, layer) in self.layers.iter().enumerate() {
             if layer.is_conv {
                 npu.layer_kv_blocks[l][0].as_mut_slice()[..LFM2_KVO_BYTES].fill(0);
@@ -1120,7 +1448,6 @@ impl XdnaLfm2Model {
                     })?;
             }
         }
-        npu.synced_len = 0;
         npu.force_conv_sync = false;
         if let Some(dec) = npu.decode.as_mut() {
             dec.conv_kv_in_kvo = false;
@@ -1142,59 +1469,57 @@ impl XdnaLfm2Model {
     }
 
     fn record_device_fault(&self, detail: String, vocab_size: usize) -> Vec<f32> {
+        tracing::error!("cera::xdna: {detail}");
+        eprintln!("cera::xdna: {detail}");
         self.state_torn.store(true, Ordering::SeqCst);
-        let mut guard = self.decode_error.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(detail);
-        }
-        vec![0.0f32; vocab_size]
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_prefill_device_fault(
-        &self,
-        pending_attn_mirrors: &mut Vec<Lfm2PrefillAttnMirrorEntry>,
-        layer_kv_blocks: &[Vec<XdnaBo>],
-        layers_state: &mut [LayerState],
-        use_f16: bool,
-        detail: String,
-        out_len: usize,
-    ) -> Vec<f32> {
-        Self::flush_pending_attn_mirrors(
-            pending_attn_mirrors,
-            layer_kv_blocks,
-            layers_state,
-            use_f16,
-        );
-        self.record_device_fault(detail, out_len)
+        record_first_fault(&self.decode_error, CeraError::Backend(detail));
+        fallible_zero_vec(vocab_size)
     }
 
     fn reject_input(&self, detail: String, vocab_size: usize) -> Vec<f32> {
-        let mut guard = self.decode_error.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(detail);
-        }
-        vec![0.0f32; vocab_size]
+        self.reject_input_err(CeraError::Backend(detail), vocab_size)
     }
 
     fn reject_input_err(&self, err: CeraError, vocab_size: usize) -> Vec<f32> {
-        self.reject_input(err.to_string(), vocab_size)
+        tracing::error!("cera::xdna: {err}");
+        eprintln!("cera::xdna: {err}");
+        record_first_fault(&self.decode_error, err);
+        fallible_zero_vec(vocab_size)
     }
 
-    fn validate_state(&self, state: &InferenceState) -> Result<(), String> {
+    fn fail_prefill_input(&self, detail: String) -> Result<Option<Vec<f32>>, ()> {
+        let _ = self.reject_input(detail, 0);
+        Err(())
+    }
+
+    fn fail_prefill_input_err(&self, err: CeraError) -> Result<Option<Vec<f32>>, ()> {
+        let _ = self.reject_input_err(err, 0);
+        Err(())
+    }
+
+    fn fail_prefill_device(&self, detail: String) -> Result<Option<Vec<f32>>, ()> {
+        let _ = self.record_device_fault(detail, 0);
+        Err(())
+    }
+
+    fn validate_state(&self, state: &InferenceState) -> Result<(), CeraError> {
         let cfg = self.cpu.config();
         if state.layers.len() != cfg.n_layers {
-            return Err(format!(
+            return Err(CeraError::Backend(format!(
                 "InferenceState layer count {} != model n_layers {}",
                 state.layers.len(),
                 cfg.n_layers
-            ));
+            )));
         }
         if state.lora.is_some() {
-            return Err("LoRA adapters are not supported by XDNA LFM2".to_string());
+            return Err(CeraError::LoraUnsupportedByBackend(
+                "LoRA adapters are not supported by XDNA LFM2".to_string(),
+            ));
         }
         if state.is_compressed() {
-            return Err("TurboQuant KV compression is not supported by XDNA LFM2".to_string());
+            return Err(CeraError::Backend(
+                "TurboQuant KV compression is not supported by XDNA LFM2".to_string(),
+            ));
         }
         Ok(())
     }
@@ -1833,10 +2158,6 @@ impl XdnaLfm2Model {
         c: usize,
         n_chunks: usize,
         n_tokens: usize,
-        pending_attn_mirrors: &mut Vec<Lfm2PrefillAttnMirrorEntry>,
-        layer_kv_blocks: &mut [Vec<XdnaBo>],
-        layers_state: &mut [LayerState],
-        use_f16: bool,
         prefetched_rope: &mut Option<(usize, usize, f32, Vec<f32>)>,
         prefill_embs_scratch: &mut (Vec<f32>, Vec<f32>),
     ) -> Result<bool, String> {
@@ -1845,12 +2166,6 @@ impl XdnaLfm2Model {
         *in_flight = Some(active_run);
         let exec_res = match chain.runlist.execute() {
             Ok(()) => {
-                Self::flush_pending_attn_mirrors(
-                    pending_attn_mirrors,
-                    layer_kv_blocks,
-                    layers_state,
-                    use_f16,
-                );
                 if let Some((np0, nnv, th)) = next_rope_spec {
                     *prefetched_rope = Some((np0, nnv, th, fill_prefill_rope_cs(np0, nnv, th)));
                 }
@@ -1877,12 +2192,6 @@ impl XdnaLfm2Model {
             }
         };
         if let Err(e) = exec_res {
-            Self::flush_pending_attn_mirrors(
-                pending_attn_mirrors,
-                layer_kv_blocks,
-                layers_state,
-                use_f16,
-            );
             return Err(format!("prefill c={c} runlist exec: {e}"));
         }
         if !next_tok_ok {
@@ -1900,80 +2209,27 @@ impl XdnaLfm2Model {
         layers: &[Lfm2LayerStatic],
         pre_bo_kvo: &mut [XdnaBo],
         layer_kv_blocks: &mut [Vec<XdnaBo>],
-        layers_state: &mut [LayerState],
         pending_attn_mirrors: &mut Vec<Lfm2PrefillAttnMirrorEntry>,
-        conv_kv_in_kvo: bool,
-        is_last_chunk: bool,
         pos0: usize,
         n_valid: usize,
         attn_kvo_sync_bytes: usize,
-        use_f16: bool,
         c: usize,
     ) -> Result<(), String> {
         for (l, layer) in layers.iter().enumerate() {
-            if layer.is_conv {
-                if is_last_chunk {
-                    let kvo_written = if conv_kv_in_kvo {
-                        &mut layer_kv_blocks[l][0]
-                    } else {
-                        &mut pre_bo_kvo[l]
-                    };
-                    if let Err(e) = kvo_written.sync_range_from_device(LFM2_KVO_BYTES, 0) {
-                        Self::flush_pending_attn_mirrors(
-                            pending_attn_mirrors,
-                            layer_kv_blocks,
-                            layers_state,
-                            use_f16,
-                        );
-                        return Err(format!("prefill c={c} layer {l} conv kvo readback: {e}"));
-                    }
-                    Self::save_conv_kvo_to_state(
-                        kvo_written,
-                        &mut layers_state[l],
-                        pos0 + n_valid,
-                        true,
-                    );
-                }
-            } else {
-                if let Err(e) = pre_bo_kvo[l].sync_range_from_device(attn_kvo_sync_bytes, 0) {
-                    Self::flush_pending_attn_mirrors(
-                        pending_attn_mirrors,
-                        layer_kv_blocks,
-                        layers_state,
-                        use_f16,
-                    );
-                    return Err(format!("prefill c={c} layer {l} attn kvo readback: {e}"));
-                }
-                match Self::save_attn_prefill_kvo_to_bo_kv(
+            if !layer.is_conv {
+                pre_bo_kvo[l]
+                    .sync_range_from_device(attn_kvo_sync_bytes, 0)
+                    .map_err(|e| format!("prefill c={c} layer {l} attn kvo readback: {e}"))?;
+                let entry = Self::save_attn_prefill_kvo_to_bo_kv(
                     kernels,
                     &pre_bo_kvo[l],
                     &mut layer_kv_blocks[l],
                     l,
                     pos0,
                     n_valid,
-                ) {
-                    Ok(entry) => {
-                        if is_last_chunk {
-                            Self::mirror_attn_prefill_bo_kv_to_state(
-                                &layer_kv_blocks[l],
-                                &mut layers_state[l],
-                                &entry,
-                                use_f16,
-                            );
-                        } else {
-                            pending_attn_mirrors.push(entry);
-                        }
-                    }
-                    Err(e) => {
-                        Self::flush_pending_attn_mirrors(
-                            pending_attn_mirrors,
-                            layer_kv_blocks,
-                            layers_state,
-                            use_f16,
-                        );
-                        return Err(format!("prefill c={c} layer {l} attn save: {e}"));
-                    }
-                }
+                )
+                .map_err(|e| format!("prefill c={c} layer {l} attn save: {e}"))?;
+                pending_attn_mirrors.push(entry);
             }
         }
         Ok(())
@@ -2197,34 +2453,42 @@ impl XdnaLfm2Model {
         pending: Option<&crate::model::xdna_llama::PendingHybridCpuKv>,
         target_pos: usize,
         use_f16: bool,
-    ) -> Result<(), String> {
+    ) -> Result<Lfm2SyncMatch, CeraError> {
         self.validate_state(state)?;
         if target_pos != state.seq_len {
-            return Err(format!(
+            return Err(CeraError::Backend(format!(
                 "target_pos={target_pos} does not match state.seq_len={}",
                 state.seq_len
-            ));
+            )));
         }
-        let effective_cached_pos = match (target_pos, pending) {
-            (t, Some(p)) if t > 0 && p.pending_pos() + 1 == t => p.pending_pos(),
-            (t, _) => t,
-        };
-        let needed_kv = effective_cached_pos
-            .checked_mul(LFM2_KV_DIM)
-            .ok_or_else(|| "target_pos overflows LFM2 KV cache length".to_string())?;
+        let target_kv = target_pos.checked_mul(LFM2_KV_DIM).ok_or_else(|| {
+            CeraError::Backend("target_pos overflows LFM2 KV cache length".into())
+        })?;
+        let valid_pending = pending.and_then(|p| {
+            (target_pos > 0
+                && p.pending_pos().checked_add(1) == Some(target_pos)
+                && p.kv_dim() == LFM2_KV_DIM
+                && p.covers_layers(self.layers.len(), |l| self.layers[l].is_conv))
+            .then_some(p)
+        });
+        let pending_kv = valid_pending.and_then(|p| p.pending_pos().checked_mul(LFM2_KV_DIM));
         let expected_conv_len = LFM2_D_CONV * LFM2_H;
+        let mut uniform_match: Option<Lfm2SyncMatch> = None;
         for (l, layer) in self.layers.iter().enumerate() {
             if layer.is_conv {
                 match &state.layers[l] {
-                    LayerState::Conv { buffer, .. } => {
-                        if target_pos > 0 && buffer.len() < expected_conv_len {
-                            return Err(format!(
-                                "layer {l} conv state len {} < {expected_conv_len}",
-                                buffer.len()
-                            ));
+                    LayerState::Conv { buffer, history } => {
+                        if buffer.len() != expected_conv_len || history.buf_len() != buffer.len() {
+                            return Err(CeraError::Backend(format!(
+                                "layer {l} conv state len {}/{} != {expected_conv_len}",
+                                buffer.len(),
+                                history.buf_len()
+                            )));
                         }
                     }
-                    _ => return Err(format!("layer {l} expected Conv state")),
+                    _ => {
+                        return Err(CeraError::Backend(format!("layer {l} expected Conv state")));
+                    }
                 }
             } else {
                 match &state.layers[l] {
@@ -2235,23 +2499,68 @@ impl XdnaLfm2Model {
                         value_cache_f16,
                         ..
                     } => {
-                        let is_f16 = key_cache.is_empty() && !key_cache_f16.is_empty();
-                        let (k_len, v_len) = if is_f16 || (use_f16 && key_cache.is_empty()) {
+                        let (k_len, v_len) = if use_f16 {
+                            if !key_cache.is_empty() || !value_cache.is_empty() {
+                                return Err(CeraError::Backend(format!(
+                                    "layer {l} has non-empty f32 KV cache when state.kv_f16 is true"
+                                )));
+                            }
                             (key_cache_f16.len(), value_cache_f16.len())
                         } else {
+                            if !key_cache_f16.is_empty() || !value_cache_f16.is_empty() {
+                                return Err(CeraError::Backend(format!(
+                                    "layer {l} has non-empty f16 KV cache when state.kv_f16 is false"
+                                )));
+                            }
                             (key_cache.len(), value_cache.len())
                         };
-                        if k_len < needed_kv || v_len < needed_kv {
-                            return Err(format!(
-                                "layer {l} KV cache too small for target_pos={target_pos}: {k_len}/{v_len} < {needed_kv}"
-                            ));
+                        if k_len != v_len {
+                            return Err(CeraError::Backend(format!(
+                                "layer {l} KV cache length {k_len}/{v_len} is asymmetric"
+                            )));
+                        }
+                        let layer_match = if k_len == target_kv {
+                            Lfm2SyncMatch::Exact
+                        } else if pending_kv == Some(k_len) {
+                            Lfm2SyncMatch::Pending
+                        } else {
+                            return Err(CeraError::Backend(format!(
+                                "layer {l} KV cache length {k_len}/{v_len} does not match target_pos={target_pos} ({target_kv})"
+                            )));
+                        };
+                        if let Some(prev) = uniform_match {
+                            if prev != layer_match {
+                                return Err(CeraError::Backend(format!(
+                                    "layer {l} KV cache length mixes exact and pending rows at target_pos={target_pos}"
+                                )));
+                            }
+                        } else {
+                            uniform_match = Some(layer_match);
                         }
                     }
-                    _ => return Err(format!("layer {l} expected Attention state")),
+                    _ => {
+                        return Err(CeraError::Backend(format!(
+                            "layer {l} expected Attention state"
+                        )));
+                    }
                 }
             }
         }
-        Ok(())
+        let resolved = uniform_match.unwrap_or_else(|| {
+            if valid_pending.is_some() {
+                Lfm2SyncMatch::Pending
+            } else {
+                Lfm2SyncMatch::Exact
+            }
+        });
+        if resolved == Lfm2SyncMatch::Pending
+            && !valid_pending.is_some_and(|p| p.matches_state(state))
+        {
+            return Err(CeraError::Backend(format!(
+                "deferred NPU pending KV row does not match state at target_pos={target_pos}"
+            )));
+        }
+        Ok(resolved)
     }
 
     fn sync_and_write_prefill_hidden(
@@ -2312,27 +2621,30 @@ impl XdnaLfm2Model {
         target_pos: usize,
         use_f16: bool,
     ) -> Result<(), SyncErr> {
-        self.validate_cpu_state_for_sync(state, npu.pending_kv.as_ref(), target_pos, use_f16)
+        let sync_match = self
+            .validate_cpu_state_for_sync(state, npu.pending_kv.as_ref(), target_pos, use_f16)
             .map_err(SyncErr::Input)?;
-        // Preserve pending CPU KV across no-op sync checks so callers can still overlap its
-        // flush with async NPU execution when no host-to-device resync is required.
-        if !npu.force_conv_sync
-            && target_pos == npu.synced_len
-            && (target_pos == 0
-                || npu
-                    .pending_kv
-                    .as_ref()
-                    .is_none_or(|p| p.matches_state(state)))
-        {
+        npu.quiesce_in_flight().map_err(SyncErr::Device)?;
+        // Preserve matching pending CPU KV across no-op sync checks so callers can still
+        // overlap its flush with async NPU execution, while discarding any foreign pending row.
+        let has_foreign_pending =
+            sync_match == Lfm2SyncMatch::Exact && npu.pending_kv.as_ref().is_some();
+        if !npu.force_conv_sync && target_pos == npu.synced_len && !has_foreign_pending {
             if target_pos == 0 {
                 npu.pending_kv.discard();
             }
             return Ok(());
         }
-        npu.quiesce_in_flight().map_err(SyncErr::Device)?;
-        if target_pos == 0 {
-            npu.pending_kv.discard();
-        } else if !npu.pending_kv.flush_into(state) {
+        npu.rewind_epoch = npu.rewind_epoch.wrapping_add(1);
+        if target_pos == 0
+            || (sync_match == Lfm2SyncMatch::Exact && npu.pending_kv.as_ref().is_some())
+        {
+            if npu.pending_kv.as_ref().is_some() {
+                npu.pending_kv.discard();
+                npu.synced_len = 0;
+                npu.force_conv_sync = true;
+            }
+        } else if sync_match == Lfm2SyncMatch::Pending && !npu.pending_kv.flush_into(state) {
             npu.synced_len = 0;
             npu.force_conv_sync = true;
             // Re-verify post-discard state because KV still held `pending_pos < target_pos` rows.
@@ -2373,7 +2685,11 @@ impl XdnaLfm2Model {
                                 SyncErr::Device(format!("layer {l} conv bo_kv sync failed: {e}"))
                             })?;
                     }
-                    _ => return Err(SyncErr::Input(format!("layer {l} expected Conv state"))),
+                    _ => {
+                        return Err(SyncErr::Input(CeraError::Backend(format!(
+                            "layer {l} expected Conv state"
+                        ))));
+                    }
                 }
             } else if !layer.is_conv && sync_attn {
                 match &state.layers[l] {
@@ -2399,7 +2715,6 @@ impl XdnaLfm2Model {
                         for blk in 0..n_blocks {
                             npu.layer_kv_blocks[l][blk].as_mut_slice().fill(0);
                         }
-                        let is_f16 = key_cache.is_empty() && !key_cache_f16.is_empty();
                         for t in 0..target_pos {
                             let g_chk = t / LFM2_KV_CHUNK_T;
                             let blk = g_chk / LFM2_MAX_KV_CHUNKS;
@@ -2414,7 +2729,7 @@ impl XdnaLfm2Model {
                                 // Both LFM2 prefill and decode kernels read V at +1024*4 inside each 2304-f32 chunk.
                                 let v_off = chk_off + 1024 * 4 + slot * LFM2_HEAD_DIM * 2;
                                 for d in 0..LFM2_HEAD_DIM {
-                                    let (kf, vf) = if is_f16 {
+                                    let (kf, vf) = if use_f16 {
                                         (
                                             crate::quant::f16_to_f32(key_cache_f16[src + d]),
                                             crate::quant::f16_to_f32(value_cache_f16[src + d]),
@@ -2454,9 +2769,9 @@ impl XdnaLfm2Model {
                         }
                     }
                     _ => {
-                        return Err(SyncErr::Input(format!(
+                        return Err(SyncErr::Input(CeraError::Backend(format!(
                             "layer {l} expected Attention state"
-                        )));
+                        ))));
                     }
                 }
             }
@@ -2796,8 +3111,10 @@ impl XdnaLfm2Model {
         state: &mut InferenceState,
     ) -> Result<Vec<f32>, String> {
         let vocab_size = self.cpu.config().vocab_size;
-        let mut logits = vec![0.0f32; vocab_size];
+        let rows = self.cpu.xdna_logits_rows().max(vocab_size);
+        let mut logits = vec![0.0f32; rows];
         self.run_npu_decode_embedding_step_into(npu, embedding, pos, state, &mut logits)?;
+        logits.truncate(vocab_size);
         Ok(logits)
     }
 
@@ -2809,7 +3126,13 @@ impl XdnaLfm2Model {
         state: &mut InferenceState,
         logits_out: &mut [f32],
     ) -> Result<(), String> {
-        self.run_npu_decode_embedding_step_inner(npu, embedding, pos, state, true, logits_out)
+        self.run_npu_decode_embedding_step_inner(
+            npu,
+            embedding,
+            pos,
+            state,
+            StepReadback::Logits(logits_out),
+        )
     }
 
     fn run_npu_decode_embedding_step_inner(
@@ -2818,8 +3141,7 @@ impl XdnaLfm2Model {
         embedding: &[f32],
         pos: usize,
         state: &mut InferenceState,
-        need_logits: bool,
-        logits_out: &mut [f32],
+        readback: StepReadback<'_>,
     ) -> Result<(), String> {
         let cfg = self.cpu.config();
         let eps = cfg.rms_norm_eps;
@@ -2847,6 +3169,7 @@ impl XdnaLfm2Model {
             ref mut pending_kv,
             ref mut head_q8_scratch,
             ref mut force_conv_sync,
+            ref mut rewind_epoch,
             ref mut in_flight,
             ref mut stalled_runs,
             ref mut moe_ffn_input,
@@ -3045,6 +3368,7 @@ impl XdnaLfm2Model {
 
         let mut hidden_out = [0.0f32; LFM2_H];
         let (t_npu_us, t_kv_us) = if self.host_ffn {
+            *rewind_epoch = rewind_epoch.wrapping_add(1);
             let t0 = prof.then(crate::time::Instant::now);
             let mut npu_exec_us = 0.0f64;
             let mut sync_us = 0.0f64;
@@ -3231,6 +3555,7 @@ impl XdnaLfm2Model {
             }
             (t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e6), sync_us)
         } else {
+            *rewind_epoch = rewind_epoch.wrapping_add(1);
             let t_npu0 = prof.then(crate::time::Instant::now);
             let mut pending_next = if matches!(ext_key, Some((blk, _)) if blk >= 2) {
                 let (blk, fin_bidx) = ext_key.expect("ext key");
@@ -3311,7 +3636,7 @@ impl XdnaLfm2Model {
             let t_npu_us = t_npu0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e6);
 
             let t_kv0 = prof.then(crate::time::Instant::now);
-            if need_logits {
+            if !matches!(readback, StepReadback::None) {
                 dec.bo_yn
                     .sync_range_from_device(LFM2_DEC_YN_BYTES, 0)
                     .map_err(|e| format!("decode bo_yn readback: {e}"))?;
@@ -3366,12 +3691,24 @@ impl XdnaLfm2Model {
         };
 
         let t_head0 = prof.then(crate::time::Instant::now);
-        if need_logits {
-            self.cpu.xdna_project_logits_into_with_scratch(
-                &hidden_out,
-                logits_out,
-                Some((&mut head_q8_scratch.0, &mut head_q8_scratch.1)),
-            );
+        match readback {
+            StepReadback::None => {}
+            StepReadback::Logits(logits_out) => {
+                self.cpu.xdna_project_logits_into_with_scratch(
+                    &hidden_out,
+                    logits_out,
+                    Some((&mut head_q8_scratch.0, &mut head_q8_scratch.1)),
+                );
+            }
+            StepReadback::PostNormHidden(hidden_dst) => {
+                let copy_len = hidden_dst.len().min(LFM2_H);
+                hidden_dst[..copy_len].copy_from_slice(&hidden_out[..copy_len]);
+                crate::backend::cpu::rmsnorm(
+                    &mut hidden_dst[..copy_len],
+                    self.cpu.output_norm_weight(),
+                    eps,
+                );
+            }
         }
         let t_head_us = t_head0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e6);
         if prof {
@@ -3406,107 +3743,171 @@ impl XdnaLfm2Model {
         state: &mut InferenceState,
         need_logits: bool,
     ) -> Vec<f32> {
+        match self.run_npu_prefill_inner(src, start_pos, state, need_logits) {
+            Ok(Some(logits)) => logits,
+            Ok(None) => Vec::new(),
+            Err(()) => {
+                let out_len = if need_logits {
+                    self.cpu.config().vocab_size
+                } else {
+                    0
+                };
+                fallible_zero_vec(out_len)
+            }
+        }
+    }
+
+    fn run_npu_prefill_inner(
+        &self,
+        src: PrefillSource<'_>,
+        start_pos: usize,
+        state: &mut InferenceState,
+        need_logits: bool,
+    ) -> Result<Option<Vec<f32>>, ()> {
         let cfg = self.cpu.config();
         let vocab_size = cfg.vocab_size;
-        let out_len = if need_logits { vocab_size } else { 0 };
+        if self.npu.is_poisoned() {
+            drop(self.lock_npu());
+        }
         if self.state_torn.load(Ordering::SeqCst) {
-            return self.reject_input_err(
-                CeraError::Backend(
-                    "XDNA NPU state torn after a fault; call try_reset_kv".to_string(),
-                ),
-                out_len,
+            return self.fail_prefill_device(
+                "XDNA NPU state torn after a fault; call try_reset_kv".to_string(),
             );
         }
         let n_tokens = match src {
             PrefillSource::Tokens(toks) => {
                 if toks.is_empty() {
-                    return self
-                        .reject_input("forward_prefill requires non-empty tokens".into(), out_len);
+                    return self.fail_prefill_input_err(CeraError::EmptyInput);
                 }
-                if toks.iter().any(|&t| (t as usize) >= vocab_size) {
-                    return self.reject_input(
-                        format!("token id out of range for vocab {vocab_size}"),
-                        out_len,
-                    );
+                if let Some(&bad_tok) = toks.iter().find(|&&t| !self.cpu.is_valid_token(t)) {
+                    return self.fail_prefill_input_err(CeraError::InvalidToken {
+                        id: bad_tok,
+                        vocab_size: vocab_size as u32,
+                    });
                 }
                 toks.len()
             }
             PrefillSource::Embeddings(embeddings, n_tokens) => {
                 if n_tokens == 0 {
-                    return self
-                        .reject_input("prefill requires non-empty input".to_string(), out_len);
+                    return self.fail_prefill_input_err(CeraError::EmptyInput);
                 }
                 let Some(expected_emb_len) = n_tokens.checked_mul(LFM2_H) else {
-                    return self.reject_input(
-                        format!("prefill token count {n_tokens} overflows hidden projection size"),
-                        out_len,
-                    );
+                    return self.fail_prefill_input(format!(
+                        "prefill token count {n_tokens} overflows hidden projection size"
+                    ));
                 };
                 if embeddings.len() != expected_emb_len {
-                    return self.reject_input(
-                        format!(
-                            "prefill embeddings length {} != {n_tokens} * {LFM2_H}",
-                            embeddings.len()
-                        ),
-                        out_len,
-                    );
+                    return self.fail_prefill_input(format!(
+                        "prefill embeddings length {} != {n_tokens} * {LFM2_H}",
+                        embeddings.len()
+                    ));
                 }
                 n_tokens
             }
         };
+        let limit = cfg.max_seq_len.min(LFM2_MAX_TOKENS);
         let Some(total_tokens) = start_pos.checked_add(n_tokens) else {
-            return self.reject_input(
-                format!("prefill range {start_pos} + {n_tokens} overflows position indexing"),
-                out_len,
-            );
+            return self.fail_prefill_input_err(context_overflow_error(limit, usize::MAX));
         };
-        if total_tokens > cfg.max_seq_len || total_tokens > LFM2_MAX_TOKENS {
-            return self.reject_input(
-                format!(
-                    "prefill tokens {total_tokens} exceed context limit {}",
-                    cfg.max_seq_len.min(LFM2_MAX_TOKENS)
-                ),
-                out_len,
-            );
+        if total_tokens > limit {
+            return self.fail_prefill_input_err(context_overflow_error(limit, total_tokens));
         }
         if let Err(e) = self.validate_state(state) {
-            return self.reject_input(e, out_len);
+            return self.fail_prefill_input_err(e);
         }
 
-        let eps = cfg.rms_norm_eps;
         let use_f16 = state.kv_f16;
         let mut npu = self.lock_npu();
         if self.state_torn.load(Ordering::SeqCst) {
-            return self.reject_input_err(
-                CeraError::Backend(
-                    "XDNA NPU state torn after a fault; call try_reset_kv".to_string(),
-                ),
-                out_len,
+            return self.fail_prefill_device(
+                "XDNA NPU state torn after a fault; call try_reset_kv".to_string(),
             );
         }
         if let Err(e) =
             self.validate_cpu_state_for_sync(state, npu.pending_kv.as_ref(), start_pos, use_f16)
         {
-            return self.reject_input(e, out_len);
+            return self.fail_prefill_input_err(e);
         }
 
         // Sync any CPU-written / truncated state before executing.
         if let Err(e) = self.flush_dec_conv_pingpong(&mut npu) {
-            return self.record_device_fault(e, out_len);
+            return self.fail_prefill_device(e);
         }
         match self.sync_cpu_state_to_npu(&mut npu, state, start_pos, use_f16) {
             Ok(()) => {}
-            Err(SyncErr::Input(e)) => return self.reject_input(e, out_len),
-            Err(SyncErr::Device(e)) => return self.record_device_fault(e, out_len),
+            Err(SyncErr::Input(e)) => return self.fail_prefill_input_err(e),
+            Err(SyncErr::Device(e)) => return self.fail_prefill_device(e),
         }
+        if !npu.pending_kv.flush_into(state) {
+            npu.synced_len = 0;
+            npu.force_conv_sync = true;
+            if let Err(e) = self.sync_cpu_state_to_npu(&mut npu, state, start_pos, use_f16) {
+                return match e {
+                    SyncErr::Input(err) => self.fail_prefill_input_err(err),
+                    SyncErr::Device(msg) => self.fail_prefill_device(msg),
+                };
+            }
+        }
+        npu.rewind_epoch = npu.rewind_epoch.wrapping_add(1);
+
+        let saved_seq_len = state.seq_len;
+        let will_prefix_step = !start_pos.is_multiple_of(LFM2_KV_CHUNK_T) || n_tokens <= 3;
+        if will_prefix_step && saved_seq_len > 0 && n_tokens > 1 {
+            npu.conv_rollback_scratch.capture(state, n_tokens);
+        } else {
+            npu.conv_rollback_scratch.clear();
+        }
+
+        match self.run_npu_prefill_body(
+            &mut npu,
+            src,
+            start_pos,
+            n_tokens,
+            total_tokens,
+            need_logits,
+            use_f16,
+            state,
+        ) {
+            Ok(opt_logits) => Ok(opt_logits),
+            Err(err) => {
+                npu.pending_kv.discard();
+                rollback_attention_state(state, saved_seq_len, |_| LFM2_KV_DIM);
+                if will_prefix_step {
+                    npu.conv_rollback_scratch.rollback(state, saved_seq_len);
+                }
+                npu.rewind_epoch = npu.rewind_epoch.wrapping_add(1);
+                npu.synced_len = 0;
+                npu.force_conv_sync = true;
+                match err {
+                    SyncErr::Input(e) => self.fail_prefill_input_err(e),
+                    SyncErr::Device(msg) => self.fail_prefill_device(msg),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_npu_prefill_body(
+        &self,
+        npu: &mut XdnaLfm2State,
+        src: PrefillSource<'_>,
+        start_pos: usize,
+        n_tokens: usize,
+        total_tokens: usize,
+        need_logits: bool,
+        use_f16: bool,
+        state: &mut InferenceState,
+    ) -> Result<Option<Vec<f32>>, SyncErr> {
+        let cfg = self.cpu.config();
+        let vocab_size = cfg.vocab_size;
+        let eps = cfg.rms_norm_eps;
 
         // Unaligned causal continuations (start_pos % 32 != 0) step single-token B=1 decode up to
         // the next 32-token boundary, bypassing B=64 prefill when <= 3 tokens remain.
         let mut cur_start = 0usize;
         if !start_pos.is_multiple_of(LFM2_KV_CHUNK_T) || n_tokens <= 3 {
-            if let Err(e) = self.flush_prefill_conv_pingpong(&mut npu) {
-                return self.record_device_fault(e, out_len);
-            }
+            self.flush_prefill_conv_pingpong(npu)
+                .map_err(SyncErr::Device)?;
             let align_rem = if start_pos.is_multiple_of(LFM2_KV_CHUNK_T) {
                 0
             } else {
@@ -3518,7 +3919,7 @@ impl XdnaLfm2Model {
                 align_rem.min(n_tokens)
             };
             let mut last_logits = if need_logits && step_count == n_tokens {
-                vec![0.0f32; vocab_size]
+                vec![0.0f32; self.cpu.xdna_logits_rows().max(vocab_size)]
             } else {
                 Vec::new()
             };
@@ -3533,12 +3934,10 @@ impl XdnaLfm2Model {
                             .cpu
                             .embed_token_rows_into(&toks[i..i + 1], &mut single_emb)
                         {
-                            let detail = format!("token id out of range for vocab {vocab_size}");
-                            return if i == 0 {
-                                self.reject_input(detail, out_len)
-                            } else {
-                                self.record_device_fault(detail, out_len)
-                            };
+                            return Err(SyncErr::Input(CeraError::InvalidToken {
+                                id: toks[i],
+                                vocab_size: vocab_size as u32,
+                            }));
                         }
                         &single_emb
                     }
@@ -3546,25 +3945,26 @@ impl XdnaLfm2Model {
                         &embeddings[i * LFM2_H..(i + 1) * LFM2_H]
                     }
                 };
-                let step_need_logits = need_logits && (i + 1 == n_tokens);
-                if let Err(e) = self.run_npu_decode_embedding_step_inner(
-                    &mut npu,
+                let step_readback = if need_logits && (i + 1 == n_tokens) {
+                    StepReadback::Logits(&mut last_logits)
+                } else {
+                    StepReadback::None
+                };
+                self.run_npu_decode_embedding_step_inner(
+                    npu,
                     emb,
                     start_pos + i,
                     state,
-                    step_need_logits,
-                    &mut last_logits,
-                ) {
-                    return self.record_device_fault(e, out_len);
-                }
+                    step_readback,
+                )
+                .map_err(SyncErr::Device)?;
             }
             cur_start = step_count;
             if cur_start == n_tokens {
-                return last_logits;
+                last_logits.truncate(vocab_size);
+                return Ok(need_logits.then_some(last_logits));
             }
-            if let Err(e) = self.flush_dec_conv_pingpong(&mut npu) {
-                return self.record_device_fault(e, out_len);
-            }
+            self.flush_dec_conv_pingpong(npu).map_err(SyncErr::Device)?;
         }
 
         let pos_aligned = start_pos + cur_start;
@@ -3589,19 +3989,22 @@ impl XdnaLfm2Model {
                 .cpu
                 .embed_token_rows_into(&toks[..n0], &mut npu.prefill_embs_scratch.0[..n0 * LFM2_H])
             {
-                let detail = format!("token id out of range for vocab {vocab_size}");
-                return if cur_start == 0 {
-                    self.reject_input(detail, out_len)
-                } else {
-                    self.record_device_fault(detail, out_len)
-                };
+                let bad_tok = toks[..n0]
+                    .iter()
+                    .copied()
+                    .find(|&t| !self.cpu.is_valid_token(t))
+                    .unwrap_or(toks[0]);
+                return Err(SyncErr::Input(CeraError::InvalidToken {
+                    id: bad_tok,
+                    vocab_size: vocab_size as u32,
+                }));
             }
         }
         if npu.prefill.is_none() {
-            npu.prefill = match Self::alloc_prefill_buffers(&mut npu.kernels, &self.layers) {
-                Ok(p) => Some(p),
-                Err(e) => return self.record_device_fault(format!("{e:#}"), out_len),
-            };
+            npu.prefill = Some(
+                Self::alloc_prefill_buffers(&mut npu.kernels, &self.layers)
+                    .map_err(|e| SyncErr::Device(format!("{e:#}")))?,
+            );
         }
         if !npu.pending_kv.flush_into(state) {
             npu.synced_len = 0;
@@ -3619,7 +4022,7 @@ impl XdnaLfm2Model {
 
         let mut last_hidden = vec![0.0f32; LFM2_H];
         let mut pending_attn_mirrors: Vec<Lfm2PrefillAttnMirrorEntry> =
-            Vec::with_capacity(n_layers);
+            Vec::with_capacity(n_chunks * n_layers);
         let default_attn_theta = self
             .layers
             .iter()
@@ -3642,19 +4045,8 @@ impl XdnaLfm2Model {
             let mut cached_rope: Option<(f32, Vec<f32>)> = None;
 
             if !is_ext_c {
-                let (attn_bidx, attn_kv_cap) =
-                    match try_select_lfm3_kv_bucket(&attn_caps, past_chunks_c) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            Self::flush_pending_attn_mirrors(
-                                &mut pending_attn_mirrors,
-                                &npu.layer_kv_blocks,
-                                &mut state.layers,
-                                use_f16,
-                            );
-                            return self.record_device_fault(e, out_len);
-                        }
-                    };
+                let (attn_bidx, attn_kv_cap) = try_select_lfm3_kv_bucket(&attn_caps, past_chunks_c)
+                    .map_err(SyncErr::Device)?;
                 let mut swapped_next_embs = false;
                 {
                     let XdnaLfm2State {
@@ -3679,7 +4071,7 @@ impl XdnaLfm2Model {
                     let conv_kv_in_kvo = pre.conv_kv_in_kvo;
                     let parity_idx = usize::from(conv_kv_in_kvo);
                     if !self.host_ffn && pre.bucket_plans[parity_idx][attn_bidx].is_none() {
-                        let built = Self::build_prefill_chain(
+                        let ch = Self::build_prefill_chain(
                             kernels,
                             &self.layers,
                             layer_bo_w,
@@ -3687,35 +4079,18 @@ impl XdnaLfm2Model {
                             pre,
                             attn_bidx,
                             conv_kv_in_kvo,
-                        );
-                        pre.bucket_plans[parity_idx][attn_bidx] = Some(match built {
-                            Ok(ch) => ch,
-                            Err(e) => {
-                                Self::flush_pending_attn_mirrors(
-                                    &mut pending_attn_mirrors,
-                                    layer_kv_blocks,
-                                    &mut state.layers,
-                                    use_f16,
-                                );
-                                return self.record_device_fault(e, out_len);
-                            }
-                        });
+                        )
+                        .map_err(SyncErr::Device)?;
+                        pre.bucket_plans[parity_idx][attn_bidx] = Some(ch);
                     }
 
-                    if let Err(e) = Self::sync_and_write_prefill_hidden(
+                    Self::sync_and_write_prefill_hidden(
                         &mut pre.layer_bo_y[0],
                         chunk_embs,
                         n_valid,
                         &format!("prefill c={c} layer 0 hidden sync"),
-                    ) {
-                        Self::flush_pending_attn_mirrors(
-                            &mut pending_attn_mirrors,
-                            layer_kv_blocks,
-                            &mut state.layers,
-                            use_f16,
-                        );
-                        return self.record_device_fault(e, out_len);
-                    }
+                    )
+                    .map_err(SyncErr::Device)?;
 
                     let need_conv_params = pre.last_conv_n_valid != Some(n_valid);
                     let conv_lmode = if self.host_ffn { 5 } else { 0 };
@@ -3727,20 +4102,13 @@ impl XdnaLfm2Model {
                                 write_lfm2_prefill_step_params(
                                     yb, pos0, n_valid, 0, 0, true, 0, conv_lmode, eps, None,
                                 );
-                                if let Err(e) = pre.layer_bo_y[l]
+                                pre.layer_bo_y[l]
                                     .sync_range_to_device(64, (LFM2_PREFILL_SLOT_NORM_0 + 2048) * 4)
-                                {
-                                    Self::flush_pending_attn_mirrors(
-                                        &mut pending_attn_mirrors,
-                                        layer_kv_blocks,
-                                        &mut state.layers,
-                                        use_f16,
-                                    );
-                                    return self.record_device_fault(
-                                        format!("prefill c={c} layer {l} conv params sync: {e}"),
-                                        out_len,
-                                    );
-                                }
+                                    .map_err(|e| {
+                                        SyncErr::Device(format!(
+                                            "prefill c={c} layer {l} conv params sync: {e}"
+                                        ))
+                                    })?;
                             }
                         } else {
                             let rope_cs = Self::resolve_prefill_rope(
@@ -3769,21 +4137,16 @@ impl XdnaLfm2Model {
                             } else {
                                 LFM2_PREFILL_SLOT_ROPE_PKT_0 + n_valid * LFM2_HEAD_DIM
                             };
-                            if let Err(e) = pre.layer_bo_y[l].sync_range_to_device(
-                                (rope_end_f32 - sync_start_f32) * 4,
-                                sync_start_f32 * 4,
-                            ) {
-                                Self::flush_pending_attn_mirrors(
-                                    &mut pending_attn_mirrors,
-                                    layer_kv_blocks,
-                                    &mut state.layers,
-                                    use_f16,
-                                );
-                                return self.record_device_fault(
-                                    format!("prefill c={c} layer {l} attn params+rope sync: {e}"),
-                                    out_len,
-                                );
-                            }
+                            pre.layer_bo_y[l]
+                                .sync_range_to_device(
+                                    (rope_end_f32 - sync_start_f32) * 4,
+                                    sync_start_f32 * 4,
+                                )
+                                .map_err(|e| {
+                                    SyncErr::Device(format!(
+                                        "prefill c={c} layer {l} attn params+rope sync: {e}"
+                                    ))
+                                })?;
                         }
                     }
                     pre.last_conv_n_valid = Some(n_valid);
@@ -3812,56 +4175,41 @@ impl XdnaLfm2Model {
                                     } else {
                                         (&layer_kv_blocks[l][0], &pre.layer_bo_kvo[l])
                                     };
-                                    match kernels.prefill_conv.create_run(&[
-                                        &layer_bo_w[l],
-                                        &pre.layer_bo_y[l],
-                                        &pre.bo_yn,
-                                        kv_in,
-                                        kv_out,
-                                    ]) {
-                                        Ok(r) => pre.moe_conv_runs[parity_idx][l] = Some(r),
-                                        Err(e) => {
-                                            Self::flush_pending_attn_mirrors(
-                                                &mut pending_attn_mirrors,
-                                                layer_kv_blocks,
-                                                &mut state.layers,
-                                                use_f16,
-                                            );
-                                            return self.record_device_fault(
-                                                format!("prefill c={c} layer {l} moe conv create_run: {e}"),
-                                                out_len,
-                                            );
-                                        }
-                                    }
+                                    let r = kernels
+                                        .prefill_conv
+                                        .create_run(&[
+                                            &layer_bo_w[l],
+                                            &pre.layer_bo_y[l],
+                                            &pre.bo_yn,
+                                            kv_in,
+                                            kv_out,
+                                        ])
+                                        .map_err(|e| {
+                                            SyncErr::Device(format!(
+                                                "prefill c={c} layer {l} moe conv create_run: {e}"
+                                            ))
+                                        })?;
+                                    pre.moe_conv_runs[parity_idx][l] = Some(r);
                                 }
                                 &mut pre.moe_conv_runs[parity_idx][l]
                             } else {
                                 if pre.moe_attn_runs[attn_bidx][l].is_none() {
-                                    let built = kernels.prefill_attn(attn_bidx).and_then(|k| {
-                                        k.create_run(&[
-                                            &layer_bo_w[l],
-                                            &pre.layer_bo_y[l],
-                                            &pre.bo_yn,
-                                            &layer_kv_blocks[l][0],
-                                            &pre.layer_bo_kvo[l],
-                                        ])
-                                        .map_err(|e| format!("moe attn create_run: {e}"))
-                                    });
-                                    match built {
-                                        Ok(r) => pre.moe_attn_runs[attn_bidx][l] = Some(r),
-                                        Err(e) => {
-                                            Self::flush_pending_attn_mirrors(
-                                                &mut pending_attn_mirrors,
-                                                layer_kv_blocks,
-                                                &mut state.layers,
-                                                use_f16,
-                                            );
-                                            return self.record_device_fault(
-                                                format!("prefill c={c} layer {l} {e}"),
-                                                out_len,
-                                            );
-                                        }
-                                    }
+                                    let r = kernels
+                                        .prefill_attn(attn_bidx)
+                                        .and_then(|k| {
+                                            k.create_run(&[
+                                                &layer_bo_w[l],
+                                                &pre.layer_bo_y[l],
+                                                &pre.bo_yn,
+                                                &layer_kv_blocks[l][0],
+                                                &pre.layer_bo_kvo[l],
+                                            ])
+                                            .map_err(|e| format!("moe attn create_run: {e}"))
+                                        })
+                                        .map_err(|e| {
+                                            SyncErr::Device(format!("prefill c={c} layer {l} {e}"))
+                                        })?;
+                                    pre.moe_attn_runs[attn_bidx][l] = Some(r);
                                 }
                                 &mut pre.moe_attn_runs[attn_bidx][l]
                             };
@@ -3871,12 +4219,6 @@ impl XdnaLfm2Model {
                             let exec_res = match run_ref.start() {
                                 Ok(()) => {
                                     if l == 0 {
-                                        Self::flush_pending_attn_mirrors(
-                                            &mut pending_attn_mirrors,
-                                            layer_kv_blocks,
-                                            &mut state.layers,
-                                            use_f16,
-                                        );
                                         if let Some((np0, nnv, th)) = next_rope_spec {
                                             prefetched_rope = Some((
                                                 np0,
@@ -3911,108 +4253,42 @@ impl XdnaLfm2Model {
                                 Err(e) => Err(e),
                             };
                             if let Err(e) = exec_res {
-                                return self.record_prefill_device_fault(
-                                    &mut pending_attn_mirrors,
-                                    layer_kv_blocks,
-                                    &mut state.layers,
-                                    use_f16,
-                                    format!("prefill c={c} layer {l} moe run exec: {e}"),
-                                    out_len,
-                                );
+                                return Err(SyncErr::Device(format!(
+                                    "prefill c={c} layer {l} moe run exec: {e}"
+                                )));
                             }
                             if !next_tok_ok {
-                                return self.record_prefill_device_fault(
-                                    &mut pending_attn_mirrors,
-                                    layer_kv_blocks,
-                                    &mut state.layers,
-                                    use_f16,
-                                    format!("token id out of range for vocab {vocab_size}"),
-                                    out_len,
-                                );
+                                return Err(SyncErr::Device(format!(
+                                    "token id out of range for vocab {vocab_size}"
+                                )));
                             }
 
-                            if layer.is_conv {
-                                if is_last_chunk {
-                                    let kvo_written = if conv_kv_in_kvo {
-                                        &mut layer_kv_blocks[l][0]
-                                    } else {
-                                        &mut pre.layer_bo_kvo[l]
-                                    };
-                                    if let Err(e) =
-                                        kvo_written.sync_range_from_device(LFM2_KVO_BYTES, 0)
-                                    {
-                                        Self::flush_pending_attn_mirrors(
-                                            &mut pending_attn_mirrors,
-                                            layer_kv_blocks,
-                                            &mut state.layers,
-                                            use_f16,
-                                        );
-                                        return self.record_device_fault(
-                                            format!(
-                                                "prefill c={c} layer {l} conv kvo readback: {e}"
-                                            ),
-                                            out_len,
-                                        );
-                                    }
-                                    Self::save_conv_kvo_to_state(
-                                        kvo_written,
-                                        &mut state.layers[l],
-                                        pos0 + n_valid,
-                                        true,
-                                    );
-                                }
-                            } else {
-                                if let Err(e) = pre.layer_bo_kvo[l]
+                            if !layer.is_conv {
+                                pre.layer_bo_kvo[l]
                                     .sync_range_from_device(attn_kvo_sync_bytes, 0)
-                                {
-                                    Self::flush_pending_attn_mirrors(
-                                        &mut pending_attn_mirrors,
-                                        layer_kv_blocks,
-                                        &mut state.layers,
-                                        use_f16,
-                                    );
-                                    return self.record_device_fault(
-                                        format!("prefill c={c} layer {l} attn kvo readback: {e}"),
-                                        out_len,
-                                    );
-                                }
-                                match Self::save_attn_prefill_kvo_to_bo_kv(
+                                    .map_err(|e| {
+                                        SyncErr::Device(format!(
+                                            "prefill c={c} layer {l} attn kvo readback: {e}"
+                                        ))
+                                    })?;
+                                let entry = Self::save_attn_prefill_kvo_to_bo_kv(
                                     kernels,
                                     &pre.layer_bo_kvo[l],
                                     &mut layer_kv_blocks[l],
                                     l,
                                     pos0,
                                     n_valid,
-                                ) {
-                                    Ok(entry) => {
-                                        if is_last_chunk {
-                                            Self::mirror_attn_prefill_bo_kv_to_state(
-                                                &layer_kv_blocks[l],
-                                                &mut state.layers[l],
-                                                &entry,
-                                                use_f16,
-                                            );
-                                        } else {
-                                            pending_attn_mirrors.push(entry);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        Self::flush_pending_attn_mirrors(
-                                            &mut pending_attn_mirrors,
-                                            layer_kv_blocks,
-                                            &mut state.layers,
-                                            use_f16,
-                                        );
-                                        return self.record_device_fault(
-                                            format!("prefill c={c} layer {l} attn save: {e}"),
-                                            out_len,
-                                        );
-                                    }
-                                }
+                                )
+                                .map_err(|e| {
+                                    SyncErr::Device(format!(
+                                        "prefill c={c} layer {l} attn save: {e}"
+                                    ))
+                                })?;
+                                pending_attn_mirrors.push(entry);
                             }
 
                             let next_bo_y = pre.layer_bo_y.get_mut(l + 1);
-                            if let Err(e) = self.finish_moe_prefill_layer(
+                            self.finish_moe_prefill_layer(
                                 &mut pre.bo_yn,
                                 next_bo_y,
                                 moe_hidden_scratch,
@@ -4020,15 +4296,8 @@ impl XdnaLfm2Model {
                                 l,
                                 n_valid,
                                 state,
-                            ) {
-                                Self::flush_pending_attn_mirrors(
-                                    &mut pending_attn_mirrors,
-                                    layer_kv_blocks,
-                                    &mut state.layers,
-                                    use_f16,
-                                );
-                                return self.record_device_fault(e, out_len);
-                            }
+                            )
+                            .map_err(SyncErr::Device)?;
                         }
                         if is_last_chunk && need_logits {
                             last_hidden.copy_from_slice(
@@ -4039,37 +4308,23 @@ impl XdnaLfm2Model {
                         let chain = pre.bucket_plans[parity_idx][attn_bidx]
                             .as_ref()
                             .expect("built prefill chain");
-                        match self.execute_prefill_chain_with_overlap(
-                            chain,
-                            in_flight,
-                            InFlightLfm2Run::PreFast {
-                                parity_idx,
-                                bidx: attn_bidx,
-                            },
-                            next_rope_spec,
-                            &rem_src,
-                            c,
-                            n_chunks,
-                            rem_tokens,
-                            &mut pending_attn_mirrors,
-                            layer_kv_blocks,
-                            &mut state.layers,
-                            use_f16,
-                            &mut prefetched_rope,
-                            prefill_embs_scratch,
-                        ) {
-                            Ok(swapped) => swapped_next_embs = swapped,
-                            Err(e) => {
-                                return self.record_prefill_device_fault(
-                                    &mut pending_attn_mirrors,
-                                    layer_kv_blocks,
-                                    &mut state.layers,
-                                    use_f16,
-                                    e,
-                                    out_len,
-                                );
-                            }
-                        }
+                        swapped_next_embs = self
+                            .execute_prefill_chain_with_overlap(
+                                chain,
+                                in_flight,
+                                InFlightLfm2Run::PreFast {
+                                    parity_idx,
+                                    bidx: attn_bidx,
+                                },
+                                next_rope_spec,
+                                &rem_src,
+                                c,
+                                n_chunks,
+                                rem_tokens,
+                                &mut prefetched_rope,
+                                prefill_embs_scratch,
+                            )
+                            .map_err(SyncErr::Device)?;
                     }
                     if let Some(t) = pre_npu0 {
                         eprintln!(
@@ -4084,24 +4339,19 @@ impl XdnaLfm2Model {
                 let pre = npu_ref.prefill.as_mut().expect("prefill buffers");
                 let layer_kv_blocks = &mut npu_ref.layer_kv_blocks;
                 let conv_kv_in_kvo = pre.conv_kv_in_kvo;
-                if !self.host_ffn
-                    && let Err(e) = Self::sync_and_save_prefill_kvo_outputs(
+                if !self.host_ffn {
+                    Self::sync_and_save_prefill_kvo_outputs(
                         &npu_ref.kernels,
                         &self.layers,
                         &mut pre.layer_bo_kvo,
                         layer_kv_blocks,
-                        &mut state.layers,
                         &mut pending_attn_mirrors,
-                        conv_kv_in_kvo,
-                        is_last_chunk,
                         pos0,
                         n_valid,
                         attn_kvo_sync_bytes,
-                        use_f16,
                         c,
                     )
-                {
-                    return self.record_device_fault(e, out_len);
+                    .map_err(SyncErr::Device)?;
                 }
                 pre.conv_kv_in_kvo = !conv_kv_in_kvo;
                 if let Some(t) = t_kv0 {
@@ -4119,19 +4369,8 @@ impl XdnaLfm2Model {
                 let cur_blk = pos0 / LFM2_BLOCK_TOKENS;
                 let max_kv_blk = (pos0 + n_valid - 1) / LFM2_BLOCK_TOKENS;
                 let fin_past_chunks = past_chunks_c.saturating_sub(cur_blk * LFM2_MAX_KV_CHUNKS);
-                let (fin_bidx, fin_cap) =
-                    match try_select_lfm3_kv_bucket(&fin_caps, fin_past_chunks) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            Self::flush_pending_attn_mirrors(
-                                &mut pending_attn_mirrors,
-                                &npu.layer_kv_blocks,
-                                &mut state.layers,
-                                use_f16,
-                            );
-                            return self.record_device_fault(e, out_len);
-                        }
-                    };
+                let (fin_bidx, fin_cap) = try_select_lfm3_kv_bucket(&fin_caps, fin_past_chunks)
+                    .map_err(SyncErr::Device)?;
                 if !self.host_ffn {
                     let swapped_next_embs;
                     let pre_npu0 = self.profile_decode.then(crate::time::Instant::now);
@@ -4157,21 +4396,14 @@ impl XdnaLfm2Model {
                             pre.ext_runs = Some(Lfm2ExtRunCache::new(n_layers));
                         }
                         for (l, layer) in self.layers.iter().enumerate() {
-                            if !layer.is_conv
-                                && let Err(e) = Self::ensure_paged_block(
+                            if !layer.is_conv {
+                                Self::ensure_paged_block(
                                     kernels,
                                     &mut layer_kv_blocks[l],
                                     max_kv_blk,
                                     l,
                                 )
-                            {
-                                Self::flush_pending_attn_mirrors(
-                                    &mut pending_attn_mirrors,
-                                    layer_kv_blocks,
-                                    &mut state.layers,
-                                    use_f16,
-                                );
-                                return self.record_device_fault(e, out_len);
+                                .map_err(SyncErr::Device)?;
                             }
                         }
                         let conv_kv_in_kvo = pre.conv_kv_in_kvo;
@@ -4181,7 +4413,7 @@ impl XdnaLfm2Model {
                                 .iter()
                                 .all(|(b, f, _)| *b != cur_blk || *f != fin_bidx);
                         if chain_missing {
-                            match Self::build_prefill_ext_chain(
+                            let ch = Self::build_prefill_ext_chain(
                                 kernels,
                                 &self.layers,
                                 layer_bo_w,
@@ -4190,36 +4422,18 @@ impl XdnaLfm2Model {
                                 cur_blk,
                                 fin_bidx,
                                 conv_kv_in_kvo,
-                            ) {
-                                Ok(ch) => {
-                                    pre.ext_runs.as_mut().expect("ext cache").chains[parity_idx]
-                                        .push((cur_blk, fin_bidx, ch));
-                                }
-                                Err(e) => {
-                                    Self::flush_pending_attn_mirrors(
-                                        &mut pending_attn_mirrors,
-                                        layer_kv_blocks,
-                                        &mut state.layers,
-                                        use_f16,
-                                    );
-                                    return self.record_device_fault(e, out_len);
-                                }
-                            }
+                            )
+                            .map_err(SyncErr::Device)?;
+                            pre.ext_runs.as_mut().expect("ext cache").chains[parity_idx]
+                                .push((cur_blk, fin_bidx, ch));
                         }
-                        if let Err(e) = Self::sync_and_write_prefill_hidden(
+                        Self::sync_and_write_prefill_hidden(
                             &mut pre.layer_bo_y[0],
                             chunk_embs,
                             n_valid,
                             &format!("prefill >32K c={c} layer 0 hidden sync"),
-                        ) {
-                            Self::flush_pending_attn_mirrors(
-                                &mut pending_attn_mirrors,
-                                layer_kv_blocks,
-                                &mut state.layers,
-                                use_f16,
-                            );
-                            return self.record_device_fault(e, out_len);
-                        }
+                        )
+                        .map_err(SyncErr::Device)?;
                         let need_conv_params = pre.last_conv_n_valid != Some(n_valid);
                         for (l, layer) in self.layers.iter().enumerate() {
                             if layer.is_conv {
@@ -4236,45 +4450,33 @@ impl XdnaLfm2Model {
                                         eps,
                                         None,
                                     );
-                                    if let Err(e) = pre.layer_bo_y[l].sync_range_to_device(
-                                        64,
-                                        (LFM2_PREFILL_SLOT_NORM_0 + 2048) * 4,
-                                    ) {
-                                        Self::flush_pending_attn_mirrors(
-                                            &mut pending_attn_mirrors,
-                                            layer_kv_blocks,
-                                            &mut state.layers,
-                                            use_f16,
-                                        );
-                                        return self.record_device_fault(
-                                            format!(
+                                    pre.layer_bo_y[l]
+                                        .sync_range_to_device(
+                                            64,
+                                            (LFM2_PREFILL_SLOT_NORM_0 + 2048) * 4,
+                                        )
+                                        .map_err(|e| {
+                                            SyncErr::Device(format!(
                                                 "prefill >32K c={c} layer {l} conv params sync: {e}"
-                                            ),
-                                            out_len,
-                                        );
-                                    }
+                                            ))
+                                        })?;
                                 }
-                            } else if let Err(e) = Self::sync_ext_attn_layer_params(
-                                layer,
-                                l,
-                                c,
-                                &mut pre.layer_bo_y[l],
-                                &mut cached_rope,
-                                &mut prefetched_rope,
-                                pos0,
-                                n_valid,
-                                eps,
-                                cur_blk,
-                                fin_cap,
-                                5,
-                            ) {
-                                Self::flush_pending_attn_mirrors(
-                                    &mut pending_attn_mirrors,
-                                    layer_kv_blocks,
-                                    &mut state.layers,
-                                    use_f16,
-                                );
-                                return self.record_device_fault(e, out_len);
+                            } else {
+                                Self::sync_ext_attn_layer_params(
+                                    layer,
+                                    l,
+                                    c,
+                                    &mut pre.layer_bo_y[l],
+                                    &mut cached_rope,
+                                    &mut prefetched_rope,
+                                    pos0,
+                                    n_valid,
+                                    eps,
+                                    cur_blk,
+                                    fin_cap,
+                                    5,
+                                )
+                                .map_err(SyncErr::Device)?;
                             }
                         }
                         pre.last_conv_n_valid = Some(n_valid);
@@ -4293,12 +4495,6 @@ impl XdnaLfm2Model {
                             None
                         };
                         if cur_blk >= 3 {
-                            Self::flush_pending_attn_mirrors(
-                                &mut pending_attn_mirrors,
-                                layer_kv_blocks,
-                                &mut state.layers,
-                                use_f16,
-                            );
                             for (l, layer) in self.layers.iter().enumerate() {
                                 let (cur_bo_y, y_next): (&mut XdnaBo, &XdnaBo) = if l + 1 < n_layers
                                 {
@@ -4354,16 +4550,7 @@ impl XdnaLfm2Model {
                                         fin_bidx,
                                     )
                                 };
-                                if let Err(e) = layer_res {
-                                    return self.record_prefill_device_fault(
-                                        &mut pending_attn_mirrors,
-                                        layer_kv_blocks,
-                                        &mut state.layers,
-                                        use_f16,
-                                        e,
-                                        out_len,
-                                    );
-                                }
+                                layer_res.map_err(SyncErr::Device)?;
                             }
                             if let Some((np0, nnv, th)) = next_rope_spec {
                                 prefetched_rope =
@@ -4378,14 +4565,9 @@ impl XdnaLfm2Model {
                                     &toks[next_off..next_off + next_nv],
                                     &mut prefill_embs_scratch.0[..next_nv * LFM2_H],
                                 ) {
-                                    return self.record_prefill_device_fault(
-                                        &mut pending_attn_mirrors,
-                                        layer_kv_blocks,
-                                        &mut state.layers,
-                                        use_f16,
-                                        format!("token id out of range for vocab {vocab_size}"),
-                                        out_len,
-                                    );
+                                    return Err(SyncErr::Device(format!(
+                                        "token id out of range for vocab {vocab_size}"
+                                    )));
                                 }
                             }
                             swapped_next_embs = false;
@@ -4396,37 +4578,23 @@ impl XdnaLfm2Model {
                                 .find(|(b, f, _)| *b == cur_blk && *f == fin_bidx)
                                 .expect("built ext chain")
                                 .2;
-                            match self.execute_prefill_chain_with_overlap(
-                                chain,
-                                in_flight,
-                                InFlightLfm2Run::PreExt {
-                                    parity_idx,
-                                    key: (cur_blk, fin_bidx),
-                                },
-                                next_rope_spec,
-                                &rem_src,
-                                c,
-                                n_chunks,
-                                rem_tokens,
-                                &mut pending_attn_mirrors,
-                                layer_kv_blocks,
-                                &mut state.layers,
-                                use_f16,
-                                &mut prefetched_rope,
-                                prefill_embs_scratch,
-                            ) {
-                                Ok(swapped) => swapped_next_embs = swapped,
-                                Err(e) => {
-                                    return self.record_prefill_device_fault(
-                                        &mut pending_attn_mirrors,
-                                        layer_kv_blocks,
-                                        &mut state.layers,
-                                        use_f16,
-                                        e,
-                                        out_len,
-                                    );
-                                }
-                            }
+                            swapped_next_embs = self
+                                .execute_prefill_chain_with_overlap(
+                                    chain,
+                                    in_flight,
+                                    InFlightLfm2Run::PreExt {
+                                        parity_idx,
+                                        key: (cur_blk, fin_bidx),
+                                    },
+                                    next_rope_spec,
+                                    &rem_src,
+                                    c,
+                                    n_chunks,
+                                    rem_tokens,
+                                    &mut prefetched_rope,
+                                    prefill_embs_scratch,
+                                )
+                                .map_err(SyncErr::Device)?;
                         }
                     }
                     if let Some(t) = pre_npu0 {
@@ -4441,23 +4609,18 @@ impl XdnaLfm2Model {
                     let pre = npu_ref.prefill.as_mut().expect("prefill buffers");
                     let layer_kv_blocks = &mut npu_ref.layer_kv_blocks;
                     let conv_kv_in_kvo = pre.conv_kv_in_kvo;
-                    if let Err(e) = Self::sync_and_save_prefill_kvo_outputs(
+                    Self::sync_and_save_prefill_kvo_outputs(
                         &npu_ref.kernels,
                         &self.layers,
                         &mut pre.layer_bo_kvo,
                         layer_kv_blocks,
-                        &mut state.layers,
                         &mut pending_attn_mirrors,
-                        conv_kv_in_kvo,
-                        is_last_chunk,
                         pos0,
                         n_valid,
                         attn_kvo_sync_bytes,
-                        use_f16,
                         c,
-                    ) {
-                        return self.record_device_fault(e, out_len);
-                    }
+                    )
+                    .map_err(SyncErr::Device)?;
                     pre.conv_kv_in_kvo = !conv_kv_in_kvo;
                     if let Some(t) = t_kv0 {
                         eprintln!(
@@ -4495,41 +4658,25 @@ impl XdnaLfm2Model {
                         pre.ext_runs = Some(Lfm2ExtRunCache::new(n_layers));
                     }
                     for (l, layer) in self.layers.iter().enumerate() {
-                        if !layer.is_conv
-                            && let Err(e) = Self::ensure_paged_block(
+                        if !layer.is_conv {
+                            Self::ensure_paged_block(
                                 kernels,
                                 &mut layer_kv_blocks[l],
                                 max_kv_blk,
                                 l,
                             )
-                        {
-                            return self.record_prefill_device_fault(
-                                &mut pending_attn_mirrors,
-                                layer_kv_blocks,
-                                &mut state.layers,
-                                use_f16,
-                                e,
-                                out_len,
-                            );
+                            .map_err(SyncErr::Device)?;
                         }
                     }
                     let conv_kv_in_kvo = pre.conv_kv_in_kvo;
                     let parity_idx = usize::from(conv_kv_in_kvo);
-                    if let Err(e) = Self::sync_and_write_prefill_hidden(
+                    Self::sync_and_write_prefill_hidden(
                         &mut pre.layer_bo_y[0],
                         chunk_embs,
                         n_valid,
                         &format!("prefill >32K c={c} layer 0 hidden sync"),
-                    ) {
-                        return self.record_prefill_device_fault(
-                            &mut pending_attn_mirrors,
-                            layer_kv_blocks,
-                            &mut state.layers,
-                            use_f16,
-                            e,
-                            out_len,
-                        );
-                    }
+                    )
+                    .map_err(SyncErr::Device)?;
                     if let PrefillSource::Tokens(toks) = rem_src
                         && c + 1 < n_chunks
                     {
@@ -4539,14 +4686,9 @@ impl XdnaLfm2Model {
                             &toks[next_off..next_off + next_nv],
                             &mut prefill_embs_scratch.0[..next_nv * LFM2_H],
                         ) {
-                            return self.record_prefill_device_fault(
-                                &mut pending_attn_mirrors,
-                                layer_kv_blocks,
-                                &mut state.layers,
-                                use_f16,
-                                format!("token id out of range for vocab {vocab_size}"),
-                                out_len,
-                            );
+                            return Err(SyncErr::Device(format!(
+                                "token id out of range for vocab {vocab_size}"
+                            )));
                         }
                     }
 
@@ -4565,20 +4707,13 @@ impl XdnaLfm2Model {
                                 eps,
                                 None,
                             );
-                            if let Err(e) = pre.layer_bo_y[l]
+                            pre.layer_bo_y[l]
                                 .sync_range_to_device(64, (LFM2_PREFILL_SLOT_NORM_0 + 2048) * 4)
-                            {
-                                Self::flush_pending_attn_mirrors(
-                                    &mut pending_attn_mirrors,
-                                    layer_kv_blocks,
-                                    &mut state.layers,
-                                    use_f16,
-                                );
-                                return self.record_device_fault(
-                                    format!("prefill >32K c={c} layer {l} conv params sync: {e}"),
-                                    out_len,
-                                );
-                            }
+                                .map_err(|e| {
+                                    SyncErr::Device(format!(
+                                        "prefill >32K c={c} layer {l} conv params sync: {e}"
+                                    ))
+                                })?;
                             let ext = pre.ext_runs.as_mut().expect("ext cache");
                             if ext.conv_groups[parity_idx][l].is_none() {
                                 let (kv_in, kv_out) = if conv_kv_in_kvo {
@@ -4586,32 +4721,30 @@ impl XdnaLfm2Model {
                                 } else {
                                     (&layer_kv_blocks[l][0], &pre.layer_bo_kvo[l])
                                 };
-                                let built = kernels.prefill_ext_conv().and_then(|k| {
-                                    let run = k
-                                        .create_run(&[
-                                            &layer_bo_w[l],
-                                            &pre.layer_bo_y[l],
-                                            &pre.bo_yn,
-                                            kv_in,
-                                            kv_out,
-                                        ])
-                                        .map_err(|e| {
-                                            format!("prefill >32K layer {l} conv create_run: {e}")
-                                        })?;
-                                    Self::assemble_prefill_runlist(k, vec![run], "prefill_ext_conv")
-                                });
-                                match built {
-                                    Ok(grp) => ext.conv_groups[parity_idx][l] = Some(grp),
-                                    Err(e) => {
-                                        Self::flush_pending_attn_mirrors(
-                                            &mut pending_attn_mirrors,
-                                            layer_kv_blocks,
-                                            &mut state.layers,
-                                            use_f16,
-                                        );
-                                        return self.record_device_fault(e, out_len);
-                                    }
-                                }
+                                let grp = kernels
+                                    .prefill_ext_conv()
+                                    .and_then(|k| {
+                                        let run = k
+                                            .create_run(&[
+                                                &layer_bo_w[l],
+                                                &pre.layer_bo_y[l],
+                                                &pre.bo_yn,
+                                                kv_in,
+                                                kv_out,
+                                            ])
+                                            .map_err(|e| {
+                                                format!(
+                                                    "prefill >32K layer {l} conv create_run: {e}"
+                                                )
+                                            })?;
+                                        Self::assemble_prefill_runlist(
+                                            k,
+                                            vec![run],
+                                            "prefill_ext_conv",
+                                        )
+                                    })
+                                    .map_err(SyncErr::Device)?;
+                                ext.conv_groups[parity_idx][l] = Some(grp);
                             }
                             let grp = ext.conv_groups[parity_idx][l]
                                 .as_ref()
@@ -4619,12 +4752,6 @@ impl XdnaLfm2Model {
                             *in_flight = Some(InFlightLfm2Run::PreExtConv { parity_idx, l });
                             let exec_res = match grp.runlist.execute() {
                                 Ok(()) => {
-                                    Self::flush_pending_attn_mirrors(
-                                        &mut pending_attn_mirrors,
-                                        layer_kv_blocks,
-                                        &mut state.layers,
-                                        use_f16,
-                                    );
                                     let w = grp.runlist.wait(QUIESCE_TIMEOUT_MS);
                                     if w.is_ok() {
                                         *in_flight = None;
@@ -4637,48 +4764,12 @@ impl XdnaLfm2Model {
                                 }
                             };
                             if let Err(e) = exec_res {
-                                Self::flush_pending_attn_mirrors(
-                                    &mut pending_attn_mirrors,
-                                    layer_kv_blocks,
-                                    &mut state.layers,
-                                    use_f16,
-                                );
-                                return self.record_device_fault(
-                                    format!("prefill >32K c={c} layer {l} conv exec: {e}"),
-                                    out_len,
-                                );
-                            }
-                            if is_last_chunk {
-                                let kvo_written = if conv_kv_in_kvo {
-                                    &mut layer_kv_blocks[l][0]
-                                } else {
-                                    &mut pre.layer_bo_kvo[l]
-                                };
-                                if let Err(e) =
-                                    kvo_written.sync_range_from_device(LFM2_KVO_BYTES, 0)
-                                {
-                                    Self::flush_pending_attn_mirrors(
-                                        &mut pending_attn_mirrors,
-                                        layer_kv_blocks,
-                                        &mut state.layers,
-                                        use_f16,
-                                    );
-                                    return self.record_device_fault(
-                                        format!(
-                                            "prefill >32K c={c} layer {l} conv kvo readback: {e}"
-                                        ),
-                                        out_len,
-                                    );
-                                }
-                                Self::save_conv_kvo_to_state(
-                                    kvo_written,
-                                    &mut state.layers[l],
-                                    pos0 + n_valid,
-                                    true,
-                                );
+                                return Err(SyncErr::Device(format!(
+                                    "prefill >32K c={c} layer {l} conv exec: {e}"
+                                )));
                             }
                         } else {
-                            if let Err(e) = Self::sync_ext_attn_layer_params(
+                            Self::sync_ext_attn_layer_params(
                                 &self.layers[l],
                                 l,
                                 c,
@@ -4691,23 +4782,10 @@ impl XdnaLfm2Model {
                                 cur_blk,
                                 fin_cap,
                                 6,
-                            ) {
-                                Self::flush_pending_attn_mirrors(
-                                    &mut pending_attn_mirrors,
-                                    layer_kv_blocks,
-                                    &mut state.layers,
-                                    use_f16,
-                                );
-                                return self.record_device_fault(e, out_len);
-                            }
+                            )
+                            .map_err(SyncErr::Device)?;
                             if cur_blk >= 3 {
-                                Self::flush_pending_attn_mirrors(
-                                    &mut pending_attn_mirrors,
-                                    layer_kv_blocks,
-                                    &mut state.layers,
-                                    use_f16,
-                                );
-                                if let Err(e) = Self::run_prefill_ext_attn_multi_block_layer(
+                                Self::run_prefill_ext_attn_multi_block_layer(
                                     kernels,
                                     l,
                                     c,
@@ -4722,16 +4800,15 @@ impl XdnaLfm2Model {
                                     eps,
                                     cur_blk,
                                     fin_bidx,
-                                ) {
-                                    return self.record_device_fault(e, out_len);
-                                }
+                                )
+                                .map_err(SyncErr::Device)?;
                             } else {
                                 let ext = pre.ext_runs.as_mut().expect("ext cache");
                                 let chain_missing = ext.attn_chains[l]
                                     .iter()
                                     .all(|(b, f, _)| *b != cur_blk || *f != fin_bidx);
                                 if chain_missing {
-                                    match Self::build_prefill_ext_attn_layer_chain(
+                                    let ch = Self::build_prefill_ext_attn_layer_chain(
                                         kernels,
                                         l,
                                         &layer_bo_w[l],
@@ -4741,18 +4818,9 @@ impl XdnaLfm2Model {
                                         &pre.layer_bo_kvo[l],
                                         cur_blk,
                                         fin_bidx,
-                                    ) {
-                                        Ok(ch) => ext.attn_chains[l].push((cur_blk, fin_bidx, ch)),
-                                        Err(e) => {
-                                            Self::flush_pending_attn_mirrors(
-                                                &mut pending_attn_mirrors,
-                                                layer_kv_blocks,
-                                                &mut state.layers,
-                                                use_f16,
-                                            );
-                                            return self.record_device_fault(e, out_len);
-                                        }
-                                    }
+                                    )
+                                    .map_err(SyncErr::Device)?;
+                                    ext.attn_chains[l].push((cur_blk, fin_bidx, ch));
                                 }
                                 let chain = &ext.attn_chains[l]
                                     .iter()
@@ -4766,12 +4834,6 @@ impl XdnaLfm2Model {
                                 });
                                 let exec_res = match chain.runlist.execute() {
                                     Ok(()) => {
-                                        Self::flush_pending_attn_mirrors(
-                                            &mut pending_attn_mirrors,
-                                            layer_kv_blocks,
-                                            &mut state.layers,
-                                            use_f16,
-                                        );
                                         let w = chain.runlist.wait(QUIESCE_TIMEOUT_MS);
                                         if w.is_ok() {
                                             *in_flight = None;
@@ -4784,64 +4846,35 @@ impl XdnaLfm2Model {
                                     }
                                 };
                                 if let Err(e) = exec_res {
-                                    Self::flush_pending_attn_mirrors(
-                                        &mut pending_attn_mirrors,
-                                        layer_kv_blocks,
-                                        &mut state.layers,
-                                        use_f16,
-                                    );
-                                    return self.record_device_fault(
-                                        format!("prefill >32K c={c} layer {l} attn exec: {e}"),
-                                        out_len,
-                                    );
+                                    return Err(SyncErr::Device(format!(
+                                        "prefill >32K c={c} layer {l} attn exec: {e}"
+                                    )));
                                 }
                             }
-                            if let Err(e) =
-                                pre.layer_bo_kvo[l].sync_range_from_device(attn_kvo_sync_bytes, 0)
-                            {
-                                return self.record_prefill_device_fault(
-                                    &mut pending_attn_mirrors,
-                                    layer_kv_blocks,
-                                    &mut state.layers,
-                                    use_f16,
-                                    format!("prefill >32K c={c} layer {l} attn kvo readback: {e}"),
-                                    out_len,
-                                );
-                            }
-                            match Self::save_attn_prefill_kvo_to_bo_kv(
+                            pre.layer_bo_kvo[l]
+                                .sync_range_from_device(attn_kvo_sync_bytes, 0)
+                                .map_err(|e| {
+                                    SyncErr::Device(format!(
+                                        "prefill >32K c={c} layer {l} attn kvo readback: {e}"
+                                    ))
+                                })?;
+                            let entry = Self::save_attn_prefill_kvo_to_bo_kv(
                                 kernels,
                                 &pre.layer_bo_kvo[l],
                                 &mut layer_kv_blocks[l],
                                 l,
                                 pos0,
                                 n_valid,
-                            ) {
-                                Ok(entry) => {
-                                    if is_last_chunk {
-                                        Self::mirror_attn_prefill_bo_kv_to_state(
-                                            &layer_kv_blocks[l],
-                                            &mut state.layers[l],
-                                            &entry,
-                                            use_f16,
-                                        );
-                                    } else {
-                                        pending_attn_mirrors.push(entry);
-                                    }
-                                }
-                                Err(e) => {
-                                    return self.record_prefill_device_fault(
-                                        &mut pending_attn_mirrors,
-                                        layer_kv_blocks,
-                                        &mut state.layers,
-                                        use_f16,
-                                        format!("prefill >32K c={c} layer {l} attn save: {e}"),
-                                        out_len,
-                                    );
-                                }
-                            }
+                            )
+                            .map_err(|e| {
+                                SyncErr::Device(format!(
+                                    "prefill >32K c={c} layer {l} attn save: {e}"
+                                ))
+                            })?;
+                            pending_attn_mirrors.push(entry);
                         }
                         let next_bo_y = pre.layer_bo_y.get_mut(l + 1);
-                        if let Err(e) = self.finish_moe_prefill_layer(
+                        self.finish_moe_prefill_layer(
                             &mut pre.bo_yn,
                             next_bo_y,
                             moe_hidden_scratch,
@@ -4849,16 +4882,8 @@ impl XdnaLfm2Model {
                             l,
                             n_valid,
                             state,
-                        ) {
-                            return self.record_prefill_device_fault(
-                                &mut pending_attn_mirrors,
-                                layer_kv_blocks,
-                                &mut state.layers,
-                                use_f16,
-                                e,
-                                out_len,
-                            );
-                        }
+                        )
+                        .map_err(SyncErr::Device)?;
                     }
                     pre.conv_kv_in_kvo = !conv_kv_in_kvo;
                     if is_last_chunk && need_logits {
@@ -4879,22 +4904,14 @@ impl XdnaLfm2Model {
             if !self.host_ffn && is_last_chunk && need_logits {
                 let last_bytes = LFM2_H * 4;
                 let last_off = (n_valid - 1) * last_bytes;
-                let sync_res = npu
-                    .prefill
+                npu.prefill
                     .as_mut()
                     .expect("prefill buffers")
                     .bo_yn
-                    .sync_range_from_device(last_bytes, last_off);
-                if let Err(e) = sync_res {
-                    return self.record_prefill_device_fault(
-                        &mut pending_attn_mirrors,
-                        &npu.layer_kv_blocks,
-                        &mut state.layers,
-                        use_f16,
-                        format!("prefill last_hidden sync_from_device: {e}"),
-                        out_len,
-                    );
-                }
+                    .sync_range_from_device(last_bytes, last_off)
+                    .map_err(|e| {
+                        SyncErr::Device(format!("prefill last_hidden sync_from_device: {e}"))
+                    })?;
                 let pre = npu.prefill.as_ref().expect("prefill buffers");
                 read_le_f32_slice(
                     pre.bo_yn.as_slice(),
@@ -4904,28 +4921,50 @@ impl XdnaLfm2Model {
             }
         }
 
-        let flush_res = self.flush_prefill_conv_pingpong(&mut npu);
-        if let Err(e) = flush_res {
-            return self.record_prefill_device_fault(
-                &mut pending_attn_mirrors,
-                &npu.layer_kv_blocks,
-                &mut state.layers,
-                use_f16,
-                e,
-                out_len,
-            );
+        if let Some(pre) = npu.prefill.as_ref()
+            && !pre.conv_kv_in_kvo
+        {
+            for (l, layer) in self.layers.iter().enumerate() {
+                if layer.is_conv {
+                    npu.layer_kv_blocks[l][0]
+                        .sync_range_from_device(LFM2_KVO_BYTES, 0)
+                        .map_err(|e| {
+                            SyncErr::Device(format!(
+                                "prefill layer {l} final conv kvo readback: {e}"
+                            ))
+                        })?;
+                }
+            }
         }
+        self.flush_prefill_conv_pingpong(npu)
+            .map_err(SyncErr::Device)?;
 
+        Self::flush_pending_attn_mirrors(
+            &mut pending_attn_mirrors,
+            &npu.layer_kv_blocks,
+            &mut state.layers,
+            use_f16,
+        );
+        for (l, layer) in self.layers.iter().enumerate() {
+            if layer.is_conv {
+                Self::save_conv_kvo_to_state(
+                    &npu.layer_kv_blocks[l][0],
+                    &mut state.layers[l],
+                    total_tokens,
+                    true,
+                );
+            }
+        }
         state.seq_len = total_tokens;
         npu.synced_len = total_tokens;
         if !need_logits {
-            return Vec::new();
+            return Ok(None);
         }
         let head_scratch = &mut npu.head_q8_scratch;
-        self.cpu.xdna_project_logits_from_hidden_with_scratch(
+        Ok(Some(self.cpu.xdna_project_logits_from_hidden_with_scratch(
             &last_hidden,
             Some((&mut head_scratch.0, &mut head_scratch.1)),
-        )
+        )))
     }
 
     /// NPU keeps `synced_len`, so its next prefill copies in the rows the CPU decode writes.
@@ -4935,30 +4974,131 @@ impl XdnaLfm2Model {
         let mut npu = self.lock_npu();
         let res = (|| -> Result<(), SyncErr> {
             if self.state_torn.load(Ordering::SeqCst) {
-                return Err(SyncErr::Input(
+                return Err(SyncErr::Device(
                     "XDNA NPU state torn after a fault; call try_reset_kv".to_string(),
                 ));
             }
-            self.validate_cpu_state_for_sync(state, npu.pending_kv.as_ref(), pos, use_f16)
+            let sync_match = self
+                .validate_cpu_state_for_sync(state, npu.pending_kv.as_ref(), pos, use_f16)
                 .map_err(SyncErr::Input)?;
             npu.quiesce_in_flight().map_err(SyncErr::Device)?;
-            if !npu.pending_kv.flush_into(state) {
-                npu.synced_len = 0;
-                npu.force_conv_sync = true;
-                self.validate_cpu_state_for_sync(state, None, pos, use_f16)
-                    .map_err(SyncErr::Input)?;
+            npu.rewind_epoch = npu.rewind_epoch.wrapping_add(1);
+            match sync_match {
+                Lfm2SyncMatch::Pending => {
+                    if !npu.pending_kv.flush_into(state) {
+                        npu.synced_len = 0;
+                        npu.force_conv_sync = true;
+                        self.validate_cpu_state_for_sync(state, None, pos, use_f16)
+                            .map_err(SyncErr::Input)?;
+                    } else if pos < npu.synced_len {
+                        npu.synced_len = 0;
+                    }
+                }
+                Lfm2SyncMatch::Exact => {
+                    if pos == 0 || npu.pending_kv.as_ref().is_some() {
+                        npu.pending_kv.discard();
+                        npu.synced_len = 0;
+                    } else if pos < npu.synced_len {
+                        npu.synced_len = 0;
+                    }
+                }
             }
+            npu.force_conv_sync = true;
+            state.ensure_decode_scratch(self.cpu.config());
             Ok(())
         })();
         match res {
             Ok(()) => true,
             Err(SyncErr::Input(e)) => {
-                let _ = self.reject_input(e, 0);
+                let _ = self.reject_input_err(e, 0);
                 false
             }
             Err(SyncErr::Device(e)) => {
                 let _ = self.record_device_fault(e, 0);
                 false
+            }
+        }
+    }
+
+    fn run_single_embedding_with_readback(
+        &self,
+        embedding: &[f32],
+        pos: usize,
+        state: &mut InferenceState,
+        out_len: usize,
+        into_post_norm_hidden: bool,
+        cpu_fn: impl FnOnce(&mut InferenceState) -> Vec<f32>,
+    ) -> Vec<f32> {
+        let cfg = self.cpu.config();
+        let limit = cfg.max_seq_len.min(LFM2_MAX_TOKENS);
+        if self.npu.is_poisoned() {
+            drop(self.lock_npu());
+        }
+        if self.state_torn.load(Ordering::SeqCst) {
+            return self.record_device_fault(
+                "XDNA NPU state torn after a fault; call try_reset_kv".to_string(),
+                out_len,
+            );
+        }
+        if embedding.len() != LFM2_H {
+            return self.reject_input(
+                format!("embedding length {} != {LFM2_H}", embedding.len()),
+                out_len,
+            );
+        }
+        if let Err(e) = self.validate_state(state) {
+            return self.reject_input_err(e, out_len);
+        }
+        if pos >= limit {
+            return self.reject_input_err(
+                context_overflow_error(limit, pos.saturating_add(1)),
+                out_len,
+            );
+        }
+        if self.cpu_decode {
+            return if self.prepare_cpu_decode(state, pos) {
+                cpu_fn(state)
+            } else {
+                fallible_zero_vec(out_len)
+            };
+        }
+        let use_f16 = state.kv_f16;
+        let mut npu = self.lock_npu();
+        if self.state_torn.load(Ordering::SeqCst) {
+            return self.record_device_fault(
+                "XDNA NPU state torn after a fault; call try_reset_kv".to_string(),
+                out_len,
+            );
+        }
+        if let Err(e) =
+            self.validate_cpu_state_for_sync(state, npu.pending_kv.as_ref(), pos, use_f16)
+        {
+            return self.reject_input_err(e, out_len);
+        }
+        if let Err(e) = self.flush_prefill_conv_pingpong(&mut npu) {
+            return self.record_device_fault(e, out_len);
+        }
+        match self.sync_cpu_state_to_npu(&mut npu, state, pos, use_f16) {
+            Ok(()) => {}
+            Err(SyncErr::Input(e)) => return self.reject_input_err(e, out_len),
+            Err(SyncErr::Device(e)) => return self.record_device_fault(e, out_len),
+        }
+        if into_post_norm_hidden {
+            let mut hidden = vec![0.0f32; LFM2_H];
+            match self.run_npu_decode_embedding_step_inner(
+                &mut npu,
+                embedding,
+                pos,
+                state,
+                StepReadback::PostNormHidden(&mut hidden),
+            ) {
+                Ok(()) => hidden,
+                Err(e) => self.record_device_fault(e, LFM2_H),
+            }
+        } else {
+            match self.run_npu_decode_embedding_step(&mut npu, embedding, pos, state) {
+                Ok(logits) => logits,
+                Err(e) => self.record_device_fault(e, out_len),
             }
         }
     }
@@ -4969,68 +5109,10 @@ impl XdnaLfm2Model {
         pos: usize,
         state: &mut InferenceState,
     ) -> Vec<f32> {
-        let cfg = self.cpu.config();
-        let vocab_size = cfg.vocab_size;
-        if self.state_torn.load(Ordering::SeqCst) {
-            return self.reject_input_err(
-                CeraError::Backend(
-                    "XDNA NPU state torn after a fault; call try_reset_kv".to_string(),
-                ),
-                vocab_size,
-            );
-        }
-        if embedding.len() != LFM2_H {
-            return self.reject_input(
-                format!("embedding length {} != {LFM2_H}", embedding.len()),
-                vocab_size,
-            );
-        }
-        if pos >= cfg.max_seq_len || pos >= LFM2_MAX_TOKENS {
-            return self.reject_input(
-                format!(
-                    "pos {pos} exceeds context length {}",
-                    cfg.max_seq_len.min(LFM2_MAX_TOKENS)
-                ),
-                vocab_size,
-            );
-        }
-        if let Err(e) = self.validate_state(state) {
-            return self.reject_input(e, vocab_size);
-        }
-        if self.cpu_decode {
-            return if self.prepare_cpu_decode(state, pos) {
-                self.cpu.forward_from_embedding(embedding, pos, state)
-            } else {
-                vec![0.0f32; vocab_size]
-            };
-        }
-        let use_f16 = state.kv_f16;
-        let mut npu = self.lock_npu();
-        if self.state_torn.load(Ordering::SeqCst) {
-            return self.reject_input_err(
-                CeraError::Backend(
-                    "XDNA NPU state torn after a fault; call try_reset_kv".to_string(),
-                ),
-                vocab_size,
-            );
-        }
-        if let Err(e) =
-            self.validate_cpu_state_for_sync(state, npu.pending_kv.as_ref(), pos, use_f16)
-        {
-            return self.reject_input(e, vocab_size);
-        }
-        if let Err(e) = self.flush_prefill_conv_pingpong(&mut npu) {
-            return self.record_device_fault(e, vocab_size);
-        }
-        match self.sync_cpu_state_to_npu(&mut npu, state, pos, use_f16) {
-            Ok(()) => {}
-            Err(SyncErr::Input(e)) => return self.reject_input(e, vocab_size),
-            Err(SyncErr::Device(e)) => return self.record_device_fault(e, vocab_size),
-        }
-        match self.run_npu_decode_embedding_step(&mut npu, embedding, pos, state) {
-            Ok(logits) => logits,
-            Err(e) => self.record_device_fault(e, vocab_size),
-        }
+        let vocab_size = self.cpu.config().vocab_size;
+        self.run_single_embedding_with_readback(embedding, pos, state, vocab_size, false, |s| {
+            self.cpu.forward_from_embedding(embedding, pos, s)
+        })
     }
 }
 
@@ -5050,13 +5132,19 @@ impl Model for XdnaLfm2Model {
         "xdna"
     }
 
+    /// The fused XDNA2 LFM2 kernels have no LoRA delta hooks, and host-FFN
+    /// MoE/CPU-decode fallback paths follow the same contract so prefill and
+    /// decode cannot diverge.
+    fn supports_lora(&self) -> bool {
+        false
+    }
+
     fn f16_kv_supported(&self) -> bool {
         true
     }
 
     fn configure_kv_compression(&self, compression: &KvCompression) -> Result<(), CeraError> {
-        validate_xdna_kv_compression(self.cpu.config(), compression)?;
-        self.cpu.configure_kv_compression(compression)
+        validate_xdna_kv_compression(self.cpu.config(), compression)
     }
 
     fn supports_hidden_states(&self) -> bool {
@@ -5065,34 +5153,8 @@ impl Model for XdnaLfm2Model {
 
     fn hidden_states(&self, tokens: &[u32], state: &mut InferenceState) -> Vec<f32> {
         let cfg = self.cpu.config();
-        if tokens.is_empty() {
-            return self.reject_input_err(CeraError::EmptyInput, 0);
-        }
-        let safe_out_len = tokens.len().min(cfg.max_seq_len) * cfg.hidden_size;
-        if tokens.len() > cfg.max_seq_len {
-            return self.reject_input_err(
-                CeraError::ContextOverflow {
-                    max_seq_len: cfg.max_seq_len as u32,
-                    by: (tokens.len() - cfg.max_seq_len) as u32,
-                },
-                safe_out_len,
-            );
-        }
-        if state.is_compressed() {
-            return self.reject_input(
-                "TurboQuant KV compression is not supported by the XDNA backend".to_string(),
-                safe_out_len,
-            );
-        }
-        if let Some(&bad_tok) = tokens.iter().find(|&&t| (t as usize) >= cfg.vocab_size) {
-            return self.reject_input_err(
-                CeraError::InvalidToken {
-                    id: bad_tok,
-                    vocab_size: cfg.vocab_size as u32,
-                },
-                safe_out_len,
-            );
-        }
+        let safe_out_len =
+            checked_hidden_out_len(tokens.len(), cfg.max_seq_len, cfg.hidden_size).unwrap_or(0);
         {
             let mut npu = self.lock_npu();
             if self.state_torn.load(Ordering::SeqCst) {
@@ -5108,18 +5170,43 @@ impl Model for XdnaLfm2Model {
                 );
             }
         }
+        if tokens.is_empty() {
+            return self.reject_input_err(CeraError::EmptyInput, 0);
+        }
+        let Some(safe_out_len) =
+            checked_hidden_out_len(tokens.len(), cfg.max_seq_len, cfg.hidden_size)
+        else {
+            return self.reject_input_err(
+                CeraError::OutOfMemory {
+                    requested_bytes: u64::MAX,
+                },
+                0,
+            );
+        };
+        if tokens.len() > cfg.max_seq_len {
+            return self.reject_input_err(
+                context_overflow_error(cfg.max_seq_len, tokens.len()),
+                safe_out_len,
+            );
+        }
+        if let Err(e) = self.validate_state(state) {
+            return self.reject_input_err(e, safe_out_len);
+        }
+        if let Some(&bad_tok) = tokens.iter().find(|&&t| !self.cpu.is_valid_token(t)) {
+            return self.reject_input_err(
+                CeraError::InvalidToken {
+                    id: bad_tok,
+                    vocab_size: cfg.vocab_size as u32,
+                },
+                safe_out_len,
+            );
+        }
         let mut isolated = match InferenceState::from_config(cfg) {
             Ok(s) => s,
             Err(e) => {
-                return self.reject_input_err(
-                    CeraError::Backend(format!(
-                        "failed to allocate isolated CPU state for hidden_states: {e}"
-                    )),
-                    safe_out_len,
-                );
+                return self.reject_input_err(e, safe_out_len);
             }
         };
-        isolated.lora = state.lora.clone();
         self.cpu.hidden_states(tokens, &mut isolated)
     }
 
@@ -5131,6 +5218,73 @@ impl Model for XdnaLfm2Model {
         self.cpu.embed_token_rows(tokens)
     }
 
+    fn forward_embedding(
+        &self,
+        tokens: &[u32],
+        pos: usize,
+        state: &mut InferenceState,
+    ) -> Vec<f32> {
+        let cfg = self.cpu.config();
+        let vocab_size = cfg.vocab_size;
+        if self.npu.is_poisoned() {
+            drop(self.lock_npu());
+        }
+        if self.state_torn.load(Ordering::SeqCst) {
+            return self.record_device_fault(
+                "XDNA NPU state torn after a fault; call try_reset_kv".to_string(),
+                LFM2_H,
+            );
+        }
+        if tokens.is_empty() {
+            return self.reject_input_err(CeraError::EmptyInput, LFM2_H);
+        }
+        if tokens.len() != 1 {
+            return self.reject_input(
+                format!(
+                    "XDNA LFM2 forward_embedding requires 1 token, got {}",
+                    tokens.len()
+                ),
+                LFM2_H,
+            );
+        }
+        if !self.cpu.is_valid_token(tokens[0]) {
+            return self.reject_input_err(
+                CeraError::InvalidToken {
+                    id: tokens[0],
+                    vocab_size: vocab_size as u32,
+                },
+                LFM2_H,
+            );
+        }
+        if let Err(e) = self.validate_state(state) {
+            return self.reject_input_err(e, LFM2_H);
+        }
+        let limit = cfg.max_seq_len.min(LFM2_MAX_TOKENS);
+        if pos >= limit {
+            return self
+                .reject_input_err(context_overflow_error(limit, pos.saturating_add(1)), LFM2_H);
+        }
+        if self.cpu_decode {
+            return if self.prepare_cpu_decode(state, pos) {
+                self.cpu.forward_embedding(tokens, pos, state)
+            } else {
+                fallible_zero_vec(LFM2_H)
+            };
+        }
+        let Some(emb) = self.cpu.embed_token_rows(tokens) else {
+            return self.reject_input_err(
+                CeraError::InvalidToken {
+                    id: tokens[0],
+                    vocab_size: vocab_size as u32,
+                },
+                LFM2_H,
+            );
+        };
+        self.run_single_embedding_with_readback(&emb, pos, state, LFM2_H, true, |s| {
+            self.cpu.forward_embedding(tokens, pos, s)
+        })
+    }
+
     fn forward_from_embedding(
         &self,
         embedding: &[f32],
@@ -5138,6 +5292,17 @@ impl Model for XdnaLfm2Model {
         state: &mut InferenceState,
     ) -> Vec<f32> {
         self.run_single_embedding_forward(embedding, pos, state)
+    }
+
+    fn forward_hidden_from_embedding(
+        &self,
+        embedding: &[f32],
+        pos: usize,
+        state: &mut InferenceState,
+    ) -> Vec<f32> {
+        self.run_single_embedding_with_readback(embedding, pos, state, LFM2_H, true, |s| {
+            self.cpu.forward_hidden_from_embedding(embedding, pos, s)
+        })
     }
 
     fn forward_prefill_from_embeddings(
@@ -5162,16 +5327,58 @@ impl Model for XdnaLfm2Model {
     }
 
     fn forward(&self, tokens: &[u32], pos: usize, state: &mut InferenceState) -> Vec<f32> {
-        let vocab_size = self.cpu.config().vocab_size;
+        let cfg = self.cpu.config();
+        let vocab_size = cfg.vocab_size;
+        if self.npu.is_poisoned() {
+            drop(self.lock_npu());
+        }
+        if self.state_torn.load(Ordering::SeqCst) {
+            return self.record_device_fault(
+                "XDNA NPU state torn after a fault; call try_reset_kv".to_string(),
+                vocab_size,
+            );
+        }
+        if tokens.is_empty() {
+            return self.reject_input_err(CeraError::EmptyInput, vocab_size);
+        }
         if tokens.len() != 1 {
             return self.reject_input(
                 format!("XDNA LFM2 decode requires 1 token, got {}", tokens.len()),
                 vocab_size,
             );
         }
+        if !self.cpu.is_valid_token(tokens[0]) {
+            return self.reject_input_err(
+                CeraError::InvalidToken {
+                    id: tokens[0],
+                    vocab_size: vocab_size as u32,
+                },
+                vocab_size,
+            );
+        }
+        if let Err(e) = self.validate_state(state) {
+            return self.reject_input_err(e, vocab_size);
+        }
+        let limit = cfg.max_seq_len.min(LFM2_MAX_TOKENS);
+        if pos >= limit {
+            return self.reject_input_err(
+                context_overflow_error(limit, pos.saturating_add(1)),
+                vocab_size,
+            );
+        }
+        if self.cpu_decode {
+            return if self.prepare_cpu_decode(state, pos) {
+                self.cpu.forward(tokens, pos, state)
+            } else {
+                fallible_zero_vec(vocab_size)
+            };
+        }
         let Some(emb) = self.cpu.embed_token_rows(tokens) else {
-            return self.reject_input(
-                format!("token id {} out of range for vocab {vocab_size}", tokens[0]),
+            return self.reject_input_err(
+                CeraError::InvalidToken {
+                    id: tokens[0],
+                    vocab_size: vocab_size as u32,
+                },
                 vocab_size,
             );
         };
@@ -5181,22 +5388,17 @@ impl Model for XdnaLfm2Model {
     fn forward_greedy(&self, tokens: &[u32], pos: usize, state: &mut InferenceState) -> u32 {
         let cfg = self.cpu.config();
         let vocab_size = cfg.vocab_size;
-        if tokens.len() != 1
+        let limit = cfg.max_seq_len.min(LFM2_MAX_TOKENS);
+        if self.npu.is_poisoned()
             || self.state_torn.load(Ordering::SeqCst)
-            || pos >= cfg.max_seq_len
-            || pos >= LFM2_MAX_TOKENS
+            || tokens.len() != 1
+            || !self.cpu.is_valid_token(tokens[0])
+            || pos >= limit
             || self.validate_state(state).is_err()
         {
             let logits = self.forward(tokens, pos, state);
             return crate::sampler::argmax(&logits);
         }
-        let Some(emb) = self.cpu.embed_token_rows(tokens) else {
-            let _ = self.reject_input(
-                format!("token id {} out of range for vocab {vocab_size}", tokens[0]),
-                vocab_size,
-            );
-            return 0;
-        };
         if self.cpu_decode {
             return if self.prepare_cpu_decode(state, pos) {
                 self.cpu.forward_greedy(tokens, pos, state)
@@ -5204,9 +5406,20 @@ impl Model for XdnaLfm2Model {
                 0
             };
         }
+        let Some(emb) = self.cpu.embed_token_rows(tokens) else {
+            let _ = self.reject_input_err(
+                CeraError::InvalidToken {
+                    id: tokens[0],
+                    vocab_size: vocab_size as u32,
+                },
+                0,
+            );
+            return 0;
+        };
         let use_f16 = state.kv_f16;
-        if state.scratch.logits.len() < vocab_size {
-            state.scratch.logits.resize(vocab_size, 0.0);
+        let logits_rows = self.cpu.xdna_logits_rows().max(vocab_size);
+        if state.scratch.logits.len() < logits_rows {
+            state.scratch.logits.resize(logits_rows, 0.0);
         }
         let mut logits_buf = std::mem::take(&mut state.scratch.logits);
         let tok = {
@@ -5216,21 +5429,21 @@ impl Model for XdnaLfm2Model {
                     CeraError::Backend(
                         "XDNA NPU state torn after a fault; call try_reset_kv".to_string(),
                     ),
-                    vocab_size,
+                    0,
                 );
                 0
             } else if let Err(e) =
                 self.validate_cpu_state_for_sync(state, npu.pending_kv.as_ref(), pos, use_f16)
             {
-                let _ = self.reject_input(e, vocab_size);
+                let _ = self.reject_input_err(e, 0);
                 0
             } else if let Err(e) = self.flush_prefill_conv_pingpong(&mut npu) {
-                let _ = self.record_device_fault(e, vocab_size);
+                let _ = self.record_device_fault(e, 0);
                 0
             } else if let Err(err) = self.sync_cpu_state_to_npu(&mut npu, state, pos, use_f16) {
                 let _ = match err {
-                    SyncErr::Input(e) => self.reject_input(e, vocab_size),
-                    SyncErr::Device(e) => self.record_device_fault(e, vocab_size),
+                    SyncErr::Input(e) => self.reject_input_err(e, 0),
+                    SyncErr::Device(e) => self.record_device_fault(e, 0),
                 };
                 0
             } else {
@@ -5239,11 +5452,11 @@ impl Model for XdnaLfm2Model {
                     &emb,
                     pos,
                     state,
-                    &mut logits_buf[..vocab_size],
+                    &mut logits_buf[..logits_rows],
                 ) {
                     Ok(()) => crate::sampler::argmax(&logits_buf[..vocab_size]),
                     Err(e) => {
-                        let _ = self.record_device_fault(e, vocab_size);
+                        let _ = self.record_device_fault(e, 0);
                         0
                     }
                 }
@@ -5272,17 +5485,10 @@ impl Model for XdnaLfm2Model {
     ) -> (usize, Option<Vec<f32>>) {
         crate::model::run_chunked_prefill(tokens, start_pos, ubatch, cancel, |chunk, pos| {
             let need_logits = (pos - start_pos) + chunk.len() == tokens.len();
-            let logits =
-                self.run_npu_prefill(PrefillSource::Tokens(chunk), pos, state, need_logits);
-            if self
-                .decode_error
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_some()
+            match self.run_npu_prefill_inner(PrefillSource::Tokens(chunk), pos, state, need_logits)
             {
-                (0, Some(logits))
-            } else {
-                (chunk.len(), Some(logits))
+                Ok(logits) => (chunk.len(), logits),
+                Err(()) => (0, None),
             }
         })
     }
@@ -5292,21 +5498,43 @@ impl Model for XdnaLfm2Model {
     }
 
     fn shift_kv(&self, state: &mut InferenceState, n_keep: usize, shift: usize) {
-        let mut npu = self.lock_npu();
-        if self.state_torn.load(Ordering::SeqCst) {
-            let _ = self.record_device_fault("shift_kv called with torn NPU state".to_string(), 0);
+        if !self.supports_kv_shift() {
+            tracing::warn!(
+                "cera::xdna: shift_kv called on model where KV shift is unsupported; skipping"
+            );
+            eprintln!(
+                "cera::xdna: shift_kv called on model where KV shift is unsupported; skipping"
+            );
             return;
         }
-        if let Err(e) = npu.quiesce_in_flight() {
-            let _ = self.record_device_fault(e, 0);
-            return;
-        }
-        if !npu.pending_kv.flush_into(state) {
+        let (torn_before, quiesce_err, prev_synced, saved_epoch) = {
+            let mut npu = self.lock_npu();
+            let torn_before = self.state_torn.load(Ordering::SeqCst);
+            let mut quiesce_err = false;
+            if torn_before {
+                let _ =
+                    self.record_device_fault("shift_kv called with torn NPU state".to_string(), 0);
+            } else if let Err(e) = npu.quiesce_in_flight() {
+                let _ = self.record_device_fault(e, 0);
+                quiesce_err = true;
+            }
+            if !npu.pending_kv.flush_into(state) {
+                npu.synced_len = 0;
+            }
+            let prev_synced = npu.synced_len;
+            npu.rewind_epoch = npu.rewind_epoch.wrapping_add(1);
+            let saved_epoch = npu.rewind_epoch;
             npu.synced_len = 0;
-        }
+            npu.force_conv_sync = true;
+            (torn_before, quiesce_err, prev_synced, saved_epoch)
+        };
         self.cpu.shift_kv(state, n_keep, shift);
-        npu.synced_len = npu.synced_len.min(n_keep).min(state.seq_len);
-        npu.force_conv_sync = true;
+        if !torn_before && !quiesce_err {
+            let mut npu = self.lock_npu();
+            if !self.state_torn.load(Ordering::SeqCst) && npu.rewind_epoch == saved_epoch {
+                npu.synced_len = prev_synced.min(n_keep).min(state.seq_len);
+            }
+        }
     }
 
     fn config(&self) -> &ModelConfig {
@@ -5319,62 +5547,96 @@ impl Model for XdnaLfm2Model {
             "truncate_kv({len}) exceeds seq_len {}",
             state.seq_len
         );
-        if len == state.seq_len {
-            return;
-        }
-        let mut npu = self.lock_npu();
-        if self.state_torn.load(Ordering::SeqCst) {
-            let _ =
-                self.record_device_fault("truncate_kv called with torn NPU state".to_string(), 0);
-            return;
-        }
-        if let Err(e) = npu.quiesce_in_flight() {
-            let _ = self.record_device_fault(e, 0);
-            return;
-        }
-        if !npu.pending_kv.discard_for_truncate(state, len) {
+        let (torn_before, quiesce_err, outcome_trunc, prev_synced, saved_epoch) = {
+            let mut npu = self.lock_npu();
+            let torn_before = self.state_torn.load(Ordering::SeqCst);
+            if !torn_before && len == state.seq_len {
+                return;
+            }
+            let mut quiesce_err = false;
+            if torn_before {
+                let _ = self
+                    .record_device_fault("truncate_kv called with torn NPU state".to_string(), 0);
+            } else if let Err(e) = npu.quiesce_in_flight() {
+                let _ = self.record_device_fault(e, 0);
+                quiesce_err = true;
+            }
+            let outcome = npu.pending_kv.discard_for_truncate(state, len);
+            let prev_synced = if outcome.matched { npu.synced_len } else { 0 };
+            npu.rewind_epoch = npu.rewind_epoch.wrapping_add(1);
+            let saved_epoch = npu.rewind_epoch;
             npu.synced_len = 0;
+            npu.force_conv_sync = true;
+            (
+                torn_before,
+                quiesce_err,
+                outcome.cpu_truncate_to,
+                prev_synced,
+                saved_epoch,
+            )
+        };
+        if let Some(target) = outcome_trunc {
+            self.cpu.truncate_kv(state, target);
         }
-        if len < state.seq_len {
-            self.cpu.truncate_kv(state, len);
+        #[cfg(test)]
+        invoke_test_truncate_unlocked_hook();
+        if !torn_before && !quiesce_err {
+            let mut npu = self.lock_npu();
+            if !self.state_torn.load(Ordering::SeqCst) && npu.rewind_epoch == saved_epoch {
+                npu.synced_len = prev_synced.min(state.seq_len);
+            }
         }
-        npu.synced_len = npu.synced_len.min(len);
-        npu.force_conv_sync = true;
     }
 
     fn check_kv_rewind(&self, state: &InferenceState, len: usize) -> Result<(), KvRewindError> {
         let npu = self.lock_npu();
         check_hybrid_kv_rewind_state(
-            self.cpu.config().is_causal,
+            self.cpu.config(),
             self.state_torn.load(Ordering::SeqCst),
             npu.pending_kv.as_ref(),
             state,
             len,
+            LFM2_KV_DIM,
+            LFM2_D_CONV * LFM2_H,
         )
     }
 
     fn try_truncate_kv(&self, state: &mut InferenceState, len: usize) -> Result<(), KvRewindError> {
-        let mut npu = self.lock_npu();
-        check_hybrid_kv_rewind_state(
-            self.cpu.config().is_causal,
-            self.state_torn.load(Ordering::SeqCst),
-            npu.pending_kv.as_ref(),
-            state,
-            len,
-        )?;
-        if len == state.seq_len {
-            return Ok(());
-        }
-        if let Err(e) = npu.quiesce_in_flight() {
-            let _ = self.record_device_fault(e, 0);
-            return Err(KvRewindError::BackendUnsupported);
-        }
-        if !npu.pending_kv.discard_for_truncate(state, len) {
+        let (outcome_trunc, prev_synced, saved_epoch) = {
+            let mut npu = self.lock_npu();
+            check_hybrid_kv_rewind_state(
+                self.cpu.config(),
+                self.state_torn.load(Ordering::SeqCst),
+                npu.pending_kv.as_ref(),
+                state,
+                len,
+                LFM2_KV_DIM,
+                LFM2_D_CONV * LFM2_H,
+            )?;
+            if len == state.seq_len {
+                return Ok(());
+            }
+            if let Err(e) = npu.quiesce_in_flight() {
+                let _ = self.record_device_fault(e, 0);
+                return Err(KvRewindError::BackendUnsupported);
+            }
+            let outcome = npu.pending_kv.discard_for_truncate(state, len);
+            let prev_synced = if outcome.matched { npu.synced_len } else { 0 };
+            npu.rewind_epoch = npu.rewind_epoch.wrapping_add(1);
+            let saved_epoch = npu.rewind_epoch;
             npu.synced_len = 0;
+            npu.force_conv_sync = true;
+            (outcome.cpu_truncate_to, prev_synced, saved_epoch)
+        };
+        if let Some(target) = outcome_trunc {
+            self.cpu.try_truncate_kv(state, target)?;
         }
-        self.cpu.try_truncate_kv(state, len)?;
-        npu.synced_len = npu.synced_len.min(len);
-        npu.force_conv_sync = true;
+        #[cfg(test)]
+        invoke_test_truncate_unlocked_hook();
+        let mut npu = self.lock_npu();
+        if !self.state_torn.load(Ordering::SeqCst) && npu.rewind_epoch == saved_epoch {
+            npu.synced_len = prev_synced.min(state.seq_len);
+        }
         Ok(())
     }
 
@@ -5384,11 +5646,15 @@ impl Model for XdnaLfm2Model {
         compression: &KvCompression,
         max_seq_len: usize,
     ) -> Result<(), CeraError> {
+        if state.lora.is_some() {
+            return Err(CeraError::LoraUnsupportedByBackend(
+                "LoRA adapters are not supported by XDNA LFM2".to_string(),
+            ));
+        }
         validate_xdna_kv_compression(self.cpu.config(), compression)?;
         let mut npu = self.lock_npu();
-        let mut fresh =
+        let fresh =
             InferenceState::from_config_capped(self.cpu.config(), compression, max_seq_len)?;
-        fresh.lora = state.lora.clone();
         self.reset_npu_session_state(&mut npu)?;
         *state = fresh;
         Ok(())
@@ -5400,6 +5666,42 @@ impl std::fmt::Debug for XdnaLfm2Model {
         f.debug_struct("XdnaLfm2Model")
             .field("config", self.cpu.config())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ON_TRUNCATE_UNLOCKED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn invoke_test_truncate_unlocked_hook() {
+    let hook = TEST_ON_TRUNCATE_UNLOCKED.with(|cell| cell.borrow_mut().take());
+    if let Some(mut f) = hook {
+        f();
+    }
+}
+
+#[cfg(test)]
+struct TestTruncateHookGuard;
+
+#[cfg(test)]
+impl TestTruncateHookGuard {
+    fn install(f: impl FnMut() + 'static) -> Self {
+        TEST_ON_TRUNCATE_UNLOCKED.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(f));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTruncateHookGuard {
+    fn drop(&mut self) {
+        TEST_ON_TRUNCATE_UNLOCKED.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
     }
 }
 
@@ -5420,6 +5722,23 @@ mod tests {
     }
 
     fn tiny_lfm2_gguf_with_ctx(ctx_len: u32) -> GgufFile {
+        tiny_lfm2_gguf_with_ctx_and_vocab(ctx_len, 64, 64)
+    }
+
+    fn tiny_lfm2_gguf_with_ctx_and_vocab(
+        ctx_len: u32,
+        logical_vocab: u32,
+        embd_rows: usize,
+    ) -> GgufFile {
+        tiny_lfm2_gguf_with_ctx_vocab_and_embd(ctx_len, logical_vocab, embd_rows, None)
+    }
+
+    fn tiny_lfm2_gguf_with_ctx_vocab_and_embd(
+        ctx_len: u32,
+        logical_vocab: u32,
+        embd_rows: usize,
+        embd_override: Option<Vec<u8>>,
+    ) -> GgufFile {
         let mut b = GgufBuilder::new()
             .kv_str("general.architecture", "lfm2")
             .kv_u32("lfm2.block_count", 2)
@@ -5430,7 +5749,7 @@ mod tests {
                 "lfm2.attention.head_count_kv",
                 vec![0, LFM2_N_KV_HEADS as i32],
             )
-            .kv_u32("lfm2.vocab_size", 64)
+            .kv_u32("lfm2.vocab_size", logical_vocab)
             .kv_u32("lfm2.context_length", ctx_len)
             .kv_f32("lfm2.rope.freq_base", 1_000_000.0)
             .kv_f32("lfm2.attention.layer_norm_rms_epsilon", 1e-5)
@@ -5438,9 +5757,9 @@ mod tests {
 
         b = b.tensor(
             "token_embd.weight",
-            &[LFM2_H, 64],
+            &[LFM2_H, embd_rows],
             2,
-            make_q4_0_bytes(64, LFM2_H),
+            embd_override.unwrap_or_else(|| make_q4_0_bytes(embd_rows, LFM2_H)),
         );
         b = b.tensor_f32("token_embd_norm.weight", &[LFM2_H], &vec![1.0f32; LFM2_H]);
 
@@ -6593,6 +6912,22 @@ mod tests {
             assert_eq!(cont.len(), model.config().vocab_size);
             assert_eq!(state.seq_len, 6);
             assert!(model.take_decode_error().is_none());
+
+            // R3-G6a: host_ffn forward_greedy must not allocate non-FFN scratch or duplicate logits.
+            let mut st_ffn = InferenceState::from_config(model.config()).unwrap();
+            st_ffn.scratch = InferenceState::new(model.config().n_layers).scratch;
+            st_ffn.scratch.logits.resize(model.config().vocab_size, 0.0);
+            let logits_ptr_before = st_ffn.scratch.logits.as_ptr();
+            let greedy_tok = model.forward_greedy(&[1], 0, &mut st_ffn);
+            assert!((greedy_tok as usize) < model.config().vocab_size);
+            assert_eq!(st_ffn.seq_len, 1);
+            assert!(model.take_decode_error().is_none());
+            assert_eq!(st_ffn.scratch.logits.as_ptr(), logits_ptr_before);
+            assert_eq!(st_ffn.scratch.q.capacity(), 0);
+            assert_eq!(st_ffn.scratch.k.capacity(), 0);
+            assert_eq!(st_ffn.scratch.v.capacity(), 0);
+            assert_eq!(st_ffn.scratch.conv_proj.capacity(), 0);
+            assert_eq!(st_ffn.scratch.scores.capacity(), 0);
         });
     }
 
@@ -6741,6 +7076,22 @@ mod tests {
             assert_eq!(cont.len(), model.config().vocab_size);
             assert_eq!(state.seq_len, 6);
             assert!(model.take_decode_error().is_none());
+
+            // R3-G6a: host_ffn forward_greedy must not allocate non-FFN scratch or duplicate logits.
+            let mut st_ffn = InferenceState::from_config(model.config()).unwrap();
+            st_ffn.scratch = InferenceState::new(model.config().n_layers).scratch;
+            st_ffn.scratch.logits.resize(model.config().vocab_size, 0.0);
+            let logits_ptr_before = st_ffn.scratch.logits.as_ptr();
+            let greedy_tok = model.forward_greedy(&[1], 0, &mut st_ffn);
+            assert!((greedy_tok as usize) < model.config().vocab_size);
+            assert_eq!(st_ffn.seq_len, 1);
+            assert!(model.take_decode_error().is_none());
+            assert_eq!(st_ffn.scratch.logits.as_ptr(), logits_ptr_before);
+            assert_eq!(st_ffn.scratch.q.capacity(), 0);
+            assert_eq!(st_ffn.scratch.k.capacity(), 0);
+            assert_eq!(st_ffn.scratch.v.capacity(), 0);
+            assert_eq!(st_ffn.scratch.conv_proj.capacity(), 0);
+            assert_eq!(st_ffn.scratch.scores.capacity(), 0);
         });
     }
 
@@ -7609,5 +7960,2907 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn causal_lfm2_padded_vocab_token_rejected_across_forward_greedy_and_embed_on_fake_shim() {
+        let write_q4_0_row = |dst: &mut [u8], row: usize, scale_f16: u16| {
+            let row_bytes = (LFM2_H / 32) * 18;
+            let row_slice = &mut dst[row * row_bytes..(row + 1) * row_bytes];
+            let d = scale_f16.to_le_bytes();
+            for blk in row_slice.as_chunks_mut::<18>().0 {
+                blk[0] = d[0];
+                blk[1] = d[1];
+                blk[2..].fill(0x99);
+            }
+        };
+        let mut embd_bytes = make_q4_0_bytes(96, LFM2_H);
+        write_q4_0_row(&mut embd_bytes, 5, 0x3C00);
+        write_q4_0_row(&mut embd_bytes, 70, 0x4000);
+
+        for cpu_decode in [false, true] {
+            with_shim(FakeConfig::default(), || {
+                let gguf =
+                    tiny_lfm2_gguf_with_ctx_vocab_and_embd(128, 64, 96, Some(embd_bytes.clone()));
+
+                let mut npu_model =
+                    XdnaLfm2Model::from_gguf_with_id(gguf, 128, "padded-vocab".to_string())
+                        .expect("load padded LFM2");
+                npu_model.cpu_decode = cpu_decode;
+                assert_eq!(npu_model.cpu.xdna_embed_logits_refs().0.m, 96);
+                let model: &dyn Model = &npu_model;
+                let mut state =
+                    InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                        .unwrap();
+                let cancel = AtomicBool::new(false);
+
+                assert!(model.embed_token_rows(&[63]).is_some());
+                assert!(model.embed_token_rows(&[64]).is_none());
+                assert!(model.embed_token_rows(&[70]).is_none());
+                assert!(model.embed_token_rows(&[96]).is_none());
+
+                for bad_tok in [64u32, 70u32, 96u32] {
+                    let logits = model.forward(&[bad_tok], 0, &mut state);
+                    assert_eq!(logits, vec![0.0f32; 64]);
+                    assert!(matches!(
+                        model.take_decode_error(),
+                        Some(CeraError::InvalidToken { .. })
+                    ));
+                    assert!(!npu_model.state_torn.load(Ordering::SeqCst));
+                    assert_eq!(state.seq_len, 0);
+
+                    let tok = model.forward_greedy(&[bad_tok], 0, &mut state);
+                    assert_eq!(tok, 0);
+                    assert!(matches!(
+                        model.take_decode_error(),
+                        Some(CeraError::InvalidToken { .. })
+                    ));
+                    assert!(!npu_model.state_torn.load(Ordering::SeqCst));
+                    assert_eq!(state.seq_len, 0);
+
+                    let pf = model.forward_prefill(&[1, bad_tok], 0, &mut state);
+                    assert_eq!(pf, vec![0.0f32; 64]);
+                    assert!(matches!(
+                        model.take_decode_error(),
+                        Some(CeraError::InvalidToken { .. })
+                    ));
+                    assert_eq!(state.seq_len, 0);
+
+                    let (consumed, chunk_logits) =
+                        model.forward_prefill_chunked(&[1, bad_tok], 0, &mut state, 4, &cancel);
+                    assert_eq!((consumed, chunk_logits), (0, None));
+                    assert!(matches!(
+                        model.take_decode_error(),
+                        Some(CeraError::InvalidToken { .. })
+                    ));
+                    assert_eq!(state.seq_len, 0);
+
+                    let pf_batch = model.forward_prefill(&[1, 2, 3, bad_tok], 0, &mut state);
+                    assert_eq!(pf_batch, vec![0.0f32; 64]);
+                    assert!(matches!(
+                        model.take_decode_error(),
+                        Some(CeraError::InvalidToken { .. })
+                    ));
+                    assert_eq!(state.seq_len, 0);
+
+                    let pf_prefix_bad = model.forward_prefill(&[bad_tok, 1, 2, 3], 0, &mut state);
+                    assert_eq!(pf_prefix_bad, vec![0.0f32; 64]);
+                    assert!(matches!(
+                        model.take_decode_error(),
+                        Some(CeraError::InvalidToken { .. })
+                    ));
+                    assert_eq!(state.seq_len, 0);
+
+                    let emb_out = model.forward_embedding(&[bad_tok], 0, &mut state);
+                    assert_eq!(emb_out, vec![0.0f32; LFM2_H]);
+                    assert!(matches!(
+                        model.take_decode_error(),
+                        Some(CeraError::InvalidToken { .. })
+                    ));
+                    assert_eq!(state.seq_len, 0);
+
+                    let hs = model.hidden_states(&[1, bad_tok], &mut state);
+                    assert_eq!(hs, vec![0.0f32; 2 * LFM2_H]);
+                    assert!(matches!(
+                        model.take_decode_error(),
+                        Some(CeraError::InvalidToken { .. })
+                    ));
+                    assert_eq!(state.seq_len, 0);
+                }
+
+                // Happy path with non-uniform weights: padded row 70 (`d=2.0`) scores strictly higher
+                // than logical row 5 (`d=1.0`), yet returned logits and argmax stay strictly < 64.
+                let tok = model.forward_greedy(&[5], 0, &mut state);
+                assert!((tok as usize) < 64);
+                assert!(model.take_decode_error().is_none());
+                assert_eq!(state.seq_len, 1);
+                let ok_logits = model.forward(&[5], 1, &mut state);
+                assert_eq!(ok_logits.len(), 64);
+                let pf_ok = model.forward_prefill(&[5, 5, 5, 5], 2, &mut state);
+                assert_eq!(pf_ok.len(), 64);
+                assert_eq!(state.seq_len, 6);
+                if cpu_decode {
+                    assert_eq!(tok, 5);
+                    assert_eq!(crate::sampler::argmax(&ok_logits), 5);
+                    assert!(crate::sampler::argmax(&pf_ok) < 64);
+                }
+                assert!(model.take_decode_error().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn causal_lfm2_cpu_decode_invalidates_stale_sync_markers_at_pos0_and_rewind_on_fake_shim() {
+        with_shim(FakeConfig::default(), || {
+            let mut npu_model =
+                XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "g2-lfm2".to_string())
+                    .expect("load LFM2");
+            npu_model.cpu_decode = true;
+            let model: &dyn Model = &npu_model;
+
+            // Aligned 32-token NPU prefill leaves `synced_len == 32`, `pending_kv == None`,
+            // and `force_conv_sync == false`.
+            let mut state_a =
+                InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                    .unwrap();
+            let _ = model.forward_prefill(&[1; 32], 0, &mut state_a);
+            assert!(model.take_decode_error().is_none());
+            {
+                let npu = npu_model.lock_npu();
+                assert_eq!(npu.synced_len, 32);
+                assert!(npu.pending_kv.as_ref().is_none());
+                assert!(!npu.force_conv_sync);
+            }
+
+            // Fresh `state_b` starts CPU decode at `pos = 0`: `synced_len` must clear to 0
+            // and `force_conv_sync` must be armed before continuing back on NPU prefill at 32.
+            let mut state_b =
+                InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                    .unwrap();
+            let _ = model.forward(&[2], 0, &mut state_b);
+            {
+                let npu = npu_model.lock_npu();
+                assert_eq!(npu.synced_len, 0);
+                assert!(npu.force_conv_sync);
+            }
+            for p in 1..32usize {
+                let _ = model.forward(&[3], p, &mut state_b);
+            }
+            assert_eq!(state_b.seq_len, 32);
+            if let LayerState::Attention {
+                key_cache_f16,
+                value_cache_f16,
+                ..
+            } = &mut state_b.layers[1]
+            {
+                key_cache_f16[0] = crate::quant::f32_to_f16(2.75);
+                value_cache_f16[31 * LFM2_KV_DIM] = crate::quant::f32_to_f16(-3.25);
+            }
+            let _ = model.forward_prefill(&[4, 5, 6, 7], 32, &mut state_b);
+            assert!(model.take_decode_error().is_none());
+            assert_eq!(state_b.seq_len, 36);
+            {
+                let npu = npu_model.lock_npu();
+                assert_eq!(npu.synced_len, 36);
+                let k0 = &npu.layer_kv_blocks[1][0].as_slice()[0..2];
+                assert_eq!(u16::from_le_bytes([k0[0], k0[1]]), f32_to_bf16(2.75));
+                let v31_off = 1024 * 4 + 31 * LFM2_HEAD_DIM * 2;
+                let v31 = &npu.layer_kv_blocks[1][0].as_slice()[v31_off..v31_off + 2];
+                assert_eq!(u16::from_le_bytes([v31[0], v31[1]]), f32_to_bf16(-3.25));
+            }
+
+            // Rewind / partial state (`0 < pos < synced_len`): after 36-token NPU sync,
+            // CPU-decoding from `pos = 16` up to `36` must clear `synced_len` and resync all rows.
+            let mut state_c =
+                InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                    .unwrap();
+            if let LayerState::Attention {
+                key_cache_f16,
+                value_cache_f16,
+                ..
+            } = &mut state_c.layers[1]
+            {
+                key_cache_f16.resize(16 * LFM2_KV_DIM, crate::quant::f32_to_f16(0.5));
+                value_cache_f16.resize(16 * LFM2_KV_DIM, crate::quant::f32_to_f16(-0.5));
+                key_cache_f16[0] = crate::quant::f32_to_f16(4.5);
+                value_cache_f16[15 * LFM2_KV_DIM] = crate::quant::f32_to_f16(-4.5);
+            }
+            if let LayerState::Conv { buffer, .. } = &mut state_c.layers[0] {
+                buffer.fill(3.5);
+            }
+            state_c.seq_len = 16;
+            let _ = model.forward(&[8], 16, &mut state_c);
+            {
+                let npu = npu_model.lock_npu();
+                assert_eq!(npu.synced_len, 0);
+                assert!(npu.force_conv_sync);
+            }
+            for p in 17..36usize {
+                let _ = model.forward(&[9], p, &mut state_c);
+            }
+            if let LayerState::Conv { buffer, .. } = &mut state_c.layers[0] {
+                buffer.fill(3.5);
+            }
+            {
+                let mut npu = npu_model.lock_npu();
+                assert_eq!(npu.synced_len, 0);
+                npu_model
+                    .sync_cpu_state_to_npu(&mut npu, &mut state_c, 36, true)
+                    .expect("sync_cpu_state_to_npu resyncs after CPU decode");
+                let conv0 = f32::from_le_bytes(
+                    npu.layer_kv_blocks[0][0].as_slice()[0..4]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(conv0, 3.5);
+                let k0 = &npu.layer_kv_blocks[1][0].as_slice()[0..2];
+                assert_eq!(u16::from_le_bytes([k0[0], k0[1]]), f32_to_bf16(4.5));
+                let v15_off = 1024 * 4 + 15 * LFM2_HEAD_DIM * 2;
+                let v15 = &npu.layer_kv_blocks[1][0].as_slice()[v15_off..v15_off + 2];
+                assert_eq!(u16::from_le_bytes([v15[0], v15[1]]), f32_to_bf16(-4.5));
+                assert_eq!(npu.synced_len, 36);
+                assert!(!npu.force_conv_sync);
+
+                // Non-vacuous check: `force_conv_sync == true` at `target_pos == synced_len`
+                // (`36 == 36`) refreshes dirty device Conv state rather than returning early.
+                npu.layer_kv_blocks[0][0].as_mut_slice()[..4]
+                    .copy_from_slice(&0.0f32.to_le_bytes());
+                npu.force_conv_sync = true;
+            }
+            if let LayerState::Conv { buffer, .. } = &mut state_c.layers[0] {
+                buffer.fill(6.25);
+            }
+            {
+                let mut npu = npu_model.lock_npu();
+                assert_eq!(npu.synced_len, 36);
+                assert!(npu.force_conv_sync);
+                npu_model
+                    .sync_cpu_state_to_npu(&mut npu, &mut state_c, 36, true)
+                    .expect("force_conv_sync at target_pos == synced_len refreshes Conv");
+                let conv0 = f32::from_le_bytes(
+                    npu.layer_kv_blocks[0][0].as_slice()[0..4]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(conv0, 6.25);
+                assert_eq!(npu.synced_len, 36);
+                assert!(!npu.force_conv_sync);
+            }
+        });
+    }
+
+    #[test]
+    fn causal_lfm2_cpu_decode_and_pos0_state_validation_and_scratch_sizing_on_fake_shim() {
+        for cpu_decode in [false, true] {
+            with_shim(FakeConfig::default(), || {
+                let mut npu_model = XdnaLfm2Model::from_gguf_with_id(
+                    tiny_lfm2_gguf(),
+                    128,
+                    "g3-g4-g6-lfm2".to_string(),
+                )
+                .expect("load LFM2");
+                npu_model.cpu_decode = cpu_decode;
+                let model: &dyn Model = &npu_model;
+                let emb1 = model.embed_token_rows(&[1]).unwrap();
+
+                // G3 + R2-G6: Asymmetric `k_len > v_len` and `k_len < v_len` rejected across
+                // `forward`, `forward_greedy`, `forward_from_embedding`, and `forward_prefill`.
+                for (k_rows, v_rows) in [(2usize, 1usize), (1usize, 2usize)] {
+                    let mut asym = InferenceState::from_config_capped(
+                        model.config(),
+                        &KvCompression::F16,
+                        128,
+                    )
+                    .unwrap();
+                    if let LayerState::Attention {
+                        key_cache_f16,
+                        value_cache_f16,
+                        ..
+                    } = &mut asym.layers[1]
+                    {
+                        key_cache_f16.resize(k_rows * LFM2_KV_DIM, 0);
+                        value_cache_f16.resize(v_rows * LFM2_KV_DIM, 0);
+                    }
+                    asym.seq_len = 1;
+                    assert_eq!(model.forward(&[1], 1, &mut asym), vec![0.0f32; 64]);
+                    assert!(model.take_decode_error().is_some());
+                    assert!(!npu_model.state_torn.load(Ordering::SeqCst));
+                    assert_eq!(model.forward_greedy(&[1], 1, &mut asym), 0);
+                    assert!(model.take_decode_error().is_some());
+                    assert_eq!(
+                        model.forward_from_embedding(&emb1, 1, &mut asym),
+                        vec![0.0f32; 64]
+                    );
+                    assert!(model.take_decode_error().is_some());
+                    assert_eq!(
+                        model.forward_prefill(&[1, 2, 3, 4], 1, &mut asym),
+                        vec![0.0f32; 64]
+                    );
+                    assert!(model.take_decode_error().is_some());
+                    assert!(!npu_model.state_torn.load(Ordering::SeqCst));
+                }
+
+                // G3 + R2-G6: Oversized KV at `pos = 0` and `pos = 1`, and inactive-precision mismatch.
+                for (pos, extra_rows) in [(0usize, 1usize), (1usize, 2usize)] {
+                    let mut over = InferenceState::from_config_capped(
+                        model.config(),
+                        &KvCompression::F16,
+                        128,
+                    )
+                    .unwrap();
+                    if let LayerState::Attention {
+                        key_cache_f16,
+                        value_cache_f16,
+                        ..
+                    } = &mut over.layers[1]
+                    {
+                        key_cache_f16.resize(extra_rows * LFM2_KV_DIM, 0);
+                        value_cache_f16.resize(extra_rows * LFM2_KV_DIM, 0);
+                    }
+                    over.seq_len = pos;
+                    assert_eq!(model.forward(&[1], pos, &mut over), vec![0.0f32; 64]);
+                    assert!(model.take_decode_error().is_some());
+                    assert_eq!(
+                        model.forward_from_embedding(&emb1, pos, &mut over),
+                        vec![0.0f32; 64]
+                    );
+                    assert!(model.take_decode_error().is_some());
+                    assert_eq!(
+                        model.forward_prefill(&[1, 2, 3, 4], pos, &mut over),
+                        vec![0.0f32; 64]
+                    );
+                    assert!(model.take_decode_error().is_some());
+                    assert!(!npu_model.state_torn.load(Ordering::SeqCst));
+                }
+                let mut wrong_prec =
+                    InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                        .unwrap();
+                if let LayerState::Attention { key_cache, .. } = &mut wrong_prec.layers[1] {
+                    key_cache.resize(LFM2_KV_DIM, 0.0);
+                }
+                assert_eq!(model.forward(&[1], 0, &mut wrong_prec), vec![0.0f32; 64]);
+                assert!(model.take_decode_error().is_some());
+                assert!(!npu_model.state_torn.load(Ordering::SeqCst));
+
+                // G4 + R2-G6: `InferenceState::new` (wrong Conv variant at `pos = 0`), short `Conv`,
+                // and oversized `Conv` rejected cleanly.
+                let mut bad_variant = InferenceState::new(2);
+                assert_eq!(model.forward(&[1], 0, &mut bad_variant), vec![0.0f32; 64]);
+                assert!(model.take_decode_error().is_some());
+                assert!(!npu_model.state_torn.load(Ordering::SeqCst));
+
+                let mut short_conv =
+                    InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                        .unwrap();
+                if let LayerState::Conv { buffer, .. } = &mut short_conv.layers[0] {
+                    buffer.truncate(4);
+                }
+                assert_eq!(model.forward(&[1], 0, &mut short_conv), vec![0.0f32; 64]);
+                assert!(model.take_decode_error().is_some());
+                assert!(!npu_model.state_torn.load(Ordering::SeqCst));
+
+                let mut over_conv =
+                    InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                        .unwrap();
+                if let LayerState::Conv { buffer, .. } = &mut over_conv.layers[0] {
+                    buffer.push(0.0);
+                }
+                assert_eq!(model.forward(&[1], 0, &mut over_conv), vec![0.0f32; 64]);
+                assert!(model.take_decode_error().is_some());
+                assert_eq!(
+                    model.forward_from_embedding(&emb1, 0, &mut over_conv),
+                    vec![0.0f32; 64]
+                );
+                assert!(model.take_decode_error().is_some());
+                assert_eq!(
+                    model.forward_prefill(&[1, 2, 3, 4], 0, &mut over_conv),
+                    vec![0.0f32; 64]
+                );
+                assert!(model.take_decode_error().is_some());
+                assert!(!npu_model.state_torn.load(Ordering::SeqCst));
+
+                // G4: Valid layers with empty `scratch` succeed on both decode modes.
+                let mut empty_scratch =
+                    InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                        .unwrap();
+                empty_scratch.scratch = InferenceState::new(2).scratch;
+                let logits = model.forward(&[1], 0, &mut empty_scratch);
+                assert_eq!(logits.len(), 64);
+                assert!(model.take_decode_error().is_none());
+                assert_eq!(empty_scratch.seq_len, 1);
+                let tok = model.forward_greedy(&[2], 1, &mut empty_scratch);
+                assert!((tok as usize) < 64);
+                assert!(model.take_decode_error().is_none());
+                assert_eq!(empty_scratch.seq_len, 2);
+            });
+        }
+
+        // G4-S1(b): `host_ffn` MoE NPU decode rejects wrong `pos=0` variants and succeeds with empty scratch.
+        with_shim(FakeConfig::default(), || {
+            let npu_moe = XdnaLfm2Model::from_gguf_with_id(
+                tiny_lfm2_moe_gguf(),
+                128,
+                "g4-s1-host-ffn".to_string(),
+            )
+            .expect("load MoE LFM2");
+            assert!(npu_moe.host_ffn);
+            let model: &dyn Model = &npu_moe;
+
+            let mut bad = InferenceState::new(3);
+            assert_eq!(model.forward(&[1], 0, &mut bad), vec![0.0f32; 64]);
+            assert!(model.take_decode_error().is_some());
+            assert!(!npu_moe.state_torn.load(Ordering::SeqCst));
+
+            let mut valid_empty_scratch =
+                InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                    .unwrap();
+            valid_empty_scratch.scratch = InferenceState::new(3).scratch;
+            let out = model.forward(&[1], 0, &mut valid_empty_scratch);
+            assert_eq!(out.len(), 64);
+            assert!(model.take_decode_error().is_none());
+            assert_eq!(valid_empty_scratch.seq_len, 1);
+        });
+    }
+
+    #[test]
+    fn forward_prefill_chunked_fault_cancel_and_prior_error_contract_on_fake_shim() {
+        // (a) Chunk-0 fault returns `(0, None)` (both on input validation and device fault).
+        with_shim(FakeConfig::default(), || {
+            let npu_model =
+                XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "g7-c0-in".to_string())
+                    .expect("load LFM2");
+            let model: &dyn Model = &npu_model;
+            let mut state =
+                InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                    .unwrap();
+            let cancel = AtomicBool::new(false);
+
+            let (consumed, logits) =
+                model.forward_prefill_chunked(&[u32::MAX, 2, 3, 4], 0, &mut state, 2, &cancel);
+            assert_eq!(consumed, 0);
+            assert!(logits.is_none(), "chunk-0 input fault must return None");
+            assert_eq!(state.seq_len, 0);
+            assert!(model.take_decode_error().is_some());
+            assert!(!npu_model.state_torn.load(Ordering::SeqCst));
+
+            // Empty input returns `(0, None)` cleanly.
+            let (empty_n, empty_logits) =
+                model.forward_prefill_chunked(&[], 0, &mut state, 2, &cancel);
+            assert_eq!((empty_n, empty_logits), (0, None));
+            assert!(model.take_decode_error().is_none());
+        });
+
+        with_shim(
+            FakeConfig {
+                fail_runlist_wait: true,
+                ..FakeConfig::default()
+            },
+            || {
+                let npu_model = XdnaLfm2Model::from_gguf_with_id(
+                    tiny_lfm2_gguf(),
+                    128,
+                    "g7-c0-dev".to_string(),
+                )
+                .expect("load LFM2");
+                let model: &dyn Model = &npu_model;
+                let mut state =
+                    InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                        .unwrap();
+                let cancel = AtomicBool::new(false);
+
+                let (consumed, logits) =
+                    model.forward_prefill_chunked(&[1, 2, 3, 4], 0, &mut state, 4, &cancel);
+                assert_eq!(consumed, 0);
+                assert!(logits.is_none(), "chunk-0 device fault must return None");
+                assert!(model.take_decode_error().is_some());
+                assert!(npu_model.state_torn.load(Ordering::SeqCst));
+            },
+        );
+
+        // (b) Chunk-1 fault after chunk-0 success stops at chunk 0 without `Some(vec![])`.
+        with_shim(FakeConfig::default(), || {
+            let npu_model =
+                XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "g7-c1-fault".to_string())
+                    .expect("load LFM2");
+            let model: &dyn Model = &npu_model;
+            let mut state =
+                InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                    .unwrap();
+            let cancel = AtomicBool::new(false);
+
+            let (consumed, logits) =
+                model.forward_prefill_chunked(&[1, 2, u32::MAX, 4], 0, &mut state, 2, &cancel);
+            assert_eq!(consumed, 2);
+            assert!(
+                logits.as_ref().is_none_or(|v| !v.is_empty()),
+                "chunk-1 fault must never return Some(vec![])"
+            );
+            assert!(logits.is_none());
+            assert_eq!(state.seq_len, 2);
+            assert!(model.take_decode_error().is_some());
+            assert!(!npu_model.state_torn.load(Ordering::SeqCst));
+        });
+
+        // (c) Mid-batch cancel stops after first chunk and never returns `Some(vec![])`.
+        with_shim(FakeConfig::default(), || {
+            let npu_model =
+                XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "g7-cancel".to_string())
+                    .expect("load LFM2");
+            let model: &dyn Model = &npu_model;
+            let mut state =
+                InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                    .unwrap();
+            let cancel = AtomicBool::new(true);
+
+            let (consumed, logits) =
+                model.forward_prefill_chunked(&[1, 2, 3, 4], 0, &mut state, 2, &cancel);
+            assert_eq!(consumed, 2);
+            assert!(
+                logits.is_none(),
+                "mid-batch cancel skipping intermediate LM-head must return None, never Some(vec![])"
+            );
+            assert_eq!(state.seq_len, 2);
+            assert!(model.take_decode_error().is_none());
+        });
+
+        // (d) Undrained prior `reject_input` (`state_torn == false`) does not fail valid chunked prefill.
+        with_shim(FakeConfig::default(), || {
+            let npu_model =
+                XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "g7-undrained".to_string())
+                    .expect("load LFM2");
+            let model: &dyn Model = &npu_model;
+            let mut state =
+                InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                    .unwrap();
+            let cancel = AtomicBool::new(false);
+
+            let _ = model.hidden_states(&[], &mut state);
+            assert!(!npu_model.state_torn.load(Ordering::SeqCst));
+
+            let (consumed, logits) =
+                model.forward_prefill_chunked(&[1, 2, 3, 4], 0, &mut state, 2, &cancel);
+            assert_eq!(consumed, 4);
+            assert_eq!(logits.as_ref().map(Vec::len), Some(64));
+            assert_eq!(state.seq_len, 4);
+            // The prior undrained fault stays first-wins until drained.
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::EmptyInput)
+            ));
+        });
+    }
+
+    #[test]
+    fn hidden_states_lora_try_reset_kv_and_typed_errors_on_fake_shim() {
+        with_shim(FakeConfig::default(), || {
+            let npu_model =
+                XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "g8-g10-lfm2".to_string())
+                    .expect("load LFM2");
+            let model: &dyn Model = &npu_model;
+            let vocab = model.config().vocab_size;
+            let hs = model.config().hidden_size;
+            assert!(!model.supports_lora());
+
+            let mut state =
+                InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                    .unwrap();
+
+            // Typed error variants are preserved by `reject_input_err`.
+            assert!(model.hidden_states(&[], &mut state).is_empty());
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::EmptyInput)
+            ));
+
+            let too_many = vec![1u32; model.config().max_seq_len + 1];
+            let overflow_out = model.hidden_states(&too_many, &mut state);
+            assert_eq!(overflow_out.len(), model.config().max_seq_len * hs);
+            assert!(overflow_out.iter().all(|&v| v == 0.0));
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::ContextOverflow { .. })
+            ));
+
+            let bad_tok_out = model.hidden_states(&[vocab as u32], &mut state);
+            assert_eq!(bad_tok_out, vec![0.0f32; hs]);
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::InvalidToken { id, .. }) if id == vocab as u32
+            ));
+
+            // Compressed state rejected in `hidden_states`.
+            let mut compressed = InferenceState::from_config_capped(
+                model.config(),
+                &KvCompression::turboquant(42),
+                128,
+            )
+            .unwrap();
+            assert!(compressed.is_compressed());
+            assert_eq!(model.hidden_states(&[1], &mut compressed), vec![0.0f32; hs]);
+            assert!(model.take_decode_error().is_some());
+
+            // LoRA rejected in `hidden_states` and `try_reset_kv`.
+            let mut lora_state =
+                InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                    .unwrap();
+            lora_state.seq_len = 7;
+            lora_state.lora = Some(crate::lora::LoraAdapterWeights::new_classifier_for_testing(
+                vec![0.1f32; 2 * hs],
+                None,
+                vec!["a".to_string(), "b".to_string()],
+            ));
+            assert_eq!(model.hidden_states(&[1], &mut lora_state), vec![0.0f32; hs]);
+            assert!(
+                model
+                    .take_decode_error()
+                    .is_some_and(|e| e.to_string().contains("LoRA"))
+            );
+            assert!(!npu_model.state_torn.load(Ordering::SeqCst));
+
+            let reset_err = model
+                .try_reset_kv(&mut lora_state, &KvCompression::F16, 128)
+                .expect_err("try_reset_kv must reject LoRA state on XDNA LFM2");
+            assert!(matches!(reset_err, CeraError::LoraUnsupportedByBackend(_)));
+            assert_eq!(lora_state.seq_len, 7);
+            assert!(lora_state.lora.is_some());
+        });
+    }
+
+    #[test]
+    fn validate_xdna_lfm2_cpu_rejects_i32_moe_router_and_expert_weights() {
+        const DENSE_FFN: usize = 64;
+        const EXPERT_FFN: usize = 32;
+        const N_EXPERT: usize = 4;
+        const N_EXPERT_USED: usize = 2;
+
+        let build_with_i32 = |i32_router: bool, i32_gate_exp: bool| {
+            let mut b = GgufBuilder::new()
+                .kv_str("general.architecture", "lfm2moe")
+                .kv_u32("lfm2moe.block_count", 3)
+                .kv_u32("lfm2moe.embedding_length", LFM2_H as u32)
+                .kv_u32("lfm2moe.feed_forward_length", DENSE_FFN as u32)
+                .kv_u32("lfm2moe.expert_count", N_EXPERT as u32)
+                .kv_u32("lfm2moe.expert_used_count", N_EXPERT_USED as u32)
+                .kv_u32("lfm2moe.expert_feed_forward_length", EXPERT_FFN as u32)
+                .kv_u32("lfm2moe.expert_gating_func", 2)
+                .kv_u32("lfm2moe.attention.head_count", LFM2_N_HEADS as u32)
+                .kv_i32_array(
+                    "lfm2moe.attention.head_count_kv",
+                    vec![0, LFM2_N_KV_HEADS as i32, 0],
+                )
+                .kv_u32("lfm2moe.vocab_size", 64)
+                .kv_u32("lfm2moe.context_length", 128)
+                .kv_f32("lfm2moe.rope.freq_base", 10_000_000.0)
+                .kv_f32("lfm2moe.attention.layer_norm_rms_epsilon", 1e-5)
+                .kv_u32("lfm2moe.shortconv.l_cache", LFM2_CONV_TAPS as u32)
+                .tensor(
+                    "token_embd.weight",
+                    &[LFM2_H, 64],
+                    2,
+                    make_q4_0_bytes(64, LFM2_H),
+                )
+                .tensor_f32("token_embd_norm.weight", &[LFM2_H], &vec![1.0f32; LFM2_H]);
+
+            for l in 0..3 {
+                b = b
+                    .tensor_f32(
+                        format!("blk.{l}.attn_norm.weight"),
+                        &[LFM2_H],
+                        &vec![1.0; LFM2_H],
+                    )
+                    .tensor_f32(
+                        format!("blk.{l}.ffn_norm.weight"),
+                        &[LFM2_H],
+                        &vec![1.0; LFM2_H],
+                    );
+                if l == 0 {
+                    b = b
+                        .tensor(
+                            "blk.0.ffn_gate.weight",
+                            &[LFM2_H, DENSE_FFN],
+                            2,
+                            make_q4_0_bytes(DENSE_FFN, LFM2_H),
+                        )
+                        .tensor(
+                            "blk.0.ffn_up.weight",
+                            &[LFM2_H, DENSE_FFN],
+                            2,
+                            make_q4_0_bytes(DENSE_FFN, LFM2_H),
+                        )
+                        .tensor(
+                            "blk.0.ffn_down.weight",
+                            &[DENSE_FFN, LFM2_H],
+                            2,
+                            make_q4_0_bytes(LFM2_H, DENSE_FFN),
+                        );
+                } else {
+                    if i32_router && l == 1 {
+                        b = b.tensor(
+                            "blk.1.ffn_gate_inp.weight",
+                            &[LFM2_H, N_EXPERT],
+                            26,
+                            vec![0u8; N_EXPERT * LFM2_H * 4],
+                        );
+                    } else {
+                        b = b.tensor_f32(
+                            format!("blk.{l}.ffn_gate_inp.weight"),
+                            &[LFM2_H, N_EXPERT],
+                            &vec![0.05f32; N_EXPERT * LFM2_H],
+                        );
+                    }
+                    b = b.tensor_f32(
+                        format!("blk.{l}.exp_probs_b.bias"),
+                        &[N_EXPERT],
+                        &[0.1, 0.2, 0.0, -0.1],
+                    );
+                    if i32_gate_exp && l == 1 {
+                        b = b.tensor(
+                            "blk.1.ffn_gate_exps.weight",
+                            &[LFM2_H, EXPERT_FFN, N_EXPERT],
+                            26,
+                            vec![0u8; N_EXPERT * EXPERT_FFN * LFM2_H * 4],
+                        );
+                    } else {
+                        b = b.tensor(
+                            format!("blk.{l}.ffn_gate_exps.weight"),
+                            &[LFM2_H, EXPERT_FFN, N_EXPERT],
+                            2,
+                            make_q4_0_bytes(N_EXPERT * EXPERT_FFN, LFM2_H),
+                        );
+                    }
+                    b = b
+                        .tensor(
+                            format!("blk.{l}.ffn_up_exps.weight"),
+                            &[LFM2_H, EXPERT_FFN, N_EXPERT],
+                            2,
+                            make_q4_0_bytes(N_EXPERT * EXPERT_FFN, LFM2_H),
+                        )
+                        .tensor(
+                            format!("blk.{l}.ffn_down_exps.weight"),
+                            &[EXPERT_FFN, LFM2_H, N_EXPERT],
+                            2,
+                            make_q4_0_bytes(N_EXPERT * LFM2_H, EXPERT_FFN),
+                        );
+                }
+
+                if l != 1 {
+                    b = b
+                        .tensor(
+                            format!("blk.{l}.shortconv.in_proj.weight"),
+                            &[LFM2_H, 3 * LFM2_H],
+                            2,
+                            make_q4_0_bytes(3 * LFM2_H, LFM2_H),
+                        )
+                        .tensor(
+                            format!("blk.{l}.shortconv.out_proj.weight"),
+                            &[LFM2_H, LFM2_H],
+                            2,
+                            make_q4_0_bytes(LFM2_H, LFM2_H),
+                        )
+                        .tensor_f32(
+                            format!("blk.{l}.shortconv.conv.weight"),
+                            &[LFM2_CONV_TAPS, LFM2_H],
+                            &vec![0.1f32; LFM2_CONV_TAPS * LFM2_H],
+                        );
+                } else {
+                    b = b
+                        .tensor(
+                            "blk.1.attn_q.weight",
+                            &[LFM2_H, LFM2_Q_DIM],
+                            2,
+                            make_q4_0_bytes(LFM2_Q_DIM, LFM2_H),
+                        )
+                        .tensor(
+                            "blk.1.attn_k.weight",
+                            &[LFM2_H, LFM2_KV_DIM],
+                            2,
+                            make_q4_0_bytes(LFM2_KV_DIM, LFM2_H),
+                        )
+                        .tensor(
+                            "blk.1.attn_v.weight",
+                            &[LFM2_H, LFM2_KV_DIM],
+                            2,
+                            make_q4_0_bytes(LFM2_KV_DIM, LFM2_H),
+                        )
+                        .tensor(
+                            "blk.1.attn_output.weight",
+                            &[LFM2_Q_DIM, LFM2_H],
+                            2,
+                            make_q4_0_bytes(LFM2_H, LFM2_Q_DIM),
+                        )
+                        .tensor_f32(
+                            "blk.1.attn_q_norm.weight",
+                            &[LFM2_HEAD_DIM],
+                            &vec![1.0; LFM2_HEAD_DIM],
+                        )
+                        .tensor_f32(
+                            "blk.1.attn_k_norm.weight",
+                            &[LFM2_HEAD_DIM],
+                            &vec![1.0; LFM2_HEAD_DIM],
+                        );
+                }
+            }
+            GgufFile::from_bytes(std::sync::Arc::from(b.build_bytes().into_boxed_slice())).unwrap()
+        };
+
+        let err_router = LfmModel::from_gguf_no_repack(build_with_i32(true, false), 128)
+            .err()
+            .expect("I32 router weight must be rejected upfront");
+        assert!(
+            err_router.to_string().contains("I32")
+                && err_router.to_string().contains("ffn_gate_inp"),
+            "unexpected router error: {err_router}"
+        );
+
+        let err_exp = LfmModel::from_gguf_no_repack(build_with_i32(false, true), 128)
+            .err()
+            .expect("I32 expert weight must be rejected upfront");
+        assert!(
+            err_exp.to_string().contains("I32") && err_exp.to_string().contains("ffn_gate_exps"),
+            "unexpected expert error: {err_exp}"
+        );
+
+        with_shim(FakeConfig::default(), || {
+            let e_xdna_router = format!(
+                "{:#}",
+                XdnaLfm2Model::from_gguf_with_id(
+                    build_with_i32(true, false),
+                    128,
+                    "i32-router".into()
+                )
+                .unwrap_err()
+            );
+            assert!(e_xdna_router.contains("I32"), "{e_xdna_router}");
+            let e_xdna_exp = format!(
+                "{:#}",
+                XdnaLfm2Model::from_gguf_with_id(
+                    build_with_i32(false, true),
+                    128,
+                    "i32-exp".into()
+                )
+                .unwrap_err()
+            );
+            assert!(e_xdna_exp.contains("I32"), "{e_xdna_exp}");
+
+            let valid_moe = tiny_lfm2_moe_gguf();
+            let valid_cpu = LfmModel::from_gguf_no_repack(valid_moe, 128).unwrap();
+            assert!(validate_xdna_lfm2_cpu(&valid_cpu).is_ok());
+
+            let non_xdna_cpu = LfmModel::from_gguf_no_repack(
+                crate::model::lfm2::release_tests::synthetic_lfm2_gguf(),
+                128,
+            )
+            .unwrap();
+            let e_val = validate_xdna_lfm2_cpu(&non_xdna_cpu)
+                .unwrap_err()
+                .to_string();
+            assert!(e_val.contains("hidden_size"), "{e_val}");
+        });
+    }
+
+    fn tiny_lfm2_2attn_gguf(ctx_len: u32) -> GgufFile {
+        let mut b = GgufBuilder::new()
+            .kv_str("general.architecture", "lfm2")
+            .kv_u32("lfm2.block_count", 3)
+            .kv_u32("lfm2.embedding_length", LFM2_H as u32)
+            .kv_u32("lfm2.feed_forward_length", LFM2_FFN as u32)
+            .kv_u32("lfm2.attention.head_count", LFM2_N_HEADS as u32)
+            .kv_i32_array(
+                "lfm2.attention.head_count_kv",
+                vec![0, LFM2_N_KV_HEADS as i32, LFM2_N_KV_HEADS as i32],
+            )
+            .kv_u32("lfm2.vocab_size", 64)
+            .kv_u32("lfm2.context_length", ctx_len)
+            .kv_f32("lfm2.rope.freq_base", 1_000_000.0)
+            .kv_f32("lfm2.attention.layer_norm_rms_epsilon", 1e-5)
+            .kv_u32("lfm2.shortconv.l_cache", LFM2_CONV_TAPS as u32)
+            .tensor(
+                "token_embd.weight",
+                &[LFM2_H, 64],
+                2,
+                make_q4_0_bytes(64, LFM2_H),
+            )
+            .tensor_f32("token_embd_norm.weight", &[LFM2_H], &vec![1.0f32; LFM2_H]);
+        for l in 0..3usize {
+            b = b
+                .tensor_f32(
+                    format!("blk.{l}.attn_norm.weight"),
+                    &[LFM2_H],
+                    &vec![1.0; LFM2_H],
+                )
+                .tensor_f32(
+                    format!("blk.{l}.ffn_norm.weight"),
+                    &[LFM2_H],
+                    &vec![1.0; LFM2_H],
+                )
+                .tensor(
+                    format!("blk.{l}.ffn_gate.weight"),
+                    &[LFM2_H, LFM2_FFN],
+                    2,
+                    make_q4_0_bytes(LFM2_FFN, LFM2_H),
+                )
+                .tensor(
+                    format!("blk.{l}.ffn_up.weight"),
+                    &[LFM2_H, LFM2_FFN],
+                    2,
+                    make_q4_0_bytes(LFM2_FFN, LFM2_H),
+                )
+                .tensor(
+                    format!("blk.{l}.ffn_down.weight"),
+                    &[LFM2_FFN, LFM2_H],
+                    2,
+                    make_q4_0_bytes(LFM2_H, LFM2_FFN),
+                );
+            if l == 0 {
+                b = b
+                    .tensor(
+                        "blk.0.shortconv.in_proj.weight",
+                        &[LFM2_H, 3 * LFM2_H],
+                        2,
+                        make_q4_0_bytes(3 * LFM2_H, LFM2_H),
+                    )
+                    .tensor(
+                        "blk.0.shortconv.out_proj.weight",
+                        &[LFM2_H, LFM2_H],
+                        2,
+                        make_q4_0_bytes(LFM2_H, LFM2_H),
+                    )
+                    .tensor_f32(
+                        "blk.0.shortconv.conv.weight",
+                        &[LFM2_CONV_TAPS, LFM2_H],
+                        &vec![0.1f32; LFM2_CONV_TAPS * LFM2_H],
+                    );
+            } else {
+                b = b
+                    .tensor(
+                        format!("blk.{l}.attn_q.weight"),
+                        &[LFM2_H, LFM2_Q_DIM],
+                        2,
+                        make_q4_0_bytes(LFM2_Q_DIM, LFM2_H),
+                    )
+                    .tensor(
+                        format!("blk.{l}.attn_k.weight"),
+                        &[LFM2_H, LFM2_KV_DIM],
+                        2,
+                        make_q4_0_bytes(LFM2_KV_DIM, LFM2_H),
+                    )
+                    .tensor(
+                        format!("blk.{l}.attn_v.weight"),
+                        &[LFM2_H, LFM2_KV_DIM],
+                        2,
+                        make_q4_0_bytes(LFM2_KV_DIM, LFM2_H),
+                    )
+                    .tensor(
+                        format!("blk.{l}.attn_output.weight"),
+                        &[LFM2_Q_DIM, LFM2_H],
+                        2,
+                        make_q4_0_bytes(LFM2_H, LFM2_Q_DIM),
+                    )
+                    .tensor_f32(
+                        format!("blk.{l}.attn_q_norm.weight"),
+                        &[LFM2_HEAD_DIM],
+                        &vec![1.0; LFM2_HEAD_DIM],
+                    )
+                    .tensor_f32(
+                        format!("blk.{l}.attn_k_norm.weight"),
+                        &[LFM2_HEAD_DIM],
+                        &vec![1.0; LFM2_HEAD_DIM],
+                    );
+            }
+        }
+        GgufFile::from_bytes(std::sync::Arc::from(b.build_bytes().into_boxed_slice())).unwrap()
+    }
+
+    #[test]
+    fn r3_g1_s1_hybrid_sync_rejects_mixed_attn_and_incomplete_pending_and_discards_foreign_pending()
+    {
+        with_shim(FakeConfig::default(), || {
+            let model = XdnaLfm2Model::from_gguf_with_id(
+                tiny_lfm2_2attn_gguf(128),
+                128,
+                "r3-g1-s1-lfm2".to_string(),
+            )
+            .expect("load 2-attn LFM2");
+            let cfg = model.cpu.config();
+
+            // Produce real pending_kv at pos=0 -> seq_len=1, then decode pos=1 -> pending_pos=1, seq_len=2.
+            let mut st_real =
+                InferenceState::from_config_capped(cfg, &KvCompression::F16, 128).unwrap();
+            let _ = model.forward(&[1], 0, &mut st_real);
+            let _ = model.forward(&[2], 1, &mut st_real);
+            assert_eq!(st_real.seq_len, 2);
+            assert_eq!(
+                model
+                    .lock_npu()
+                    .pending_kv
+                    .as_ref()
+                    .map(|p| p.pending_pos()),
+                Some(1)
+            );
+
+            // Mixed attention state: flush st_real layer 1 to 2 rows while keeping layer 2 at 1 row.
+            let mut st_mixed =
+                InferenceState::from_config_capped(cfg, &KvCompression::F16, 128).unwrap();
+            st_mixed.seq_len = 2;
+            for l in [1usize, 2usize] {
+                if let LayerState::Attention {
+                    key_cache_f16,
+                    value_cache_f16,
+                    ..
+                } = &mut st_mixed.layers[l]
+                {
+                    let rows = if l == 1 { 2 } else { 1 };
+                    key_cache_f16.resize(rows * LFM2_KV_DIM, 0);
+                    value_cache_f16.resize(rows * LFM2_KV_DIM, 0);
+                }
+            }
+            {
+                let mut npu = model.lock_npu();
+                let res = model.sync_cpu_state_to_npu(&mut npu, &mut st_mixed, 2, true);
+                assert!(matches!(res, Err(SyncErr::Input(_))));
+                assert!(
+                    npu.pending_kv.as_ref().is_some(),
+                    "failed pre-sync validation must preserve pending_kv"
+                );
+            }
+            assert!(!model.prepare_cpu_decode(&mut st_mixed, 2));
+            assert!(model.take_decode_error().is_some());
+            assert!(model.lock_npu().pending_kv.as_ref().is_some());
+
+            // Incomplete PendingHybridCpuKv (missing layer 2) rejected pre-quiesce without mutation.
+            let mut partial = crate::model::xdna_llama::PendingHybridCpuKv::prepare(
+                &mut None,
+                1,
+                LFM2_D_CONV,
+                LFM2_H,
+                LFM2_KV_DIM,
+            );
+            partial.push_conv_from_kvo(0, &vec![0u8; CONV_SYNC_BYTES]);
+            partial.push_attn_bf16(
+                1,
+                &vec![0u8; LFM2_N_KV_HEADS * 1024],
+                LFM2_N_KV_HEADS,
+                LFM2_HEAD_DIM,
+                1024,
+            );
+            assert!(
+                matches!(
+                    model.validate_cpu_state_for_sync(&st_real, Some(&partial), 2, true),
+                    Err(CeraError::Backend(ref m)) if m.contains("does not match target_pos=2")
+                ),
+                "incomplete PendingHybridCpuKv missing layer 2 must fail covers_layers check"
+            );
+
+            // Uniformly Exact state at pos=2 with foreign pending_kv discards foreign pending_kv
+            // and resets synced_len / force_conv_sync before continuing.
+            let mut st_exact =
+                InferenceState::from_config_capped(cfg, &KvCompression::F16, 128).unwrap();
+            st_exact.seq_len = 2;
+            for l in [1usize, 2usize] {
+                if let LayerState::Attention {
+                    key_cache_f16,
+                    value_cache_f16,
+                    ..
+                } = &mut st_exact.layers[l]
+                {
+                    key_cache_f16.resize(2 * LFM2_KV_DIM, crate::quant::f32_to_f16(1.25));
+                    value_cache_f16.resize(2 * LFM2_KV_DIM, crate::quant::f32_to_f16(-0.75));
+                }
+            }
+            assert!(model.prepare_cpu_decode(&mut st_exact, 2));
+            {
+                let npu = model.lock_npu();
+                assert!(
+                    npu.pending_kv.as_ref().is_none(),
+                    "Exact state must discard foreign pending_kv instead of flushing"
+                );
+                assert_eq!(npu.synced_len, 0);
+                assert!(npu.force_conv_sync);
+            }
+        });
+    }
+
+    #[test]
+    fn r3_g3_embedding_hidden_outputs_match_post_output_norm_on_cpu_and_npu() {
+        // CPU decode path matches LfmModel::forward_embedding & forward_hidden_from_embedding bit-for-bit.
+        with_shim(FakeConfig::default(), || {
+            let mut npu_model =
+                XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "r3-g3-cpu".to_string())
+                    .expect("load dense LFM2");
+            npu_model.cpu_decode = true;
+            let cfg = npu_model.config().clone();
+            let emb = npu_model.embed_token_rows(&[3]).expect("embed tok 3");
+
+            let mut st_xdna =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            let mut st_cpu =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            let h_xdna = npu_model.forward_embedding(&[3], 0, &mut st_xdna);
+            let h_cpu = npu_model.cpu.forward_embedding(&[3], 0, &mut st_cpu);
+            assert_eq!(h_xdna, h_cpu);
+            assert_eq!(st_xdna.seq_len, 1);
+
+            let h2_xdna = npu_model.forward_hidden_from_embedding(&emb, 1, &mut st_xdna);
+            let h2_cpu = npu_model
+                .cpu
+                .forward_hidden_from_embedding(&emb, 1, &mut st_cpu);
+            assert_eq!(h2_xdna, h2_cpu);
+            assert_eq!(st_xdna.seq_len, 2);
+        });
+
+        // Dense NPU path applies output_norm to dec.bo_yn without running LM-head GEMV.
+        with_shim(FakeConfig::default(), || {
+            let model =
+                XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "r3-g3-npu".to_string())
+                    .expect("load dense NPU LFM2");
+            let cfg = model.config().clone();
+            let mut st =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            let _ = model.forward_embedding(&[1], 0, &mut st);
+            assert_eq!(st.seq_len, 1);
+
+            let mut pre_norm = vec![0.0f32; LFM2_H];
+            for (i, v) in pre_norm.iter_mut().enumerate() {
+                *v = ((i % 17) as f32 - 8.0) * 0.25;
+            }
+            {
+                let mut npu = model.lock_npu();
+                let dec = npu.decode.as_mut().expect("decode initialized");
+                write_le_f32_slice(dec.bo_yn.as_mut_slice(), 0, &pre_norm);
+                dec.bo_yn
+                    .sync_range_to_device(LFM2_DEC_YN_BYTES, 0)
+                    .unwrap();
+            }
+            let out_hidden = model.forward_embedding(&[2], 1, &mut st);
+            let mut expected = pre_norm.clone();
+            crate::backend::cpu::rmsnorm(
+                &mut expected,
+                model.cpu.output_norm_weight(),
+                cfg.rms_norm_eps,
+            );
+            assert_eq!(out_hidden, expected);
+            assert_eq!(st.seq_len, 2);
+
+            let emb = model.embed_token_rows(&[2]).unwrap();
+            let mut st_from =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            let _ = model.forward_hidden_from_embedding(&emb, 0, &mut st_from);
+            assert_eq!(st_from.seq_len, 1);
+            assert!(model.take_decode_error().is_none());
+        });
+
+        // MoE / host_ffn path reads host-FFN residual hidden_out and applies output_norm cleanly.
+        with_shim(FakeConfig::default(), || {
+            let model = XdnaLfm2Model::from_gguf_with_id(
+                tiny_lfm2_moe_gguf(),
+                128,
+                "r3-g3-moe".to_string(),
+            )
+            .expect("load MoE NPU LFM2");
+            assert!(model.host_ffn);
+            let cfg = model.config().clone();
+            let emb = model.embed_token_rows(&[4]).unwrap();
+            let mut st =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            let out = model.forward_embedding(&[4], 0, &mut st);
+            assert_eq!(out.len(), LFM2_H);
+            assert_eq!(st.seq_len, 1);
+            let out2 = model.forward_hidden_from_embedding(&emb, 1, &mut st);
+            assert_eq!(out2.len(), LFM2_H);
+            assert_eq!(st.seq_len, 2);
+            assert!(model.take_decode_error().is_none());
+        });
+    }
+
+    #[test]
+    fn r3_g4_rewind_fault_paths_and_panic_safety() {
+        with_shim(FakeConfig::default(), || {
+            let model =
+                XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "r3-g4-lfm2".to_string())
+                    .expect("load LFM2");
+            let cfg = model.config().clone();
+
+            // Torn state: try_truncate_kv refuses without mutation; truncate_kv & shift_kv still run host rewind.
+            let mut st =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            for pos in 0..8 {
+                let _ = model.forward(&[1], pos, &mut st);
+            }
+            model.state_torn.store(true, Ordering::SeqCst);
+
+            assert_eq!(
+                model.try_truncate_kv(&mut st, 4),
+                Err(KvRewindError::BackendUnsupported)
+            );
+            assert_eq!(st.seq_len, 8);
+
+            model.truncate_kv(&mut st, 8);
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::Backend(_))
+            ));
+
+            model.truncate_kv(&mut st, 5);
+            assert_eq!(st.seq_len, 5);
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::Backend(_))
+            ));
+
+            model.shift_kv(&mut st, 1, 2);
+            assert_eq!(st.seq_len, 3);
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::Backend(_))
+            ));
+
+            // Panic inside self.cpu.shift_kv must not poison npu mutex.
+            model.state_torn.store(false, Ordering::SeqCst);
+            let mut st_bad =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            let _ = model.forward_prefill(&[1; 4], 0, &mut st_bad);
+            let Err(shift_panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.shift_kv(&mut st_bad, 4, 1);
+            })) else {
+                panic!("shift_kv past seq_len must panic");
+            };
+            let shift_msg = shift_panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| shift_panic.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            assert!(shift_msg.contains("out of bounds"), "{shift_msg}");
+            assert!(!model.npu.is_poisoned());
+            assert_eq!(model.lock_npu().synced_len, 0);
+        });
+
+        // Quiesce failure during rewind tears state and drops mutex cleanly.
+        with_shim(
+            FakeConfig {
+                fail_runlist_wait_after: Some(2),
+                ..FakeConfig::default()
+            },
+            || {
+                let model = XdnaLfm2Model::from_gguf_with_id(
+                    tiny_lfm2_gguf(),
+                    128,
+                    "r3-g4-quiesce".to_string(),
+                )
+                .expect("load LFM2");
+                let cfg = model.config().clone();
+                let mut st =
+                    InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+                let _ = model.forward(&[1], 0, &mut st);
+                let _ = model.forward(&[2], 1, &mut st);
+                model.lock_npu().in_flight = Some(InFlightLfm2Run::DecFast {
+                    parity_idx: 0,
+                    bidx: 0,
+                });
+                assert_eq!(
+                    model.try_truncate_kv(&mut st, 1),
+                    Err(KvRewindError::BackendUnsupported)
+                );
+                assert_eq!(st.seq_len, 2);
+                assert!(model.state_torn.load(Ordering::SeqCst));
+                assert!(!model.npu.is_poisoned());
+            },
+        );
+    }
+
+    #[test]
+    fn r3_g5_mid_prefill_chunk_and_prefix_rollback_are_atomic() {
+        // Multi-chunk B=64 prefill (80 tokens): chunk 0 succeeds, chunk 1 fails on wait.
+        with_shim(
+            FakeConfig {
+                fail_runlist_wait_after: Some(1),
+                ..FakeConfig::default()
+            },
+            || {
+                let model = XdnaLfm2Model::from_gguf_with_id(
+                    tiny_lfm2_gguf(),
+                    128,
+                    "r3-g5-chunk".to_string(),
+                )
+                .expect("load LFM2");
+                let cfg = model.config().clone();
+                let mut st =
+                    InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+                let out = model.forward_prefill(&[1u32; 80], 0, &mut st);
+                assert_eq!(out, vec![0.0f32; cfg.vocab_size]);
+                assert!(model.state_torn.load(Ordering::SeqCst));
+                assert!(model.take_decode_error().is_some());
+                assert_eq!(st.seq_len, 0);
+                if let LayerState::Attention {
+                    key_cache_f16,
+                    value_cache_f16,
+                    ..
+                } = &st.layers[1]
+                {
+                    assert!(key_cache_f16.is_empty() && value_cache_f16.is_empty());
+                }
+                if let LayerState::Conv { buffer, .. } = &st.layers[0] {
+                    assert!(buffer.iter().all(|&x| x == 0.0));
+                }
+            },
+        );
+
+        // Case 1 (host_ffn): MoE per-layer prefill failing on layer 1 `run.wait` rolls back cleanly.
+        with_shim(
+            FakeConfig {
+                fail_run_wait_after: Some(1),
+                ..FakeConfig::default()
+            },
+            || {
+                let model = XdnaLfm2Model::from_gguf_with_id(
+                    tiny_lfm2_moe_gguf(),
+                    128,
+                    "r3-g5-host-ffn".to_string(),
+                )
+                .expect("load MoE LFM2");
+                assert!(model.host_ffn);
+                let cfg = model.config().clone();
+                let mut st =
+                    InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+                let out = model.forward_prefill(&[1u32; 8], 0, &mut st);
+                assert_eq!(out, vec![0.0f32; cfg.vocab_size]);
+                assert!(model.state_torn.load(Ordering::SeqCst));
+                assert!(model.take_decode_error().is_some());
+                assert_eq!(st.seq_len, 0);
+                if let LayerState::Conv { buffer, .. } = &st.layers[0] {
+                    assert!(buffer.iter().all(|&x| x == 0.0));
+                }
+            },
+        );
+
+        // Case 2: Unaligned prefix + chunk failure without manually pushing pos=31 into ConvHistory:
+        // `conv_snapshots` must snapshot and restore Conv buffer even when `has_pos(31)` is false.
+        with_shim(
+            FakeConfig {
+                fail_runlist_wait_after: Some(2),
+                ..FakeConfig::default()
+            },
+            || {
+                let model = XdnaLfm2Model::from_gguf_with_id(
+                    tiny_lfm2_gguf(),
+                    128,
+                    "r3-g5-prefix-plus-chunk".to_string(),
+                )
+                .expect("load LFM2");
+                let cfg = model.config().clone();
+                let mut st =
+                    InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+                let _ = model.forward_prefill(&[1u32; 31], 0, &mut st);
+                assert_eq!(st.seq_len, 31);
+                // Evict ConvHistory checkpoint and overwrite buffer at pos=31.
+                if let LayerState::Conv { buffer, history } = &mut st.layers[0] {
+                    history.clear();
+                    buffer.fill(4.25);
+                    assert!(!history.has_pos(31));
+                }
+                let out = model.forward_prefill(&[2u32; 5], 31, &mut st);
+                assert_eq!(out, vec![0.0f32; cfg.vocab_size]);
+                assert!(model.state_torn.load(Ordering::SeqCst));
+                assert!(model.take_decode_error().is_some());
+                assert_eq!(
+                    st.seq_len, 31,
+                    "prefix step + failed chunk must roll back to saved_seq_len=31"
+                );
+                if let LayerState::Attention {
+                    key_cache_f16,
+                    value_cache_f16,
+                    ..
+                } = &st.layers[1]
+                {
+                    assert_eq!(key_cache_f16.len(), 31 * LFM2_KV_DIM);
+                    assert_eq!(value_cache_f16.len(), 31 * LFM2_KV_DIM);
+                }
+                if let LayerState::Conv { buffer, .. } = &st.layers[0] {
+                    assert!(
+                        buffer.iter().all(|&x| (x - 4.25).abs() < 1e-6),
+                        "Conv buffer must roll back to snapshot at pos=31"
+                    );
+                }
+                let npu = model.lock_npu();
+                assert_eq!(npu.synced_len, 0);
+                assert!(npu.force_conv_sync);
+                assert!(npu.pending_kv.as_ref().is_none());
+            },
+        );
+
+        // `shift_kv` + long (>=29) prefix-step prefill fault rollback + `ConvHistory::new(0)` saved_seq_len==0.
+        with_shim(
+            FakeConfig {
+                fail_runlist_wait_after: Some(33),
+                ..FakeConfig::default()
+            },
+            || {
+                let model = XdnaLfm2Model::from_gguf_with_id(
+                    tiny_lfm2_gguf(),
+                    128,
+                    "r3-g5-long-prefix".to_string(),
+                )
+                .expect("load LFM2");
+                let cfg = model.config().clone();
+                let mut st =
+                    InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+                let _ = model.forward(&[1], 0, &mut st);
+                let _ = model.forward(&[2], 1, &mut st);
+                model.shift_kv(&mut st, 1, 1);
+                assert_eq!(st.seq_len, 1);
+                if let LayerState::Conv { buffer, .. } = &mut st.layers[0] {
+                    buffer.fill(3.75);
+                }
+                let out = model.forward_prefill(&[2u32; 35], 1, &mut st);
+                assert_eq!(out, vec![0.0f32; cfg.vocab_size]);
+                assert_eq!(st.seq_len, 1);
+                if let LayerState::Conv { buffer, .. } = &st.layers[0] {
+                    assert!(buffer.iter().all(|&x| (x - 3.75).abs() < 1e-6));
+                }
+            },
+        );
+
+        with_shim(
+            FakeConfig {
+                fail_runlist_wait_after: Some(2),
+                ..FakeConfig::default()
+            },
+            || {
+                let model = XdnaLfm2Model::from_gguf_with_id(
+                    tiny_lfm2_gguf(),
+                    128,
+                    "r3-g5-cap0".to_string(),
+                )
+                .expect("load LFM2");
+                let cfg = model.config().clone();
+                // Mismatched `ConvHistory::buf_len` (`0 != expect_conv`) is rejected upfront.
+                let mut st_bad_hist =
+                    InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+                st_bad_hist.layers[0] = LayerState::Conv {
+                    buffer: vec![9.0f32; LFM2_D_CONV * LFM2_H],
+                    history: crate::kv_cache::ConvHistory::new(0),
+                };
+                let err_bad_hist = model
+                    .validate_cpu_state_for_sync(&st_bad_hist, None, 0, true)
+                    .unwrap_err();
+                assert!(matches!(err_bad_hist, CeraError::Backend(_)));
+
+                // Empty matching-width ConvHistory at `saved_seq_len == 0` clears buffer to 0.0
+                // and empties ConvHistory after step-3 prefill failure.
+                let mut st0 =
+                    InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+                st0.layers[0] = LayerState::Conv {
+                    buffer: vec![9.0f32; LFM2_D_CONV * LFM2_H],
+                    history: crate::kv_cache::ConvHistory::new(LFM2_D_CONV * LFM2_H),
+                };
+                let out = model.forward_prefill(&[1u32; 3], 0, &mut st0);
+                assert_eq!(out, vec![0.0f32; cfg.vocab_size]);
+                assert_eq!(st0.seq_len, 0);
+                if let LayerState::Conv { buffer, history } = &st0.layers[0] {
+                    assert!(buffer.iter().all(|&x| x == 0.0));
+                    assert!(!history.has_pos(1) && !history.has_pos(2));
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn r3_g6b_g9_g10_padded_logits_preflight_and_typed_errors() {
+        with_shim(FakeConfig::default(), || {
+            let mut embd_f32 = vec![0.0f32; 64 * LFM2_H];
+            for r in 0..16usize {
+                let row = &mut embd_f32[r * LFM2_H..(r + 1) * LFM2_H];
+                row.fill(0.02 + 0.01 * (r as f32));
+            }
+            for r in 16..64usize {
+                let row = &mut embd_f32[r * LFM2_H..(r + 1) * LFM2_H];
+                row.fill(50.0);
+            }
+            let mut embd_q4 =
+                vec![0u8; crate::convert::TargetQuant::compute_tensor_bytes(2, embd_f32.len())];
+            crate::convert::quantize_tensor_data(&embd_f32, 2, &mut embd_q4).unwrap();
+            let gguf = tiny_lfm2_gguf_with_ctx_vocab_and_embd(128, 16, 64, Some(embd_q4));
+            let model = XdnaLfm2Model::from_gguf_with_id(gguf, 128, "r3-g6b-lfm2".to_string())
+                .expect("load padded LFM2");
+            let cfg = model.config().clone();
+            let mut st =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            let logits_rows = model.cpu.xdna_logits_rows();
+            assert_eq!(logits_rows, 64);
+
+            // Warm `decode` buffers first, then seed host `bo_yn` across decode & prefill buffers so unmasked padded rows (+50.0)
+            // would outrank logical rows (< 0.2), proving logits slicing stays strictly within 0..16.
+            let tok = model.forward_greedy(&[1], 0, &mut st);
+            assert!((tok as usize) < 16, "padded row selected: {tok}");
+            assert!(st.scratch.logits.len() >= logits_rows);
+            assert!(st.scratch.logits.capacity() >= logits_rows);
+            let ptr_after_first = st.scratch.logits.as_ptr();
+            let seed_dec_bo_yn = |model: &XdnaLfm2Model| {
+                let mut npu = model.lock_npu();
+                let dec = npu.decode.as_mut().unwrap();
+                write_le_f32_slice(dec.bo_yn.as_mut_slice(), 0, &vec![1.0f32; LFM2_H]);
+            };
+            seed_dec_bo_yn(&model);
+            let tok2 = model.forward_greedy(&[2], 1, &mut st);
+            assert!((tok2 as usize) < 16);
+            assert_eq!(tok2, 15);
+            assert_eq!(st.scratch.logits.as_ptr(), ptr_after_first);
+
+            seed_dec_bo_yn(&model);
+            let fwd_logits = model.forward(&[1], 2, &mut st);
+            assert_eq!(fwd_logits.len(), 16);
+            assert!(fwd_logits.capacity() >= logits_rows);
+            assert_eq!(crate::sampler::argmax(&fwd_logits), 15);
+
+            seed_dec_bo_yn(&model);
+            let emb = model.embed_token_rows(&[1]).unwrap();
+            let emb_logits = model.forward_from_embedding(&emb, 3, &mut st);
+            assert_eq!(emb_logits.len(), 16);
+            assert!(emb_logits.capacity() >= logits_rows);
+            assert_eq!(crate::sampler::argmax(&emb_logits), 15);
+
+            // `forward_prefill` for both `n <= 3` and `n >= 4`.
+            seed_dec_bo_yn(&model);
+            let pf2_logits = model.forward_prefill(&[1, 2], 4, &mut st);
+            assert_eq!(pf2_logits.len(), 16);
+            assert!(pf2_logits.capacity() >= logits_rows);
+            assert_eq!(crate::sampler::argmax(&pf2_logits), 15);
+
+            let mut st_pf4 =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            // Warm `prefill` buffers first, then seed `prefill.bo_yn` and re-verify `n >= 4` masking.
+            let _ = model.forward_prefill(&[1, 2, 3, 4], 0, &mut st_pf4);
+            {
+                let mut npu = model.lock_npu();
+                let pf = npu.prefill.as_mut().unwrap();
+                let floats = pf.bo_yn.as_slice().len() / 4;
+                write_le_f32_slice(pf.bo_yn.as_mut_slice(), 0, &vec![1.0f32; floats]);
+            }
+            let pf4_logits = model.forward_prefill(&[1, 2, 3, 4], 4, &mut st_pf4);
+            assert_eq!(pf4_logits.len(), 16);
+            assert!(pf4_logits.capacity() >= logits_rows);
+            assert_eq!(crate::sampler::argmax(&pf4_logits), 15);
+            assert!(model.take_decode_error().is_none());
+
+            // Typed error checks across public methods.
+            let _ = model.forward(&[], 0, &mut st);
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::EmptyInput)
+            ));
+            let _ = model.forward_embedding(&[], 0, &mut st);
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::EmptyInput)
+            ));
+            let _ = model.forward(&[16], 0, &mut st);
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::InvalidToken {
+                    id: 16,
+                    vocab_size: 16
+                })
+            ));
+            let _ = model.forward(&[1], 128, &mut st);
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::ContextOverflow {
+                    max_seq_len: 128,
+                    by: 1
+                })
+            ));
+
+            let mut st_lora =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            st_lora.lora = Some(crate::lora::LoraAdapterWeights::new_classifier_for_testing(
+                vec![0.1f32; 2 * LFM2_H],
+                None,
+                vec!["a".to_string(), "b".to_string()],
+            ));
+            let _ = model.forward(&[1], 0, &mut st_lora);
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::LoraUnsupportedByBackend(_))
+            ));
+            let _ = model.forward_embedding(&[1], 0, &mut st_lora);
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::LoraUnsupportedByBackend(_))
+            ));
+            let _ = model.forward_hidden_from_embedding(&[0.0f32; LFM2_H], 0, &mut st_lora);
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::LoraUnsupportedByBackend(_))
+            ));
+            let _ = model.forward_prefill(&[1; 4], 0, &mut st_lora);
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::LoraUnsupportedByBackend(_))
+            ));
+
+            // pack_conv_in_proj validates exact shape & Q4_0 byte length.
+            let bad_shape_ref = WeightRef::new(0, 1024, DType::Q4_0, LFM2_H, LFM2_H);
+            let mut wb = vec![0u8; LFM2_W_BYTES];
+            let Err(shape_err) = pack_conv_in_proj(&model.cpu, &mut wb, &bad_shape_ref) else {
+                panic!("mismatched conv in_proj shape must fail");
+            };
+            assert!(
+                format!("{shape_err:#}").contains("conv in_proj shape"),
+                "{shape_err:#}"
+            );
+
+            // preflight_xdna_lfm2 rejects non-XDNA hidden_size / 3D rank before weight loading.
+            let bad_arch = GgufBuilder::new()
+                .kv_str("general.architecture", "lfm3")
+                .build();
+            let e_arch = preflight_xdna_lfm2(&bad_arch, 128).unwrap_err();
+            assert!(format!("{e_arch:#}").contains("lfm3"), "{e_arch:#}");
+
+            let mut bad_rank = tiny_lfm2_gguf();
+            bad_rank
+                .tensors
+                .get_mut("token_embd.weight")
+                .expect("token_embd exists")
+                .shape = vec![2, 1024, 64];
+            let err = preflight_xdna_lfm2(&bad_rank, 128).unwrap_err();
+            assert!(format!("{err:#}").contains("rank 3"), "{err:#}");
+        });
+    }
+
+    #[test]
+    fn xdna_lfm2_round4_validation_rewind_aba_precedence_and_math() {
+        // 1. Preflight (called directly AND via end-to-end load) + cause-chain error checks
+        // without opening the XDNA device on failure.
+        let (_, events) = with_shim(FakeConfig::default(), || {
+            // Wrong hidden_size rejected before NPU open.
+            let mut wrong_hs = tiny_lfm2_gguf();
+            wrong_hs.metadata.insert(
+                "lfm2.embedding_length".into(),
+                crate::gguf::GgufValue::U32(512),
+            );
+            let e_hs = preflight_xdna_lfm2(&wrong_hs, 128).unwrap_err();
+            assert!(
+                format!("{e_hs:#}").contains("512") && format!("{e_hs:#}").contains("LFM2"),
+                "{e_hs:#}"
+            );
+            let e_hs_load =
+                XdnaLfm2Model::from_gguf_with_id(wrong_hs, 128, "wrong-hs".into()).unwrap_err();
+            assert!(
+                format!("{e_hs_load:#}").contains("512")
+                    && format!("{e_hs_load:#}").contains("LFM2"),
+                "{e_hs_load:#}"
+            );
+
+            // SWA rejected.
+            let mut swa = tiny_lfm2_gguf();
+            swa.metadata.insert(
+                "lfm2.attention.sliding_window".into(),
+                crate::gguf::GgufValue::U32(8),
+            );
+            let e_swa = preflight_xdna_lfm2(&swa, 128).unwrap_err();
+            assert!(format!("{e_swa:#}").contains("sliding window"), "{e_swa:#}");
+            let e_swa_load = XdnaLfm2Model::from_gguf_with_id(swa, 128, "swa".into()).unwrap_err();
+            assert!(
+                format!("{e_swa_load:#}").contains("sliding window"),
+                "{e_swa_load:#}"
+            );
+
+            // Oversized context_length (> LFM2_MAX_TOKENS) rejected directly & preserves raw substring end-to-end.
+            let over_ctx = tiny_lfm2_gguf_with_ctx((LFM2_MAX_TOKENS + 1) as u32);
+            let e_ctx_pf = preflight_xdna_lfm2(&over_ctx, LFM2_MAX_TOKENS + 1).unwrap_err();
+            assert!(
+                e_ctx_pf.to_string().contains("unsupported context length"),
+                "{e_ctx_pf}"
+            );
+            let e_ctx =
+                XdnaLfm2Model::from_gguf_with_id(over_ctx, LFM2_MAX_TOKENS + 1, "over-ctx".into())
+                    .unwrap_err();
+            assert!(
+                e_ctx.to_string().contains("unsupported context length"),
+                "{e_ctx}"
+            );
+
+            // Rank-0 scalar tensor rejected by preflight directly.
+            let mut rank0 = tiny_lfm2_gguf();
+            rank0
+                .tensors
+                .get_mut("token_embd_norm.weight")
+                .unwrap()
+                .shape
+                .clear();
+            let e_r0 = preflight_xdna_lfm2(&rank0, 128).unwrap_err();
+            assert!(
+                format!("{e_r0:#}").contains("token_embd_norm.weight")
+                    && format!("{e_r0:#}").contains("rank 0"),
+                "{e_r0:#}"
+            );
+            let e_r0_load =
+                XdnaLfm2Model::from_gguf_with_id(rank0, 128, "rank0".into()).unwrap_err();
+            assert!(
+                format!("{e_r0_load:#}").contains("token_embd_norm.weight"),
+                "{e_r0_load:#}"
+            );
+
+            // `I32` (type 26) norm and `shortconv.conv.weight` rejected by preflight directly.
+            let mut i32_norm = tiny_lfm2_gguf();
+            let n_info = i32_norm.tensors.get_mut("token_embd_norm.weight").unwrap();
+            n_info.ggml_type_id = 26;
+            n_info.dtype = DType::I32;
+            let e_i32n = preflight_xdna_lfm2(&i32_norm, 128).unwrap_err();
+            assert!(
+                format!("{e_i32n:#}").contains("token_embd_norm.weight")
+                    && format!("{e_i32n:#}").contains("unsupported dtype"),
+                "{e_i32n:#}"
+            );
+            let e_i32n_load =
+                XdnaLfm2Model::from_gguf_with_id(i32_norm, 128, "i32-norm".into()).unwrap_err();
+            assert!(
+                format!("{e_i32n_load:#}").contains("token_embd_norm.weight"),
+                "{e_i32n_load:#}"
+            );
+
+            let mut i32_conv = tiny_lfm2_gguf();
+            let c_info = i32_conv
+                .tensors
+                .get_mut("blk.0.shortconv.conv.weight")
+                .unwrap();
+            c_info.ggml_type_id = 26;
+            c_info.dtype = DType::I32;
+            let e_i32c = preflight_xdna_lfm2(&i32_conv, 128).unwrap_err();
+            assert!(
+                format!("{e_i32c:#}").contains("blk.0.shortconv.conv.weight")
+                    && format!("{e_i32c:#}").contains("unsupported dtype"),
+                "{e_i32c:#}"
+            );
+            let e_i32c_load =
+                XdnaLfm2Model::from_gguf_with_id(i32_conv, 128, "i32-conv".into()).unwrap_err();
+            assert!(
+                format!("{e_i32c_load:#}").contains("blk.0.shortconv.conv.weight"),
+                "{e_i32c_load:#}"
+            );
+
+            // `(3 * LFM2_H) x LFM2_H` Q4_0 `in_proj.weight` AND non-`in_proj` `attn_q.weight` truncated byte length.
+            let mut bad_in_proj = tiny_lfm2_gguf();
+            let expect_in = (3 * LFM2_H) * ((LFM2_H / 32) * 18);
+            let t_in = bad_in_proj
+                .tensors
+                .get_mut("blk.0.shortconv.in_proj.weight")
+                .unwrap();
+            t_in.size_bytes = expect_in - 18;
+            let e_inp = preflight_xdna_lfm2(&bad_in_proj, 128).unwrap_err();
+            assert!(
+                format!("{e_inp:#}").contains("blk.0.shortconv.in_proj.weight")
+                    && format!("{e_inp:#}").contains("byte len"),
+                "{e_inp:#}"
+            );
+            let e_inp_load =
+                XdnaLfm2Model::from_gguf_with_id(bad_in_proj, 128, "bad-in-proj".into())
+                    .unwrap_err();
+            assert!(
+                format!("{e_inp_load:#}").contains("blk.0.shortconv.in_proj.weight"),
+                "{e_inp_load:#}"
+            );
+
+            let mut bad_attn_q = tiny_lfm2_gguf();
+            bad_attn_q
+                .tensors
+                .get_mut("blk.1.attn_q.weight")
+                .unwrap()
+                .size_bytes = 18;
+            let e_aq = preflight_xdna_lfm2(&bad_attn_q, 128).unwrap_err();
+            assert!(
+                format!("{e_aq:#}").contains("blk.1.attn_q.weight")
+                    && format!("{e_aq:#}").contains("byte len"),
+                "{e_aq:#}"
+            );
+            let e_aq_load =
+                XdnaLfm2Model::from_gguf_with_id(bad_attn_q, 128, "bad-attn-q".into()).unwrap_err();
+            assert!(
+                format!("{e_aq_load:#}").contains("blk.1.attn_q.weight"),
+                "{e_aq_load:#}"
+            );
+
+            // MoE: missing / I32 / rank-0 `exp_probs_b.bias` rejected for BOTH `n_expert = 4` AND `n_expert = 1`.
+            for n_exp_case in [4u32, 1u32] {
+                let make_moe = || {
+                    if n_exp_case == 4 {
+                        tiny_lfm2_moe_gguf()
+                    } else {
+                        let base = tiny_lfm2_moe_gguf();
+                        let mut b = GgufBuilder::new()
+                            .kv_str("general.architecture", "lfm2moe")
+                            .kv_u32("lfm2moe.block_count", 3)
+                            .kv_u32("lfm2moe.embedding_length", LFM2_H as u32)
+                            .kv_u32("lfm2moe.feed_forward_length", 128)
+                            .kv_u32("lfm2moe.leading_dense_block_count", 1)
+                            .kv_u32("lfm2moe.expert_count", 1)
+                            .kv_u32("lfm2moe.expert_used_count", 1)
+                            .kv_u32("lfm2moe.expert_feed_forward_length", 64)
+                            .kv_u32("lfm2moe.expert_gating_func", 2)
+                            .kv_u32("lfm2moe.attention.head_count", LFM2_N_HEADS as u32)
+                            .kv_i32_array(
+                                "lfm2moe.attention.head_count_kv",
+                                vec![0, LFM2_N_KV_HEADS as i32, 0],
+                            )
+                            .kv_u32("lfm2moe.vocab_size", 64)
+                            .kv_u32("lfm2moe.context_length", 128)
+                            .kv_f32("lfm2moe.rope.freq_base", 10_000_000.0)
+                            .kv_f32("lfm2moe.attention.layer_norm_rms_epsilon", 1e-5)
+                            .kv_u32("lfm2moe.shortconv.l_cache", LFM2_CONV_TAPS as u32);
+                        for (name, tinfo) in &base.tensors {
+                            if name.ends_with(".ffn_gate_inp.weight") {
+                                b = b.tensor_f32(name.as_str(), &[LFM2_H, 1], &vec![0.05; LFM2_H]);
+                            } else if name.ends_with(".exp_probs_b.bias") {
+                                b = b.tensor_f32(name.as_str(), &[1], &[0.1]);
+                            } else if name.ends_with(".ffn_gate_exps.weight")
+                                || name.ends_with(".ffn_up_exps.weight")
+                            {
+                                b = b.tensor(
+                                    name.as_str(),
+                                    &[LFM2_H, 64, 1],
+                                    2,
+                                    make_q4_0_bytes(64, LFM2_H),
+                                );
+                            } else if name.ends_with(".ffn_down_exps.weight") {
+                                b = b.tensor(
+                                    name.as_str(),
+                                    &[64, LFM2_H, 1],
+                                    2,
+                                    make_q4_0_bytes(LFM2_H, 64),
+                                );
+                            } else {
+                                let off = tinfo.offset as usize;
+                                b = b.tensor(
+                                    name.as_str(),
+                                    &tinfo.shape,
+                                    tinfo.ggml_type_id,
+                                    base.mmap_data()[off..off + tinfo.size_bytes].to_vec(),
+                                );
+                            }
+                        }
+                        b.build()
+                    }
+                };
+                let mut no_exp_bias = make_moe();
+                no_exp_bias.tensors.remove("blk.1.exp_probs_b.bias");
+                let e_nb = preflight_xdna_lfm2(&no_exp_bias, 128).unwrap_err();
+                assert!(
+                    format!("{e_nb:#}").contains("exp_probs_b.bias"),
+                    "{n_exp_case}: {e_nb:#}"
+                );
+                let e_nb_load =
+                    XdnaLfm2Model::from_gguf_with_id(no_exp_bias, 128, "no-exp-b".into())
+                        .unwrap_err();
+                assert!(
+                    format!("{e_nb_load:#}").contains("exp_probs_b.bias"),
+                    "{e_nb_load:#}"
+                );
+
+                let mut rank0_exp_bias = make_moe();
+                rank0_exp_bias
+                    .tensors
+                    .get_mut("blk.1.exp_probs_b.bias")
+                    .unwrap()
+                    .shape
+                    .clear();
+                let e_r0b = preflight_xdna_lfm2(&rank0_exp_bias, 128).unwrap_err();
+                assert!(
+                    format!("{e_r0b:#}").contains("exp_probs_b.bias")
+                        && format!("{e_r0b:#}").contains("rank 0"),
+                    "{n_exp_case}: {e_r0b:#}"
+                );
+                let e_r0b_load =
+                    XdnaLfm2Model::from_gguf_with_id(rank0_exp_bias, 128, "r0-exp-b".into())
+                        .unwrap_err();
+                assert!(
+                    format!("{e_r0b_load:#}").contains("exp_probs_b.bias"),
+                    "{e_r0b_load:#}"
+                );
+
+                let mut i32_exp_bias = make_moe();
+                let b_info = i32_exp_bias
+                    .tensors
+                    .get_mut("blk.1.exp_probs_b.bias")
+                    .unwrap();
+                b_info.ggml_type_id = 26;
+                b_info.dtype = DType::I32;
+                let e_i32b = preflight_xdna_lfm2(&i32_exp_bias, 128).unwrap_err();
+                assert!(
+                    format!("{e_i32b:#}").contains("exp_probs_b.bias")
+                        && format!("{e_i32b:#}").contains("unsupported dtype"),
+                    "{n_exp_case}: {e_i32b:#}"
+                );
+                let e_i32b_load =
+                    XdnaLfm2Model::from_gguf_with_id(i32_exp_bias, 128, "i32-exp-b".into())
+                        .unwrap_err();
+                assert!(
+                    format!("{e_i32b_load:#}").contains("exp_probs_b.bias"),
+                    "{e_i32b_load:#}"
+                );
+            }
+
+            // R5-G8 #3: preflight catches `rope.freq_base = 0.0` via `LfmModel::parse_config`,
+            // while CPU load failure (`classifier.weight` len 1) passes preflight and preserves
+            // BOTH outer XDNA context and inner CPU load cause in `{e:#}`.
+            let mut bad_theta = tiny_lfm2_gguf();
+            bad_theta.metadata.insert(
+                "lfm2.rope.freq_base".into(),
+                crate::gguf::GgufValue::F32(0.0),
+            );
+            let e_theta =
+                XdnaLfm2Model::from_gguf_with_id(bad_theta, 128, "bad-theta".into()).unwrap_err();
+            let s_theta = format!("{e_theta:#}");
+            assert!(s_theta.contains("lfm2.rope.freq_base"), "{s_theta}");
+
+            let mut bad_cls = tiny_lfm2_gguf();
+            bad_cls.metadata.insert(
+                "lfm2.attention.causal".into(),
+                crate::gguf::GgufValue::Bool(true),
+            );
+            let norm_off = bad_cls.tensors["token_embd_norm.weight"].offset;
+            bad_cls.tensors.insert(
+                "classifier.weight".into(),
+                crate::gguf::TensorInfo {
+                    name: "classifier.weight".into(),
+                    shape: vec![1],
+                    dtype: DType::F32,
+                    ggml_type_id: 0,
+                    offset: norm_off,
+                    size_bytes: 4,
+                },
+            );
+            let e_cpu =
+                XdnaLfm2Model::from_gguf_with_id(bad_cls, 128, "bad-cls".into()).unwrap_err();
+            let s_cpu = format!("{e_cpu:#}");
+            assert!(
+                s_cpu.contains("failed to load CPU LFM2 weights for XDNA")
+                    && s_cpu.contains("classifier.weight"),
+                "{s_cpu}"
+            );
+
+            // Causal classifier (`lfm2.is_causal = true` + `classifier.weight`) is also rejected
+            // by `validate_xdna_lfm2_cpu` before opening the XDNA device.
+            let mut bad_cls_causal = tiny_lfm2_gguf();
+            bad_cls_causal
+                .metadata
+                .insert("lfm2.is_causal".into(), crate::gguf::GgufValue::Bool(true));
+            let cls_info = bad_cls_causal.tensors["blk.0.attn_norm.weight"].clone();
+            bad_cls_causal.tensors.insert(
+                "classifier.weight".into(),
+                crate::gguf::TensorInfo {
+                    name: "classifier.weight".into(),
+                    ..cls_info
+                },
+            );
+            let e_causal_cls =
+                XdnaLfm2Model::from_gguf_with_id(bad_cls_causal, 128, "bad-causal-cls".into())
+                    .unwrap_err();
+            let s_causal_cls = format!("{e_causal_cls:#}");
+            assert!(s_causal_cls.contains("classifier.weight"), "{s_causal_cls}");
+        });
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::DeviceOpen { .. })),
+            "preflight rejections must never open the XDNA device: {events:?}"
+        );
+
+        // Mixed-case `"Lfm2"`, `"Lfm2Moe"`, and tied GGUF WITH `output.weight` succeed.
+        with_shim(FakeConfig::default(), || {
+            let mut mixed_lfm2 = tiny_lfm2_gguf();
+            mixed_lfm2.metadata.insert(
+                "general.architecture".into(),
+                crate::gguf::GgufValue::String("Lfm2".into()),
+            );
+            mixed_lfm2.tensors.insert(
+                "output.weight".into(),
+                crate::gguf::TensorInfo {
+                    name: "output.weight".into(),
+                    shape: vec![LFM2_H, 64],
+                    dtype: DType::Q4_0,
+                    ggml_type_id: 2,
+                    offset: mixed_lfm2.tensors["token_embd.weight"].offset,
+                    size_bytes: mixed_lfm2.tensors["token_embd.weight"].size_bytes,
+                },
+            );
+            let m1 = XdnaLfm2Model::from_gguf_with_id(mixed_lfm2, 128, "mixed-lfm2".into())
+                .expect("mixed-case Lfm2 + unused output.weight must load cleanly");
+            assert_eq!(m1.config().architecture, "lfm2");
+
+            let mut mixed_moe = tiny_lfm2_moe_gguf();
+            mixed_moe.metadata.insert(
+                "general.architecture".into(),
+                crate::gguf::GgufValue::String("Lfm2Moe".into()),
+            );
+            let m2 = XdnaLfm2Model::from_gguf_with_id(mixed_moe, 128, "mixed-moe".into())
+                .expect("mixed-case Lfm2Moe must load cleanly");
+            assert_eq!(m2.config().architecture, "lfm2moe");
+
+            // `pack_conv_in_proj` rejects truncated Q4_0 byte slice cleanly.
+            let mut wb = vec![0u8; LFM2_W_BYTES];
+            let trunc_ref = WeightRef::new(0, 18, DType::Q4_0, 3 * LFM2_H, LFM2_H);
+            let Err(trunc_err) = pack_conv_in_proj(&m1.cpu, &mut wb, &trunc_ref) else {
+                panic!("truncated Q4_0 conv in_proj must fail");
+            };
+            assert!(
+                format!("{trunc_err:#}").contains("Q4_0 byte length"),
+                "{trunc_err:#}"
+            );
+        });
+
+        // 2. Runtime: ConvHistory missing fallback at seq_len==0, shift_kv synced_len clamp,
+        // torn try_truncate_kv(len == seq_len), quiesce failures, foreign pending_kv rewind,
+        // rewind_epoch ABA, forward_embedding precedence, usize::MAX ContextOverflow,
+        // PostNormHidden output_norm math, value_cache-only & kv_f16==false, configure_kv_compression.
+        with_shim(FakeConfig::default(), || {
+            let model =
+                XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "r4-runtime".into())
+                    .expect("load LFM2");
+            let cfg = model.config().clone();
+
+            // configure_kv_compression
+            assert!(model.configure_kv_compression(&KvCompression::F16).is_ok());
+            assert!(matches!(
+                model.configure_kv_compression(&KvCompression::turboquant(42)),
+                Err(CeraError::Backend(ref m)) if m.contains("TurboQuant")
+            ));
+
+            // forward_embedding torn precedence (`&[]` while torn reports torn before EmptyInput)
+            let mut st =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            model.state_torn.store(true, Ordering::SeqCst);
+            let z = model.forward_embedding(&[], 0, &mut st);
+            assert_eq!(z, vec![0.0f32; LFM2_H]);
+            assert!(
+                model
+                    .take_decode_error()
+                    .is_some_and(|e| e.to_string().contains("torn"))
+            );
+            // Torn try_truncate_kv(len == seq_len) fails cleanly.
+            assert_eq!(
+                model.try_truncate_kv(&mut st, 0),
+                Err(KvRewindError::BackendUnsupported)
+            );
+            assert!(model.state_torn.load(Ordering::SeqCst));
+            // Torn shift_kv still shifts host state and keeps synced_len == 0.
+            let _ = model.try_reset_kv(&mut st, &KvCompression::F16, 128);
+            let _ = model.forward_prefill(&[1; 6], 0, &mut st);
+            model.state_torn.store(true, Ordering::SeqCst);
+            model.shift_kv(&mut st, 2, 2);
+            assert_eq!(st.seq_len, 4);
+            assert_eq!(model.lock_npu().synced_len, 0);
+            let _ = model.try_reset_kv(&mut st, &KvCompression::F16, 128);
+
+            // Non-torn shift_kv clamps synced_len cleanly.
+            let _ = model.forward_prefill(&[1; 6], 0, &mut st);
+            model.lock_npu().synced_len = 6;
+            model.shift_kv(&mut st, 2, 2);
+            assert_eq!(st.seq_len, 4);
+            assert!(model.lock_npu().synced_len <= 2);
+
+            // `pos = usize::MAX` reports ContextOverflow { by: u32::MAX } without panic.
+            let _ = model.forward(&[1], usize::MAX, &mut st);
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::ContextOverflow { by: u32::MAX, .. })
+            ));
+            let _ = model.forward_embedding(&[1], usize::MAX, &mut st);
+            assert!(matches!(
+                model.take_decode_error(),
+                Some(CeraError::ContextOverflow { by: u32::MAX, .. })
+            ));
+
+            // Foreign pending_kv allowed in check_kv_rewind, try_truncate_kv, sync_cpu_state_to_npu,
+            // forward, forward_greedy, forward_from_embedding, and forward_prefill (both B=1 n<4,
+            // unaligned prefix->B=64 n>=align_rem+4, and aligned direct B=64 n>=4) for Exact state,
+            // resyncing Conv + Attention KV and clearing foreign NPU BO bytes.
+            let mut st_exact =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            let _ = model.forward_prefill(&[1; 3], 0, &mut st_exact);
+            assert!(model.lock_npu().pending_kv.flush_into(&mut st_exact));
+            let mut foreign_st =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            let _ = model.forward_prefill(&[1], 0, &mut foreign_st);
+            let _ = model.forward(&[1], 1, &mut foreign_st);
+            assert!(model.lock_npu().pending_kv.as_ref().is_some());
+            assert!(model.check_kv_rewind(&st_exact, 2).is_ok());
+            assert!(model.try_truncate_kv(&mut st_exact, 2).is_ok());
+            assert_eq!(st_exact.seq_len, 2);
+            assert!(model.lock_npu().pending_kv.as_ref().is_none());
+
+            // Direct sync check at target_pos=2 with matching pending_pos=1 foreign pending_kv:
+            // distinct Conv + KV markers must overwrite foreign BO contents and zero 0xAA sentinels.
+            if let LayerState::Conv { buffer, .. } = &mut st_exact.layers[0] {
+                buffer.fill(1.25);
+            }
+            if let LayerState::Attention {
+                key_cache_f16,
+                value_cache_f16,
+                ..
+            } = &mut st_exact.layers[1]
+            {
+                key_cache_f16.fill(crate::quant::f32_to_f16(2.5));
+                value_cache_f16.fill(crate::quant::f32_to_f16(-2.5));
+            }
+            let mut direct_foreign =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            let _ = model.forward_prefill(&[1], 0, &mut direct_foreign);
+            let _ = model.forward(&[1], 1, &mut direct_foreign);
+            {
+                let mut npu = model.lock_npu();
+                assert_eq!(
+                    npu.pending_kv.as_ref().map(|p| p.pending_pos()),
+                    Some(1),
+                    "direct foreign setup must arm pending_pos=1"
+                );
+                let conv_sent_off = LFM2_D_CONV * 256 * 4;
+                npu.layer_kv_blocks[0][0].as_mut_slice()[conv_sent_off..conv_sent_off + 16]
+                    .fill(0xAA);
+                let kv_sent_off = 15 * LFM2_HEAD_DIM * 2;
+                npu.layer_kv_blocks[1][0].as_mut_slice()[kv_sent_off..kv_sent_off + 16].fill(0xAA);
+                model
+                    .sync_cpu_state_to_npu(&mut npu, &mut st_exact, 2, true)
+                    .expect("Exact state with foreign pending_kv syncs cleanly");
+                assert!(npu.pending_kv.as_ref().is_none());
+                assert_eq!(npu.synced_len, 2);
+                assert!(!npu.force_conv_sync);
+                for tile_off in [0usize, 7 * TILE_BYTES] {
+                    let conv_f = f32::from_le_bytes(
+                        npu.layer_kv_blocks[0][0].as_slice()[tile_off..tile_off + 4]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    assert_eq!(conv_f, 1.25);
+                }
+                assert_eq!(
+                    &npu.layer_kv_blocks[0][0].as_slice()[conv_sent_off..conv_sent_off + 16],
+                    &[0u8; 16]
+                );
+                let k1_off = LFM2_HEAD_DIM * 2;
+                let v1_off = 1024 * 4 + LFM2_HEAD_DIM * 2;
+                let kv_slice = npu.layer_kv_blocks[1][0].as_slice();
+                assert_eq!(
+                    u16::from_le_bytes([kv_slice[k1_off], kv_slice[k1_off + 1]]),
+                    f32_to_bf16(2.5)
+                );
+                assert_eq!(
+                    u16::from_le_bytes([kv_slice[v1_off], kv_slice[v1_off + 1]]),
+                    f32_to_bf16(-2.5)
+                );
+                assert_eq!(&kv_slice[kv_sent_off..kv_sent_off + 16], &[0u8; 16]);
+            }
+
+            let emb_zero = vec![0.05f32; LFM2_H];
+            for op in 0..6 {
+                if op == 5 {
+                    let pad: Vec<u32> = (0..28).map(|i| (i as u32 % 4) + 1).collect();
+                    let _ = model.forward_prefill(&pad, st_exact.seq_len, &mut st_exact);
+                    assert!(model.lock_npu().pending_kv.flush_into(&mut st_exact));
+                    assert_eq!(st_exact.seq_len, 64);
+                }
+                let target_pos = st_exact.seq_len;
+                let op_tokens = match op {
+                    3 => 2,
+                    4 => 29,
+                    5 => 4,
+                    _ => 1,
+                };
+                let end_pos = target_pos + op_tokens;
+                let marker_conv = 1.5 + op as f32 * 0.25;
+                let marker_k = 2.5 + op as f32;
+                if let LayerState::Conv { buffer, .. } = &mut st_exact.layers[0] {
+                    buffer.fill(marker_conv);
+                }
+                if let LayerState::Attention {
+                    key_cache_f16,
+                    value_cache_f16,
+                    ..
+                } = &mut st_exact.layers[1]
+                {
+                    key_cache_f16.fill(crate::quant::f32_to_f16(marker_k));
+                    value_cache_f16.fill(crate::quant::f32_to_f16(-marker_k));
+                }
+
+                let mut foreign_st =
+                    InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+                if target_pos > 1 {
+                    let _ = model.forward_prefill(&vec![1; target_pos - 1], 0, &mut foreign_st);
+                }
+                let _ = model.forward(&[1], target_pos - 1, &mut foreign_st);
+                let conv_sent_off = LFM2_D_CONV * 256 * 4;
+                let sent_t = end_pos + 2;
+                let sent_chk = sent_t / LFM2_KV_CHUNK_T;
+                let sent_slot = sent_t % LFM2_KV_CHUNK_T;
+                let kv_sent_off = sent_chk * LFM2_KV_CHUNK_BYTES + sent_slot * LFM2_HEAD_DIM * 2;
+                {
+                    let mut npu = model.lock_npu();
+                    assert_eq!(
+                        npu.pending_kv.as_ref().map(|p| p.pending_pos()),
+                        Some(target_pos - 1),
+                        "op={op}"
+                    );
+                    npu.layer_kv_blocks[0][0].as_mut_slice()[conv_sent_off..conv_sent_off + 16]
+                        .fill(0xAA);
+                    npu.layer_kv_blocks[1][0].as_mut_slice()[kv_sent_off..kv_sent_off + 16]
+                        .fill(0xAA);
+                }
+                match op {
+                    0 => {
+                        let out = model.forward(&[2], target_pos, &mut st_exact);
+                        assert_eq!(out.len(), cfg.vocab_size);
+                        assert_eq!(st_exact.seq_len, target_pos + 1);
+                    }
+                    1 => {
+                        let tok = model.forward_greedy(&[2], target_pos, &mut st_exact);
+                        assert!((tok as usize) < cfg.vocab_size);
+                        assert_eq!(st_exact.seq_len, target_pos + 1);
+                    }
+                    2 => {
+                        let out =
+                            model.forward_from_embedding(&emb_zero, target_pos, &mut st_exact);
+                        assert_eq!(out.len(), cfg.vocab_size);
+                        assert_eq!(st_exact.seq_len, target_pos + 1);
+                    }
+                    3 => {
+                        let out = model.forward_prefill(&[2, 3], target_pos, &mut st_exact);
+                        assert_eq!(out.len(), cfg.vocab_size);
+                        assert_eq!(st_exact.seq_len, target_pos + 2);
+                    }
+                    4 => {
+                        // Unaligned start_pos=7 with n=29 >= align_rem(25)+4 enters B=64 prefill at pos=32.
+                        let toks: Vec<u32> = (0..29).map(|i| (i as u32 % 4) + 2).collect();
+                        let out = model.forward_prefill(&toks, target_pos, &mut st_exact);
+                        assert_eq!(out.len(), cfg.vocab_size);
+                        assert_eq!(st_exact.seq_len, target_pos + 29);
+                    }
+                    _ => {
+                        // Aligned start_pos=64 with n=4 enters B=64 batched prefill directly (will_prefix_step=false).
+                        let out = model.forward_prefill(&[2, 3, 4, 5], target_pos, &mut st_exact);
+                        assert_eq!(out.len(), cfg.vocab_size);
+                        assert_eq!(st_exact.seq_len, target_pos + 4);
+                    }
+                }
+                assert!(model.take_decode_error().is_none());
+                {
+                    let npu = model.lock_npu();
+                    assert_eq!(npu.synced_len, st_exact.seq_len, "op={op}");
+                    assert!(!npu.force_conv_sync, "op={op}");
+                    if op <= 3 {
+                        assert_eq!(
+                            npu.pending_kv.as_ref().map(|p| p.pending_pos()),
+                            Some(st_exact.seq_len - 1),
+                            "op={op}: B=1 decode op must arm pending_kv"
+                        );
+                    } else {
+                        assert!(
+                            npu.pending_kv.as_ref().is_none(),
+                            "op={op}: B=64 prefill must flush and clear pending_kv"
+                        );
+                    }
+                    let conv_slice = npu.layer_kv_blocks[0][0].as_slice();
+                    assert_eq!(
+                        &conv_slice[conv_sent_off..conv_sent_off + 16],
+                        &[0u8; 16],
+                        "op={op}: stale conv sentinel not cleared"
+                    );
+                    let kv_slice = npu.layer_kv_blocks[1][0].as_slice();
+                    assert_eq!(
+                        u16::from_le_bytes([kv_slice[0], kv_slice[1]]),
+                        f32_to_bf16(marker_k),
+                        "op={op}: slot-0 K not resynced"
+                    );
+                    assert_eq!(
+                        u16::from_le_bytes([kv_slice[1024 * 4], kv_slice[1024 * 4 + 1]]),
+                        f32_to_bf16(-marker_k),
+                        "op={op}: slot-0 V not resynced"
+                    );
+                    assert_eq!(
+                        &kv_slice[kv_sent_off..kv_sent_off + 16],
+                        &[0u8; 16],
+                        "op={op}: stale kv sentinel not cleared"
+                    );
+                }
+                if op <= 3 {
+                    assert!(
+                        model.lock_npu().pending_kv.flush_into(&mut st_exact),
+                        "op={op}: expected flushable pending_kv"
+                    );
+                }
+            }
+
+            // Deterministic `rewind_epoch` unlocked-window ABA sweep across `try_reset_kv`
+            // (`reset_npu_session_state`), `sync_cpu_state_to_npu`, decode (`forward`),
+            // prefill (`forward_prefill`), `prepare_cpu_decode`, and `shift_kv`.
+            let m_arc = std::sync::Arc::new(model);
+            for case in 0..7usize {
+                let mut reset_st =
+                    InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+                m_arc
+                    .try_reset_kv(&mut reset_st, &KvCompression::F16, 128)
+                    .unwrap();
+                let mut ss_pre = if case == 6 {
+                    let mut ss =
+                        InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+                    let _ = m_arc.forward_prefill(&[1, 2, 3, 4], 0, &mut ss);
+                    Some(ss)
+                } else {
+                    None
+                };
+                let mut s1 =
+                    InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+                let _ = m_arc.forward(&[1], 0, &mut s1);
+                let _ = m_arc.forward(&[2], 1, &mut s1);
+                m_arc.lock_npu().synced_len = 2;
+                let ep_before = m_arc.lock_npu().rewind_epoch;
+
+                let m_hook = std::sync::Arc::clone(&m_arc);
+                let cfg_hook = cfg.clone();
+                let want_synced;
+                let want_force;
+                let mut use_try = true;
+                let _guard = match case {
+                    0 => {
+                        want_synced = 0;
+                        want_force = false;
+                        TestTruncateHookGuard::install(move || {
+                            let mut sr = InferenceState::from_config_capped(
+                                &cfg_hook,
+                                &KvCompression::F16,
+                                128,
+                            )
+                            .unwrap();
+                            m_hook
+                                .try_reset_kv(&mut sr, &KvCompression::F16, 128)
+                                .unwrap();
+                        })
+                    }
+                    1 => {
+                        want_synced = 2;
+                        want_force = false;
+                        TestTruncateHookGuard::install(move || {
+                            let mut s_sync = InferenceState::from_config_capped(
+                                &cfg_hook,
+                                &KvCompression::F16,
+                                128,
+                            )
+                            .unwrap();
+                            if let LayerState::Attention {
+                                key_cache_f16,
+                                value_cache_f16,
+                                ..
+                            } = &mut s_sync.layers[1]
+                            {
+                                key_cache_f16.resize(2 * LFM2_KV_DIM, 0);
+                                value_cache_f16.resize(2 * LFM2_KV_DIM, 0);
+                            }
+                            s_sync.seq_len = 2;
+                            let mut npu = m_hook.lock_npu();
+                            m_hook
+                                .sync_cpu_state_to_npu(&mut npu, &mut s_sync, 2, true)
+                                .unwrap();
+                        })
+                    }
+                    2 => {
+                        want_synced = 2;
+                        want_force = false;
+                        TestTruncateHookGuard::install(move || {
+                            let mut sd = InferenceState::from_config_capped(
+                                &cfg_hook,
+                                &KvCompression::F16,
+                                128,
+                            )
+                            .unwrap();
+                            let _ = m_hook.forward(&[1], 0, &mut sd);
+                            let _ = m_hook.forward(&[2], 1, &mut sd);
+                        })
+                    }
+                    3 => {
+                        want_synced = 4;
+                        want_force = false;
+                        TestTruncateHookGuard::install(move || {
+                            let mut sp = InferenceState::from_config_capped(
+                                &cfg_hook,
+                                &KvCompression::F16,
+                                128,
+                            )
+                            .unwrap();
+                            let _ = m_hook.forward_prefill(&[1, 2, 3, 4], 0, &mut sp);
+                        })
+                    }
+                    4 => {
+                        want_synced = 0;
+                        want_force = true;
+                        TestTruncateHookGuard::install(move || {
+                            let mut sc = InferenceState::from_config_capped(
+                                &cfg_hook,
+                                &KvCompression::F16,
+                                128,
+                            )
+                            .unwrap();
+                            assert!(m_hook.prepare_cpu_decode(&mut sc, 0));
+                        })
+                    }
+                    5 => {
+                        want_synced = 0;
+                        want_force = false;
+                        use_try = false;
+                        TestTruncateHookGuard::install(move || {
+                            let mut sr = InferenceState::from_config_capped(
+                                &cfg_hook,
+                                &KvCompression::F16,
+                                128,
+                            )
+                            .unwrap();
+                            m_hook
+                                .try_reset_kv(&mut sr, &KvCompression::F16, 128)
+                                .unwrap();
+                        })
+                    }
+                    _ => {
+                        want_synced = 0;
+                        want_force = true;
+                        let mut ss = ss_pre.take().expect("case 6 prefilled state");
+                        TestTruncateHookGuard::install(move || {
+                            m_hook.shift_kv(&mut ss, 0, 2);
+                        })
+                    }
+                };
+                if use_try {
+                    m_arc.try_truncate_kv(&mut s1, 1).unwrap();
+                } else {
+                    m_arc.truncate_kv(&mut s1, 1);
+                }
+                assert!(!m_arc.state_torn.load(Ordering::SeqCst), "case={case}");
+                assert_eq!(s1.seq_len, 1, "case={case}");
+                let npu = m_arc.lock_npu();
+                assert!(
+                    npu.rewind_epoch > ep_before + 1,
+                    "case={case} epoch {} <= {}",
+                    npu.rewind_epoch,
+                    ep_before + 1
+                );
+                assert_eq!(
+                    npu.synced_len, want_synced,
+                    "case={case}: stale prev_synced must not overwrite synced_len"
+                );
+                assert_eq!(
+                    npu.force_conv_sync, want_force,
+                    "case={case}: stale force_conv_sync mismatch"
+                );
+            }
+
+            // Compressed (TurboQuant), kv_f16==false, and same-seq_len layout-corrupt rewind checks.
+            let model_ref: &XdnaLfm2Model = &m_arc;
+            let mut comp_st =
+                InferenceState::from_config_capped(&cfg, &KvCompression::turboquant(42), 128)
+                    .unwrap();
+            assert_eq!(
+                model_ref.check_kv_rewind(&comp_st, 0),
+                Err(KvRewindError::Compressed)
+            );
+            assert_eq!(
+                model_ref.try_truncate_kv(&mut comp_st, 0),
+                Err(KvRewindError::Compressed)
+            );
+            assert!(!model_ref.state_torn.load(Ordering::SeqCst));
+            let z_fwd = model_ref.forward(&[1], 0, &mut comp_st);
+            assert_eq!(z_fwd, vec![0.0f32; cfg.vocab_size]);
+            assert!(matches!(
+                model_ref.take_decode_error(),
+                Some(CeraError::Backend(ref m)) if m.contains("TurboQuant")
+            ));
+            let z_pf = model_ref.forward_prefill(&[1, 2], 0, &mut comp_st);
+            assert_eq!(z_pf, vec![0.0f32; cfg.vocab_size]);
+            assert!(matches!(
+                model_ref.take_decode_error(),
+                Some(CeraError::Backend(ref m)) if m.contains("TurboQuant")
+            ));
+            let z_hs = model_ref.hidden_states(&[1, 2], &mut comp_st);
+            assert!(z_hs.iter().all(|&v| v == 0.0));
+            assert!(matches!(
+                model_ref.take_decode_error(),
+                Some(CeraError::Backend(ref m)) if m.contains("TurboQuant")
+            ));
+            assert!(!model_ref.state_torn.load(Ordering::SeqCst));
+
+            let mut f32_bad =
+                InferenceState::from_config_capped(&cfg, &KvCompression::None, 128).unwrap();
+            f32_bad.append_kv(1, &vec![0.1f32; LFM2_KV_DIM / 2], &[]);
+            f32_bad.seq_len = 1;
+            assert!(matches!(
+                model_ref.validate_cpu_state_for_sync(&f32_bad, None, 1, false),
+                Err(CeraError::Backend(ref m)) if m.contains("is asymmetric")
+            ));
+
+            // Same-seq_len corrupt layout must be rejected (never bypassed by `len == state.seq_len`).
+            let mut same_len_bad =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            same_len_bad.seq_len = 2; // layer 1 has 0 KV cells, layer 0 ConvHistory empty!
+            assert!(matches!(
+                model_ref.check_kv_rewind(&same_len_bad, 2),
+                Err(KvRewindError::InvalidCacheLayout { .. })
+            ));
+            assert!(matches!(
+                model_ref.try_truncate_kv(&mut same_len_bad, 2),
+                Err(KvRewindError::InvalidCacheLayout { .. })
+            ));
+
+            // R5-G7: sequential F16 -> None -> F16 switching succeeds without KvCompressionConflict,
+            // including `n >= 4` batched prefill and `target_pos > 0` continuation resync under `None`.
+            let mut seq_st =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            assert!(
+                model_ref
+                    .configure_kv_compression(&KvCompression::F16)
+                    .is_ok()
+            );
+            assert!(
+                !model_ref
+                    .forward_prefill(&[1, 2], 0, &mut seq_st)
+                    .is_empty()
+            );
+            assert!(
+                model_ref
+                    .configure_kv_compression(&KvCompression::None)
+                    .is_ok()
+            );
+            model_ref
+                .try_reset_kv(&mut seq_st, &KvCompression::None, 128)
+                .unwrap();
+            assert!(
+                !model_ref
+                    .forward_prefill(&[1, 2, 3, 4], 0, &mut seq_st)
+                    .is_empty()
+            );
+            assert_eq!(seq_st.seq_len, 4);
+            assert!(
+                !model_ref
+                    .forward_prefill(&[1, 2, 3, 4], 4, &mut seq_st)
+                    .is_empty()
+            );
+            assert_eq!(seq_st.seq_len, 8);
+            assert!(
+                model_ref
+                    .configure_kv_compression(&KvCompression::F16)
+                    .is_ok()
+            );
+            model_ref
+                .try_reset_kv(&mut seq_st, &KvCompression::F16, 128)
+                .unwrap();
+            assert!(!model_ref.forward(&[1], 0, &mut seq_st).is_empty());
+            assert!(model_ref.take_decode_error().is_none());
+
+            // Two-session `acquire_session` Busy exclusion + drop release.
+            let lease1 = model_ref
+                .acquire_session()
+                .expect("first session acquires gate")
+                .expect("xdna lfm2 produces session lease");
+            assert!(matches!(model_ref.acquire_session(), Err(CeraError::Busy)));
+            drop(lease1);
+            let lease2 = model_ref
+                .acquire_session()
+                .expect("second session acquires after release")
+                .expect("xdna lfm2 produces second lease");
+            drop(lease2);
+        });
+
+        // Quiesce failure during `shift_kv` AND re-armed `!state_torn` `hidden_states` quiesce fail,
+        // plus `stalled_runs.len() == 1` wait failure retaining stalled run handle cleanly.
+        with_shim(
+            FakeConfig {
+                fail_runlist_wait_after: Some(2),
+                ..FakeConfig::default()
+            },
+            || {
+                let model =
+                    XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "q-fail".into())
+                        .expect("load");
+                let cfg = model.config().clone();
+                let mut st =
+                    InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+                let _ = model.forward(&[1], 0, &mut st);
+                let _ = model.forward(&[2], 1, &mut st);
+                model.lock_npu().in_flight = Some(InFlightLfm2Run::DecFast {
+                    parity_idx: 0,
+                    bidx: 0,
+                });
+                model.shift_kv(&mut st, 1, 1);
+                assert_eq!(st.seq_len, 1);
+                assert!(model.state_torn.load(Ordering::SeqCst));
+                assert!(!model.npu.is_poisoned());
+                let _ = model.take_decode_error();
+
+                // Re-arm `!state_torn` so `hidden_states` actually hits `quiesce_in_flight` rather than
+                // returning early on pre-existing `state_torn`.
+                model.state_torn.store(false, Ordering::SeqCst);
+                model.lock_npu().in_flight = Some(InFlightLfm2Run::DecFast {
+                    parity_idx: 0,
+                    bidx: 0,
+                });
+                let out_hs = model.hidden_states(&[1, 2], &mut st);
+                assert_eq!(out_hs, vec![0.0f32; 2 * LFM2_H]);
+                assert!(model.state_torn.load(Ordering::SeqCst));
+                assert!(
+                    model
+                        .take_decode_error()
+                        .is_some_and(|e| e.to_string().contains("quiesce"))
+                );
+                model.lock_npu().in_flight = None;
+            },
+        );
+        with_shim(
+            FakeConfig {
+                fail_run_wait_after: Some(0),
+                ..FakeConfig::default()
+            },
+            || {
+                let model =
+                    XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "stall-q".into())
+                        .expect("load");
+                let dev = XdnaDevice::open(0).unwrap();
+                let k = dev.load_kernel(&[1, 2, 3, 4], &[1]).unwrap();
+                let bo = k.alloc_bo(64, 3).unwrap();
+                let run = k.create_run(&[&bo]).unwrap();
+                model.lock_npu().stalled_runs.push(run);
+                let mut st =
+                    InferenceState::from_config_capped(model.config(), &KvCompression::F16, 128)
+                        .unwrap();
+                let out = model.forward(&[1], 0, &mut st);
+                assert_eq!(out, vec![0.0f32; model.config().vocab_size]);
+                assert!(model.state_torn.load(Ordering::SeqCst));
+                assert!(
+                    model
+                        .take_decode_error()
+                        .is_some_and(|e| e.to_string().contains("stalled run"))
+                );
+                assert_eq!(model.lock_npu().stalled_runs.len(), 1);
+                model.lock_npu().stalled_runs.clear();
+            },
+        );
+
+        // Non-unit `output_norm.weight` verified bit-for-bit on `PostNormHidden` (`forward_embedding`).
+        with_shim(FakeConfig::default(), || {
+            let g_norm = tiny_lfm2_gguf();
+            let custom_norm: Vec<f32> = (0..LFM2_H).map(|i| 0.5 + (i % 13) as f32 * 0.2).collect();
+            let norm_bytes: Vec<u8> = custom_norm.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let info = g_norm
+                .tensors
+                .get("token_embd_norm.weight")
+                .unwrap()
+                .clone();
+            let _ = info;
+            let mut b = GgufBuilder::new()
+                .kv_str("general.architecture", "lfm2")
+                .kv_u32("lfm2.block_count", 2)
+                .kv_u32("lfm2.embedding_length", LFM2_H as u32)
+                .kv_u32("lfm2.feed_forward_length", LFM2_FFN as u32)
+                .kv_u32("lfm2.attention.head_count", LFM2_N_HEADS as u32)
+                .kv_i32_array(
+                    "lfm2.attention.head_count_kv",
+                    vec![0, LFM2_N_KV_HEADS as i32],
+                )
+                .kv_u32("lfm2.vocab_size", 64)
+                .kv_u32("lfm2.context_length", 128)
+                .kv_f32("lfm2.rope.freq_base", 1_000_000.0)
+                .kv_f32("lfm2.attention.layer_norm_rms_epsilon", 1e-5)
+                .kv_u32("lfm2.shortconv.l_cache", LFM2_CONV_TAPS as u32);
+            for (name, tinfo) in &g_norm.tensors {
+                if name == "token_embd_norm.weight" {
+                    b = b.tensor_f32(name.as_str(), &tinfo.shape, &custom_norm);
+                } else {
+                    let off = tinfo.offset as usize;
+                    b = b.tensor(
+                        name.as_str(),
+                        &tinfo.shape,
+                        tinfo.ggml_type_id,
+                        g_norm.mmap_data()[off..off + tinfo.size_bytes].to_vec(),
+                    );
+                }
+            }
+            let _ = norm_bytes;
+            let m_norm = XdnaLfm2Model::from_gguf_with_id(b.build(), 128, "norm-check".into())
+                .expect("load");
+            let cfg = m_norm.config().clone();
+            let mut st =
+                InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+            let _ = m_norm.forward_embedding(&[1], 0, &mut st);
+            let pre_norm: Vec<f32> = (0..LFM2_H).map(|i| ((i % 11) as f32 - 5.0) * 0.3).collect();
+            {
+                let mut npu = m_norm.lock_npu();
+                let dec = npu.decode.as_mut().unwrap();
+                write_le_f32_slice(dec.bo_yn.as_mut_slice(), 0, &pre_norm);
+                dec.bo_yn
+                    .sync_range_to_device(LFM2_DEC_YN_BYTES, 0)
+                    .unwrap();
+            }
+            let got_h = m_norm.forward_embedding(&[2], 1, &mut st);
+            let mut want_h = pre_norm;
+            crate::backend::cpu::rmsnorm(&mut want_h, &custom_norm, cfg.rms_norm_eps);
+            assert_eq!(got_h, want_h);
+        });
+
+        // Chunk-1 `fail_runlist_wait_after` via `forward_prefill_chunked`.
+        with_shim(
+            FakeConfig {
+                fail_runlist_wait_after: Some(1),
+                ..FakeConfig::default()
+            },
+            || {
+                let model =
+                    XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "pf-chunk1".into())
+                        .expect("load");
+                let cfg = model.config().clone();
+                let mut st =
+                    InferenceState::from_config_capped(&cfg, &KvCompression::F16, 128).unwrap();
+                let cancel = AtomicBool::new(false);
+                let (consumed, logits) =
+                    model.forward_prefill_chunked(&[1u32; 128], 0, &mut st, 64, &cancel);
+                assert_eq!(consumed, 64);
+                assert!(logits.is_none());
+                assert!(model.state_torn.load(Ordering::SeqCst));
+                assert!(model.take_decode_error().is_some());
+                assert_eq!(st.seq_len, 64);
+            },
+        );
+
+        // R5-G9: `ConvHistory` eviction continuation fault rollback when `seq_len > 64` (cap=64)
+        // across both `n <= 3` (`n = 2`) and unaligned `n >= 4` (`n = 5`).
+        let (_, dry_events) = with_shim(FakeConfig::default(), || {
+            let m = XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "dry-conv".into())
+                .expect("load");
+            let mut s =
+                InferenceState::from_config_capped(m.config(), &KvCompression::F16, 128).unwrap();
+            let _ = m.forward_prefill(&[1u32; 66], 0, &mut s);
+        });
+        let pre_waits = dry_events
+            .iter()
+            .filter(|e| matches!(e, Event::RunListWait { .. }))
+            .count();
+        for cont_toks in [&[1u32, 2][..], &[1u32, 2, 3, 4, 5][..]] {
+            with_shim(
+                FakeConfig {
+                    fail_runlist_wait_after: Some(pre_waits + 1),
+                    ..FakeConfig::default()
+                },
+                || {
+                    let model = XdnaLfm2Model::from_gguf_with_id(
+                        tiny_lfm2_gguf(),
+                        128,
+                        "conv-evict-rb".into(),
+                    )
+                    .expect("load");
+                    let mut st = InferenceState::from_config_capped(
+                        model.config(),
+                        &KvCompression::F16,
+                        128,
+                    )
+                    .unwrap();
+                    let _ = model.forward_prefill(&[1u32; 66], 0, &mut st);
+                    assert_eq!(st.seq_len, 66);
+
+                    let mut saved_buf_65 = Vec::new();
+                    if let LayerState::Conv { buffer, history } = &mut st.layers[0] {
+                        for step in 1usize..=66 {
+                            buffer.fill(step as f32 * 0.25);
+                            history.push(step, buffer);
+                            if step == 65 {
+                                saved_buf_65 = buffer.clone();
+                            }
+                        }
+                    }
+                    let saved_buf_66 = match &st.layers[0] {
+                        LayerState::Conv { buffer, .. } => buffer.clone(),
+                        _ => panic!("expected conv layer 0"),
+                    };
+                    assert_ne!(saved_buf_66, saved_buf_65);
+                    {
+                        let mut npu = model.lock_npu();
+                        npu.synced_len = 66;
+                        npu.force_conv_sync = false;
+                    }
+
+                    let out = model.forward_prefill(cont_toks, 66, &mut st);
+                    assert_eq!(out, vec![0.0f32; model.config().vocab_size]);
+                    assert!(model.state_torn.load(Ordering::SeqCst));
+                    assert!(model.take_decode_error().is_some());
+                    assert_eq!(
+                        st.seq_len,
+                        66,
+                        "continuation len={} failed to roll back",
+                        cont_toks.len()
+                    );
+                    let got_buf_66 = match &st.layers[0] {
+                        LayerState::Conv { buffer, .. } => buffer.clone(),
+                        _ => panic!("expected conv layer 0"),
+                    };
+                    assert_eq!(got_buf_66, saved_buf_66);
+
+                    st.truncate_to(65);
+                    let got_buf_65 = match &st.layers[0] {
+                        LayerState::Conv { buffer, .. } => buffer.clone(),
+                        _ => panic!("expected conv layer 0"),
+                    };
+                    assert_eq!(
+                        got_buf_65,
+                        saved_buf_65,
+                        "ConvHistory partial rollback corrupted historical slot for len={}",
+                        cont_toks.len()
+                    );
+                },
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn xdna_lfm2_fault_stderr_child() {
+        with_shim(
+            FakeConfig {
+                fail_runlist_wait_after: Some(1),
+                ..FakeConfig::default()
+            },
+            || {
+                // Seed `decode.bucket_plans[0][0]` before poisoning so `Drop` exercises
+                // a live `DecFast` runlist wait failure.
+                let model =
+                    XdnaLfm2Model::from_gguf_with_id(tiny_lfm2_gguf(), 128, "lfm2-stderr".into())
+                        .unwrap();
+                let arc = std::sync::Arc::new(model);
+                let mut warm_st =
+                    InferenceState::from_config_capped(arc.config(), &KvCompression::F16, 128)
+                        .unwrap();
+                let _ = arc.forward(&[1], 0, &mut warm_st);
+                let _ = arc.forward(&[2], 1, &mut warm_st);
+
+                // 1. Poisoned mutex recovery logs `cera::xdna: LFM2 NPU mutex poisoned`.
+                let arc2 = std::sync::Arc::clone(&arc);
+                let _ = std::thread::spawn(move || {
+                    let _g = arc2.lock_npu();
+                    panic!("poison lfm2 mutex");
+                })
+                .join();
+                let mut st =
+                    InferenceState::from_config_capped(arc.config(), &KvCompression::F16, 128)
+                        .unwrap();
+                let _ = arc.forward(&[1], 0, &mut st);
+
+                // 2. `reject_input_err` and `record_device_fault` log distinct messages.
+                let _ = arc.reject_input_err(CeraError::EmptyInput, 0);
+                let _ = arc.record_device_fault("sim-device-fault".to_string(), 0);
+
+                // 3. `Drop` with in-flight run and failing wait logs `XdnaLfm2Model::drop: quiesce failed`.
+                arc.lock_npu().in_flight = Some(InFlightLfm2Run::DecFast {
+                    parity_idx: 0,
+                    bidx: 0,
+                });
+            },
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn xdna_lfm2_fault_writes_stderr_without_subscriber() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("model::xdna_lfm2::tests::xdna_lfm2_fault_stderr_child")
+            .arg("--nocapture")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("cera::xdna: LFM2 NPU mutex poisoned"),
+            "missing mutex poison stderr: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("cera::xdna: sim-device-fault"),
+            "missing record_device_fault stderr: {stderr:?}"
+        );
+        assert!(
+            stderr.contains(&format!("cera::xdna: {}", CeraError::EmptyInput)),
+            "missing reject_input_err stderr: {stderr:?}"
+        );
+        assert!(
+            stderr.contains("cera: XdnaLfm2Model::drop: quiesce failed"),
+            "missing Drop quiesce stderr: {stderr:?}"
+        );
     }
 }

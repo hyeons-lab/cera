@@ -112,6 +112,22 @@ impl MetalContext {
         crate::model::take_fault(&self.cmd_error)
     }
 
+    /// Return whether a command-buffer failure is currently recorded without clearing it.
+    pub(crate) fn has_cmd_error(&self) -> bool {
+        self.cmd_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_cmd_error_for_test(&self, op: &str) {
+        crate::model::record_first_fault(
+            &self.cmd_error,
+            CeraError::Backend(format!("Metal {op}: simulated command buffer error")),
+        );
+    }
+
     /// Upload f32 data to a GPU buffer (shared storage, unified memory).
     pub fn upload_f32(&self, data: &[f32]) -> Buffer {
         let size = std::mem::size_of_val(data) as u64;

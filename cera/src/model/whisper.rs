@@ -71,55 +71,69 @@ impl WhisperConfig {
     /// Read Whisper hyperparameters from GGUF metadata, with fallbacks for
     /// alternate key namings from various conversion scripts.
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self> {
-        let get_u = |k: &str| gguf.get_u32(k).map(|v| v as usize);
+        let first_u = |keys: &[&str]| -> Result<Option<usize>> {
+            Ok(gguf.first_typed_u32(keys)?.map(|v| v as usize))
+        };
 
-        let n_audio_layer = get_u(KEY_AUDIO_BLOCK_COUNT)
-            .or_else(|| get_u("whisper.encoder.block_count"))
-            .or_else(|| get_u("whisper.audio.layer_count"))
-            .context("missing whisper.audio.block_count")?;
+        let n_audio_layer = first_u(&[
+            KEY_AUDIO_BLOCK_COUNT,
+            "whisper.encoder.block_count",
+            "whisper.audio.layer_count",
+        ])?
+        .context("missing whisper.audio.block_count")?;
 
-        let n_audio_embd = get_u(KEY_AUDIO_EMBD)
-            .or_else(|| get_u("whisper.encoder.embedding_length"))
+        let n_audio_embd = first_u(&[KEY_AUDIO_EMBD, "whisper.encoder.embedding_length"])?
             .context("missing whisper.audio.embedding_length")?;
 
-        let n_audio_head = get_u(KEY_AUDIO_HEAD_COUNT)
-            .or_else(|| get_u("whisper.encoder.attention.head_count"))
-            .or_else(|| get_u("whisper.audio.head_count"))
-            .context("missing whisper.audio.attention.head_count")?;
+        let n_audio_head = first_u(&[
+            KEY_AUDIO_HEAD_COUNT,
+            "whisper.encoder.attention.head_count",
+            "whisper.audio.head_count",
+        ])?
+        .context("missing whisper.audio.attention.head_count")?;
 
-        let n_audio_mel_bins = get_u(KEY_AUDIO_MEL_BINS)
-            .or_else(|| get_u("whisper.audio.n_mel"))
-            .or_else(|| get_u("whisper.audio.n_mels"))
-            .unwrap_or(80);
+        let n_audio_mel_bins = first_u(&[
+            KEY_AUDIO_MEL_BINS,
+            "whisper.audio.n_mel",
+            "whisper.audio.n_mels",
+        ])?
+        .unwrap_or(80);
 
-        let n_audio_ctx = get_u(KEY_AUDIO_CONTEXT_LENGTH)
-            .or_else(|| get_u("whisper.encoder.context_length"))
-            .or_else(|| get_u("whisper.audio.ctx"))
-            .unwrap_or(1500);
+        let n_audio_ctx = first_u(&[
+            KEY_AUDIO_CONTEXT_LENGTH,
+            "whisper.encoder.context_length",
+            "whisper.audio.ctx",
+        ])?
+        .unwrap_or(1500);
 
-        let n_text_layer = get_u(KEY_TEXT_BLOCK_COUNT)
-            .or_else(|| get_u("whisper.decoder.block_count"))
-            .or_else(|| get_u("whisper.text.layer_count"))
-            .context("missing whisper.text.block_count")?;
+        let n_text_layer = first_u(&[
+            KEY_TEXT_BLOCK_COUNT,
+            "whisper.decoder.block_count",
+            "whisper.text.layer_count",
+        ])?
+        .context("missing whisper.text.block_count")?;
 
-        let n_text_embd = get_u(KEY_TEXT_EMBD)
-            .or_else(|| get_u("whisper.decoder.embedding_length"))
-            .unwrap_or(n_audio_embd);
+        let n_text_embd =
+            first_u(&[KEY_TEXT_EMBD, "whisper.decoder.embedding_length"])?.unwrap_or(n_audio_embd);
 
-        let n_text_head = get_u(KEY_TEXT_HEAD_COUNT)
-            .or_else(|| get_u("whisper.decoder.attention.head_count"))
-            .or_else(|| get_u("whisper.text.head_count"))
-            .context("missing whisper.text.attention.head_count")?;
+        let n_text_head = first_u(&[
+            KEY_TEXT_HEAD_COUNT,
+            "whisper.decoder.attention.head_count",
+            "whisper.text.head_count",
+        ])?
+        .context("missing whisper.text.attention.head_count")?;
 
-        let n_text_ctx = get_u(KEY_TEXT_CONTEXT_LENGTH)
-            .or_else(|| get_u("whisper.decoder.context_length"))
-            .or_else(|| get_u("whisper.text.ctx"))
-            .unwrap_or(448);
+        let n_text_ctx = first_u(&[
+            KEY_TEXT_CONTEXT_LENGTH,
+            "whisper.decoder.context_length",
+            "whisper.text.ctx",
+        ])?
+        .unwrap_or(448);
 
         // Derive vocab size: check whisper.vocab_size, tensor metadata, or tokenizer array
-        let n_vocab = if let Some(v) = get_u("whisper.vocab_size") {
-            v
-        } else if let Ok((_off, rows, _cols, _dtype)) = find_tensor_meta(
+        let n_vocab = if let Some(v) = gguf.typed_u32("whisper.vocab_size")? {
+            v as usize
+        } else if let Some((_off, rows, _cols, _dtype)) = try_find_tensor_meta(
             gguf,
             &[
                 "decoder.token_embeddings.weight",
@@ -129,17 +143,23 @@ impl WhisperConfig {
                 "output.weight",
                 "model.output.weight",
             ],
-        ) {
+        )? {
             rows
-        } else if let Some(tokens) = gguf.get_string_array("tokenizer.ggml.tokens") {
+        } else if let Some(tokens) = gguf.typed_string_array("tokenizer.ggml.tokens")? {
             tokens.len()
         } else {
             // Default Whisper v2/v3 vocabulary size fallback
             51865
         };
 
-        ensure!(n_audio_layer > 0, "n_audio_layer must be > 0");
-        ensure!(n_text_layer > 0, "n_text_layer must be > 0");
+        ensure!(
+            (1..=256).contains(&n_audio_layer),
+            "n_audio_layer ({n_audio_layer}) must be in 1..=256"
+        );
+        ensure!(
+            (1..=256).contains(&n_text_layer),
+            "n_text_layer ({n_text_layer}) must be in 1..=256"
+        );
         ensure!(n_audio_head > 0, "n_audio_head must be > 0");
         ensure!(n_text_head > 0, "n_text_head must be > 0");
         ensure!(
@@ -159,7 +179,10 @@ impl WhisperConfig {
             n_audio_ctx == 1500,
             "unsupported whisper n_audio_ctx {n_audio_ctx}, expected 1500"
         );
-        ensure!(n_text_ctx > 0, "n_text_ctx must be > 0");
+        ensure!(
+            (1..=65536).contains(&n_text_ctx),
+            "n_text_ctx ({n_text_ctx}) must be in 1..=65536"
+        );
 
         Ok(Self {
             n_audio_layer,
@@ -415,13 +438,17 @@ impl WhisperWeights {
             gguf,
             &["encoder", "model.encoder", "whisper.encoder"],
             "positional_embedding",
-        )
+        )?
         .unwrap_or_else(|| {
             // Generate standard sinusoidal positional embeddings if omitted
             generate_sinusoidal_embeddings(config.n_audio_ctx, config.n_audio_embd)
         });
+        let required_pos_len = config
+            .n_audio_ctx
+            .checked_mul(config.n_audio_embd)
+            .context("encoder positional embedding size overflow")?;
         ensure!(
-            positional_embedding.len() >= config.n_audio_ctx * config.n_audio_embd,
+            positional_embedding.len() >= required_pos_len,
             "encoder positional embedding length {} < required config.n_audio_ctx ({}) * n_audio_embd ({})",
             positional_embedding.len(),
             config.n_audio_ctx,
@@ -440,25 +467,25 @@ impl WhisperWeights {
             let attn_ln_b = find_vec_f32(gguf, &prefixes, "attn_ln.bias")?;
 
             let attn_q_w = find_mmap_weight(gguf, &prefixes, "attn.query.weight")?;
-            let attn_q_b = find_opt_vec_f32(gguf, &prefixes, "attn.query.bias");
+            let attn_q_b = find_opt_vec_f32(gguf, &prefixes, "attn.query.bias")?;
 
             let attn_k_w = find_mmap_weight(gguf, &prefixes, "attn.key.weight")?;
-            let attn_k_b = find_opt_vec_f32(gguf, &prefixes, "attn.key.bias");
+            let attn_k_b = find_opt_vec_f32(gguf, &prefixes, "attn.key.bias")?;
 
             let attn_v_w = find_mmap_weight(gguf, &prefixes, "attn.value.weight")?;
-            let attn_v_b = find_opt_vec_f32(gguf, &prefixes, "attn.value.bias");
+            let attn_v_b = find_opt_vec_f32(gguf, &prefixes, "attn.value.bias")?;
 
             let attn_out_w = find_mmap_weight(gguf, &prefixes, "attn.out.weight")?;
-            let attn_out_b = find_opt_vec_f32(gguf, &prefixes, "attn.out.bias");
+            let attn_out_b = find_opt_vec_f32(gguf, &prefixes, "attn.out.bias")?;
 
             let mlp_ln_w = find_vec_f32(gguf, &prefixes, "mlp_ln.weight")?;
             let mlp_ln_b = find_vec_f32(gguf, &prefixes, "mlp_ln.bias")?;
 
             let mlp_0_w = find_mmap_weight(gguf, &prefixes, "mlp.0.weight")?;
-            let mlp_0_b = find_opt_vec_f32(gguf, &prefixes, "mlp.0.bias");
+            let mlp_0_b = find_opt_vec_f32(gguf, &prefixes, "mlp.0.bias")?;
 
             let mlp_2_w = find_mmap_weight(gguf, &prefixes, "mlp.2.weight")?;
-            let mlp_2_b = find_opt_vec_f32(gguf, &prefixes, "mlp.2.bias");
+            let mlp_2_b = find_opt_vec_f32(gguf, &prefixes, "mlp.2.bias")?;
 
             ensure!(
                 attn_ln_w.len() == config.n_audio_embd && attn_ln_b.len() == config.n_audio_embd,
@@ -549,30 +576,16 @@ impl WhisperWeights {
             });
         }
 
-        let ln_post_w = find_vec_f32(
+        let ln_post_w = find_vec_f32_any(
             gguf,
             &["encoder", "model.encoder", "whisper.encoder"],
-            "ln_post.weight",
-        )
-        .or_else(|_| {
-            find_vec_f32(
-                gguf,
-                &["encoder", "model.encoder", "whisper.encoder"],
-                "ln.weight",
-            )
-        })?;
-        let ln_post_b = find_vec_f32(
+            &["ln_post.weight", "ln.weight"],
+        )?;
+        let ln_post_b = find_vec_f32_any(
             gguf,
             &["encoder", "model.encoder", "whisper.encoder"],
-            "ln_post.bias",
-        )
-        .or_else(|_| {
-            find_vec_f32(
-                gguf,
-                &["encoder", "model.encoder", "whisper.encoder"],
-                "ln.bias",
-            )
-        })?;
+            &["ln_post.bias", "ln.bias"],
+        )?;
         ensure!(
             ln_post_w.len() == config.n_audio_embd && ln_post_b.len() == config.n_audio_embd,
             "encoder ln_post size mismatch"
@@ -607,8 +620,12 @@ impl WhisperWeights {
             &["decoder", "model.decoder", "whisper.decoder"],
             "positional_embedding",
         )?;
+        let required_dec_pos_len = config
+            .n_text_ctx
+            .checked_mul(config.n_text_embd)
+            .context("decoder positional embedding size overflow")?;
         ensure!(
-            dec_positional_embedding.len() >= config.n_text_ctx * config.n_text_embd,
+            dec_positional_embedding.len() >= required_dec_pos_len,
             "decoder positional embedding tensor is shorter than required n_text_ctx * n_text_embd"
         );
 
@@ -623,40 +640,40 @@ impl WhisperWeights {
             let attn_ln_b = find_vec_f32(gguf, &prefixes, "attn_ln.bias")?;
 
             let attn_q_w = find_mmap_weight(gguf, &prefixes, "attn.query.weight")?;
-            let attn_q_b = find_opt_vec_f32(gguf, &prefixes, "attn.query.bias");
+            let attn_q_b = find_opt_vec_f32(gguf, &prefixes, "attn.query.bias")?;
 
             let attn_k_w = find_mmap_weight(gguf, &prefixes, "attn.key.weight")?;
-            let attn_k_b = find_opt_vec_f32(gguf, &prefixes, "attn.key.bias");
+            let attn_k_b = find_opt_vec_f32(gguf, &prefixes, "attn.key.bias")?;
 
             let attn_v_w = find_mmap_weight(gguf, &prefixes, "attn.value.weight")?;
-            let attn_v_b = find_opt_vec_f32(gguf, &prefixes, "attn.value.bias");
+            let attn_v_b = find_opt_vec_f32(gguf, &prefixes, "attn.value.bias")?;
 
             let attn_out_w = find_mmap_weight(gguf, &prefixes, "attn.out.weight")?;
-            let attn_out_b = find_opt_vec_f32(gguf, &prefixes, "attn.out.bias");
+            let attn_out_b = find_opt_vec_f32(gguf, &prefixes, "attn.out.bias")?;
 
             let cross_attn_ln_w = find_vec_f32(gguf, &prefixes, "cross_attn_ln.weight")?;
             let cross_attn_ln_b = find_vec_f32(gguf, &prefixes, "cross_attn_ln.bias")?;
 
             let cross_attn_q_w = find_mmap_weight(gguf, &prefixes, "cross_attn.query.weight")?;
-            let cross_attn_q_b = find_opt_vec_f32(gguf, &prefixes, "cross_attn.query.bias");
+            let cross_attn_q_b = find_opt_vec_f32(gguf, &prefixes, "cross_attn.query.bias")?;
 
             let cross_attn_k_w = find_mmap_weight(gguf, &prefixes, "cross_attn.key.weight")?;
-            let cross_attn_k_b = find_opt_vec_f32(gguf, &prefixes, "cross_attn.key.bias");
+            let cross_attn_k_b = find_opt_vec_f32(gguf, &prefixes, "cross_attn.key.bias")?;
 
             let cross_attn_v_w = find_mmap_weight(gguf, &prefixes, "cross_attn.value.weight")?;
-            let cross_attn_v_b = find_opt_vec_f32(gguf, &prefixes, "cross_attn.value.bias");
+            let cross_attn_v_b = find_opt_vec_f32(gguf, &prefixes, "cross_attn.value.bias")?;
 
             let cross_attn_out_w = find_mmap_weight(gguf, &prefixes, "cross_attn.out.weight")?;
-            let cross_attn_out_b = find_opt_vec_f32(gguf, &prefixes, "cross_attn.out.bias");
+            let cross_attn_out_b = find_opt_vec_f32(gguf, &prefixes, "cross_attn.out.bias")?;
 
             let mlp_ln_w = find_vec_f32(gguf, &prefixes, "mlp_ln.weight")?;
             let mlp_ln_b = find_vec_f32(gguf, &prefixes, "mlp_ln.bias")?;
 
             let mlp_0_w = find_mmap_weight(gguf, &prefixes, "mlp.0.weight")?;
-            let mlp_0_b = find_opt_vec_f32(gguf, &prefixes, "mlp.0.bias");
+            let mlp_0_b = find_opt_vec_f32(gguf, &prefixes, "mlp.0.bias")?;
 
             let mlp_2_w = find_mmap_weight(gguf, &prefixes, "mlp.2.weight")?;
-            let mlp_2_b = find_opt_vec_f32(gguf, &prefixes, "mlp.2.bias");
+            let mlp_2_b = find_opt_vec_f32(gguf, &prefixes, "mlp.2.bias")?;
 
             ensure!(
                 attn_ln_w.len() == config.n_text_embd && attn_ln_b.len() == config.n_text_embd,
@@ -806,30 +823,16 @@ impl WhisperWeights {
             });
         }
 
-        let dec_ln_post_w = find_vec_f32(
+        let dec_ln_post_w = find_vec_f32_any(
             gguf,
             &["decoder", "model.decoder", "whisper.decoder"],
-            "ln_post.weight",
-        )
-        .or_else(|_| {
-            find_vec_f32(
-                gguf,
-                &["decoder", "model.decoder", "whisper.decoder"],
-                "ln.weight",
-            )
-        })?;
-        let dec_ln_post_b = find_vec_f32(
+            &["ln_post.weight", "ln.weight"],
+        )?;
+        let dec_ln_post_b = find_vec_f32_any(
             gguf,
             &["decoder", "model.decoder", "whisper.decoder"],
-            "ln_post.bias",
-        )
-        .or_else(|_| {
-            find_vec_f32(
-                gguf,
-                &["decoder", "model.decoder", "whisper.decoder"],
-                "ln.bias",
-            )
-        })?;
+            &["ln_post.bias", "ln.bias"],
+        )?;
         ensure!(
             dec_ln_post_w.len() == config.n_text_embd && dec_ln_post_b.len() == config.n_text_embd,
             "decoder ln_post size mismatch"
@@ -915,11 +918,14 @@ impl WhisperDecoderKVCache {
     pub fn new(config: &WhisperConfig) -> Self {
         let max_ctx = config.n_text_ctx;
         let d_model = config.n_text_embd;
+        let kv_len = max_ctx
+            .checked_mul(d_model)
+            .expect("WhisperDecoderKVCache size overflow");
         let mut layers = Vec::with_capacity(config.n_text_layer);
         for _ in 0..config.n_text_layer {
             layers.push(WhisperDecoderLayerKV {
-                k: vec![0.0f32; max_ctx * d_model],
-                v: vec![0.0f32; max_ctx * d_model],
+                k: vec![0.0f32; kv_len],
+                v: vec![0.0f32; kv_len],
             });
         }
         Self { layers, seq_len: 0 }
@@ -2354,16 +2360,16 @@ impl WhisperModel {
 
 // ── Helpers for loading and candidate matching ──────────────────────────────
 
-fn find_tensor_meta(
+fn try_find_tensor_meta(
     gguf: &GgufFile,
     names: &[&str],
-) -> Result<(usize, usize, usize, crate::tensor::DType)> {
+) -> Result<Option<(usize, usize, usize, crate::tensor::DType)>> {
     for &name in names {
-        if let Ok(meta) = gguf.tensor_meta(name) {
-            return Ok(meta);
+        if let Some(meta) = gguf.try_tensor_meta(name)? {
+            return Ok(Some(meta));
         }
     }
-    bail!("metadata not found for candidates: {:?}", names)
+    Ok(None)
 }
 
 /// How an NPU request is named in error text: `Hexagon` for an explicit
@@ -2408,36 +2414,40 @@ fn find_mmap_weight_opt(
     Ok(None)
 }
 
-fn find_vec_f32(gguf: &GgufFile, prefixes: &[&str], suffix: &str) -> Result<Vec<f32>> {
-    for &pfx in prefixes {
-        let full = if pfx.is_empty() {
-            suffix.to_string()
-        } else if suffix.is_empty() {
-            pfx.to_string()
-        } else {
-            format!("{pfx}.{suffix}")
-        };
-        if let Ok(t) = gguf.get_tensor(&full) {
-            return Ok(t.to_f32_vec());
-        }
-    }
-    bail!("could not find tensor for suffix `{suffix}` with prefixes {prefixes:?}")
+fn prefixed_candidates(prefixes: &[&str], suffix: &str) -> Vec<String> {
+    prefixes
+        .iter()
+        .map(|&pfx| {
+            if pfx.is_empty() {
+                suffix.to_string()
+            } else if suffix.is_empty() {
+                pfx.to_string()
+            } else {
+                format!("{pfx}.{suffix}")
+            }
+        })
+        .collect()
 }
 
-fn find_opt_vec_f32(gguf: &GgufFile, prefixes: &[&str], suffix: &str) -> Option<Vec<f32>> {
-    for &pfx in prefixes {
-        let full = if pfx.is_empty() {
-            suffix.to_string()
-        } else if suffix.is_empty() {
-            pfx.to_string()
-        } else {
-            format!("{pfx}.{suffix}")
-        };
-        if let Ok(t) = gguf.get_tensor(&full) {
-            return Some(t.to_f32_vec());
-        }
+fn find_vec_f32(gguf: &GgufFile, prefixes: &[&str], suffix: &str) -> Result<Vec<f32>> {
+    find_vec_f32_any(gguf, prefixes, &[suffix])
+}
+
+fn find_vec_f32_any(gguf: &GgufFile, prefixes: &[&str], suffixes: &[&str]) -> Result<Vec<f32>> {
+    let mut candidates = Vec::with_capacity(prefixes.len() * suffixes.len());
+    for &suffix in suffixes {
+        candidates.extend(prefixed_candidates(prefixes, suffix));
     }
-    None
+    gguf.load_first_f32_vec(&candidates).with_context(|| {
+        format!(
+            "could not find or decode tensor for suffixes {suffixes:?} with prefixes {prefixes:?}"
+        )
+    })
+}
+
+fn find_opt_vec_f32(gguf: &GgufFile, prefixes: &[&str], suffix: &str) -> Result<Option<Vec<f32>>> {
+    let candidates = prefixed_candidates(prefixes, suffix);
+    gguf.load_first_optional_f32_vec(&candidates)
 }
 
 fn load_conv1d(
@@ -2453,11 +2463,12 @@ fn load_conv1d(
     for &base in base_names {
         let w_name = format!("{base}.weight");
         let b_name = format!("{base}.bias");
-        if let Ok(w_t) = gguf.get_tensor(&w_name)
-            && let Ok(b_t) = gguf.get_tensor(&b_name)
-        {
-            weight_opt = Some(w_t.to_f32_vec());
-            bias_opt = Some(b_t.to_f32_vec());
+        if let (Some(w), Some(b)) = (
+            gguf.load_optional_f32_vec(&w_name)?,
+            gguf.load_optional_f32_vec(&b_name)?,
+        ) {
+            weight_opt = Some(w);
+            bias_opt = Some(b);
             break;
         }
     }
@@ -2471,8 +2482,12 @@ fn load_conv1d(
         "conv bias length ({}) != out_channels ({out_channels})",
         bias.len()
     );
+    let expected_weight_elems = out_channels
+        .checked_mul(in_channels)
+        .and_then(|v| v.checked_mul(kernel_size))
+        .context("conv weight elements overflow")?;
     ensure!(
-        weight.len() == out_channels * in_channels * kernel_size,
+        weight.len() == expected_weight_elems,
         "conv weight elements ({}) != out_channels ({}) * in_channels ({}) * kernel_size ({})",
         weight.len(),
         out_channels,
@@ -3156,5 +3171,134 @@ mod tests {
         let err = linear_proj(&zero_w, None, &x, &mut y, 2, None)
             .expect_err("undersized batched input must error, not silently skip");
         assert!(err.to_string().contains("linear_proj shape mismatch"));
+    }
+
+    #[test]
+    fn whisper_propagates_corrupt_primary_candidate_errors() {
+        let bad_embd = crate::gguf::GgufBuilder::new()
+            .kv_str(KEY_ARCH, "whisper")
+            .kv_u32(KEY_AUDIO_BLOCK_COUNT, 1)
+            .kv_u32(KEY_AUDIO_EMBD, 4)
+            .kv_u32(KEY_AUDIO_HEAD_COUNT, 1)
+            .kv_u32(KEY_AUDIO_MEL_BINS, 80)
+            .kv_u32(KEY_AUDIO_CONTEXT_LENGTH, 1500)
+            .kv_u32(KEY_TEXT_BLOCK_COUNT, 1)
+            .kv_u32(KEY_TEXT_EMBD, 4)
+            .kv_u32(KEY_TEXT_HEAD_COUNT, 1)
+            .tensor(
+                "decoder.token_embeddings.weight",
+                &[4, 8, 2],
+                0,
+                vec![0u8; 64 * 4],
+            )
+            .build();
+        let embd_err = format!(
+            "{:#}",
+            WhisperConfig::from_gguf(&bad_embd).expect_err("rank-3 token_embeddings must error")
+        );
+        assert!(
+            embd_err.contains("decoder.token_embeddings.weight") || embd_err.contains("rank 3"),
+            "{embd_err}"
+        );
+
+        let bad_ln = crate::gguf::GgufBuilder::new()
+            .tensor("encoder.ln_post.weight", &[4], 26, vec![0u8; 16])
+            .tensor_f32("encoder.ln.weight", &[4], &[1.0; 4])
+            .build();
+        let ln_err = format!(
+            "{:#}",
+            find_vec_f32_any(
+                &bad_ln,
+                &["encoder", "model.encoder"],
+                &["ln_post.weight", "ln.weight"],
+            )
+            .expect_err("I32 ln_post.weight must fail instead of falling back")
+        );
+        assert!(
+            ln_err.contains("encoder.ln_post.weight") && ln_err.contains("I32"),
+            "{ln_err}"
+        );
+
+        // `load_conv1d` negative pins: bad bias length, bad element count, and usize overflow.
+        let bad_conv_len = crate::gguf::GgufBuilder::new()
+            .tensor_f32("encoder.conv1.weight", &[1, 5, 2], &[0.0; 10])
+            .tensor_f32("encoder.conv1.bias", &[2], &[0.0; 2])
+            .build();
+        let conv_len_err = format!(
+            "{:#}",
+            load_conv1d(&bad_conv_len, &["encoder.conv1"], 2, 4, 3)
+                .expect_err("short conv weight must fail")
+        );
+        assert!(
+            conv_len_err.contains("conv weight elements"),
+            "{conv_len_err}"
+        );
+
+        let bad_conv_bias = crate::gguf::GgufBuilder::new()
+            .tensor_f32("encoder.conv1.weight", &[3, 4, 2], &[0.0; 24])
+            .tensor_f32("encoder.conv1.bias", &[1], &[0.0; 1])
+            .build();
+        let conv_bias_err = format!(
+            "{:#}",
+            load_conv1d(&bad_conv_bias, &["encoder.conv1"], 2, 4, 3)
+                .expect_err("short conv bias must fail")
+        );
+        assert!(
+            conv_bias_err.contains("conv bias length"),
+            "{conv_bias_err}"
+        );
+
+        let ovf_err = format!(
+            "{:#}",
+            load_conv1d(&bad_conv_bias, &["encoder.conv1"], 1, usize::MAX, 3)
+                .expect_err("conv size overflow must fail")
+        );
+        assert!(ovf_err.contains("overflow"), "{ovf_err}");
+
+        // `R8-G3b` typed metadata & layer/context caps on `WhisperConfig::from_gguf`.
+        let mistyped_layers = crate::gguf::GgufBuilder::new()
+            .kv_str(KEY_ARCH, "whisper")
+            .kv_str(KEY_AUDIO_BLOCK_COUNT, "bad")
+            .build();
+        let err_type = format!(
+            "{:#}",
+            WhisperConfig::from_gguf(&mistyped_layers).expect_err("string block_count must fail")
+        );
+        assert!(err_type.contains("must be stored as a u32"), "{err_type}");
+
+        let bad_tokens_meta = crate::gguf::GgufBuilder::new()
+            .kv_str(KEY_ARCH, "whisper")
+            .kv_u32(KEY_AUDIO_BLOCK_COUNT, 1)
+            .kv_u32(KEY_AUDIO_EMBD, 4)
+            .kv_u32(KEY_AUDIO_HEAD_COUNT, 1)
+            .kv_u32(KEY_TEXT_BLOCK_COUNT, 1)
+            .kv_u32(KEY_TEXT_EMBD, 4)
+            .kv_u32(KEY_TEXT_HEAD_COUNT, 1)
+            .kv_u32("tokenizer.ggml.tokens", 123)
+            .build();
+        let err_tok = format!(
+            "{:#}",
+            WhisperConfig::from_gguf(&bad_tokens_meta)
+                .expect_err("u32 tokenizer.ggml.tokens must fail")
+        );
+        assert!(
+            err_tok.contains("must be stored as a string array"),
+            "{err_tok}"
+        );
+
+        let huge_layers = crate::gguf::GgufBuilder::new()
+            .kv_str(KEY_ARCH, "whisper")
+            .kv_u32(KEY_AUDIO_BLOCK_COUNT, 1 << 20)
+            .kv_u32(KEY_AUDIO_EMBD, 4)
+            .kv_u32(KEY_AUDIO_HEAD_COUNT, 1)
+            .kv_u32(KEY_TEXT_BLOCK_COUNT, 1)
+            .kv_u32(KEY_TEXT_EMBD, 4)
+            .kv_u32(KEY_TEXT_HEAD_COUNT, 1)
+            .build();
+        let err_cap = format!(
+            "{:#}",
+            WhisperConfig::from_gguf(&huge_layers).expect_err("huge audio block_count must fail")
+        );
+        assert!(err_cap.contains("1..=256"), "{err_cap}");
     }
 }

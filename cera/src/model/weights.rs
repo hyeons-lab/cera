@@ -99,6 +99,22 @@ impl std::fmt::Debug for MmapWeight {
 }
 
 impl MmapWeight {
+    /// Whether `dtype` is supported by `MmapWeight::gemv` and `MmapWeight::dequantize_row`.
+    pub fn is_supported_dtype(dtype: DType) -> bool {
+        matches!(
+            dtype,
+            DType::F32
+                | DType::F16
+                | DType::BF16
+                | DType::Q8_0
+                | DType::Q4_0
+                | DType::Q4_1
+                | DType::Q4KM
+                | DType::Q5KM
+                | DType::Q6K
+        )
+    }
+
     /// Construct a handle to the tensor named `name` inside `gguf`.
     /// Validates the tensor exists, captures its byte range, and
     /// records the dtype + dims. Production load path — no copy,
@@ -111,6 +127,10 @@ impl MmapWeight {
         let (_off, rows, cols, dtype) = gguf
             .tensor_meta(name)
             .with_context(|| format!("loading metadata for {name}"))?;
+        anyhow::ensure!(
+            Self::is_supported_dtype(dtype),
+            "tensor `{name}` has unsupported dtype {dtype:?} (expected F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q4KM, Q5KM, or Q6K)"
+        );
         GgufFile::ensure_whole_blocks(name, dtype, cols)?;
         Ok(Self {
             storage: Storage::Mmap {
@@ -123,6 +143,39 @@ impl MmapWeight {
             cols,
             smmla: Arc::default(),
         })
+    }
+
+    /// Resolve an optional tensor name to an [`MmapWeight`], returning `Ok(None)`
+    /// only when absent from the GGUF header and propagating corrupt/unsupported errors.
+    pub fn try_from_gguf(gguf: &Arc<GgufFile>, name: &str) -> Result<Option<Self>> {
+        if !gguf.tensors.contains_key(name) {
+            return Ok(None);
+        }
+        Self::from_gguf(gguf, name).map(Some)
+    }
+
+    /// Resolve the first candidate present in the GGUF header as an optional [`MmapWeight`],
+    /// returning `Ok(None)` only when all candidates are absent and propagating errors.
+    pub fn resolve_first_optional<S: AsRef<str>>(
+        gguf: &Arc<GgufFile>,
+        candidates: &[S],
+    ) -> Result<Option<Self>> {
+        for candidate in candidates {
+            if let Some(w) = Self::try_from_gguf(gguf, candidate.as_ref())? {
+                return Ok(Some(w));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve the first candidate present in the GGUF header as an [`MmapWeight`],
+    /// propagating corrupt/unsupported errors instead of falling through.
+    pub fn resolve_first<S: AsRef<str>>(gguf: &Arc<GgufFile>, candidates: &[S]) -> Result<Self> {
+        if let Some(w) = Self::resolve_first_optional(gguf, candidates)? {
+            return Ok(w);
+        }
+        let names: Vec<&str> = candidates.iter().map(AsRef::as_ref).collect();
+        anyhow::bail!("missing weight (tried {names:?})")
     }
 
     /// Test-only: build an `MmapWeight` from owned `f32` data.
@@ -618,6 +671,26 @@ mod tests {
         assert!(MmapWeight::from_gguf(&g, "x.weight").is_ok());
         let g = gguf_with_quantized_tensor(GGML_TYPE_Q4_0, 384, 4, 4 * 12 * 18);
         assert!(MmapWeight::from_gguf(&g, "x.weight").is_ok());
+
+        let g_i32 = gguf_with_quantized_tensor(26, 4, 4, 64);
+        let e_i32 = format!(
+            "{:#}",
+            MmapWeight::from_gguf(&g_i32, "x.weight").unwrap_err()
+        );
+        assert!(
+            e_i32.contains("x.weight") && e_i32.contains("unsupported"),
+            "{e_i32}"
+        );
+
+        let g_q2k = gguf_with_quantized_tensor(10, 256, 1, 0);
+        let e_q2k = format!(
+            "{:#}",
+            MmapWeight::from_gguf(&g_q2k, "x.weight").unwrap_err()
+        );
+        assert!(
+            e_q2k.contains("x.weight") && e_q2k.contains("unsupported"),
+            "{e_q2k}"
+        );
     }
 
     use super::*;

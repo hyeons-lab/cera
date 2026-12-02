@@ -303,6 +303,27 @@ jobs:
           # macOS (the aarch64 gate is shape-only and always runs).
           CERA_REQUIRE_CPU_REPACK: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
         run: cargo test --workspace --no-fail-fast
+      - name: CPU/Quant/TurboQuant release bounds checks
+        run: |
+          set -euo pipefail
+          FILTERS="release_enforced_bounds_and_overflow_checks_reject_bad_inputs dequantize_matrix_and_row_helpers_enforce_bounds_even_in_release validate_tq1_header_and_gqa_bounds_enforced_in_release"
+          # shellcheck disable=SC2086
+          COUNT=$(cargo test -p cera --release --lib -- --list $FILTERS | grep -c ': test$' || true)
+          if [ "$COUNT" -ne 3 ]; then
+            echo "::error::expected 3 release bounds tests, found $COUNT" >&2
+            exit 1
+          fi
+          # shellcheck disable=SC2086
+          if ! OUT=$(cargo test -p cera --release --lib --no-fail-fast -- $FILTERS 2>&1); then
+            echo "$OUT"
+            exit 1
+          fi
+          echo "$OUT"
+          if ! grep -q 'test result: ok. 3 passed; 0 failed; 0 ignored' <<< "$OUT"; then
+            echo "::error::release bounds checks did not execute all 3 tests cleanly" >&2
+            exit 1
+          fi
+          cargo test -p cera --release --lib --no-fail-fast -- backend::cpu:: quant:: turboquant::
       # The `hexagon` backend is a non-default feature with host-runnable unit
       # tests (param goldens, repack layout, ADPF degrade, ABI sizes): without
       # this leg they pass locally and rot, since the default-feature run
@@ -318,12 +339,12 @@ jobs:
       - name: XDNA host-side unit tests
         run: |
           set -euo pipefail
-          FILTERS="xdna npu_preference_errors_name_every_vendor_that_failed"
+          FILTERS="xdna npu_preference_errors_name_every_vendor_that_failed engine::tests::resolve_vocoder_and_accelerator_respects_aux_backend_and_dim_filter engine::tests::from_parts_skips_audio_accelerator_on_vocoder_dim_mismatch_and_builds_on_match engine::tests::r5_g8_lfm2_cpu_vs_npu_errors_preserve_context_cause_chains"
           # shellcheck disable=SC2086
           COUNT=$(cargo test -p cera --features xdna --lib -- --list $FILTERS \
                   | grep -c ': test$' || true)
-          if [ "$COUNT" -lt 15 ]; then
-            echo "::error::expected at least 15 xdna-gated lib tests, found $COUNT" >&2
+          if [ "$COUNT" -ne 196 ]; then
+            echo "::error::expected 196 xdna-gated lib tests, found $COUNT" >&2
             exit 1
           fi
           # shellcheck disable=SC2086
@@ -356,12 +377,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          FILTERS="xdna npu_preference_errors_name_every_vendor_that_failed"
+          FILTERS="xdna npu_preference_errors_name_every_vendor_that_failed engine::tests::resolve_vocoder_and_accelerator_respects_aux_backend_and_dim_filter engine::tests::from_parts_skips_audio_accelerator_on_vocoder_dim_mismatch_and_builds_on_match engine::tests::r5_g8_lfm2_cpu_vs_npu_errors_preserve_context_cause_chains"
           # shellcheck disable=SC2086
           COUNT=$(cargo test -p cera --features xdna --lib -- --list $FILTERS \
                   | grep -c ': test$' || true)
-          if [ "$COUNT" -lt 25 ]; then
-            echo "::error::expected at least 25 xdna-gated lib tests on Windows, found $COUNT" >&2
+          if [ "$COUNT" -ne 196 ]; then
+            echo "::error::expected 196 xdna-gated lib tests on Windows, found $COUNT" >&2
             exit 1
           fi
           # shellcheck disable=SC2086
@@ -662,15 +683,15 @@ jobs:
           # that module; the module's CPU tests already run in the default legs.
           # `d1::vision::tests::the_gpu_blocks` likewise covers the dual-backend vision stack
           # on Metal (the wgpu leg only exercises its wgpu half).
-          FILTERS="metal::tests:: prefill_qpt_tests:: bidirectional_tests:: d1::head::tests::the_gpu_layers d1::vision::tests::the_gpu_blocks model::metal_audio_decoder::tests:: model::metal_turboquant::tests::"
+          FILTERS="metal::tests:: prefill_qpt_tests:: bidirectional_tests:: marker_row_tests:: r5_g6_device_free_tests:: model::tests::metal_loader_passes_dense_bidirectional_lfm2_to_construction d1::head::tests::the_gpu_layers d1::vision::tests::the_gpu_blocks model::metal_audio_decoder::tests:: model::metal_turboquant::tests:: model::vision_encoder_gpu::tests::test_metal_encode_image_parity model::vision_encoder_gpu::tests::test_metal_encode_wrapper_happy_path model::vision_encoder_gpu::tests::test_metal_encode_image_parity_q8_0 model::vision_encoder_gpu::tests::metal_streams_kv_matches_the_mma_window engine::loading_prototype::tests::ownership::named::shared_metal_mapping_keeps_the_parsed_inode_after_replacement"
           # shellcheck disable=SC2086
           # `|| true`: grep -c exits 1 on zero matches, which under `set -e`
           # would abort here — precisely in the case this check exists to
           # report, and before the annotation below could explain why.
           COUNT=$(cargo test -p cera --features metal --lib -- --list $FILTERS \
                   | grep -c ': test$' || true)
-          if [ "$COUNT" -ne 11 ]; then
-            echo "::error::expected 11 metal-gated lib tests, found $COUNT: did a module get renamed? Update the filters in this job." >&2
+          if [ "$COUNT" -ne 22 ]; then
+            echo "::error::expected 22 metal-gated lib tests, found $COUNT: did a module get renamed? Update the filters in this job." >&2
             exit 1
           fi
           # `--nocapture` so `test_metal_context_init`'s device name reaches the

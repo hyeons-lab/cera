@@ -21,9 +21,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::backend::cpu;
 use crate::backend::cpu::RopeType;
 use crate::gguf::GgufFile;
-use crate::kv_cache::InferenceState;
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
-use crate::kv_cache::LayerState;
+use crate::kv_cache::{InferenceState, LayerState};
 pub use crate::model::transformer::FfnActivation;
 use crate::model::transformer::{self, AttnDims, AttnExtras, AttnWeights, FfnWeights, WeightRef};
 use crate::model::{BlockType, Model, ModelConfig, ScalarMultipliers};
@@ -198,6 +196,10 @@ fn warn_lm_head_unbatched(head: &str, dtype: DType) {
              no batched GEMM kernel here); speculative verification will re-read \
              the output matrix once per verified position instead of once per round"
         );
+        eprintln!(
+            "[cera::llama] batched LM-head projection declined (`{head}` is {dtype:?}, \
+             no batched GEMM kernel); speculative verification uses per-position reads"
+        );
     }
 }
 
@@ -302,7 +304,21 @@ impl PrefillProf {
     }
 }
 
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", has_blas)))]
+struct PrefillProf;
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", has_blas)))]
+impl PrefillProf {
+    #[inline]
+    fn new() -> Self {
+        Self
+    }
+    #[inline]
+    fn lap(&mut self, _phase: usize) {}
+    #[inline]
+    fn report(&self, _n: usize) {}
+}
+
 #[inline]
 fn apply_column_major_bias(mat: &mut [f32], bias: &[f32], dim: usize, n: usize) {
     if n == 1 {
@@ -419,16 +435,34 @@ pub(crate) fn rope_partial(
 }
 
 impl LlamaModel {
+    #[inline]
+    pub(crate) fn is_valid_token(&self, token: u32) -> bool {
+        let token_id = token as usize;
+        token_id < self.config.vocab_size && token_id < self.embd_ref.m
+    }
+
+    #[inline]
+    pub(crate) fn assert_valid_token(&self, token: u32, what: &str) -> usize {
+        let token_id = token as usize;
+        assert!(
+            self.is_valid_token(token),
+            "{what}: token_id {token_id} out of range (vocab_size={}, embd_rows={})",
+            self.config.vocab_size,
+            self.embd_ref.m
+        );
+        token_id
+    }
+
+    pub(crate) fn assert_valid_tokens(&self, tokens: &[u32], what: &str) {
+        for &token in tokens {
+            self.assert_valid_token(token, what);
+        }
+    }
+
     /// Embedding row for `token`, scaled and recorded exactly as `forward`
     /// does. Panics on an out-of-range token, like `forward`.
     pub(crate) fn embed_token(&self, token: u32, what: &str) -> Vec<f32> {
-        let token_id = token as usize;
-        let cfg = &self.config;
-        assert!(
-            token_id < cfg.vocab_size,
-            "{what}: token_id {token_id} out of range (vocab_size={})",
-            cfg.vocab_size
-        );
+        let token_id = self.assert_valid_token(token, what);
         let mut hidden = transformer::dequantize_row(&self.gguf, &self.embd_ref, token_id);
         if self.config.scalars.embedding != 1.0 {
             cpu::scale_inplace(&mut hidden, self.config.scalars.embedding);
@@ -447,14 +481,25 @@ impl LlamaModel {
         self.run_layers(&mut hidden, pos, state);
     }
 
+    #[inline]
+    pub(crate) fn is_causal_for(&self, state: &InferenceState) -> bool {
+        self.ext
+            || self.sliding_window.is_some()
+            || (self.config.is_causal && !state.lora.as_ref().is_some_and(|l| l.is_classifier()))
+    }
+
     fn check_rewind_mode(
         &self,
         state: &InferenceState,
     ) -> Result<(), crate::kv_cache::KvRewindError> {
-        if !self.config.is_causal || state.lora.as_ref().is_some_and(|l| l.is_classifier()) {
+        if !self.is_causal_for(state) {
             return Err(crate::kv_cache::KvRewindError::NonCausal);
         }
         Ok(())
+    }
+
+    fn validate_state(&self, state: &InferenceState, expected_pos: Option<usize>) {
+        super::assert_valid_forward_state("LlamaModel", state, &self.config, expected_pos, false);
     }
 
     /// Construct without a model identifier.
@@ -591,6 +636,10 @@ impl LlamaModel {
             tracing::warn!(
                 "minicpm model specifies unexpected logit softcapping; softcapping may interact unexpectedly with logit scaling"
             );
+            eprintln!(
+                "[cera::llama] minicpm model specifies unexpected logit softcapping; \
+                 softcapping may interact unexpectedly with logit scaling"
+            );
         }
 
         let sliding_window = gguf
@@ -613,6 +662,10 @@ impl LlamaModel {
                             vec![true]
                         } else if p > 1024 {
                             tracing::warn!("sliding_window_pattern period {p} exceeds maximum 1024; defaulting to full attention");
+                            eprintln!(
+                                "[cera::llama] sliding_window_pattern period {p} exceeds maximum 1024; \
+                                 defaulting to full attention"
+                            );
                             vec![false]
                         } else {
                             (0..p).map(|i| i < p - 1).collect()
@@ -846,12 +899,15 @@ impl LlamaModel {
                 info.shape[1]
             }
         };
+        ensure!(vocab_size > 0, "{prefix}.vocab_size must be > 0");
 
         // Cap max_seq_len by the requested context_size (mirrors LFM2).
         let gguf_max_seq_len = gguf
             .get_u32(&format!("{prefix}.context_length"))
             .unwrap_or(128000) as usize;
+        ensure!(gguf_max_seq_len > 0, "{prefix}.context_length must be > 0");
         let max_seq_len = context_size.min(gguf_max_seq_len);
+        ensure!(max_seq_len > 0, "context_size must be > 0");
         let default_rope_theta = match prefix {
             "gemma2" | "minicpm" | "minicpm5" | "nanbeige" | "phi3" | "phi" => 10_000.0,
             _ => 1_000_000.0,
@@ -2046,6 +2102,7 @@ impl LlamaModel {
         }
         let cfg = &self.config;
         let hs = cfg.hidden_size;
+        state.ensure_hidden_decode_scratch(cfg);
 
         // Take scratch out of `state` to avoid borrow conflicts with the
         // helpers that need `&mut state`; restore at the end.
@@ -2210,8 +2267,10 @@ impl LlamaModel {
         #[cfg(test)]
         PROJECT_LOGITS_CALLS.with(|c| c.set(c.get() + 1));
         let cfg = &self.config;
+        let vocab = cfg.vocab_size;
         let out_ref = self.output_ref.as_ref().unwrap_or(&self.embd_ref);
-        let mut logits = vec![0.0f32; cfg.vocab_size];
+        let rows = out_ref.m.max(vocab);
+        let mut logits = vec![0.0f32; rows];
         #[cfg(target_arch = "aarch64")]
         {
             transformer::quantize_to_scratch(hidden, state);
@@ -2229,6 +2288,7 @@ impl LlamaModel {
             let _ = state;
             transformer::gemv(&self.gguf, out_ref, hidden, &mut logits);
         }
+        logits.truncate(vocab);
         // Granite divides the logits by `logits_scaling` (identity elsewhere).
         if self.config.scalars.logit != 1.0 {
             cpu::scale_inplace(&mut logits, 1.0 / self.config.scalars.logit);
@@ -2373,12 +2433,37 @@ impl LlamaModel {
     /// with the `blas` feature); the per-token fallback covers the rest. On
     /// x86_64 the kernel is additionally a *runtime* property, so the dtype scan
     /// below also asks `batched_gemm_supports` before committing to this path.
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
-    /// Batched-GEMM prefill. When `hidden_out` is `Some`, this captures the
-    /// per-token post-final-norm hidden states into it (row-major `[n * hs]`),
-    /// skips the logit projection, and returns an empty Vec — the hidden-states
-    /// path. When `None`, it norms+projects the last token and returns its logits
-    /// — the normal prefill path.
+    /// Columnwise `gemv` projection for `[m x k] * [k x n] -> [m x n]` when
+    /// batched GEMM kernels cannot run (e.g. non-causal unbatchable fallback).
+    #[allow(clippy::too_many_arguments)]
+    fn project_columns(
+        &self,
+        w: &WeightRef,
+        in_mat: &[f32],
+        out_mat: &mut [f32],
+        m: usize,
+        n: usize,
+        k: usize,
+        col: &mut [f32],
+        y_col: &mut [f32],
+    ) {
+        let col = &mut col[..k];
+        let y_col = &mut y_col[..m];
+        for j in 0..n {
+            for i in 0..k {
+                col[i] = in_mat[i * n + j];
+            }
+            y_col.fill(0.0);
+            transformer::gemv(&self.gguf, w, col, y_col);
+            for i in 0..m {
+                out_mat[i * n + j] = y_col[i];
+            }
+        }
+    }
+
+    /// Batched-GEMM prefill (and non-causal columnwise prefill fallback).
+    /// When `hidden_out` is `Some`, captures per-token post-final-norm hidden
+    /// states row-major `[n x hs]`, skips logit projection, and returns `Vec::new()`.
     fn forward_prefill_batched(
         &self,
         tokens: &[u32],
@@ -2426,44 +2511,53 @@ impl LlamaModel {
         // throughout: Llama-3.2-1B (hidden 2048) is 96 Q4_K + 17 Q6_K + 34 F32,
         // which is what `llama_batched_prefill_parity_llama32_1b_q4_k_m`
         // exercises.
-        let mut unbatchable: Option<(&str, crate::tensor::DType)> = None;
-        for r in self.layer_refs.iter() {
-            for (name, w) in [
-                ("attn_q", &r.attn_q),
-                ("attn_k", &r.attn_k),
-                ("attn_v", &r.attn_v),
-                ("attn_output", &r.attn_output),
-                ("ffn_gate", &r.ffn_gate),
-                ("ffn_up", &r.ffn_up),
-                ("ffn_down", &r.ffn_down),
-            ] {
-                // `batched_gemm_supports` answers all three parts of the
-                // question: the dtype has a kernel at all, that kernel can run
-                // *on this host* (on x86 the int8 GEMM needs runtime avx2+fma), and
-                // for K-quants that `k % 256 == 0`.
-                //
-                // The host check is the load-bearing one. Without it a Scalar-tier
-                // x86 build reaches `gemm_preq`, no kernel runs, and callers
-                // reuse one output buffer across layers — so the previous
-                // layer's activations survive as this layer's result. Silent
-                // wrong numbers, not a crash.
-                if !transformer::batched_gemm_supports(w.dtype, w.k) {
-                    unbatchable = Some((name, w.dtype));
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
+        let can_batch = {
+            let mut unbatchable: Option<(&str, crate::tensor::DType)> = None;
+            for r in self.layer_refs.iter() {
+                for (name, w) in [
+                    ("attn_q", &r.attn_q),
+                    ("attn_k", &r.attn_k),
+                    ("attn_v", &r.attn_v),
+                    ("attn_output", &r.attn_output),
+                    ("ffn_gate", &r.ffn_gate),
+                    ("ffn_up", &r.ffn_up),
+                    ("ffn_down", &r.ffn_down),
+                ] {
+                    // `batched_gemm_supports` answers all three parts of the
+                    // question: the dtype has a kernel at all, that kernel can run
+                    // *on this host* (on x86 the int8 GEMM needs runtime avx2+fma), and
+                    // for K-quants that `k % 256 == 0`.
+                    if !transformer::batched_gemm_supports(w.dtype, w.k) {
+                        unbatchable = Some((name, w.dtype));
+                        break;
+                    }
+                }
+                if unbatchable.is_some() {
                     break;
                 }
             }
-            if unbatchable.is_some() {
-                break;
+            if let Some((name, dtype)) = unbatchable {
+                // Say so. A gate that declines in silence cost ~4x prefill on LFM2 (T1)
+                // and ~340x the submits on the GPU (T8) before anyone noticed.
+                transformer::warn_unbatchable(name, dtype);
             }
+            unbatchable.is_none()
+        };
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", has_blas)))]
+        let can_batch = false;
+
+        self.validate_state(state, Some(start_pos));
+        self.assert_valid_tokens(tokens, "forward_prefill");
+        let is_causal = self.is_causal_for(state);
+        if !is_causal {
+            assert_eq!(
+                start_pos, 0,
+                "bidirectional / classifier-LoRA prefill must run in one pass from start_pos == 0"
+            );
         }
-        if let Some((name, dtype)) = unbatchable {
-            // Say so. A gate that declines in silence cost ~4x prefill on LFM2 (T1)
-            // and ~340x the submits on the GPU (T8) before anyone noticed.
-            transformer::warn_unbatchable(name, dtype);
-        }
-        if unbatchable.is_some() {
-            // No batched kernel for these dtypes: capture per-token if requested,
-            // else fall back to the sequential per-token logit path.
+        if !can_batch && is_causal {
+            // Causal models without batched kernels fall back to sequential per-token decode.
             if let Some(out) = hidden_out {
                 *out = self.hidden_states_per_token(tokens, state);
                 return Vec::new();
@@ -2475,19 +2569,11 @@ impl LlamaModel {
             return logits;
         }
 
-        // Embed all tokens → column-major hidden[hs × n] (Granite embedding scale).
+        // Embed all tokens -> column-major hidden[hs x n] (Granite embedding scale).
         let mut hidden = vec![0.0f32; hs * n];
         let mut emb_buf = vec![0.0f32; hs];
         for (j, &token_id) in tokens.iter().enumerate() {
-            let token_id = token_id as usize;
-            // Bound on `vocab_size` (not the possibly-padded embedding row count
-            // `embd_ref.m`) so an out-of-vocab id is rejected identically to the
-            // per-token `forward` path rather than silently reading a pad row.
-            assert!(
-                token_id < cfg.vocab_size,
-                "token_id {token_id} out of range (vocab_size={})",
-                cfg.vocab_size
-            );
+            let token_id = self.assert_valid_token(token_id, "forward_prefill");
             transformer::dequantize_row_into(&self.gguf, &self.embd_ref, token_id, &mut emb_buf);
             if cfg.scalars.embedding != 1.0 {
                 cpu::scale_inplace(&mut emb_buf, cfg.scalars.embedding);
@@ -2517,17 +2603,22 @@ impl LlamaModel {
         let mut gate_mat = vec![0.0f32; is * n];
         let mut up_mat = vec![0.0f32; is * n];
 
-        // NEON-fallback Q8_0 input scratch. One buffer set sized to the largest
-        // GEMM k-dim (hs, q_dim, or is) — each quantize call is immediately
-        // followed by its paired GEMM with the same k, so reuse is safe.
-        #[cfg(not(has_blas))]
+        // Per-row fallback / quantized activation scratch. `col`/`y_col` also drive
+        // the unbatchable columnwise path when `!is_causal`.
         let max_dim = hs.max(q_dim).max(is);
-        #[cfg(not(has_blas))]
         let mut col = vec![0.0f32; max_dim];
-        #[cfg(not(has_blas))]
-        let mut bq_scales = vec![0.0f32; n * (max_dim / 32)];
-        #[cfg(not(has_blas))]
-        let mut bq_quants = vec![0i8; n * max_dim];
+        let max_out_dim = hs.max(q_dim).max(kv_dim).max(is);
+        let mut y_col = if can_batch {
+            Vec::new()
+        } else {
+            vec![0.0f32; max_out_dim]
+        };
+        #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
+        let (mut bq_scales, mut bq_quants) = if can_batch {
+            (vec![0.0f32; n * (max_dim / 32)], vec![0i8; n * max_dim])
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         // Flash attention (tiled + rayon) beats the naive per-token loop only for
         // longer prompts; below the threshold its two-pass online-softmax overhead
@@ -2572,79 +2663,112 @@ impl LlamaModel {
             };
 
             prof.lap(0);
-            // Batched Q/K/V projections (weight [m×hs] × normed[hs×n] → [m×n]).
-            #[cfg(has_blas)]
-            {
-                transformer::try_blas_prefill_gemm(
-                    &self.gguf,
+            // Q/K/V projections (weight [m x hs] * normed[hs x n] -> [m x n]).
+            if can_batch {
+                #[cfg(has_blas)]
+                {
+                    transformer::try_blas_prefill_gemm(
+                        &self.gguf,
+                        &refs.attn_q,
+                        normed_input,
+                        &mut q_mat,
+                        q_dim,
+                        n,
+                        hs,
+                        &mut state.scratch.dequant_weight_scratch,
+                    );
+                    transformer::try_blas_prefill_gemm(
+                        &self.gguf,
+                        &refs.attn_k,
+                        normed_input,
+                        &mut k_mat,
+                        kv_dim,
+                        n,
+                        hs,
+                        &mut state.scratch.dequant_weight_scratch,
+                    );
+                    transformer::try_blas_prefill_gemm(
+                        &self.gguf,
+                        &refs.attn_v,
+                        normed_input,
+                        &mut v_mat,
+                        kv_dim,
+                        n,
+                        hs,
+                        &mut state.scratch.dequant_weight_scratch,
+                    );
+                }
+                #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
+                {
+                    transformer::quantize_columns(
+                        normed_input,
+                        hs,
+                        n,
+                        &mut col,
+                        &mut bq_scales,
+                        &mut bq_quants,
+                    );
+                    transformer::gemm_preq(
+                        &self.gguf,
+                        &refs.attn_q,
+                        &bq_scales,
+                        &bq_quants,
+                        &mut q_mat,
+                        q_dim,
+                        n,
+                        hs,
+                    );
+                    transformer::gemm_preq(
+                        &self.gguf,
+                        &refs.attn_k,
+                        &bq_scales,
+                        &bq_quants,
+                        &mut k_mat,
+                        kv_dim,
+                        n,
+                        hs,
+                    );
+                    transformer::gemm_preq(
+                        &self.gguf,
+                        &refs.attn_v,
+                        &bq_scales,
+                        &bq_quants,
+                        &mut v_mat,
+                        kv_dim,
+                        n,
+                        hs,
+                    );
+                }
+            } else {
+                self.project_columns(
                     &refs.attn_q,
                     normed_input,
                     &mut q_mat,
                     q_dim,
                     n,
                     hs,
-                    &mut state.scratch.dequant_weight_scratch,
-                );
-                transformer::try_blas_prefill_gemm(
-                    &self.gguf,
-                    &refs.attn_k,
-                    normed_input,
-                    &mut k_mat,
-                    kv_dim,
-                    n,
-                    hs,
-                    &mut state.scratch.dequant_weight_scratch,
-                );
-                transformer::try_blas_prefill_gemm(
-                    &self.gguf,
-                    &refs.attn_v,
-                    normed_input,
-                    &mut v_mat,
-                    kv_dim,
-                    n,
-                    hs,
-                    &mut state.scratch.dequant_weight_scratch,
-                );
-            }
-            #[cfg(not(has_blas))]
-            {
-                transformer::quantize_columns(
-                    normed_input,
-                    hs,
-                    n,
                     &mut col,
-                    &mut bq_scales,
-                    &mut bq_quants,
+                    &mut y_col,
                 );
-                transformer::gemm_preq(
-                    &self.gguf,
-                    &refs.attn_q,
-                    &bq_scales,
-                    &bq_quants,
-                    &mut q_mat,
-                    q_dim,
-                    n,
-                    hs,
-                );
-                transformer::gemm_preq(
-                    &self.gguf,
+                self.project_columns(
                     &refs.attn_k,
-                    &bq_scales,
-                    &bq_quants,
+                    normed_input,
                     &mut k_mat,
                     kv_dim,
                     n,
                     hs,
+                    &mut col,
+                    &mut y_col,
                 );
-                transformer::gemm_preq(
-                    &self.gguf,
+                self.project_columns(
                     &refs.attn_v,
-                    &bq_scales,
-                    &bq_quants,
+                    normed_input,
                     &mut v_mat,
                     kv_dim,
                     n,
                     hs,
+                    &mut col,
+                    &mut y_col,
                 );
             }
 
@@ -2919,6 +3043,10 @@ impl LlamaModel {
             // per layer so the flash/naive kernels below stay f32-only (prefill
             // isn't the decode-at-depth hot path; native f16 flash is a
             // follow-up).
+            let layer_swa = self.layer_sliding_window(layer);
+            if !use_flash || layer_swa.is_some() {
+                state.ensure_hidden_decode_scratch(cfg);
+            }
             let (k_cache, v_cache) = match &state.layers[layer] {
                 LayerState::Attention {
                     key_cache,
@@ -2941,7 +3069,6 @@ impl LlamaModel {
                 }
                 _ => unreachable!("dense transformer layer is always Attention"),
             };
-            let layer_swa = self.layer_sliding_window(layer);
             if use_flash && layer_swa.is_none() {
                 // Flash attention (tiled + rayon), parallel across *query heads*,
                 // not KV heads. Splitting per-KV-head caps parallelism at
@@ -2978,8 +3105,6 @@ impl LlamaModel {
                 let max_active = cpu::prefill_threads_for_tokens(n);
                 // Work items of one head x 32 queries where the NEON range kernel applies (so the
                 // pool can balance fast and slow cores); otherwise one item per head, as before.
-                let is_causal = self.config.is_causal
-                    && !state.lora.as_ref().is_some_and(|l| l.is_classifier());
                 if !cpu::flash_attention_prefill_items(
                     q_ref, k_cache, v_cache, flash_buf, n_heads, group_size, n, kv_dim, head_dim,
                     scale, start_pos, is_causal, max_active,
@@ -3026,13 +3151,18 @@ impl LlamaModel {
                     }
                 }
             } else {
-                // Naive per-token attention: token j attends over cache[0..pos+1]
-                // (causal). Bit-identical to the per-token `forward` path.
+                // Naive per-token attention: token j attends over [0..start_pos + j + 1]
+                // when causal (or SWA), and over [0..start_pos + n] for global bidirectional
+                // / classifier-LoRA passes.
                 let attn_out = &mut state.scratch.attn_out[..q_dim];
                 let q = &mut state.scratch.q[..q_dim];
                 let scores = &mut state.scratch.scores;
                 for j in 0..n {
-                    let seq_len = start_pos + j + 1;
+                    let seq_len = if is_causal || layer_swa.is_some() {
+                        start_pos + j + 1
+                    } else {
+                        start_pos + n
+                    };
                     for i in 0..q_dim {
                         q[i] = q_mat[i * n + j];
                     }
@@ -3076,39 +3206,52 @@ impl LlamaModel {
             }
 
             prof.lap(3);
-            // Batched output projection GEMM -> block_out[hs * n] (k = q_dim).
-            #[cfg(has_blas)]
-            {
-                transformer::try_blas_prefill_gemm(
-                    &self.gguf,
+            // Output projection -> block_out[hs * n] (k = q_dim).
+            if can_batch {
+                #[cfg(has_blas)]
+                {
+                    transformer::try_blas_prefill_gemm(
+                        &self.gguf,
+                        &refs.attn_output,
+                        &out_proj_input,
+                        &mut block_out,
+                        hs,
+                        n,
+                        q_dim,
+                        &mut state.scratch.dequant_weight_scratch,
+                    );
+                }
+                #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
+                {
+                    transformer::quantize_columns(
+                        &out_proj_input,
+                        q_dim,
+                        n,
+                        &mut col,
+                        &mut bq_scales,
+                        &mut bq_quants,
+                    );
+                    transformer::gemm_preq(
+                        &self.gguf,
+                        &refs.attn_output,
+                        &bq_scales,
+                        &bq_quants,
+                        &mut block_out,
+                        hs,
+                        n,
+                        q_dim,
+                    );
+                }
+            } else {
+                self.project_columns(
                     &refs.attn_output,
                     &out_proj_input,
                     &mut block_out,
                     hs,
                     n,
                     q_dim,
-                    &mut state.scratch.dequant_weight_scratch,
-                );
-            }
-            #[cfg(not(has_blas))]
-            {
-                transformer::quantize_columns(
-                    &out_proj_input,
-                    q_dim,
-                    n,
                     &mut col,
-                    &mut bq_scales,
-                    &mut bq_quants,
-                );
-                transformer::gemm_preq(
-                    &self.gguf,
-                    &refs.attn_output,
-                    &bq_scales,
-                    &bq_quants,
-                    &mut block_out,
-                    hs,
-                    n,
-                    q_dim,
+                    &mut y_col,
                 );
             }
 
@@ -3172,61 +3315,85 @@ impl LlamaModel {
             };
 
             prof.lap(5);
-            // FFN gate/up GEMM → silu(gate)⊙up → down GEMM.
-            #[cfg(has_blas)]
-            {
+            // FFN gate/up -> silu(gate)*up -> down.
+            if can_batch {
+                #[cfg(has_blas)]
+                {
+                    prof.lap(6);
+                    transformer::try_blas_prefill_gemm(
+                        &self.gguf,
+                        &refs.ffn_gate,
+                        ffn_in,
+                        &mut gate_mat,
+                        is,
+                        n,
+                        hs,
+                        &mut state.scratch.dequant_weight_scratch,
+                    );
+                    transformer::try_blas_prefill_gemm(
+                        &self.gguf,
+                        &refs.ffn_up,
+                        ffn_in,
+                        &mut up_mat,
+                        is,
+                        n,
+                        hs,
+                        &mut state.scratch.dequant_weight_scratch,
+                    );
+                }
+                #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
+                {
+                    transformer::quantize_columns(
+                        ffn_in,
+                        hs,
+                        n,
+                        &mut col,
+                        &mut bq_scales,
+                        &mut bq_quants,
+                    );
+                    prof.lap(6);
+                    transformer::gemm_preq(
+                        &self.gguf,
+                        &refs.ffn_gate,
+                        &bq_scales,
+                        &bq_quants,
+                        &mut gate_mat,
+                        is,
+                        n,
+                        hs,
+                    );
+                    transformer::gemm_preq(
+                        &self.gguf,
+                        &refs.ffn_up,
+                        &bq_scales,
+                        &bq_quants,
+                        &mut up_mat,
+                        is,
+                        n,
+                        hs,
+                    );
+                }
+            } else {
                 prof.lap(6);
-                transformer::try_blas_prefill_gemm(
-                    &self.gguf,
+                self.project_columns(
                     &refs.ffn_gate,
                     ffn_in,
                     &mut gate_mat,
                     is,
                     n,
                     hs,
-                    &mut state.scratch.dequant_weight_scratch,
-                );
-                transformer::try_blas_prefill_gemm(
-                    &self.gguf,
-                    &refs.ffn_up,
-                    ffn_in,
-                    &mut up_mat,
-                    is,
-                    n,
-                    hs,
-                    &mut state.scratch.dequant_weight_scratch,
-                );
-            }
-            #[cfg(not(has_blas))]
-            {
-                transformer::quantize_columns(
-                    ffn_in,
-                    hs,
-                    n,
                     &mut col,
-                    &mut bq_scales,
-                    &mut bq_quants,
+                    &mut y_col,
                 );
-                prof.lap(6);
-                transformer::gemm_preq(
-                    &self.gguf,
-                    &refs.ffn_gate,
-                    &bq_scales,
-                    &bq_quants,
-                    &mut gate_mat,
-                    is,
-                    n,
-                    hs,
-                );
-                transformer::gemm_preq(
-                    &self.gguf,
+                self.project_columns(
                     &refs.ffn_up,
-                    &bq_scales,
-                    &bq_quants,
+                    ffn_in,
                     &mut up_mat,
                     is,
                     n,
                     hs,
+                    &mut col,
+                    &mut y_col,
                 );
             }
 
@@ -3271,40 +3438,54 @@ impl LlamaModel {
             }
             prof.lap(8);
 
-            #[cfg(has_blas)]
-            {
+            if can_batch {
+                #[cfg(has_blas)]
+                {
+                    prof.lap(9);
+                    transformer::try_blas_prefill_gemm(
+                        &self.gguf,
+                        &refs.ffn_down,
+                        &gate_mat,
+                        &mut ffn_out,
+                        hs,
+                        n,
+                        is,
+                        &mut state.scratch.dequant_weight_scratch,
+                    );
+                }
+                #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
+                {
+                    transformer::quantize_columns(
+                        &gate_mat,
+                        is,
+                        n,
+                        &mut col,
+                        &mut bq_scales,
+                        &mut bq_quants,
+                    );
+                    prof.lap(9);
+                    transformer::gemm_preq(
+                        &self.gguf,
+                        &refs.ffn_down,
+                        &bq_scales,
+                        &bq_quants,
+                        &mut ffn_out,
+                        hs,
+                        n,
+                        is,
+                    );
+                }
+            } else {
                 prof.lap(9);
-                transformer::try_blas_prefill_gemm(
-                    &self.gguf,
+                self.project_columns(
                     &refs.ffn_down,
                     &gate_mat,
                     &mut ffn_out,
                     hs,
                     n,
                     is,
-                    &mut state.scratch.dequant_weight_scratch,
-                );
-            }
-            #[cfg(not(has_blas))]
-            {
-                transformer::quantize_columns(
-                    &gate_mat,
-                    is,
-                    n,
                     &mut col,
-                    &mut bq_scales,
-                    &mut bq_quants,
-                );
-                prof.lap(9);
-                transformer::gemm_preq(
-                    &self.gguf,
-                    &refs.ffn_down,
-                    &bq_scales,
-                    &bq_quants,
-                    &mut ffn_out,
-                    hs,
-                    n,
-                    is,
+                    &mut y_col,
                 );
             }
 
@@ -3412,18 +3593,21 @@ impl LlamaModel {
     /// batched-GEMM kernel (`n == 1`, non-gemmable dtypes, or non-aarch64/non-blas).
     /// Assumes `state` starts cleared at position 0.
     fn hidden_states_per_token(&self, tokens: &[u32], state: &mut InferenceState) -> Vec<f32> {
+        self.validate_state(state, Some(state.seq_len));
+        self.assert_valid_tokens(tokens, "hidden_states");
+        if tokens.len() > 1 && !self.ext && !self.is_causal_for(state) {
+            let mut out = Vec::new();
+            self.forward_prefill_batched(tokens, 0, state, Some(&mut out));
+            return out;
+        }
+        state.ensure_hidden_decode_scratch(&self.config);
         let hs = self.config.hidden_size;
         let mut out = Vec::with_capacity(tokens.len() * hs);
         // Reuse one embedding buffer across tokens (`dequantize_row_into`) instead
         // of allocating a fresh Vec per token.
         let mut hidden = vec![0.0f32; hs];
         for &token in tokens {
-            let token_id = token as usize;
-            assert!(
-                token_id < self.config.vocab_size,
-                "token_id {token_id} out of range (vocab_size={})",
-                self.config.vocab_size
-            );
+            let token_id = self.assert_valid_token(token, "hidden_states");
             transformer::dequantize_row_into(&self.gguf, &self.embd_ref, token_id, &mut hidden);
             if self.config.scalars.embedding != 1.0 {
                 cpu::scale_inplace(&mut hidden, self.config.scalars.embedding);
@@ -3454,7 +3638,7 @@ impl Model for LlamaModel {
         len: usize,
     ) -> Result<(), crate::kv_cache::KvRewindError> {
         self.check_rewind_mode(state)?;
-        state.check_truncate_to(len)
+        state.check_rewind_for_config(&self.config, len)
     }
 
     fn try_truncate_kv(
@@ -3463,7 +3647,7 @@ impl Model for LlamaModel {
         len: usize,
     ) -> Result<(), crate::kv_cache::KvRewindError> {
         self.check_rewind_mode(state)?;
-        state.try_truncate_to(len)
+        state.try_truncate_for_config(&self.config, len)
     }
 
     fn supports_hidden_states(&self) -> bool {
@@ -3477,6 +3661,12 @@ impl Model for LlamaModel {
         !self.ext
     }
 
+    fn supports_classifier_lora(&self) -> bool {
+        // Sliding-window layers keep causal masking in prefill and do not implement
+        // bidirectional SWA pooling.
+        !self.ext && self.sliding_window.is_none()
+    }
+
     fn f16_kv_supported(&self) -> bool {
         true
     }
@@ -3486,13 +3676,25 @@ impl Model for LlamaModel {
             !tokens.is_empty(),
             "hidden_states requires at least one token"
         );
-        // Batched-GEMM capture when a batched kernel exists and n > 1; the
-        // batched path internally falls back to per-token for non-gemmable dtypes.
-        // An active LoRA is applied in-batch (via `apply_prefill` after each
-        // projection GEMM); non-gemmable dtypes fall back to the per-token decode
-        // hooks, which apply it too.
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
-        if tokens.len() > 1 && !self.ext {
+        assert_eq!(
+            state.seq_len, 0,
+            "hidden_states requires cleared state (seq_len=0, got {})",
+            state.seq_len
+        );
+        self.validate_state(state, Some(0));
+        self.assert_valid_tokens(tokens, "hidden_states");
+        // Route multi-token calls through `forward_prefill_batched` whenever batched
+        // GEMM kernels exist or non-causal/classifier-LoRA semantics need full-sequence
+        // visibility (`n > 1`). Single-token (`n == 1`) is identical on both paths.
+        if tokens.len() > 1
+            && !self.ext
+            && (!self.is_causal_for(state)
+                || cfg!(any(
+                    target_arch = "aarch64",
+                    target_arch = "x86_64",
+                    has_blas
+                )))
+        {
             let mut out = Vec::new();
             self.forward_prefill_batched(tokens, 0, state, Some(&mut out));
             return out;
@@ -3502,6 +3704,7 @@ impl Model for LlamaModel {
 
     fn forward(&self, tokens: &[u32], pos: usize, state: &mut InferenceState) -> Vec<f32> {
         assert_eq!(tokens.len(), 1, "LlamaModel forward expects single token");
+        self.validate_state(state, Some(pos));
         let mut hidden = self.embed_token(tokens[0], "forward");
         self.run_layers(&mut hidden, pos, state);
         self.project_logits(&hidden, state)
@@ -3511,13 +3714,19 @@ impl Model for LlamaModel {
         if tokens.is_empty() {
             return 0;
         }
+        let cfg = &self.config;
+        self.validate_state(state, Some(pos));
+        self.assert_valid_tokens(tokens, "forward_greedy");
+        if tokens.len() > 1 && !self.is_causal_for(state) && !self.ext {
+            let logits = self.forward_prefill_batched(tokens, pos, state, None);
+            return crate::sampler::argmax(&logits);
+        }
         if tokens.len() > 1 {
             if transformer::oracle_dump::is_active() {
                 for (i, &t) in tokens[..tokens.len() - 1].iter().enumerate() {
                     let _ = self.forward(&[t], pos + i, state);
                 }
             } else {
-                let cfg = &self.config;
                 let mut hidden_stack = [0.0f32; 4096];
                 let mut hidden_heap;
                 let hidden = if cfg.hidden_size <= 4096 {
@@ -3528,9 +3737,6 @@ impl Model for LlamaModel {
                 };
                 for (i, &t) in tokens[..tokens.len() - 1].iter().enumerate() {
                     let token_id = t as usize;
-                    if token_id >= cfg.vocab_size {
-                        continue;
-                    }
                     transformer::dequantize_row_into(&self.gguf, &self.embd_ref, token_id, hidden);
                     if self.config.scalars.embedding != 1.0 {
                         cpu::scale_inplace(hidden, self.config.scalars.embedding);
@@ -3545,11 +3751,6 @@ impl Model for LlamaModel {
             return crate::sampler::argmax(&logits);
         }
         let token_id = tokens[0] as usize;
-        let cfg = &self.config;
-        if token_id >= cfg.vocab_size {
-            let logits = self.forward(tokens, pos, state);
-            return crate::sampler::argmax(&logits);
-        }
 
         let mut hidden_stack = [0.0f32; 4096];
         let mut hidden_heap;
@@ -3568,7 +3769,10 @@ impl Model for LlamaModel {
         let out_ref = self.output_ref.as_ref().unwrap_or(&self.embd_ref);
         #[cfg(target_arch = "aarch64")]
         {
-            if out_ref.dtype == crate::tensor::DType::Q6K && self.config.scalars.logit > 0.0 {
+            if out_ref.dtype == crate::tensor::DType::Q6K
+                && self.config.scalars.logit > 0.0
+                && out_ref.m <= cfg.vocab_size
+            {
                 transformer::quantize_to_scratch(hidden, state);
                 return transformer::gemv_preq_argmax(
                     &self.gguf,
@@ -3580,8 +3784,9 @@ impl Model for LlamaModel {
             }
         }
 
-        if state.scratch.logits.len() < cfg.vocab_size {
-            state.scratch.logits.resize(cfg.vocab_size, 0.0);
+        let rows = out_ref.m.max(cfg.vocab_size);
+        if state.scratch.logits.len() < rows {
+            state.scratch.logits.resize(rows, 0.0);
         }
         #[cfg(target_arch = "aarch64")]
         {
@@ -3592,7 +3797,7 @@ impl Model for LlamaModel {
                 hidden,
                 &state.scratch.q8_scales,
                 &state.scratch.q8_quants,
-                &mut state.scratch.logits[..cfg.vocab_size],
+                &mut state.scratch.logits[..rows],
             );
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -3601,7 +3806,7 @@ impl Model for LlamaModel {
                 &self.gguf,
                 out_ref,
                 hidden,
-                &mut state.scratch.logits[..cfg.vocab_size],
+                &mut state.scratch.logits[..rows],
             );
         }
         if self.config.scalars.logit > 0.0 && self.config.scalars.logit != 1.0 {
@@ -3623,6 +3828,7 @@ impl Model for LlamaModel {
             !tokens.is_empty(),
             "forward_prefill requires at least one token"
         );
+        self.assert_valid_tokens(tokens, "forward_prefill");
         // Each `forward` appends one K/V cell and advances `seq_len`, so the
         // rope position of token `i` must equal the current cache length. That
         // holds only when `start_pos` lines up with the existing cache — enforce
@@ -3633,6 +3839,13 @@ impl Model for LlamaModel {
             "forward_prefill: start_pos ({start_pos}) must equal state.seq_len ({})",
             state.seq_len
         );
+        if !self.is_causal_for(state) {
+            assert_eq!(
+                start_pos, 0,
+                "bidirectional / classifier-LoRA prefill must run in one pass from start_pos == 0"
+            );
+        }
+        self.validate_state(state, Some(start_pos));
         // Batched-GEMM prefill (reads each weight once for all N tokens) on
         // targets that have a batched kernel — aarch64 NEON or any `blas` build.
         // `n == 1` stays on the per-token path to avoid GEMM setup overhead, and
@@ -3644,8 +3857,15 @@ impl Model for LlamaModel {
         // An active LoRA is applied in-batch (`apply_prefill` after each projection
         // GEMM), so it no longer forces the per-token path; non-gemmable dtypes
         // still fall back to the per-token decode hooks, which apply it too.
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
-        if tokens.len() > 1 && !self.ext && !transformer::oracle_dump::is_active() {
+        if tokens.len() > 1
+            && !self.ext
+            && (!self.is_causal_for(state)
+                || (cfg!(any(
+                    target_arch = "aarch64",
+                    target_arch = "x86_64",
+                    has_blas
+                )) && !transformer::oracle_dump::is_active()))
+        {
             return self.forward_prefill_batched(tokens, start_pos, state, None);
         }
 
@@ -3682,11 +3902,19 @@ impl Model for LlamaModel {
             !tokens.is_empty(),
             "forward_prefill_logits_all requires at least one token"
         );
+        self.assert_valid_tokens(tokens, "forward_prefill_logits_all");
         assert_eq!(
             start_pos, state.seq_len,
             "forward_prefill_logits_all: start_pos ({start_pos}) must equal state.seq_len ({})",
             state.seq_len
         );
+        if !self.is_causal_for(state) {
+            assert_eq!(
+                start_pos, 0,
+                "bidirectional / classifier-LoRA prefill must run in one pass from start_pos == 0"
+            );
+        }
+        self.validate_state(state, Some(start_pos));
         let n = tokens.len();
         let vocab = self.config.vocab_size;
 
@@ -3695,8 +3923,15 @@ impl Model for LlamaModel {
         // tested batched-prefill KV append (same gate as `forward_prefill`). The
         // oracle-dump harness needs the per-token substep records, so defer to
         // the per-token path when it is active.
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
-        if n > 1 && !self.ext && !transformer::oracle_dump::is_active() {
+        if n > 1
+            && !self.ext
+            && (!self.is_causal_for(state)
+                || (cfg!(any(
+                    target_arch = "aarch64",
+                    target_arch = "x86_64",
+                    has_blas
+                )) && !transformer::oracle_dump::is_active()))
+        {
             let hs = self.config.hidden_size;
             let mut hidden = Vec::new();
             let _ = self.forward_prefill_batched(tokens, start_pos, state, Some(&mut hidden));
@@ -3707,7 +3942,7 @@ impl Model for LlamaModel {
             // of once each. It declines to the per-row loop below when the head's
             // dtype has no batched kernel (a Q5_K head, or an x86 host below the
             // AVX2 tier) — see `project_logits_batched` for the full list.
-            #[cfg(not(has_blas))]
+            #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
             if let Some(logits) = self.project_logits_batched(&hidden, n) {
                 return logits;
             }
@@ -3742,15 +3977,31 @@ impl Model for LlamaModel {
     }
 
     fn supports_kv_shift(&self) -> bool {
-        // YaRN frequencies and per-layer SWA patterns do not compose with standard
-        // unscaled RoPE delta rotation in `shift_kv_with_rope`.
-        self.yarn.is_none() && self.sliding_window.is_none() && self.n_rot == self.head_dim
+        // Non-causal models, YaRN frequencies, and per-layer SWA patterns do not
+        // compose with standard unscaled RoPE delta rotation in `shift_kv_with_rope`.
+        self.config.is_causal
+            && self.yarn.is_none()
+            && self.sliding_window.is_none()
+            && self.n_rot == self.head_dim
     }
 
     fn shift_kv(&self, state: &mut InferenceState, n_keep: usize, shift: usize) {
-        if self.yarn.is_some() || self.sliding_window.is_some() || self.n_rot != self.head_dim {
+        if !self.supports_kv_shift() {
             tracing::warn!(
-                "shift_kv called on model with YaRN or sliding window; skipping unscaled RoPE rotation"
+                "shift_kv unsupported for model configuration (is_causal={}, yarn={}, swa={}, n_rot={}/{}); skipping KV shift",
+                self.config.is_causal,
+                self.yarn.is_some(),
+                self.sliding_window.is_some(),
+                self.n_rot,
+                self.head_dim
+            );
+            eprintln!(
+                "[cera::llama] shift_kv unsupported for model configuration (is_causal={}, yarn={}, swa={}, n_rot={}/{}); skipping KV shift",
+                self.config.is_causal,
+                self.yarn.is_some(),
+                self.sliding_window.is_some(),
+                self.n_rot,
+                self.head_dim
             );
             return;
         }
@@ -3786,6 +4037,9 @@ impl crate::model::gpu_weight_source::GpuWeightSource for LlamaModel {
     }
     fn gguf(&self) -> &GgufFile {
         &self.gguf
+    }
+    fn supports_kv_shift(&self) -> bool {
+        Model::supports_kv_shift(self)
     }
 
     fn output_norm_weight(&self) -> &[f32] {
@@ -4842,5 +5096,986 @@ mod tests {
                 .ensure_xdna_supported()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn forward_greedy_panics_on_oob_prefix_token_without_advancing_state() {
+        let mut m = build_tiny(Kind::Cohere);
+        m.arch = Some("llama");
+        for l in 0..NLAYER {
+            m.tensors
+                .push((format!("blk.{l}.ffn_norm.weight"), vec![HS], vec![1.0; HS]));
+        }
+        let gguf = GgufFile::from_bytes(Arc::from(gguf_bytes(&m).into_boxed_slice())).unwrap();
+        let model = LlamaModel::from_gguf_no_repack_with_loader(
+            gguf,
+            64,
+            "test-llama-greedy-oob-prefix".to_string(),
+            |g, name| Ok(g.get_tensor(name)?.try_to_f32_vec()?),
+        )
+        .unwrap();
+        let mut state = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+        let oob = model.config().vocab_size as u32;
+
+        assert_llama_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_greedy(&[0, oob, 1], 0, &mut state)
+            })),
+            "out of range",
+            "forward_greedy must panic loudly on out-of-vocab prefix token",
+        );
+        assert_eq!(
+            state.seq_len, 0,
+            "out-of-vocab prefix panic must occur before advancing state"
+        );
+    }
+
+    #[test]
+    fn padded_vocab_accepts_valid_and_rejects_oob_and_pad_tokens_before_advancing_state() {
+        const PADDED_ROWS: usize = VOCAB + 8;
+        let build_padded = |pad_vec: &[f32]| {
+            let mut m = build_tiny(Kind::Cohere);
+            m.arch = Some("llama");
+            for l in 0..NLAYER {
+                m.tensors
+                    .push((format!("blk.{l}.ffn_norm.weight"), vec![HS], vec![1.0; HS]));
+            }
+            if let Some((_, dims, data)) = m.tensors.iter_mut().find(|t| t.0 == "token_embd.weight")
+            {
+                *dims = vec![HS, PADDED_ROWS];
+                *data = vec![0.0f32; PADDED_ROWS * HS];
+                for row in 0..PADDED_ROWS {
+                    for c in 0..HS {
+                        data[row * HS + c] = if row >= VOCAB {
+                            pad_vec[c]
+                        } else {
+                            ((row * 5 + c) % 11) as f32 * 0.02 - 0.08
+                        };
+                    }
+                }
+            }
+            m
+        };
+        let initial = build_padded(&[0.0f32; HS]);
+        let initial_gguf =
+            GgufFile::from_bytes(Arc::from(gguf_bytes(&initial).into_boxed_slice())).unwrap();
+        let initial_model = LlamaModel::from_gguf_no_repack_with_loader(
+            initial_gguf,
+            64,
+            "test-llama-padded-init".to_string(),
+            |g, name| Ok(g.get_tensor(name)?.try_to_f32_vec()?),
+        )
+        .unwrap();
+        let mut s_probe =
+            crate::kv_cache::InferenceState::from_config(initial_model.config()).unwrap();
+        let probe_hs = initial_model.hidden_states(&[0, 1], &mut s_probe);
+        let mut normed = probe_hs[HS..2 * HS].to_vec();
+        cpu::rmsnorm(&mut normed, &initial_model.output_norm_weight, EPS);
+        let pad_vec: Vec<f32> = normed.iter().map(|&v| v * 100.0).collect();
+
+        let m = build_padded(&pad_vec);
+        let gguf = GgufFile::from_bytes(Arc::from(gguf_bytes(&m).into_boxed_slice())).unwrap();
+        let model = LlamaModel::from_gguf_no_repack_with_loader(
+            gguf,
+            64,
+            "test-llama-padded-vocab".to_string(),
+            |g, name| Ok(g.get_tensor(name)?.try_to_f32_vec()?),
+        )
+        .unwrap();
+        assert_eq!(model.config().vocab_size, VOCAB);
+        assert_eq!(model.embd_ref.m, PADDED_ROWS);
+
+        let embd = m
+            .tensors
+            .iter()
+            .find(|t| t.0 == "token_embd.weight")
+            .unwrap()
+            .2
+            .as_slice();
+        let logits_full: Vec<f32> = (0..PADDED_ROWS)
+            .map(|r| (0..HS).map(|c| embd[r * HS + c] * normed[c]).sum::<f32>())
+            .collect();
+        let max_logical = logits_full[..VOCAB]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_padded = logits_full[VOCAB..]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_padded > max_logical,
+            "padded rows must dominate logical rows before truncation ({max_padded} <= {max_logical})"
+        );
+
+        let mut s_greedy = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+        let tok = model.forward_greedy(&[0, 1], 0, &mut s_greedy);
+        assert!((tok as usize) < VOCAB);
+        assert_eq!(s_greedy.seq_len, 2);
+
+        let mut s_fwd = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+        let f0 = model.forward(&[0], 0, &mut s_fwd);
+        assert_eq!(f0.len(), VOCAB);
+        let f1 = model.forward(&[1], 1, &mut s_fwd);
+        assert_eq!(f1.len(), VOCAB);
+        assert_eq!(crate::sampler::argmax(&f1), tok);
+        assert_eq!(s_fwd.seq_len, 2);
+
+        let mut s_pf = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+        let logits = model.forward_prefill(&[0, 1], 0, &mut s_pf);
+        assert_eq!(logits.len(), VOCAB);
+        assert_eq!(s_pf.seq_len, 2);
+
+        let mut s_all = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+        let all_logits = model.forward_prefill_logits_all(&[0, 1], 0, &mut s_all);
+        assert_eq!(all_logits.len(), 2 * VOCAB);
+        assert_eq!(s_all.seq_len, 2);
+
+        let mut s_hs = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+        let hs = model.hidden_states(&[0, 1], &mut s_hs);
+        assert_eq!(hs.len(), 2 * HS);
+        assert_eq!(s_hs.seq_len, 2);
+
+        let mut s_pt = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+        let pt = model.hidden_states_per_token(&[0, 1], &mut s_pt);
+        assert_eq!(pt.len(), 2 * HS);
+        assert_eq!(s_pt.seq_len, 2);
+        let max_hs_diff = hs
+            .iter()
+            .zip(pt.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_hs_diff < 1e-4,
+            "hidden_states vs per_token diff={max_hs_diff}"
+        );
+
+        // Non-zero `seq_len` must panic cleanly when passed to `hidden_states`.
+        assert_llama_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.hidden_states(&[0], &mut s_hs)
+            })),
+            "seq_len=0",
+            "hidden_states must panic on non-zero seq_len",
+        );
+        assert_eq!(s_hs.seq_len, 2);
+
+        // Fresh `InferenceState::new` works on both `hidden_states` and `hidden_states_per_token`.
+        let mut fresh_hs = crate::kv_cache::InferenceState::new(NLAYER);
+        assert_eq!(model.hidden_states(&[0], &mut fresh_hs).len(), HS);
+        assert_eq!(fresh_hs.seq_len, 1);
+        let mut fresh_pt = crate::kv_cache::InferenceState::new(NLAYER);
+        assert_eq!(
+            model.hidden_states_per_token(&[0, 1], &mut fresh_pt).len(),
+            2 * HS
+        );
+        assert_eq!(fresh_pt.seq_len, 2);
+
+        for bad_seq in [
+            vec![0, VOCAB as u32, 1],
+            vec![0, 1, VOCAB as u32],
+            vec![0, (PADDED_ROWS - 1) as u32],
+            vec![0, PADDED_ROWS as u32],
+        ] {
+            let mut st_g = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+            assert_llama_panics_with(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    model.forward_greedy(&bad_seq, 0, &mut st_g)
+                })),
+                "out of range",
+                "forward_greedy oob",
+            );
+            assert_eq!(st_g.seq_len, 0);
+
+            let mut st_pf = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+            assert_llama_panics_with(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    model.forward_prefill(&bad_seq, 0, &mut st_pf)
+                })),
+                "out of range",
+                "forward_prefill oob",
+            );
+            assert_eq!(st_pf.seq_len, 0);
+
+            let mut st_all = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+            assert_llama_panics_with(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    model.forward_prefill_logits_all(&bad_seq, 0, &mut st_all)
+                })),
+                "out of range",
+                "forward_prefill_logits_all oob",
+            );
+            assert_eq!(st_all.seq_len, 0);
+
+            let mut st_hs = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+            assert_llama_panics_with(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    model.hidden_states(&bad_seq, &mut st_hs)
+                })),
+                "out of range",
+                "hidden_states oob",
+            );
+            assert_eq!(st_hs.seq_len, 0);
+
+            let mut st_pt = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+            assert_llama_panics_with(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    model.hidden_states_per_token(&bad_seq, &mut st_pt)
+                })),
+                "out of range",
+                "hidden_states_per_token oob",
+            );
+            assert_eq!(st_pt.seq_len, 0);
+        }
+    }
+
+    fn assert_llama_panics_with<T: std::fmt::Debug>(
+        res: std::thread::Result<T>,
+        needle: &str,
+        ctx: &str,
+    ) {
+        let payload = res.expect_err(ctx);
+        let msg = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(
+            msg.contains(needle),
+            "{ctx}: unexpected panic {msg:?} (want {needle:?})"
+        );
+    }
+
+    #[test]
+    fn llama_rejects_i32_weights_and_zero_vocab_or_context() {
+        let mut m = build_tiny(Kind::Cohere);
+        m.arch = Some("llama");
+        for l in 0..NLAYER {
+            m.tensors
+                .push((format!("blk.{l}.ffn_norm.weight"), vec![HS], vec![1.0; HS]));
+        }
+        // Inject an I32 ffn_gate tensor into the GGUF.
+        let mut b = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "llama")
+            .kv_u32("llama.block_count", NLAYER as u32)
+            .kv_u32("llama.embedding_length", HS as u32)
+            .kv_u32("llama.feed_forward_length", INTER as u32)
+            .kv_u32("llama.attention.head_count", NH as u32)
+            .kv_u32("llama.attention.head_count_kv", NKV as u32)
+            .kv_f32("llama.attention.layer_norm_epsilon", EPS)
+            .kv_f32("llama.rope.freq_base", THETA)
+            .kv_u32("llama.context_length", 64)
+            .kv_u32("llama.vocab_size", VOCAB as u32);
+        for (name, dims, data) in &m.tensors {
+            if name == "blk.0.ffn_gate.weight" {
+                b = b.tensor(name.as_str(), dims, 26, vec![0u8; data.len() * 4]);
+            } else {
+                b = b.tensor_f32(name.as_str(), dims, data);
+            }
+        }
+        let gguf_i32 = b.build();
+        let Err(err_i32) = LlamaModel::from_gguf(gguf_i32, 64) else {
+            panic!("I32 weight must error");
+        };
+        let err_i32 = format!("{err_i32:#}");
+        assert!(
+            err_i32.contains("blk.0.ffn_gate.weight"),
+            "unexpected error: {err_i32}"
+        );
+
+        let mut bad_vocab = build_tiny(Kind::Cohere);
+        bad_vocab.arch = Some("llama");
+        for l in 0..NLAYER {
+            bad_vocab
+                .tensors
+                .push((format!("blk.{l}.ffn_norm.weight"), vec![HS], vec![1.0; HS]));
+        }
+        let mut b_v = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "llama")
+            .kv_u32("llama.block_count", NLAYER as u32)
+            .kv_u32("llama.embedding_length", HS as u32)
+            .kv_u32("llama.feed_forward_length", INTER as u32)
+            .kv_u32("llama.attention.head_count", NH as u32)
+            .kv_u32("llama.attention.head_count_kv", NKV as u32)
+            .kv_f32("llama.attention.layer_norm_epsilon", EPS)
+            .kv_f32("llama.rope.freq_base", THETA)
+            .kv_u32("llama.context_length", 64)
+            .kv_u32("llama.vocab_size", 0);
+        for (name, dims, data) in &bad_vocab.tensors {
+            b_v = b_v.tensor_f32(name.as_str(), dims, data);
+        }
+        let Err(err_v) = LlamaModel::from_gguf(b_v.build(), 64) else {
+            panic!("vocab_size=0 must error");
+        };
+        let err_v = format!("{err_v:#}");
+        assert!(
+            err_v.contains("llama.vocab_size must be > 0"),
+            "unexpected error: {err_v}"
+        );
+
+        let mut b_ctx = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "llama")
+            .kv_u32("llama.block_count", NLAYER as u32)
+            .kv_u32("llama.embedding_length", HS as u32)
+            .kv_u32("llama.feed_forward_length", INTER as u32)
+            .kv_u32("llama.attention.head_count", NH as u32)
+            .kv_u32("llama.attention.head_count_kv", NKV as u32)
+            .kv_f32("llama.attention.layer_norm_epsilon", EPS)
+            .kv_f32("llama.rope.freq_base", THETA)
+            .kv_u32("llama.context_length", 0)
+            .kv_u32("llama.vocab_size", VOCAB as u32);
+        for (name, dims, data) in &bad_vocab.tensors {
+            b_ctx = b_ctx.tensor_f32(name.as_str(), dims, data);
+        }
+        let Err(err_ctx) = LlamaModel::from_gguf(b_ctx.build(), 64) else {
+            panic!("context_length=0 must error");
+        };
+        let err_ctx = format!("{err_ctx:#}");
+        assert!(
+            err_ctx.contains("llama.context_length must be > 0"),
+            "unexpected error: {err_ctx}"
+        );
+    }
+
+    #[test]
+    fn classifier_lora_non_causal_attention_parity_across_lengths_and_dtypes() {
+        let mut base = build_tiny(Kind::Cohere);
+        base.arch = Some("llama");
+        for l in 0..NLAYER {
+            base.tensors
+                .push((format!("blk.{l}.ffn_norm.weight"), vec![HS], vec![1.0; HS]));
+        }
+        let build_variant = |quantized: bool| {
+            let mut b = crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "llama")
+                .kv_u32("llama.block_count", NLAYER as u32)
+                .kv_u32("llama.embedding_length", HS as u32)
+                .kv_u32("llama.feed_forward_length", INTER as u32)
+                .kv_u32("llama.attention.head_count", NH as u32)
+                .kv_u32("llama.attention.head_count_kv", NKV as u32)
+                .kv_f32("llama.attention.layer_norm_epsilon", EPS)
+                .kv_f32("llama.rope.freq_base", THETA)
+                .kv_u32("llama.context_length", 512)
+                .kv_u32("llama.vocab_size", VOCAB as u32);
+            for (name, dims, data) in &base.tensors {
+                if quantized && dims.len() == 2 && !name.starts_with("token_embd") {
+                    let mut q8 =
+                        vec![0u8; crate::convert::TargetQuant::compute_tensor_bytes(8, data.len())];
+                    crate::convert::quantize_tensor_data(data, 8, &mut q8).unwrap();
+                    b = b.tensor(name.as_str(), dims, 8, q8);
+                } else {
+                    b = b.tensor_f32(name.as_str(), dims, data);
+                }
+            }
+            LlamaModel::from_gguf(b.build(), 512).unwrap()
+        };
+
+        let f32_model = build_variant(false);
+        let q8_model = build_variant(true);
+        let lora = crate::lora::LoraAdapterWeights::new_classifier_for_testing(
+            vec![0.1f32; 2 * HS],
+            None,
+            vec!["a".to_string(), "b".to_string()],
+        );
+
+        for len in [1usize, 8, 256] {
+            let seq_a: Vec<u32> = (0..len).map(|i| (i % VOCAB) as u32).collect();
+
+            let mut st_f32 =
+                crate::kv_cache::InferenceState::from_config(f32_model.config()).unwrap();
+            st_f32.lora = Some(lora.clone());
+            let hs_f32 = f32_model.hidden_states(&seq_a, &mut st_f32);
+            assert_eq!(hs_f32.len(), len * HS);
+            assert_eq!(st_f32.seq_len, len);
+
+            let mut st_q8 =
+                crate::kv_cache::InferenceState::from_config(q8_model.config()).unwrap();
+            st_q8.lora = Some(lora.clone());
+            let hs_q8 = q8_model.hidden_states(&seq_a, &mut st_q8);
+            assert_eq!(hs_q8.len(), len * HS);
+            assert_eq!(st_q8.seq_len, len);
+
+            // Genuine cross-dtype parity against independent f32 reference (len=256 Q8_0 across 2 layers ~0.0525).
+            let max_dtype_diff = hs_f32
+                .iter()
+                .zip(hs_q8.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_dtype_diff < 0.1,
+                "len={len}: f32 vs q8 classifier-LoRA hidden diff={max_dtype_diff}"
+            );
+
+            for (label, model, ref_hs) in [("f32", &f32_model, &hs_f32), ("q8", &q8_model, &hs_q8)]
+            {
+                let mut st_pt =
+                    crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+                st_pt.lora = Some(lora.clone());
+                let pt = model.hidden_states_per_token(&seq_a, &mut st_pt);
+                let diff = ref_hs
+                    .iter()
+                    .zip(pt.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(diff < 1e-4, "{label} len={len}: hidden diff={diff}");
+
+                if len > 1 {
+                    let mut seq_b = seq_a.clone();
+                    seq_b[len - 1] = (seq_a[len - 1] + 1) % VOCAB as u32;
+
+                    // Causal baseline (`lora = None`): changing the final token leaves pos 0 invariant.
+                    let mut st_c_a =
+                        crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+                    let causal_a = model.hidden_states(&seq_a, &mut st_c_a);
+                    let mut st_c_b =
+                        crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+                    let causal_b = model.hidden_states(&seq_b, &mut st_c_b);
+                    let causal_pos0_diff = causal_a[..HS]
+                        .iter()
+                        .zip(&causal_b[..HS])
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert_eq!(causal_pos0_diff, 0.0);
+
+                    // Non-causal classifier LoRA: future token change propagates to pos 0 in hidden_states.
+                    let mut st_hs_b =
+                        crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+                    st_hs_b.lora = Some(lora.clone());
+                    let hs_b = model.hidden_states(&seq_b, &mut st_hs_b);
+                    let hs_pos0_diff = ref_hs[..HS]
+                        .iter()
+                        .zip(&hs_b[..HS])
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        hs_pos0_diff > 1e-4,
+                        "{label} len={len}: hidden_states pos 0 ignored future tokens (diff={hs_pos0_diff})"
+                    );
+
+                    // 2-layer `forward_prefill` & `forward_greedy`: non-causal attention alters
+                    // pos 0 in layer 0 and feeds through layer 1 to last-token logits, matching
+                    // `project_logits(ref_hs_last)` and diverging from causal `forward_prefill`.
+                    let mut st_pf_cls =
+                        crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+                    st_pf_cls.lora = Some(lora.clone());
+                    let pf_cls = model.forward_prefill(&seq_a, 0, &mut st_pf_cls);
+                    assert_eq!(st_pf_cls.seq_len, len);
+
+                    let mut st_pf_causal =
+                        crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+                    let pf_causal = model.forward_prefill(&seq_a, 0, &mut st_pf_causal);
+                    let causal_vs_cls = pf_cls
+                        .iter()
+                        .zip(&pf_causal)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        causal_vs_cls > 1e-5,
+                        "{label} len={len}: forward_prefill matched causal logits under classifier LoRA (diff={causal_vs_cls})"
+                    );
+
+                    let mut st_proj =
+                        crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+                    st_proj.lora = Some(lora.clone());
+                    let expected_pf =
+                        model.project_logits(&ref_hs[(len - 1) * HS..len * HS], &mut st_proj);
+                    let pf_vs_hs = pf_cls
+                        .iter()
+                        .zip(&expected_pf)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        pf_vs_hs < 1e-4,
+                        "{label} len={len}: forward_prefill diverged from hidden_states projection (diff={pf_vs_hs})"
+                    );
+
+                    let mut st_gr =
+                        crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+                    st_gr.lora = Some(lora.clone());
+                    let gr_tok = model.forward_greedy(&seq_a, 0, &mut st_gr);
+                    assert_eq!(st_gr.seq_len, len);
+                    assert_eq!(gr_tok, crate::sampler::argmax(&pf_cls));
+
+                    // `forward_prefill_logits_all` position 0 also sees future tokens under classifier LoRA.
+                    let mut st_all_a =
+                        crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+                    st_all_a.lora = Some(lora.clone());
+                    let all_a = model.forward_prefill_logits_all(&seq_a, 0, &mut st_all_a);
+                    let mut st_all_b =
+                        crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+                    st_all_b.lora = Some(lora.clone());
+                    let all_b = model.forward_prefill_logits_all(&seq_b, 0, &mut st_all_b);
+                    let all_pos0_diff = all_a[..VOCAB]
+                        .iter()
+                        .zip(&all_b[..VOCAB])
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        all_pos0_diff > 1e-5,
+                        "{label} len={len}: forward_prefill_logits_all pos 0 ignored future tokens (diff={all_pos0_diff})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shift_kv_unsupported_stderr_child() {
+        let mut m = build_tiny(Kind::Cohere);
+        m.arch = Some("llama");
+        for l in 0..NLAYER {
+            m.tensors
+                .push((format!("blk.{l}.ffn_norm.weight"), vec![HS], vec![1.0; HS]));
+        }
+        let u32v = |v: u32| v.to_le_bytes().to_vec();
+        m.extra_kv.push(("attention.sliding_window", 4, u32v(8)));
+        let model = load_tiny(&m);
+        assert!(!model.supports_kv_shift());
+        let mut st = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+        st.seq_len = 2;
+        model.shift_kv(&mut st, 1, 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shift_kv_unsupported_writes_stderr_without_subscriber() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("model::llama::tests::shift_kv_unsupported_stderr_child")
+            .arg("--nocapture")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("[cera::llama] shift_kv unsupported"),
+            "stderr missing shift_kv warning: {stderr:?}"
+        );
+    }
+
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        not(has_blas),
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn warn_lm_head_unbatched_stderr_child() {
+        let mut m = build_tiny(Kind::Cohere);
+        m.arch = Some("llama");
+        for l in 0..NLAYER {
+            m.tensors
+                .push((format!("blk.{l}.ffn_norm.weight"), vec![HS], vec![1.0; HS]));
+        }
+        let model = load_tiny(&m);
+        let mut st = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+        let _ = model.forward_prefill_logits_all(&[0, 1, 2, 3], 0, &mut st);
+    }
+
+    #[cfg(all(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        not(has_blas),
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn warn_lm_head_unbatched_writes_stderr_without_subscriber() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("model::llama::tests::warn_lm_head_unbatched_stderr_child")
+            .arg("--nocapture")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("[cera::llama] batched LM-head projection declined"),
+            "stderr missing unbatched LM-head warning: {stderr:?}"
+        );
+    }
+
+    #[test]
+    fn llama_validate_state_rejects_corrupt_and_compressed_states() {
+        let mut m = build_tiny(Kind::Cohere);
+        m.arch = Some("llama");
+        for l in 0..NLAYER {
+            m.tensors
+                .push((format!("blk.{l}.ffn_norm.weight"), vec![HS], vec![1.0; HS]));
+        }
+        let model = load_tiny(&m);
+        let cfg = model.config();
+
+        let make_bad_state = |tag: &str| -> crate::kv_cache::InferenceState {
+            match tag {
+                "k_len>v_len" => {
+                    let mut st = crate::kv_cache::InferenceState::from_config(cfg).unwrap();
+                    let kv_dim = NKV * (HS / NH);
+                    st.append_kv(0, &vec![0.0; kv_dim], &[]);
+                    st.seq_len = 1;
+                    st
+                }
+                "wrong_layers" => crate::kv_cache::InferenceState::new(NLAYER + 1),
+                "wrong_variant" => {
+                    let mut st = crate::kv_cache::InferenceState::from_config(cfg).unwrap();
+                    st.layers[0] = crate::kv_cache::LayerState::Conv {
+                        buffer: Vec::new(),
+                        history: crate::kv_cache::ConvHistory::new(0),
+                    };
+                    st
+                }
+                "compressed" => crate::kv_cache::InferenceState::from_config_with_compression(
+                    cfg,
+                    &crate::kv_cache::KvCompression::turboquant(5),
+                )
+                .unwrap(),
+                _ => unreachable!(),
+            }
+        };
+
+        let mut tags = vec!["k_len>v_len", "wrong_layers", "wrong_variant"];
+        if HS / NH > 0 && (HS / NH).is_power_of_two() {
+            tags.push("compressed");
+        }
+
+        for tag in tags {
+            let mut st = make_bad_state(tag);
+            let saved_pos = st.seq_len;
+            assert_llama_panics_with(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    model.forward(&[0], saved_pos, &mut st)
+                })),
+                "LlamaModel: invalid inference state",
+                &format!("{tag}: forward must reject invalid state"),
+            );
+            assert_llama_panics_with(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    model.forward_greedy(&[0], saved_pos, &mut st)
+                })),
+                "LlamaModel: invalid inference state",
+                &format!("{tag}: forward_greedy must reject invalid state"),
+            );
+            assert_llama_panics_with(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    model.forward_prefill(&[0, 1], saved_pos, &mut st)
+                })),
+                "LlamaModel: invalid inference state",
+                &format!("{tag}: forward_prefill must reject invalid state"),
+            );
+            assert_llama_panics_with(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    model.forward_prefill_logits_all(&[0, 1], saved_pos, &mut st)
+                })),
+                "LlamaModel: invalid inference state",
+                &format!("{tag}: forward_prefill_logits_all must reject invalid state"),
+            );
+            let mut st_hs = make_bad_state(tag);
+            st_hs.seq_len = 0;
+            assert_llama_panics_with(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    model.hidden_states(&[0, 1], &mut st_hs)
+                })),
+                "LlamaModel: invalid inference state",
+                &format!("{tag}: hidden_states must reject invalid state"),
+            );
+            assert_llama_panics_with(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    model.hidden_states_per_token(&[0, 1], &mut st_hs)
+                })),
+                "LlamaModel: invalid inference state",
+                &format!("{tag}: hidden_states_per_token must reject invalid state"),
+            );
+            assert_llama_panics_with(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut out = Vec::new();
+                    model.forward_prefill_batched(&[0, 1], 0, &mut st_hs, Some(&mut out))
+                })),
+                "LlamaModel: invalid inference state",
+                &format!("{tag}: forward_prefill_batched must reject invalid state"),
+            );
+            assert_eq!(st.seq_len, saved_pos);
+        }
+
+        // Also reject `pos != seq_len` on forward/forward_greedy/forward_prefill_batched/forward_prefill/forward_prefill_logits_all.
+        let mut diverged = crate::kv_cache::InferenceState::from_config(cfg).unwrap();
+        for (op, expected) in [
+            (0usize, "LlamaModel: invalid inference state"),
+            (1, "LlamaModel: invalid inference state"),
+            (2, "LlamaModel: invalid inference state"),
+            (3, "must equal state.seq_len"),
+            (4, "must equal state.seq_len"),
+        ] {
+            assert_llama_panics_with(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
+                    0 => {
+                        let _ = model.forward(&[0], 1, &mut diverged);
+                    }
+                    1 => {
+                        let _ = model.forward_greedy(&[0], 1, &mut diverged);
+                    }
+                    2 => {
+                        let _ = model.forward_prefill_batched(&[0, 1], 1, &mut diverged, None);
+                    }
+                    3 => {
+                        let _ = model.forward_prefill(&[0], 1, &mut diverged);
+                    }
+                    _ => {
+                        let _ = model.forward_prefill_logits_all(&[0], 1, &mut diverged);
+                    }
+                })),
+                expected,
+                &format!("diverged op={op}"),
+            );
+            assert_eq!(diverged.seq_len, 0, "diverged op={op} mutated seq_len");
+        }
+    }
+
+    #[test]
+    fn llama_pos0_raw_inference_state_matches_from_config() {
+        let mut m = build_tiny(Kind::Cohere);
+        m.arch = Some("llama");
+        for l in 0..NLAYER {
+            m.tensors
+                .push((format!("blk.{l}.ffn_norm.weight"), vec![HS], vec![1.0; HS]));
+        }
+        let model = load_tiny(&m);
+        let cfg = model.config();
+
+        let mut from_cfg_single = crate::kv_cache::InferenceState::from_config(cfg).unwrap();
+        let mut raw_single = crate::kv_cache::InferenceState::new(cfg.n_layers);
+        let ref_logits = model.forward(&[1], 0, &mut from_cfg_single);
+        let raw_logits = model.forward(&[1], 0, &mut raw_single);
+        assert_eq!(raw_logits, ref_logits);
+        assert_eq!(raw_single.seq_len, 1);
+
+        let mut raw_greedy = crate::kv_cache::InferenceState::new(cfg.n_layers);
+        let mut from_cfg_greedy = crate::kv_cache::InferenceState::from_config(cfg).unwrap();
+        assert_eq!(
+            model.forward_greedy(&[1], 0, &mut raw_greedy),
+            model.forward_greedy(&[1], 0, &mut from_cfg_greedy)
+        );
+
+        let mut raw_prefill = crate::kv_cache::InferenceState::new(cfg.n_layers);
+        let mut from_cfg_prefill = crate::kv_cache::InferenceState::from_config(cfg).unwrap();
+        assert_eq!(
+            model.forward_prefill(&[1, 2], 0, &mut raw_prefill),
+            model.forward_prefill(&[1, 2], 0, &mut from_cfg_prefill)
+        );
+
+        let mut raw_all = crate::kv_cache::InferenceState::new(cfg.n_layers);
+        let mut from_cfg_all = crate::kv_cache::InferenceState::from_config(cfg).unwrap();
+        assert_eq!(
+            model.forward_prefill_logits_all(&[1, 2], 0, &mut raw_all),
+            model.forward_prefill_logits_all(&[1, 2], 0, &mut from_cfg_all)
+        );
+
+        let mut raw_hs = crate::kv_cache::InferenceState::new(cfg.n_layers);
+        let mut from_cfg_hs = crate::kv_cache::InferenceState::from_config(cfg).unwrap();
+        assert_eq!(
+            model.hidden_states(&[1, 2], &mut raw_hs),
+            model.hidden_states(&[1, 2], &mut from_cfg_hs)
+        );
+
+        // `ensure_hidden_decode_scratch` must also fire for `n >= FLASH_ATTN_THRESHOLD` (256)
+        // when `layer_swa.is_some()` or `!use_flash` (`attn_logit_softcapping.is_some()`).
+        let tokens_256 = vec![1u32; 256];
+        let u32v = |v: u32| v.to_le_bytes().to_vec();
+        let mut m_swa = build_tiny(Kind::Cohere);
+        m_swa.arch = Some("llama");
+        for l in 0..NLAYER {
+            m_swa
+                .tensors
+                .push((format!("blk.{l}.ffn_norm.weight"), vec![HS], vec![1.0; HS]));
+        }
+        m_swa
+            .extra_kv
+            .push(("attention.sliding_window", 4, u32v(8)));
+        m_swa.extra_kv.push(("context_length", 4, u32v(512)));
+        let model_swa = load_tiny(&m_swa);
+        let mut raw_swa = crate::kv_cache::InferenceState::new(model_swa.config().n_layers);
+        let mut cfg_swa = crate::kv_cache::InferenceState::from_config(model_swa.config()).unwrap();
+        assert_eq!(
+            model_swa.hidden_states(&tokens_256, &mut raw_swa),
+            model_swa.hidden_states(&tokens_256, &mut cfg_swa)
+        );
+
+        let mut m_cap = build_tiny(Kind::Cohere);
+        m_cap.arch = Some("llama");
+        for l in 0..NLAYER {
+            m_cap
+                .tensors
+                .push((format!("blk.{l}.ffn_norm.weight"), vec![HS], vec![1.0; HS]));
+        }
+        m_cap
+            .extra_kv
+            .push(("attn_logit_softcapping", 6, 50.0f32.to_le_bytes().to_vec()));
+        m_cap.extra_kv.push(("context_length", 4, u32v(512)));
+        let model_cap = load_tiny(&m_cap);
+        let mut raw_cap = crate::kv_cache::InferenceState::new(model_cap.config().n_layers);
+        let mut cfg_cap = crate::kv_cache::InferenceState::from_config(model_cap.config()).unwrap();
+        assert_eq!(
+            model_cap.hidden_states(&tokens_256, &mut raw_cap),
+            model_cap.hidden_states(&tokens_256, &mut cfg_cap)
+        );
+    }
+
+    #[test]
+    fn llama_is_causal_for_stays_true_for_ext_with_classifier_lora() {
+        let lora = crate::lora::LoraAdapterWeights::new_classifier_for_testing(
+            vec![0.1f32; 2 * HS],
+            None,
+            vec!["a".to_string(), "b".to_string()],
+        );
+
+        let cohere = load_tiny(&build_tiny(Kind::Cohere));
+        assert!(cohere.ext);
+        let mut st_ext = crate::kv_cache::InferenceState::from_config(cohere.config()).unwrap();
+        st_ext.lora = Some(lora.clone());
+        assert!(cohere.is_causal_for(&st_ext));
+        assert!(cohere.check_rewind_mode(&st_ext).is_ok());
+        let hs = cohere.hidden_states(&[1, 2, 3], &mut st_ext);
+        assert_eq!(hs.len(), 3 * HS);
+        assert_eq!(st_ext.seq_len, 3);
+        assert!(cohere.check_kv_rewind(&st_ext, 1).is_ok());
+        assert!(cohere.try_truncate_kv(&mut st_ext, 1).is_ok());
+        assert_eq!(st_ext.seq_len, 1);
+
+        let mut base = build_tiny(Kind::Cohere);
+        base.arch = Some("llama");
+        for l in 0..NLAYER {
+            base.tensors
+                .push((format!("blk.{l}.ffn_norm.weight"), vec![HS], vec![1.0; HS]));
+        }
+        let llama = load_tiny(&base);
+        assert!(!llama.ext);
+        let mut st_llama = crate::kv_cache::InferenceState::from_config(llama.config()).unwrap();
+        st_llama.lora = Some(lora);
+        assert!(!llama.is_causal_for(&st_llama));
+        assert!(matches!(
+            llama.check_rewind_mode(&st_llama),
+            Err(crate::kv_cache::KvRewindError::NonCausal)
+        ));
+        assert!(matches!(
+            llama.try_truncate_kv(&mut st_llama, 0),
+            Err(crate::kv_cache::KvRewindError::NonCausal)
+        ));
+        assert!(llama.supports_classifier_lora());
+
+        // Sliding-window Llama models must refuse classifier LoRA (`R9-G5a`) and keep causal mode.
+        let mut swa_tiny = build_tiny(Kind::Cohere);
+        swa_tiny.arch = Some("llama");
+        for l in 0..NLAYER {
+            swa_tiny
+                .tensors
+                .push((format!("blk.{l}.ffn_norm.weight"), vec![HS], vec![1.0; HS]));
+        }
+        swa_tiny
+            .extra_kv
+            .push(("attention.sliding_window", 4, 4u32.to_le_bytes().to_vec()));
+        let swa = load_tiny(&swa_tiny);
+        assert!(swa.supports_lora());
+        assert!(!swa.supports_classifier_lora());
+        let mut st_swa = crate::kv_cache::InferenceState::from_config(swa.config()).unwrap();
+        let swa_cls = crate::lora::LoraAdapterWeights::new_classifier_for_testing(
+            vec![0.1f32; 2 * HS],
+            None,
+            vec!["a".to_string(), "b".to_string()],
+        );
+        st_swa.lora = Some(swa_cls.clone());
+        assert!(swa.is_causal_for(&st_swa));
+        assert!(matches!(
+            crate::session::ensure_adapter_runs(&swa, &swa_cls),
+            Err(crate::session::CeraError::LoraUnsupportedByBackend(_))
+        ));
+
+        // Classifier-LoRA prefill must run atomically (`ubatch = 0`) and reject `start_pos > 0` (`R9-G5b`).
+        let mut st_chunked = crate::kv_cache::InferenceState::from_config(llama.config()).unwrap();
+        let mut st_single = crate::kv_cache::InferenceState::from_config(llama.config()).unwrap();
+        let cls_only = st_llama.lora.clone();
+        st_chunked.lora = cls_only.clone();
+        st_single.lora = cls_only;
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (done_chunked, log_chunked) =
+            Model::forward_prefill_chunked(&llama, &[1, 2, 3, 4], 0, &mut st_chunked, 1, &cancel);
+        let (done_single, log_single) =
+            Model::forward_prefill_chunked(&llama, &[1, 2, 3, 4], 0, &mut st_single, 0, &cancel);
+        assert_eq!(done_chunked, 4);
+        assert_eq!(done_single, 4);
+        assert_eq!(log_chunked, log_single);
+
+        let r_pos = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut st_bad = crate::kv_cache::InferenceState::from_config(llama.config()).unwrap();
+            let _ = llama.forward_prefill(&[1, 2], 0, &mut st_bad);
+            st_bad.lora = st_llama.lora.clone();
+            let _ = llama.forward_prefill(&[3, 4], 2, &mut st_bad);
+        }));
+        let err_pos = r_pos.expect_err("classifier-LoRA prefill with start_pos > 0 must panic");
+        let msg_pos = err_pos
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err_pos.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(msg_pos.contains("start_pos == 0"), "{msg_pos}");
+    }
+
+    #[test]
+    fn llama_f32_decode_with_unaligned_q_dim_and_intermediate_size_succeeds() {
+        // Non-32-aligned F32 `q_dim` (24) and `intermediate_size` (24) must skip Q8_0 pre-quantization
+        // on `aarch64` instead of panicking in debug assertions.
+        let hs = 32usize;
+        let q_dim = 24usize;
+        let kv_dim = 12usize;
+        let inter = 24usize;
+        let gguf = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "llama")
+            .kv_u32("llama.block_count", 1)
+            .kv_u32("llama.embedding_length", hs as u32)
+            .kv_u32("llama.feed_forward_length", inter as u32)
+            .kv_u32("llama.attention.head_count", 2)
+            .kv_u32("llama.attention.head_count_kv", 1)
+            .kv_u32("llama.attention.key_length", 12)
+            .kv_u32("llama.attention.value_length", 12)
+            .kv_u32("llama.context_length", 16)
+            .kv_u32("llama.vocab_size", 8)
+            .kv_f32("llama.attention.layer_norm_rms_epsilon", 1e-5)
+            .kv_f32("llama.rope.freq_base", 10_000.0)
+            .tensor_f32("token_embd.weight", &[hs, 8], &vec![0.02; hs * 8])
+            .tensor_f32("output_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.0.attn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.0.ffn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.0.attn_q.weight", &[hs, q_dim], &vec![0.01; hs * q_dim])
+            .tensor_f32(
+                "blk.0.attn_k.weight",
+                &[hs, kv_dim],
+                &vec![0.01; hs * kv_dim],
+            )
+            .tensor_f32(
+                "blk.0.attn_v.weight",
+                &[hs, kv_dim],
+                &vec![0.01; hs * kv_dim],
+            )
+            .tensor_f32(
+                "blk.0.attn_output.weight",
+                &[q_dim, hs],
+                &vec![0.01; q_dim * hs],
+            )
+            .tensor_f32(
+                "blk.0.ffn_gate.weight",
+                &[hs, inter],
+                &vec![0.01; hs * inter],
+            )
+            .tensor_f32("blk.0.ffn_up.weight", &[hs, inter], &vec![0.01; hs * inter])
+            .tensor_f32(
+                "blk.0.ffn_down.weight",
+                &[inter, hs],
+                &vec![0.01; inter * hs],
+            )
+            .build();
+        let model = LlamaModel::from_gguf_with_id(gguf, 16, "unaligned-f32".into()).unwrap();
+        let mut st = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+        let logits = model.forward(&[1], 0, &mut st);
+        assert_eq!(logits.len(), 8);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        assert_eq!(st.seq_len, 1);
     }
 }

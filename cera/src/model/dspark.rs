@@ -125,12 +125,23 @@ impl DSparkConfig {
             .or_else(|| gguf.get_f32("rope.freq_base"))
             .unwrap_or(500000.0);
 
+        ensure!(
+            rms_norm_eps.is_finite() && rms_norm_eps > 0.0,
+            "DSpark rms_norm_eps ({rms_norm_eps}) must be finite and positive"
+        );
+        ensure!(
+            rope_theta.is_finite() && rope_theta > 0.0,
+            "DSpark rope_theta ({rope_theta}) must be finite and positive"
+        );
         ensure!(hidden_size > 0, "DSpark hidden_size must be positive");
         ensure!(
             hidden_size % 32 == 0,
             "DSpark hidden_size ({hidden_size}) must be divisible by 32 for SIMD alignment",
         );
-        ensure!(num_layers > 0, "DSpark num_layers must be positive");
+        ensure!(
+            num_layers > 0 && num_layers <= 512,
+            "DSpark num_layers ({num_layers}) out of supported range 1..=512"
+        );
         ensure!(num_heads > 0, "DSpark num_heads must be positive");
         ensure!(num_kv_heads > 0, "DSpark num_kv_heads must be positive");
         ensure!(
@@ -279,9 +290,22 @@ impl DSparkSessionDrafter {
         let needs_realloc = self.state.is_none() || prefix_len + 16 >= self.capacity;
         if needs_realloc {
             let target_cap = (prefix_len + 16 + 4096).max(8192);
-            self.state =
-                InferenceState::from_config(&self.model.config.to_model_config(target_cap)).ok();
-            self.capacity = target_cap;
+            match InferenceState::from_config(&self.model.config.to_model_config(target_cap)) {
+                Ok(state) => {
+                    self.state = Some(state);
+                    self.capacity = target_cap;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "dspark InferenceState allocation failed for target_cap={target_cap}: {err}"
+                    );
+                    eprintln!(
+                        "[dspark] InferenceState allocation failed for target_cap={target_cap}: {err}"
+                    );
+                    self.state = None;
+                    self.capacity = 0;
+                }
+            }
             self.synced_pos = 0;
             self.synced_tokens.clear();
         }
@@ -420,74 +444,35 @@ impl DSparkDraftModel {
             .unwrap_or("dflash");
 
         let resolve_layer_weight = |l: usize, name: &str| -> Result<WeightRef> {
-            let mut res =
-                transformer::resolve_weight(&draft_gguf, &format!("blk.{l}.{name}.weight"))
-                    .or_else(|_| {
-                        transformer::resolve_weight(
-                            &draft_gguf,
-                            &format!("layers.{l}.{name}.weight"),
-                        )
-                    })
-                    .or_else(|_| {
-                        transformer::resolve_weight(
-                            &draft_gguf,
-                            &format!("{arch}.blk.{l}.{name}.weight"),
-                        )
-                    })
-                    .or_else(|_| {
-                        transformer::resolve_weight(
-                            &draft_gguf,
-                            &format!("model.layers.{l}.{name}.weight"),
-                        )
-                    });
-
-            if res.is_err() && name == "attn_output" {
-                res = transformer::resolve_weight(&draft_gguf, &format!("blk.{l}.attn_out.weight"))
-                    .or_else(|_| {
-                        transformer::resolve_weight(&draft_gguf, &format!("blk.{l}.attn_wo.weight"))
-                    })
-                    .or_else(|_| {
-                        transformer::resolve_weight(
-                            &draft_gguf,
-                            &format!("layers.{l}.attn_out.weight"),
-                        )
-                    })
-                    .or_else(|_| {
-                        transformer::resolve_weight(
-                            &draft_gguf,
-                            &format!("layers.{l}.attn_wo.weight"),
-                        )
-                    })
-                    .or_else(|_| {
-                        transformer::resolve_weight(
-                            &draft_gguf,
-                            &format!("{arch}.blk.{l}.attn_out.weight"),
-                        )
-                    })
-                    .or_else(|_| {
-                        transformer::resolve_weight(
-                            &draft_gguf,
-                            &format!("model.layers.{l}.attn_out.weight"),
-                        )
-                    })
-                    .or_else(|_| {
-                        transformer::resolve_weight(
-                            &draft_gguf,
-                            &format!("model.layers.{l}.attn_wo.weight"),
-                        )
-                    });
+            let mut candidates = vec![
+                format!("blk.{l}.{name}.weight"),
+                format!("layers.{l}.{name}.weight"),
+                format!("{arch}.blk.{l}.{name}.weight"),
+                format!("model.layers.{l}.{name}.weight"),
+            ];
+            if name == "attn_output" {
+                candidates.extend([
+                    format!("blk.{l}.attn_out.weight"),
+                    format!("blk.{l}.attn_wo.weight"),
+                    format!("layers.{l}.attn_out.weight"),
+                    format!("layers.{l}.attn_wo.weight"),
+                    format!("{arch}.blk.{l}.attn_out.weight"),
+                    format!("model.layers.{l}.attn_out.weight"),
+                    format!("model.layers.{l}.attn_wo.weight"),
+                ]);
             }
-
-            res
+            let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            transformer::resolve_first_weight(&draft_gguf, &refs)
         };
         let get_layer_norm = |l: usize, name: &str| -> Result<Vec<f32>> {
             draft_gguf
-                .get_tensor(&format!("blk.{l}.{name}.weight"))
-                .or_else(|_| draft_gguf.get_tensor(&format!("layers.{l}.{name}.weight")))
-                .or_else(|_| draft_gguf.get_tensor(&format!("{arch}.blk.{l}.{name}.weight")))
-                .or_else(|_| draft_gguf.get_tensor(&format!("model.layers.{l}.{name}.weight")))
-                .map(|t| t.to_f32_vec())
-                .context(format!("missing {name} for layer {l}"))
+                .load_first_f32_vec(&[
+                    format!("blk.{l}.{name}.weight"),
+                    format!("layers.{l}.{name}.weight"),
+                    format!("{arch}.blk.{l}.{name}.weight"),
+                    format!("model.layers.{l}.{name}.weight"),
+                ])
+                .with_context(|| format!("missing or invalid {name} for layer {l}"))
         };
 
         for l in 0..config.num_layers {
@@ -589,16 +574,17 @@ impl DSparkDraftModel {
         }
 
         let output_norm_weight = draft_gguf
-            .get_tensor("output_norm.weight")
-            .or_else(|_| draft_gguf.get_tensor("dflash.output_norm.weight"))
-            .or_else(|_| draft_gguf.get_tensor("dspark.output_norm.weight"))
-            .or_else(|_| draft_gguf.get_tensor(&format!("{arch}.output_norm.weight")))
-            .or_else(|_| draft_gguf.get_tensor("token_embd_norm.weight"))
-            .or_else(|_| draft_gguf.get_tensor("norm.weight"))
-            .or_else(|_| draft_gguf.get_tensor("model.norm.weight"))
-            .or_else(|_| draft_gguf.get_tensor("model.output_norm.weight"))
-            .map(|t| t.to_f32_vec())
-            .unwrap_or_else(|_| vec![1.0; config.hidden_size]);
+            .load_first_optional_f32_vec(&[
+                "output_norm.weight",
+                "dflash.output_norm.weight",
+                "dspark.output_norm.weight",
+                &format!("{arch}.output_norm.weight"),
+                "token_embd_norm.weight",
+                "norm.weight",
+                "model.norm.weight",
+                "model.output_norm.weight",
+            ])?
+            .unwrap_or_else(|| vec![1.0; config.hidden_size]);
         ensure!(
             output_norm_weight.len() == config.hidden_size,
             "output_norm_weight length {} does not match hidden size {}",
@@ -628,35 +614,37 @@ impl DSparkDraftModel {
             );
         }
 
-        let markov_a = transformer::resolve_weight(&draft_gguf, "dflash.markov_a.weight")
-            .or_else(|_| transformer::resolve_weight(&draft_gguf, "dspark.markov_a.weight"))
-            .or_else(|_| {
-                transformer::resolve_weight(&draft_gguf, &format!("{arch}.markov_a.weight"))
-            })
-            .or_else(|_| transformer::resolve_weight(&draft_gguf, "markov_a.weight"))
-            .or_else(|_| transformer::resolve_weight(&draft_gguf, "markov_w1.weight"))
-            .or_else(|_| transformer::resolve_weight(&draft_gguf, "dflash.markov_w1.weight"))
-            .or_else(|_| transformer::resolve_weight(&draft_gguf, "dspark.markov_w1.weight"))
-            .or_else(|_| {
-                transformer::resolve_weight(&draft_gguf, "model.markov_head.markov_w1.weight")
-            })
-            .or_else(|_| transformer::resolve_weight(&draft_gguf, "model.markov_head.markov_w1"))
-            .ok();
+        let arch_markov_a = format!("{arch}.markov_a.weight");
+        let markov_a = transformer::resolve_first_optional_weight(
+            &draft_gguf,
+            &[
+                "dflash.markov_a.weight",
+                "dspark.markov_a.weight",
+                arch_markov_a.as_str(),
+                "markov_a.weight",
+                "markov_w1.weight",
+                "dflash.markov_w1.weight",
+                "dspark.markov_w1.weight",
+                "model.markov_head.markov_w1.weight",
+                "model.markov_head.markov_w1",
+            ],
+        )?;
 
-        let markov_b = transformer::resolve_weight(&draft_gguf, "dflash.markov_b.weight")
-            .or_else(|_| transformer::resolve_weight(&draft_gguf, "dspark.markov_b.weight"))
-            .or_else(|_| {
-                transformer::resolve_weight(&draft_gguf, &format!("{arch}.markov_b.weight"))
-            })
-            .or_else(|_| transformer::resolve_weight(&draft_gguf, "markov_b.weight"))
-            .or_else(|_| transformer::resolve_weight(&draft_gguf, "markov_w2.weight"))
-            .or_else(|_| transformer::resolve_weight(&draft_gguf, "dflash.markov_w2.weight"))
-            .or_else(|_| transformer::resolve_weight(&draft_gguf, "dspark.markov_w2.weight"))
-            .or_else(|_| {
-                transformer::resolve_weight(&draft_gguf, "model.markov_head.markov_w2.weight")
-            })
-            .or_else(|_| transformer::resolve_weight(&draft_gguf, "model.markov_head.markov_w2"))
-            .ok();
+        let arch_markov_b = format!("{arch}.markov_b.weight");
+        let markov_b = transformer::resolve_first_optional_weight(
+            &draft_gguf,
+            &[
+                "dflash.markov_b.weight",
+                "dspark.markov_b.weight",
+                arch_markov_b.as_str(),
+                "markov_b.weight",
+                "markov_w2.weight",
+                "dflash.markov_w2.weight",
+                "dspark.markov_w2.weight",
+                "model.markov_head.markov_w2.weight",
+                "model.markov_head.markov_w2",
+            ],
+        )?;
 
         ensure!(
             markov_a.is_some() == markov_b.is_some(),
@@ -695,18 +683,18 @@ impl DSparkDraftModel {
         }
 
         let confidence_weight: Option<Arc<[f32]>> = draft_gguf
-            .get_tensor("confidence_head.weight")
-            .or_else(|_| draft_gguf.get_tensor("confidence.weight"))
-            .or_else(|_| draft_gguf.get_tensor("model.confidence_head.weight"))
-            .or_else(|_| draft_gguf.get_tensor("model.confidence_head.proj.weight"))
-            .or_else(|_| draft_gguf.get_tensor("conf_proj.weight"))
-            .or_else(|_| draft_gguf.get_tensor("conf_proj"))
-            .or_else(|_| draft_gguf.get_tensor("dflash.confidence.weight"))
-            .or_else(|_| draft_gguf.get_tensor("dspark.confidence.weight"))
-            .or_else(|_| draft_gguf.get_tensor(&format!("{arch}.confidence.weight")))
-            .ok()
-            .map(|t| {
-                let data = t.to_f32_vec();
+            .load_first_optional_f32_vec(&[
+                "confidence_head.weight",
+                "confidence.weight",
+                "model.confidence_head.weight",
+                "model.confidence_head.proj.weight",
+                "conf_proj.weight",
+                "conf_proj",
+                "dflash.confidence.weight",
+                "dspark.confidence.weight",
+                &format!("{arch}.confidence.weight"),
+            ])?
+            .map(|data| {
                 if data.len() >= config.hidden_size {
                     // PyTorch trains the confidence head over [draft_features; prev_w1] (size hidden_size + markov_rank).
                     // To keep inference zero-copy and lock-free in the speculative hot path, we slice the primary
@@ -1173,24 +1161,52 @@ mod tests {
 
     #[test]
     fn dspark_config_validates_field_bounds() {
-        let cfg = DSparkConfig {
-            hidden_size: 1024,
-            num_layers: 4,
-            num_heads: 8,
-            num_kv_heads: 2,
-            intermediate_size: 2048,
-            head_dim: 128,
-            vocab_size: 1000,
-            block_size: 5,
-            markov_rank: 64,
-            rms_norm_eps: 1e-5,
-            rope_theta: 10000.0,
-            rope_type: cpu::RopeType::Neox,
+        let base_cfg = || {
+            crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "dflash")
+                .kv_u32("dflash.block_count", 4)
+                .kv_u32("dflash.embedding_length", 1024)
+                .kv_u32("dflash.feed_forward_length", 2048)
+                .kv_u32("dflash.attention.head_count", 8)
+                .kv_u32("dflash.attention.head_count_kv", 2)
+                .kv_u32("dflash.attention.key_length", 128)
+                .kv_u32("dflash.vocab_size", 1000)
+                .kv_u32("dflash.block_size", 5)
+                .kv_f32("dflash.attention.layer_norm_rms_epsilon", 1e-5)
+                .kv_f32("dflash.rope.freq_base", 10000.0)
         };
+        let cfg = DSparkConfig::from_gguf(&base_cfg().build(), 1000, 1024).unwrap();
         let mcfg = cfg.to_model_config(512);
         assert_eq!(mcfg.n_layers, 4);
         assert_eq!(mcfg.hidden_size, 1024);
         assert_eq!(mcfg.intermediate_size, 2048);
+
+        for (gguf, expected) in [
+            (
+                base_cfg().kv_u32("dflash.block_count", 0).build(),
+                "DSpark num_layers (0)",
+            ),
+            (
+                base_cfg().kv_u32("dflash.vocab_size", 999).build(),
+                "does not match base model vocab_size",
+            ),
+            (
+                base_cfg().kv_u32("dflash.embedding_length", 512).build(),
+                "must match base model hidden_size",
+            ),
+            (
+                base_cfg().kv_u32("dflash.attention.head_count", 0).build(),
+                "DSpark num_heads must be positive",
+            ),
+        ] {
+            let err =
+                DSparkConfig::from_gguf(&gguf, 1000, 1024).expect_err("invalid config must error");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(expected),
+                "unexpected error: {msg} (want {expected:?})"
+            );
+        }
     }
 
     fn empty_gguf() -> Arc<GgufFile> {
@@ -1666,6 +1682,313 @@ mod tests {
         assert!(
             err.contains("extends beyond base GGUF buffer"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn dspark_rejects_bad_floats_corrupt_primary_weights_and_resets_capacity_on_alloc_fail() {
+        let make_cfg_gguf = |eps: f32, theta: f32| {
+            crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "dflash")
+                .kv_u32("dflash.block_count", 1)
+                .kv_u32("dflash.embedding_length", 32)
+                .kv_u32("dflash.feed_forward_length", 64)
+                .kv_u32("dflash.attention.head_count", 2)
+                .kv_u32("dflash.attention.head_count_kv", 1)
+                .kv_u32("dflash.attention.key_length", 16)
+                .kv_u32("dflash.block_size", 4)
+                .kv_f32("dflash.attention.layer_norm_rms_epsilon", eps)
+                .kv_f32("dflash.rope.freq_base", theta)
+                .build()
+        };
+        for bad in [0.0, -1e-5, f32::NAN, f32::INFINITY] {
+            let e_eps = format!(
+                "{:#}",
+                DSparkConfig::from_gguf(&make_cfg_gguf(bad, 10_000.0), 8, 32)
+                    .expect_err("bad rms_norm_eps must fail")
+            );
+            assert!(
+                e_eps.contains("rms_norm_eps") && e_eps.contains("finite and positive"),
+                "{e_eps}"
+            );
+            let e_rope = format!(
+                "{:#}",
+                DSparkConfig::from_gguf(&make_cfg_gguf(1e-5, bad), 8, 32)
+                    .expect_err("bad rope_theta must fail")
+            );
+            assert!(
+                e_rope.contains("rope_theta") && e_rope.contains("finite and positive"),
+                "{e_rope}"
+            );
+        }
+
+        // Unbounded `block_count` (`1 << 30`) must be rejected before allocating layer vectors.
+        let huge_blocks = GgufFile::from_bytes(Arc::from(
+            crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "dflash")
+                .kv_u32("dflash.block_count", 1 << 30)
+                .kv_u32("dflash.embedding_length", 32)
+                .kv_u32("dflash.feed_forward_length", 64)
+                .kv_u32("dflash.attention.head_count", 2)
+                .kv_u32("dflash.attention.head_count_kv", 1)
+                .kv_u32("dflash.attention.key_length", 16)
+                .build_bytes()
+                .into_boxed_slice(),
+        ))
+        .unwrap();
+        let e_blocks = format!(
+            "{:#}",
+            DSparkConfig::from_gguf(&huge_blocks, 8, 32)
+                .expect_err("huge dflash.block_count must fail")
+        );
+        assert!(e_blocks.contains("num_layers"), "{e_blocks}");
+
+        // Complete draft GGUF except corrupt primary `blk.0.attn_q.weight` (I32):
+        // must error on `blk.0.attn_q.weight` instead of falling back to `layers.0.attn_q.weight`.
+        let base_embd = vec![0u8; 8 * 32 * 4];
+        let base_gguf = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .tensor("token_embd.weight", &[32, 8], 0, base_embd)
+                .build(),
+        );
+        let draft_gguf = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "dflash")
+                .kv_u32("dflash.block_count", 1)
+                .kv_u32("dflash.embedding_length", 32)
+                .kv_u32("dflash.feed_forward_length", 64)
+                .kv_u32("dflash.attention.head_count", 2)
+                .kv_u32("dflash.attention.head_count_kv", 1)
+                .kv_u32("dflash.attention.key_length", 16)
+                .kv_u32("dflash.block_size", 4)
+                .tensor_f32("output_norm.weight", &[32], &[1.0; 32])
+                .tensor("blk.0.attn_norm.weight", &[32], 0, vec![0u8; 32 * 4])
+                .tensor_f32("blk.0.ffn_norm.weight", &[32], &[1.0; 32])
+                .tensor("blk.0.attn_q.weight", &[32, 32], 26, vec![0u8; 32 * 32 * 4])
+                .tensor(
+                    "layers.0.attn_q.weight",
+                    &[32, 32],
+                    0,
+                    vec![0u8; 32 * 32 * 4],
+                )
+                .tensor_f32("blk.0.attn_k.weight", &[32, 16], &[0.0; 32 * 16])
+                .tensor_f32("blk.0.attn_v.weight", &[32, 16], &[0.0; 32 * 16])
+                .tensor_f32("blk.0.attn_output.weight", &[32, 32], &[0.0; 32 * 32])
+                .tensor_f32("blk.0.ffn_gate.weight", &[32, 64], &[0.0; 32 * 64])
+                .tensor_f32("blk.0.ffn_up.weight", &[32, 64], &[0.0; 32 * 64])
+                .tensor_f32("blk.0.ffn_down.weight", &[64, 32], &[0.0; 64 * 32])
+                .build(),
+        );
+        let base_resolved = transformer::resolve_weight(&base_gguf, "token_embd.weight").unwrap();
+        let e_q = format!(
+            "{:#}",
+            DSparkDraftModel::from_gguf(draft_gguf, base_gguf, base_resolved, None)
+                .err()
+                .expect("I32 blk.0.attn_q.weight must fail instead of falling back")
+        );
+        assert!(
+            e_q.contains("blk.0.attn_q.weight") && e_q.contains("I32"),
+            "{e_q}"
+        );
+
+        // Allocation failure in `prepare_draft_step` must clear `state` and reset `capacity = 0`.
+        let bad_alloc_cfg = DSparkConfig {
+            hidden_size: 32,
+            num_layers: 1,
+            num_heads: 4,
+            num_kv_heads: 1,
+            intermediate_size: 32,
+            head_dim: usize::MAX / 2,
+            vocab_size: 4,
+            block_size: 4,
+            markov_rank: 2,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10000.0,
+            rope_type: cpu::RopeType::Neox,
+        };
+        let model = Arc::new(DSparkDraftModel {
+            gguf: empty_gguf(),
+            base_gguf: empty_gguf(),
+            config: bad_alloc_cfg,
+            layers: Arc::from([]),
+            output_norm_weight: Arc::from(vec![1.0f32; 32]),
+            base_embd_ref: transformer::WeightRef::new(0, 4 * 32 * 4, DType::F32, 4, 32),
+            base_output_ref: None,
+            markov_a: None,
+            markov_b: None,
+            confidence_weight: None,
+        });
+        let mut drafter = DSparkSessionDrafter::new(model);
+        drafter.capacity = 16;
+        drafter.state = Some(crate::kv_cache::InferenceState::new(1));
+        assert!(drafter.prepare_draft_step(&[0, 1]).is_none());
+        assert!(drafter.state.is_none());
+        assert_eq!(drafter.capacity, 0);
+    }
+
+    #[test]
+    fn dspark_from_gguf_rejects_corrupt_optional_and_invalid_head_shapes() {
+        let hs = 32usize;
+        let inter = 64usize;
+        let nh = 2usize;
+        let nkv = 1usize;
+        let hd = 16usize;
+        let vocab = 8usize;
+        let base_embd = vec![0u8; vocab * hs * 4];
+        let base_gguf = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .tensor("token_embd.weight", &[hs, vocab], 0, base_embd)
+                .build(),
+        );
+        let base_resolved = transformer::resolve_weight(&base_gguf, "token_embd.weight").unwrap();
+
+        let draft_builder = || {
+            crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "dflash")
+                .kv_u32("dflash.block_count", 1)
+                .kv_u32("dflash.embedding_length", hs as u32)
+                .kv_u32("dflash.feed_forward_length", inter as u32)
+                .kv_u32("dflash.attention.head_count", nh as u32)
+                .kv_u32("dflash.attention.head_count_kv", nkv as u32)
+                .kv_u32("dflash.attention.key_length", hd as u32)
+                .kv_u32("dflash.block_size", 4)
+                .kv_u32("dflash.markov_rank", 2)
+                .kv_u32("dflash.vocab_size", vocab as u32)
+                .tensor_f32("blk.0.attn_norm.weight", &[hs], &vec![1.0; hs])
+                .tensor_f32(
+                    "blk.0.attn_q.weight",
+                    &[hs, nh * hd],
+                    &vec![0.01; hs * nh * hd],
+                )
+                .tensor_f32(
+                    "blk.0.attn_k.weight",
+                    &[hs, nkv * hd],
+                    &vec![0.01; hs * nkv * hd],
+                )
+                .tensor_f32(
+                    "blk.0.attn_v.weight",
+                    &[hs, nkv * hd],
+                    &vec![0.01; hs * nkv * hd],
+                )
+                .tensor_f32(
+                    "blk.0.attn_output.weight",
+                    &[nh * hd, hs],
+                    &vec![0.01; nh * hd * hs],
+                )
+                .tensor_f32("blk.0.ffn_norm.weight", &[hs], &vec![1.0; hs])
+                .tensor_f32(
+                    "blk.0.ffn_gate.weight",
+                    &[hs, inter],
+                    &vec![0.01; hs * inter],
+                )
+                .tensor_f32("blk.0.ffn_up.weight", &[hs, inter], &vec![0.01; hs * inter])
+                .tensor_f32(
+                    "blk.0.ffn_down.weight",
+                    &[inter, hs],
+                    &vec![0.01; inter * hs],
+                )
+        };
+
+        assert!(
+            DSparkDraftModel::from_gguf(
+                Arc::new(draft_builder().build()),
+                base_gguf.clone(),
+                base_resolved.clone(),
+                None,
+            )
+            .is_ok()
+        );
+
+        // Corrupt primary optional tensors with valid fallbacks must error cleanly.
+        let corrupt_cases = [
+            (
+                "output_norm.weight",
+                draft_builder()
+                    .tensor("output_norm.weight", &[hs], 26, vec![0; hs * 4])
+                    .tensor_f32("norm.weight", &[hs], &vec![1.0; hs]),
+            ),
+            (
+                "dflash.markov_a.weight",
+                draft_builder()
+                    .tensor(
+                        "dflash.markov_a.weight",
+                        &[2, vocab],
+                        26,
+                        vec![0; 2 * vocab * 4],
+                    )
+                    .tensor_f32("dspark.markov_a.weight", &[2, vocab], &vec![0.0; 2 * vocab])
+                    .tensor_f32("dflash.markov_b.weight", &[2, vocab], &vec![0.0; 2 * vocab]),
+            ),
+            (
+                "confidence_head.weight",
+                draft_builder()
+                    .tensor("confidence_head.weight", &[hs], 26, vec![0; hs * 4])
+                    .tensor_f32("confidence.weight", &[hs], &vec![0.0; hs]),
+            ),
+            // Undersized confidence_head.weight (< hidden_size).
+            (
+                "confidence_weight length",
+                draft_builder().tensor_f32("confidence_head.weight", &[hs - 1], &vec![0.0; hs - 1]),
+            ),
+            // Paired markov mismatch: missing markov_b, mismatched rank/vocab, markov_rank == 0.
+            (
+                "markov_a and markov_b must both be present or both absent",
+                draft_builder().tensor_f32("markov_a.weight", &[2, vocab], &vec![0.0; 2 * vocab]),
+            ),
+            (
+                "Markov rank must be positive",
+                draft_builder()
+                    .kv_u32("dflash.markov_rank", 0)
+                    .tensor_f32("markov_a.weight", &[2, vocab], &vec![0.0; 2 * vocab])
+                    .tensor_f32("markov_b.weight", &[2, vocab], &vec![0.0; 2 * vocab]),
+            ),
+            (
+                "Markov rank mismatch: markov_a.k",
+                draft_builder()
+                    .tensor_f32("markov_a.weight", &[2, vocab], &vec![0.0; 2 * vocab])
+                    .tensor_f32("markov_b.weight", &[3, vocab], &vec![0.0; 3 * vocab]),
+            ),
+            (
+                "Markov vocab mismatch: markov_b.m",
+                draft_builder()
+                    .tensor_f32("markov_a.weight", &[2, vocab], &vec![0.0; 2 * vocab])
+                    .tensor_f32(
+                        "markov_b.weight",
+                        &[2, vocab + 1],
+                        &vec![0.0; 2 * (vocab + 1)],
+                    ),
+            ),
+        ];
+        for (expected, bad) in corrupt_cases {
+            let Err(err) = DSparkDraftModel::from_gguf(
+                Arc::new(bad.build()),
+                base_gguf.clone(),
+                base_resolved.clone(),
+                None,
+            ) else {
+                panic!("corrupt draft GGUF must error");
+            };
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(expected),
+                "unexpected error: {msg} (want {expected:?})"
+            );
+        }
+
+        // Base output head shape mismatch must fail cleanly.
+        let bad_out = transformer::WeightRef::new(0, 4 * hs * 4, DType::F32, 4, hs);
+        let Err(err_out) = DSparkDraftModel::from_gguf(
+            Arc::new(draft_builder().build()),
+            base_gguf,
+            base_resolved,
+            Some(bad_out),
+        ) else {
+            panic!("mismatched base output head must error");
+        };
+        let err_out = format!("{err_out:#}");
+        assert!(
+            err_out.contains("base model head vocab size"),
+            "unexpected error: {err_out}"
         );
     }
 }

@@ -702,7 +702,7 @@ impl TensorSource for GgufSource<'_> {
             .gguf
             .get_tensor(name)
             .map_err(|e| CeraError::Backend(format!("missing tensor {name}: {e}")))?;
-        Ok(std::borrow::Cow::Owned(t.to_f32_vec()))
+        Ok(std::borrow::Cow::Owned(t.try_to_f32_vec()?))
     }
 
     fn copy_weight(

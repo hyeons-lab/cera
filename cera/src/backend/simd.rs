@@ -4741,6 +4741,9 @@ pub(crate) mod neon {
         debug_assert_eq!(b_quants.len(), n * k, "Q4_K GEMM: b_quants size");
         debug_assert_eq!(b_scales.len(), n * nb32, "Q4_K GEMM: b_scales size");
         debug_assert_eq!(out.len(), m * n, "Q4_K GEMM: out size");
+        if m == 0 || n == 0 {
+            return;
+        }
 
         unsafe {
             let col_sums = q8_0_col_sums(b_quants, n, k);
@@ -5275,6 +5278,9 @@ pub(crate) mod neon {
         debug_assert_eq!(b_quants.len(), n * k, "Q6_K GEMM: b_quants size");
         debug_assert_eq!(b_scales.len(), n * nb32, "Q6_K GEMM: b_scales size");
         debug_assert_eq!(out.len(), m * n, "Q6_K GEMM: out size");
+        if m == 0 || n == 0 {
+            return;
+        }
 
         unsafe {
             let a_ptr = a_quant.as_ptr() as usize;
@@ -5478,6 +5484,9 @@ pub(crate) mod neon {
         debug_assert_eq!(b_quants.len(), n * k, "Q6_K GEMM: b_quants size");
         debug_assert_eq!(b_scales.len(), n * nb32, "Q6_K GEMM: b_scales size");
         debug_assert_eq!(out.len(), m * n, "Q6_K GEMM: out size");
+        if m == 0 || n == 0 {
+            return;
+        }
 
         let m_even = m & !1;
         let n_even = n & !1;
@@ -5685,6 +5694,9 @@ pub(crate) mod neon {
         if !k_quant_gemm_available() || !k.is_multiple_of(256) {
             return false;
         }
+        if m == 0 || n == 0 {
+            return true;
+        }
         match cpu_features().tier {
             CpuTier::NeonI8mm => unsafe {
                 gemm_q6_k_q8_0_neon_i8mm(a_quant, b_scales, b_quants, out, m, n, k)
@@ -5722,6 +5734,9 @@ pub(crate) mod neon {
         debug_assert_eq!(b_quants.len(), n * k);
         debug_assert_eq!(b_scales.len(), n * (k / 32));
         debug_assert_eq!(out.len(), m * n);
+        if m == 0 || n == 0 {
+            return;
+        }
         unsafe {
             let nb = k / 32;
             let row_bytes = nb * size_of::<BlockQ4_0>();
@@ -5962,6 +5977,9 @@ pub(crate) mod neon {
         debug_assert_eq!(b_quants.len(), n * k);
         debug_assert_eq!(b_scales.len(), n * (k / 32));
         debug_assert_eq!(out.len(), m * n);
+        if m == 0 || n == 0 {
+            return;
+        }
         unsafe {
             let nb = k / 32;
             let row_bytes = nb * size_of::<BlockQ8_0>();
@@ -6283,6 +6301,9 @@ pub(crate) mod neon {
         n: usize,
         k: usize,
     ) {
+        if m == 0 || n == 0 {
+            return;
+        }
         let nb = k / 32;
         let row_bytes = nb * size_of::<BlockQ4_0>();
         let compute_row = |(i, row): (usize, &mut [f32])| unsafe {
@@ -6329,6 +6350,9 @@ pub(crate) mod neon {
         n: usize,
         k: usize,
     ) {
+        if m == 0 || n == 0 {
+            return;
+        }
         let nb = k / 32;
         let row_bytes = nb * size_of::<BlockQ8_0>();
         let compute_row = |(i, row): (usize, &mut [f32])| unsafe {
@@ -6576,6 +6600,9 @@ pub(crate) mod neon {
         n: usize,
         k: usize,
     ) {
+        if m == 0 || n == 0 {
+            return;
+        }
         let nb = k / 32;
         let row_bytes = nb * size_of::<BlockQ8_0>();
         let m_even = m & !1;
@@ -6742,6 +6769,9 @@ pub(crate) mod neon {
         debug_assert_eq!(b_quants.len(), n * k);
         debug_assert_eq!(b_scales.len(), n * (k / 32));
         debug_assert_eq!(out.len(), m * n);
+        if m == 0 || n == 0 {
+            return;
+        }
 
         let nb = k / 32;
         let bsz = size_of::<BlockQ4_0>();
@@ -6881,6 +6911,9 @@ pub(crate) mod neon {
         n: usize,
         k: usize,
     ) {
+        if m == 0 || n == 0 {
+            return;
+        }
         match cpu_features().tier {
             CpuTier::NeonI8mm => unsafe {
                 gemm_q4_0_q8_0_neon_i8mm(a_quant, b_scales, b_quants, out, m, n, k)
@@ -7133,6 +7166,9 @@ pub(crate) mod neon {
         m: usize,
         k: usize,
     ) {
+        if n == 0 || m == 0 {
+            return;
+        }
         debug_assert_eq!(m % 8, 0, "repacked Q4_0 GEMM: m must be a multiple of 8");
         debug_assert_eq!(k % 32, 0, "repacked Q4_0 GEMM: k must be divisible by 32");
         let nb = k / 32;
@@ -7352,6 +7388,9 @@ pub(crate) mod neon {
         m: usize,
         k: usize,
     ) {
+        if n == 0 || m == 0 {
+            return;
+        }
         debug_assert_eq!(m % 8, 0, "fused Gate+Up GEMM: m must be a multiple of 8");
         debug_assert_eq!(k % 32, 0, "fused Gate+Up GEMM: k must be divisible by 32");
         let nb = k / 32;
@@ -8089,7 +8128,7 @@ pub(crate) mod neon {
         m: usize,
         k: usize,
     ) {
-        if n == 0 {
+        if n == 0 || m == 0 {
             return;
         }
         debug_assert_eq!(m % 8, 0, "smmla Q4_0 GEMM: m must be a multiple of 8");
@@ -8244,7 +8283,7 @@ pub(crate) mod neon {
         m: usize,
         k: usize,
     ) {
-        if n == 0 {
+        if n == 0 || m == 0 {
             return;
         }
         debug_assert_eq!(m % 8, 0, "smmla Q4_0 GEMM: m must be a multiple of 8");
@@ -8316,7 +8355,7 @@ pub(crate) mod neon {
         m: usize,
         k: usize,
     ) {
-        if n == 0 {
+        if n == 0 || m == 0 {
             return;
         }
         debug_assert_eq!(
@@ -8413,7 +8452,7 @@ pub(crate) mod neon {
         m: usize,
         k: usize,
     ) {
-        if n == 0 {
+        if n == 0 || m == 0 {
             return;
         }
         debug_assert_eq!(
@@ -8676,6 +8715,9 @@ pub(crate) mod neon {
         debug_assert_eq!(b_quants.len(), n * k, "Q4_K GEMM: b_quants size");
         debug_assert_eq!(b_scales.len(), n * nb32, "Q4_K GEMM: b_scales size");
         debug_assert_eq!(out.len(), m * n, "Q4_K GEMM: out size");
+        if m == 0 || n == 0 {
+            return;
+        }
 
         let col_sums = unsafe { q8_0_col_sums(b_quants, n, k) };
         let m_even = m & !1;
@@ -8903,6 +8945,9 @@ pub(crate) mod neon {
     ) -> bool {
         if !k_quant_gemm_available() || !k.is_multiple_of(256) {
             return false;
+        }
+        if m == 0 || n == 0 {
+            return true;
         }
         match cpu_features().tier {
             CpuTier::NeonI8mm => unsafe {
@@ -9206,6 +9251,9 @@ pub(crate) mod neon {
         m: usize,
         k: usize,
     ) {
+        if n == 0 || m == 0 {
+            return;
+        }
         debug_assert_eq!(m % 8, 0, "smmla Q4_K GEMM: m must be a multiple of 8");
         debug_assert_eq!(k % 256, 0, "smmla Q4_K GEMM: k must be divisible by 256");
         let nb32 = k / 32;
@@ -9310,6 +9358,9 @@ pub(crate) mod neon {
         m: usize,
         k: usize,
     ) {
+        if n == 0 || m == 0 {
+            return;
+        }
         debug_assert_eq!(
             m % 8,
             0,
@@ -9704,6 +9755,9 @@ pub(crate) mod neon {
         m: usize,
         k: usize,
     ) {
+        if n == 0 || m == 0 {
+            return;
+        }
         debug_assert_eq!(m % 8, 0, "repacked Q4_K GEMM: m must be a multiple of 8");
         debug_assert_eq!(k % 256, 0, "repacked Q4_K GEMM: k must be divisible by 256");
         let nb32 = k / 32;
@@ -9807,6 +9861,9 @@ pub(crate) mod neon {
         m: usize,
         k: usize,
     ) {
+        if n == 0 || m == 0 {
+            return;
+        }
         debug_assert_eq!(
             m % 8,
             0,
@@ -10180,6 +10237,9 @@ pub(crate) mod neon {
         m: usize,
         k: usize,
     ) {
+        if n == 0 || m == 0 {
+            return;
+        }
         debug_assert_eq!(m % 8, 0, "smmla Q6_K GEMM: m must be a multiple of 8");
         debug_assert_eq!(k % 256, 0, "smmla Q6_K GEMM: k must be divisible by 256");
         let nb16 = k / 16;
@@ -10493,6 +10553,9 @@ pub(crate) mod neon {
         m: usize,
         k: usize,
     ) {
+        if n == 0 || m == 0 {
+            return;
+        }
         debug_assert_eq!(m % 8, 0, "repacked Q6_K GEMM: m must be a multiple of 8");
         debug_assert_eq!(k % 256, 0, "repacked Q6_K GEMM: k must be divisible by 256");
         let nb16 = k / 16;
@@ -10618,6 +10681,9 @@ pub(crate) mod neon {
         if !k_quant_gemm_available() {
             return false;
         }
+        if m == 0 || n == 0 {
+            return true;
+        }
         unsafe { gemm_q4_1_q8_0_neon_dotprod(a_quant, b_scales, b_quants, out, m, n, k) };
         true
     }
@@ -10692,6 +10758,9 @@ pub(crate) mod neon {
         n: usize,
         k: usize,
     ) {
+        if m == 0 || n == 0 {
+            return;
+        }
         match cpu_features().tier {
             CpuTier::NeonI8mm => unsafe {
                 gemm_q8_0_q8_0_neon_i8mm(a_quant, b_scales, b_quants, out, m, n, k)
@@ -15781,6 +15850,9 @@ macro_rules! int8_gemm_kernels {
             debug_assert_eq!(b_quants.len(), n * k);
             debug_assert_eq!(b_scales.len(), n * nb);
             debug_assert_eq!(out.len(), m * n);
+            if m == 0 || n == 0 {
+                return;
+            }
 
             // One `TILE_M`-row strip per chunk; the final chunk may be short
             // (`m % TILE_M`) and is finished row-by-row.
@@ -15905,6 +15977,9 @@ macro_rules! int8_gemm_kernels {
             debug_assert_eq!(scales.len(), (m / 8) * nb * 8);
             debug_assert_eq!(b_quants.len(), n * k);
             debug_assert_eq!(b_scales.len(), n * nb);
+            if m == 0 || n == 0 {
+                return;
+            }
 
             // Per-(column, block) activation sums for the `−8` offset correction.
             let col_sums = unsafe { q8_0_col_sums(b_quants, n, k) };
@@ -16035,6 +16110,9 @@ macro_rules! int8_gemm_kernels {
             debug_assert!(scales.len() >= (m / 8) * nb * 8);
             debug_assert!(b_quants.len() >= n * k);
             debug_assert!(b_scales.len() >= n * nb);
+            if m == 0 || n == 0 {
+                return;
+            }
 
             let col_sums = unsafe { q8_0_col_sums(b_quants, n, k) };
             let cs_ptr = col_sums.as_ptr() as usize;
@@ -16166,6 +16244,9 @@ macro_rules! int8_gemm_kernels {
             debug_assert!(up_scales.len() >= (m / 8) * nb * 8);
             debug_assert!(b_quants.len() >= n * k);
             debug_assert!(b_scales.len() >= n * nb);
+            if m == 0 || n == 0 {
+                return;
+            }
 
             let col_sums = unsafe { q8_0_col_sums(b_quants, n, k) };
             let cs_ptr = col_sums.as_ptr() as usize;
@@ -16373,6 +16454,9 @@ macro_rules! int8_gemm_kernels {
             debug_assert_eq!(dmn.len(), (m / 8) * nb32 * 8);
             debug_assert_eq!(b_quants.len(), n * k);
             debug_assert_eq!(b_scales.len(), n * nb32);
+            if m == 0 || n == 0 {
+                return;
+            }
 
             // Per-(column, 32-block) activation sums for the mins term.
             let col_sums = unsafe { q8_0_col_sums(b_quants, n, k) };
@@ -16499,6 +16583,9 @@ macro_rules! int8_gemm_kernels {
             debug_assert_eq!(b_quants.len(), n * k);
             debug_assert_eq!(b_scales.len(), n * nb);
             debug_assert_eq!(out.len(), m * n);
+            if m == 0 || n == 0 {
+                return;
+            }
 
             // One `TILE_M`-row strip per chunk; short final chunk row-by-row. Must
             // stay a closure for the target-feature reason given in the Q4_0 GEMM.
@@ -16671,6 +16758,9 @@ macro_rules! int8_gemm_kernels {
             debug_assert_eq!(b_quants.len(), n * k, "Q4_K GEMM: b_quants size");
             debug_assert_eq!(b_scales.len(), n * nb32, "Q4_K GEMM: b_scales size");
             debug_assert_eq!(out.len(), m * n, "Q4_K GEMM: out size");
+            if m == 0 || n == 0 {
+                return;
+            }
 
             let col_sums = unsafe { q8_0_col_sums(b_quants, n, k) };
             let cs: &[i32] = &col_sums;
@@ -16870,6 +16960,9 @@ macro_rules! int8_gemm_kernels {
             debug_assert_eq!(b_quants.len(), n * k, "Q4_1 GEMM: b_quants size");
             debug_assert_eq!(b_scales.len(), n * nb, "Q4_1 GEMM: b_scales size");
             debug_assert_eq!(out.len(), m * n, "Q4_1 GEMM: out size");
+            if m == 0 || n == 0 {
+                return;
+            }
 
             let col_sums = unsafe { q8_0_col_sums(b_quants, n, k) };
             let cs: &[i32] = &col_sums;
@@ -16967,6 +17060,9 @@ macro_rules! int8_gemm_kernels {
             debug_assert_eq!(b_quants.len(), n * k, "Q6_K GEMM: b_quants size");
             debug_assert_eq!(b_scales.len(), n * nb32, "Q6_K GEMM: b_scales size");
             debug_assert_eq!(out.len(), m * n, "Q6_K GEMM: out size");
+            if m == 0 || n == 0 {
+                return;
+            }
 
             if n == 1 {
                 unsafe {
@@ -19333,7 +19429,10 @@ pub(crate) mod avx512_vnni {
         n: usize,
         k: usize,
     ) {
-        if !m.is_multiple_of(16) || m == 0 || n == 0 {
+        if m == 0 || n == 0 {
+            return;
+        }
+        if !m.is_multiple_of(16) {
             unsafe {
                 gemm_q4_0_8x8_q8_0(packed, scales, b_scales, b_quants, out, m, n, k);
             }
@@ -19463,6 +19562,9 @@ pub(crate) mod avx512_vnni {
         m: usize,
         k: usize,
     ) {
+        if m == 0 || n == 0 {
+            return;
+        }
         if !m.is_multiple_of(16) {
             unsafe {
                 gemm_q4_0_8x8_q8_0_rowmajor(packed, scales, b_scales, b_quants, out, n, m, k);
@@ -19733,6 +19835,9 @@ pub(crate) mod avx512_vnni {
         m: usize,
         k: usize,
     ) {
+        if m == 0 || n == 0 {
+            return;
+        }
         if !m.is_multiple_of(16) {
             unsafe {
                 gemm_q4_0_gate_up_silu_rowmajor(
@@ -20930,7 +21035,7 @@ pub(crate) mod avx512_vnni {
         n: usize,
         k: usize,
     ) {
-        if n == 0 {
+        if n == 0 || (m_a == 0 && m_b == 0) {
             return;
         }
         debug_assert_eq!(k % 32, 0);
@@ -23877,7 +23982,7 @@ pub(crate) mod wasm_simd {
     /// multiply-accumulate with no shuffling.
     #[target_feature(enable = "simd128")]
     pub fn vec_dot_q4_0_f32_simd128(block: &BlockQ4_0, y: &[f32]) -> f32 {
-        debug_assert_eq!(y.len(), 32);
+        assert_eq!(y.len(), 32);
         let d = crate::quant::f16_to_f32(block.d);
         let bias = f32x4_splat(8.0);
 
@@ -23920,7 +24025,7 @@ pub(crate) mod wasm_simd {
     /// plain sign-extending widen with no nibble work.
     #[target_feature(enable = "simd128")]
     pub fn vec_dot_q8_0_f32_simd128(block: &BlockQ8_0, y: &[f32]) -> f32 {
-        debug_assert_eq!(y.len(), 32);
+        assert_eq!(y.len(), 32);
         let d = crate::quant::f16_to_f32(block.delta);
 
         let mut acc = f32x4_splat(0.0);

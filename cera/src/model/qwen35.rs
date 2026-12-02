@@ -73,14 +73,16 @@ pub struct Qwen35Model {
 /// `post_attention_norm`; older exports used `attn_post_norm` or fell back to
 /// `ffn_norm`. Lookup order: `attn_post_norm`, `post_attention_norm`, `ffn_norm`.
 fn attn_post_norm_tensor(gguf: &GgufFile, il: usize) -> Result<Tensor> {
-    gguf.get_tensor(&format!("blk.{il}.attn_post_norm.weight"))
-        .or_else(|_| gguf.get_tensor(&format!("blk.{il}.post_attention_norm.weight")))
-        .or_else(|_| gguf.get_tensor(&format!("blk.{il}.ffn_norm.weight")))
-        .with_context(|| {
-            format!(
-                "missing blk.{il}.attn_post_norm.weight, post_attention_norm.weight or ffn_norm.weight"
-            )
-        })
+    gguf.load_first_tensor(&[
+        format!("blk.{il}.attn_post_norm.weight"),
+        format!("blk.{il}.post_attention_norm.weight"),
+        format!("blk.{il}.ffn_norm.weight"),
+    ])
+    .with_context(|| {
+        format!(
+            "missing blk.{il}.attn_post_norm.weight, post_attention_norm.weight or ffn_norm.weight"
+        )
+    })
 }
 
 impl Qwen35Model {
@@ -130,7 +132,10 @@ impl Qwen35Model {
             .unwrap_or(n_heads as u32) as usize;
 
         ensure!(context_size > 0, "context_size must be > 0");
-        ensure!(n_layers > 0, "block_count must be > 0");
+        ensure!(
+            n_layers > 0 && n_layers <= 512,
+            "block_count {n_layers} out of supported range 1..=512"
+        );
         ensure!(hidden_size > 0, "embedding_length must be > 0");
         ensure!(intermediate_size > 0, "feed_forward_length must be > 0");
         ensure!(n_heads > 0, "head_count must be > 0");
@@ -293,13 +298,14 @@ impl Qwen35Model {
 
         let embd_ref = transformer::resolve_weight(&gguf, "token_embd.weight")?;
         let vocab_size = embd_ref.m;
+        ensure!(vocab_size > 0, "vocab_size must be > 0");
         ensure!(
             embd_ref.k == hidden_size,
             "token_embd.weight hidden dim {} != expected {hidden_size}",
             embd_ref.k
         );
 
-        let output_ref = transformer::resolve_weight(&gguf, "output.weight").ok();
+        let output_ref = transformer::try_resolve_weight(&gguf, "output.weight")?;
         if let Some(ref out) = output_ref {
             ensure!(
                 out.m == vocab_size && out.k == hidden_size,
@@ -308,7 +314,7 @@ impl Qwen35Model {
                 out.k
             );
         }
-        let output_norm_weight = gguf.get_tensor("output_norm.weight")?.to_f32_vec();
+        let output_norm_weight = gguf.load_f32_vec("output_norm.weight")?;
         ensure!(
             output_norm_weight.len() == hidden_size,
             "output_norm.weight length {} != hidden_size {hidden_size}",
@@ -332,10 +338,15 @@ impl Qwen35Model {
         let mut layers = Vec::with_capacity(n_layers);
         for (il, &block_type) in block_types.iter().enumerate().take(n_layers) {
             let attn_norm = gguf
-                .get_tensor(&format!("blk.{il}.attn_norm.weight"))
-                .with_context(|| format!("missing blk.{il}.attn_norm.weight"))?
-                .to_f32_vec();
-            let attn_post_norm = attn_post_norm_tensor(&gguf, il)?.to_f32_vec();
+                .load_f32_vec(&format!("blk.{il}.attn_norm.weight"))
+                .with_context(|| format!("missing or invalid blk.{il}.attn_norm.weight"))?;
+            let attn_post_norm = attn_post_norm_tensor(&gguf, il)?
+                .try_to_f32_vec()
+                .with_context(|| {
+                    format!(
+                        "decoding blk.{il}.attn_post_norm.weight (or post_attention_norm.weight / ffn_norm.weight)"
+                    )
+                })?;
 
             let ffn_gate =
                 transformer::resolve_weight(&gguf, &format!("blk.{il}.ffn_gate.weight"))?;
@@ -345,54 +356,56 @@ impl Qwen35Model {
 
             let kind = match block_type {
                 BlockType::DeltaNet => {
-                    let wqkv =
-                        transformer::resolve_weight(&gguf, &format!("blk.{il}.attn_qkv.weight"))
-                            .or_else(|_| {
-                                transformer::resolve_weight(
-                                    &gguf,
-                                    &format!("blk.{il}.ssm_qkv.weight"),
-                                )
-                            })?;
-                    let wqkv_gate =
-                        transformer::resolve_weight(&gguf, &format!("blk.{il}.attn_gate.weight"))
-                            .or_else(|_| {
-                            transformer::resolve_weight(&gguf, &format!("blk.{il}.ssm_gate.weight"))
-                        })?;
+                    let wqkv = transformer::resolve_first_weight(
+                        &gguf,
+                        &[
+                            &format!("blk.{il}.attn_qkv.weight"),
+                            &format!("blk.{il}.ssm_qkv.weight"),
+                        ],
+                    )?;
+                    let wqkv_gate = transformer::resolve_first_weight(
+                        &gguf,
+                        &[
+                            &format!("blk.{il}.attn_gate.weight"),
+                            &format!("blk.{il}.ssm_gate.weight"),
+                        ],
+                    )?;
                     let ssm_conv1d = gguf
-                        .get_tensor(&format!("blk.{il}.ssm_conv1d.weight"))
-                        .with_context(|| format!("missing blk.{il}.ssm_conv1d.weight"))?
-                        .to_f32_vec();
-                    let ssm_conv1d_bias = gguf
-                        .get_tensor(&format!("blk.{il}.ssm_conv1d.bias"))
-                        .ok()
-                        .map(|t| t.to_f32_vec());
+                        .load_f32_vec(&format!("blk.{il}.ssm_conv1d.weight"))
+                        .with_context(|| {
+                            format!("missing or invalid blk.{il}.ssm_conv1d.weight")
+                        })?;
+                    let ssm_conv1d_bias =
+                        gguf.load_optional_f32_vec(&format!("blk.{il}.ssm_conv1d.bias"))?;
                     let ssm_dt = gguf
-                        .get_tensor(&format!("blk.{il}.ssm_dt.bias"))
-                        .or_else(|_| gguf.get_tensor(&format!("blk.{il}.ssm_dt")))
-                        .with_context(|| format!("missing blk.{il}.ssm_dt.bias"))?
-                        .to_f32_vec();
+                        .load_first_f32_vec(&[
+                            format!("blk.{il}.ssm_dt.bias"),
+                            format!("blk.{il}.ssm_dt"),
+                        ])
+                        .with_context(|| format!("missing or invalid blk.{il}.ssm_dt.bias"))?;
                     let ssm_a = gguf
-                        .get_tensor(&format!("blk.{il}.ssm_a"))
-                        .or_else(|_| gguf.get_tensor(&format!("blk.{il}.ssm_a.weight")))
-                        .with_context(|| format!("missing blk.{il}.ssm_a"))?
-                        .to_f32_vec();
+                        .load_first_f32_vec(&[
+                            format!("blk.{il}.ssm_a"),
+                            format!("blk.{il}.ssm_a.weight"),
+                        ])
+                        .with_context(|| format!("missing or invalid blk.{il}.ssm_a"))?;
                     let ssm_beta =
                         transformer::resolve_weight(&gguf, &format!("blk.{il}.ssm_beta.weight"))?;
                     let ssm_alpha =
                         transformer::resolve_weight(&gguf, &format!("blk.{il}.ssm_alpha.weight"))?;
                     let ssm_norm = gguf
-                        .get_tensor(&format!("blk.{il}.ssm_norm.weight"))
-                        .or_else(|_| gguf.get_tensor(&format!("blk.{il}.ssm_norm")))
-                        .with_context(|| format!("missing blk.{il}.ssm_norm.weight"))?
-                        .to_f32_vec();
-                    let ssm_out =
-                        transformer::resolve_weight(&gguf, &format!("blk.{il}.ssm_out.weight"))
-                            .or_else(|_| {
-                                transformer::resolve_weight(
-                                    &gguf,
-                                    &format!("blk.{il}.ssm_output.weight"),
-                                )
-                            })?;
+                        .load_first_f32_vec(&[
+                            format!("blk.{il}.ssm_norm.weight"),
+                            format!("blk.{il}.ssm_norm"),
+                        ])
+                        .with_context(|| format!("missing or invalid blk.{il}.ssm_norm.weight"))?;
+                    let ssm_out = transformer::resolve_first_weight(
+                        &gguf,
+                        &[
+                            &format!("blk.{il}.ssm_out.weight"),
+                            &format!("blk.{il}.ssm_output.weight"),
+                        ],
+                    )?;
 
                     ensure!(
                         wqkv.m == ssm_conv_dim && wqkv.k == hidden_size,
@@ -477,22 +490,23 @@ impl Qwen35Model {
                         transformer::resolve_weight(&gguf, &format!("blk.{il}.attn_k.weight"))?;
                     let attn_v =
                         transformer::resolve_weight(&gguf, &format!("blk.{il}.attn_v.weight"))?;
-                    let attn_output =
-                        transformer::resolve_weight(&gguf, &format!("blk.{il}.attn_output.weight"))
-                            .or_else(|_| {
-                                transformer::resolve_weight(
-                                    &gguf,
-                                    &format!("blk.{il}.attn_out.weight"),
-                                )
-                            })?;
+                    let attn_output = transformer::resolve_first_weight(
+                        &gguf,
+                        &[
+                            &format!("blk.{il}.attn_output.weight"),
+                            &format!("blk.{il}.attn_out.weight"),
+                        ],
+                    )?;
                     let attn_q_norm = gguf
-                        .get_tensor(&format!("blk.{il}.attn_q_norm.weight"))
-                        .with_context(|| format!("missing blk.{il}.attn_q_norm.weight"))?
-                        .to_f32_vec();
+                        .load_f32_vec(&format!("blk.{il}.attn_q_norm.weight"))
+                        .with_context(|| {
+                            format!("missing or invalid blk.{il}.attn_q_norm.weight")
+                        })?;
                     let attn_k_norm = gguf
-                        .get_tensor(&format!("blk.{il}.attn_k_norm.weight"))
-                        .with_context(|| format!("missing blk.{il}.attn_k_norm.weight"))?
-                        .to_f32_vec();
+                        .load_f32_vec(&format!("blk.{il}.attn_k_norm.weight"))
+                        .with_context(|| {
+                            format!("missing or invalid blk.{il}.attn_k_norm.weight")
+                        })?;
 
                     ensure!(
                         (attn_q.m == n_heads * head_dim || attn_q.m == 2 * n_heads * head_dim)
@@ -589,6 +603,8 @@ impl Qwen35Model {
         let max_seq_len = gguf
             .get_u32(&format!("{prefix}.context_length"))
             .unwrap_or(2048) as usize;
+        let max_seq_len = max_seq_len.min(context_size);
+        ensure!(max_seq_len > 0, "max_seq_len must be > 0");
 
         let config = ModelConfig {
             architecture: arch,
@@ -599,7 +615,7 @@ impl Qwen35Model {
             n_kv_heads,
             head_dim,
             vocab_size,
-            max_seq_len: max_seq_len.min(context_size),
+            max_seq_len,
             rope_theta,
             rms_norm_eps,
             block_types,
@@ -1069,17 +1085,17 @@ impl Qwen35Model {
 impl Model for Qwen35Model {
     fn forward(&self, tokens: &[u32], pos: usize, state: &mut InferenceState) -> Vec<f32> {
         assert_eq!(tokens.len(), 1, "forward() expects exactly 1 token");
-        assert_eq!(
-            pos, state.seq_len,
-            "forward: pos ({pos}) must match state.seq_len ({})",
-            state.seq_len
-        );
-        let token_id = tokens[0] as usize;
+        if let Err(err) =
+            state.check_forward_state_for_config_lenient_ssm(&self.config, Some(pos), false)
+        {
+            panic!("Qwen35Model: invalid inference state ({err})");
+        }
         let cfg = &self.config;
-        assert!(
-            token_id < cfg.vocab_size,
-            "token_id {token_id} out of range (vocab_size={})",
-            cfg.vocab_size
+        let token_id = super::assert_valid_token(
+            tokens[0],
+            cfg.vocab_size,
+            self.embd_ref.m,
+            "Qwen35Model::forward",
         );
 
         let mut hidden = std::mem::take(&mut state.scratch.hidden_in);
@@ -1120,25 +1136,26 @@ impl Model for Qwen35Model {
         if tokens.is_empty() {
             return Vec::new();
         }
-        assert_eq!(
-            start_pos, state.seq_len,
-            "start_pos ({start_pos}) must match state.seq_len ({})",
-            state.seq_len
-        );
+        if let Err(err) =
+            state.check_forward_state_for_config_lenient_ssm(&self.config, Some(start_pos), false)
+        {
+            panic!("Qwen35Model: invalid inference state ({err})");
+        }
 
         let n = tokens.len();
         let cfg = &self.config;
+        super::assert_valid_tokens(
+            tokens,
+            cfg.vocab_size,
+            self.embd_ref.m,
+            "Qwen35Model::forward_prefill",
+        );
 
         if n > 1 {
             let mut hidden = std::mem::take(&mut state.scratch.hidden_in);
             hidden.resize(cfg.hidden_size, 0.0);
             for (i, &token) in tokens[..n - 1].iter().enumerate() {
                 let token_id = token as usize;
-                assert!(
-                    token_id < cfg.vocab_size,
-                    "token_id {token_id} out of range (vocab_size={})",
-                    cfg.vocab_size
-                );
                 transformer::dequantize_row_into(
                     &self.gguf,
                     &self.embd_ref,
@@ -1194,7 +1211,7 @@ impl Model for Qwen35Model {
         state: &InferenceState,
         len: usize,
     ) -> Result<(), crate::kv_cache::KvRewindError> {
-        state.check_truncate_to(len)
+        state.check_rewind_for_config(&self.config, len)
     }
 
     fn try_truncate_kv(
@@ -1202,7 +1219,7 @@ impl Model for Qwen35Model {
         state: &mut InferenceState,
         len: usize,
     ) -> Result<(), crate::kv_cache::KvRewindError> {
-        state.try_truncate_to(len)
+        state.try_truncate_for_config(&self.config, len)
     }
 
     fn truncate_kv(&self, state: &mut InferenceState, len: usize) {
@@ -1261,5 +1278,246 @@ mod tests {
         for n in ["attn_post_norm", "post_attention_norm", "ffn_norm"] {
             assert!(e.contains(n), "{e}");
         }
+    }
+
+    fn qwen35_builder(ctx: u32, vocab: usize, rope_theta: f32, eps: f32) -> GgufBuilder {
+        let hs = 32usize;
+        let inter = 64usize;
+        let n_heads = 2usize;
+        let n_kv = 2usize;
+        let hd = 16usize;
+        let ssm_dt = 2usize;
+        let ssm_state = 4usize;
+        let ssm_group = 1usize;
+        let ssm_inner = 8usize;
+        let ssm_conv = 2usize;
+        let ssm_conv_dim = ssm_group * ssm_state * 2 + ssm_inner;
+        GgufBuilder::new()
+            .kv_str("general.architecture", "qwen35")
+            .kv_u32("qwen35.block_count", 2)
+            .kv_u32("qwen35.embedding_length", hs as u32)
+            .kv_u32("qwen35.feed_forward_length", inter as u32)
+            .kv_u32("qwen35.attention.head_count", n_heads as u32)
+            .kv_u32("qwen35.attention.head_count_kv", n_kv as u32)
+            .kv_u32("qwen35.attention.key_length", hd as u32)
+            .kv_u32("qwen35.ssm.conv_kernel", ssm_conv as u32)
+            .kv_u32("qwen35.ssm.state_size", ssm_state as u32)
+            .kv_u32("qwen35.ssm.time_step_rank", ssm_dt as u32)
+            .kv_u32("qwen35.ssm.group_count", ssm_group as u32)
+            .kv_u32("qwen35.ssm.inner_size", ssm_inner as u32)
+            .kv_u32("qwen35.full_attention_interval", 2)
+            .kv_u32("qwen35.context_length", ctx)
+            .kv_f32("qwen35.rope.freq_base", rope_theta)
+            .kv_f32("qwen35.attention.layer_norm_rms_epsilon", eps)
+            .tensor_f32(
+                "token_embd.weight",
+                &[hs, vocab],
+                &vec![0.02; hs.saturating_mul(vocab)],
+            )
+            .tensor_f32("output_norm.weight", &[hs], &vec![1.0; hs])
+            // Layer 0: DeltaNet
+            .tensor_f32("blk.0.attn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.0.attn_post_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32(
+                "blk.0.ffn_gate.weight",
+                &[hs, inter],
+                &vec![0.01; hs * inter],
+            )
+            .tensor_f32("blk.0.ffn_up.weight", &[hs, inter], &vec![0.01; hs * inter])
+            .tensor_f32(
+                "blk.0.ffn_down.weight",
+                &[inter, hs],
+                &vec![0.01; inter * hs],
+            )
+            .tensor_f32(
+                "blk.0.attn_qkv.weight",
+                &[hs, ssm_conv_dim],
+                &vec![0.01; hs * ssm_conv_dim],
+            )
+            .tensor_f32(
+                "blk.0.attn_gate.weight",
+                &[hs, ssm_inner],
+                &vec![0.01; hs * ssm_inner],
+            )
+            .tensor_f32(
+                "blk.0.ssm_conv1d.weight",
+                &[ssm_conv, ssm_conv_dim],
+                &vec![0.01; ssm_conv * ssm_conv_dim],
+            )
+            .tensor_f32("blk.0.ssm_dt.bias", &[ssm_dt], &vec![0.1; ssm_dt])
+            .tensor_f32("blk.0.ssm_a", &[ssm_dt], &vec![-0.1; ssm_dt])
+            .tensor_f32(
+                "blk.0.ssm_beta.weight",
+                &[hs, ssm_dt],
+                &vec![0.01; hs * ssm_dt],
+            )
+            .tensor_f32(
+                "blk.0.ssm_alpha.weight",
+                &[hs, ssm_dt],
+                &vec![0.01; hs * ssm_dt],
+            )
+            .tensor_f32("blk.0.ssm_norm.weight", &[ssm_state], &vec![1.0; ssm_state])
+            .tensor_f32(
+                "blk.0.ssm_out.weight",
+                &[ssm_inner, hs],
+                &vec![0.01; ssm_inner * hs],
+            )
+            // Layer 1: Attention
+            .tensor_f32("blk.1.attn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.1.attn_post_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.1.attn_q.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.1.attn_k.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.1.attn_v.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.1.attn_output.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.1.attn_q_norm.weight", &[hd], &vec![1.0; hd])
+            .tensor_f32("blk.1.attn_k_norm.weight", &[hd], &vec![1.0; hd])
+            .tensor_f32(
+                "blk.1.ffn_gate.weight",
+                &[hs, inter],
+                &vec![0.01; hs * inter],
+            )
+            .tensor_f32("blk.1.ffn_up.weight", &[hs, inter], &vec![0.01; hs * inter])
+            .tensor_f32(
+                "blk.1.ffn_down.weight",
+                &[inter, hs],
+                &vec![0.01; inter * hs],
+            )
+    }
+
+    #[test]
+    fn qwen35_rejects_bad_metadata_and_corrupt_optional_output_weight() {
+        let bad_cases = [
+            (
+                qwen35_builder(0, 8, 1_000_000.0, 1e-6).build(),
+                16,
+                "max_seq_len must be > 0",
+            ),
+            (
+                qwen35_builder(16, 8, 1_000_000.0, 1e-6).build(),
+                0,
+                "context_size must be > 0",
+            ),
+            (
+                qwen35_builder(16, 0, 1_000_000.0, 1e-6).build(),
+                16,
+                "token_embd.weight",
+            ),
+            (
+                qwen35_builder(16, 8, 0.0, 1e-6).build(),
+                16,
+                "rope_theta must be positive and finite",
+            ),
+            (
+                qwen35_builder(16, 8, 1_000_000.0, f32::NAN).build(),
+                16,
+                "rms_norm_eps must be positive and finite",
+            ),
+            (
+                qwen35_builder(16, 8, 1_000_000.0, 1e-6)
+                    .tensor("output.weight", &[32, 8], 6, vec![0u8; 22])
+                    .build(),
+                16,
+                "output.weight",
+            ),
+            // Present corrupt `blk.0.attn_post_norm.weight` must error instead of falling back to `ffn_norm`.
+            (
+                qwen35_builder(16, 8, 1_000_000.0, 1e-6)
+                    .tensor("blk.0.attn_post_norm.weight", &[32], 26, vec![0u8; 128])
+                    .tensor_f32("blk.0.ffn_norm.weight", &[32], &[1.0; 32])
+                    .build(),
+                16,
+                "blk.0.attn_post_norm.weight",
+            ),
+            // Present corrupt `blk.0.attn_qkv.weight` (bad block alignment / type) must error instead of `ssm_qkv`.
+            (
+                qwen35_builder(16, 8, 1_000_000.0, 1e-6)
+                    .tensor(
+                        "blk.0.attn_qkv.weight",
+                        &[32, 16],
+                        26,
+                        vec![0u8; 32 * 16 * 4],
+                    )
+                    .tensor_f32("blk.0.ssm_qkv.weight", &[32, 16], &[0.01; 32 * 16])
+                    .build(),
+                16,
+                "blk.0.attn_qkv.weight",
+            ),
+        ];
+        for (gguf, ctx, expected) in bad_cases {
+            let Err(err) = Qwen35Model::from_gguf(gguf, ctx) else {
+                panic!("invalid Qwen35 GGUF must error");
+            };
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(expected),
+                "unexpected error: {msg} (want {expected:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen35_validates_state_and_tokens_atomically_while_preserving_lenient_deltanet() {
+        fn assert_panics_with<T: std::fmt::Debug>(
+            res: std::thread::Result<T>,
+            needle: &str,
+            ctx: &str,
+        ) {
+            let payload = res.expect_err(ctx);
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            assert!(
+                msg.contains(needle),
+                "{ctx}: unexpected panic {msg:?} (want {needle:?})"
+            );
+        }
+
+        let model =
+            Qwen35Model::from_gguf(qwen35_builder(16, 8, 1_000_000.0, 1e-6).build(), 16).unwrap();
+        let cfg = model.config();
+
+        let mut bad_layers = InferenceState::new(cfg.n_layers);
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward(&[0], 0, &mut bad_layers)
+            })),
+            "Qwen35Model: invalid inference state",
+            "bad_layers forward",
+        );
+        assert_eq!(bad_layers.seq_len, 0);
+
+        let mut compressed = InferenceState::from_config_with_compression(
+            cfg,
+            &crate::kv_cache::KvCompression::turboquant(5),
+        )
+        .unwrap();
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_greedy(&[0], 0, &mut compressed)
+            })),
+            "Qwen35Model: invalid inference state",
+            "compressed forward_greedy",
+        );
+        assert_eq!(compressed.seq_len, 0);
+
+        let mut st = InferenceState::from_config(cfg).unwrap();
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_prefill(&[0, 8], 0, &mut st)
+            })),
+            "out of range",
+            "oob forward_prefill",
+        );
+        assert_eq!(st.seq_len, 0);
+
+        // Short DeltaNet conv buffer stays accepted per oracle parity contract.
+        let mut short_ssm = InferenceState::from_config(cfg).unwrap();
+        if let crate::kv_cache::LayerState::DeltaNet { conv_state, .. } = &mut short_ssm.layers[0] {
+            conv_state.truncate(1);
+        }
+        assert_eq!(model.forward(&[1], 0, &mut short_ssm).len(), 8);
+        assert_eq!(short_ssm.seq_len, 1);
     }
 }

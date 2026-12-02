@@ -34,6 +34,7 @@ impl MetalLfmModel {
         // Attention kernels read only live positions; both ordinary and
         // compressed tails become inaccessible when the device length is zero.
         self.state.seq_len.store(0, Ordering::Relaxed);
+        let _ = self.ctx.take_cmd_error();
         *state = fresh;
         Ok(())
     }

@@ -523,7 +523,19 @@ pub fn resolve_weight(gguf: &GgufFile, name: &str) -> Result<WeightRef> {
 
     let size = info.size_bytes;
     let dtype = info.dtype;
-    let k = info.shape.first().copied().unwrap_or(1);
+    ensure!(
+        (1..=2).contains(&info.shape.len()),
+        "tensor {name} has rank {} (resolve_weight supports only 1D or 2D tensors)",
+        info.shape.len()
+    );
+    ensure!(
+        supports_row_dequant(dtype),
+        "tensor {name} has unsupported dtype {:?} (GGML type {} ({}))",
+        dtype,
+        info.ggml_type_id,
+        crate::gguf::ggml_type_name(info.ggml_type_id)
+    );
+    let k = info.shape[0];
     let m = if info.shape.len() > 1 {
         info.shape[1]
     } else {
@@ -532,6 +544,36 @@ pub fn resolve_weight(gguf: &GgufFile, name: &str) -> Result<WeightRef> {
     GgufFile::ensure_whole_blocks(name, dtype, k)?;
 
     Ok(WeightRef::new(start, size, dtype, m, k))
+}
+
+/// Resolve an optional tensor name to a [`WeightRef`], returning `Ok(None)` only
+/// when absent from the GGUF header and propagating corrupt/unsupported errors.
+pub(crate) fn try_resolve_weight(gguf: &GgufFile, name: &str) -> Result<Option<WeightRef>> {
+    if !gguf.tensors.contains_key(name) {
+        return Ok(None);
+    }
+    resolve_weight(gguf, name).map(Some)
+}
+
+/// Resolve the first candidate present in the GGUF header as a [`WeightRef`],
+/// propagating any corrupt/unsupported metadata error on present candidates.
+pub(crate) fn resolve_first_optional_weight(
+    gguf: &GgufFile,
+    candidates: &[&str],
+) -> Result<Option<WeightRef>> {
+    for candidate in candidates {
+        if let Some(w) = try_resolve_weight(gguf, candidate)? {
+            return Ok(Some(w));
+        }
+    }
+    Ok(None)
+}
+
+/// Resolve the first candidate present in the GGUF header as a [`WeightRef`],
+/// failing when absent and propagating corrupt/unsupported metadata errors.
+pub(crate) fn resolve_first_weight(gguf: &GgufFile, candidates: &[&str]) -> Result<WeightRef> {
+    resolve_first_optional_weight(gguf, candidates)?
+        .with_context(|| format!("missing weight (tried {candidates:?})"))
 }
 
 /// Resolve one expert's slice of a stacked MoE expert tensor to a byte range,
@@ -551,6 +593,10 @@ pub(crate) fn resolve_expert_weight(
     expert: usize,
 ) -> Result<WeightRef> {
     let (start, size, m, k, dtype) = gguf.tensor_meta_expert_u64(name, expert)?;
+    ensure!(
+        size > 0 && supports_row_dequant(dtype),
+        "tensor {name} has unsupported dtype {dtype:?}"
+    );
     Ok(WeightRef::new(start, size, dtype, m, k))
 }
 
@@ -1116,22 +1162,50 @@ static REPACKLESS_SEEN: std::sync::Mutex<Vec<DType>> = std::sync::Mutex::new(Vec
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
 static REPACKLESS_WARNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Test-only reset for the repackless dedupe set: warn-count assertions
-/// are otherwise coupled to process-global state (any other test
-/// dispatching a skipped load first would silently consume the slot).
 #[cfg(all(
     test,
     any(target_arch = "x86_64", target_arch = "aarch64"),
     not(has_blas)
 ))]
-pub(crate) fn reset_repackless_warned() {
-    // Hold the guard across both resets: clearing the Vec and then storing
-    // 0 after the unlock would let a racing dispatch's bit vanish while its
-    // dtype stays in the Vec (perf-only — the Vec stays the arbiter — but
-    // needless).
-    let mut seen = REPACKLESS_SEEN.lock().unwrap_or_else(|p| p.into_inner());
-    seen.clear();
-    REPACKLESS_WARNED.store(0, std::sync::atomic::Ordering::Relaxed);
+type RepacklessDedupeHook =
+    std::sync::Arc<(std::sync::Mutex<Vec<DType>>, std::sync::atomic::AtomicU64)>;
+
+#[cfg(all(
+    test,
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(has_blas)
+))]
+std::thread_local! {
+    static TEST_REPACKLESS_DEDUPE: std::cell::RefCell<Option<RepacklessDedupeHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` on the current thread with an isolated `(Mutex<Vec<DType>>, AtomicU64)`
+/// dedupe set for `warn_repackless_dispatch` so parallel tests never race on the
+/// process-global `REPACKLESS_*` state.
+#[cfg(all(
+    test,
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(has_blas)
+))]
+fn with_isolated_repackless_warned<T>(f: impl FnOnce() -> T) -> T {
+    use std::sync::{Arc, Mutex, atomic::AtomicU64};
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_REPACKLESS_DEDUPE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+
+    let scope = Arc::new((Mutex::new(Vec::new()), AtomicU64::new(0)));
+    TEST_REPACKLESS_DEDUPE.with(|cell| {
+        *cell.borrow_mut() = Some(scope);
+    });
+    let _reset = Reset;
+    f()
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
@@ -1159,7 +1233,21 @@ pub(crate) fn warn_unbatchable(tensor: &str, dtype: DType) {
 /// slower than it should be, with nothing pointing at the cause.
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
 pub(crate) fn warn_repackless_dispatch(dtype: DType) {
-    if warn_once_per_dtype(&REPACKLESS_SEEN, &REPACKLESS_WARNED, dtype) {
+    let should_warn = {
+        #[cfg(test)]
+        {
+            if let Some(scope) = TEST_REPACKLESS_DEDUPE.with(|cell| cell.borrow().clone()) {
+                warn_once_per_dtype(&scope.0, &scope.1, dtype)
+            } else {
+                warn_once_per_dtype(&REPACKLESS_SEEN, &REPACKLESS_WARNED, dtype)
+            }
+        }
+        #[cfg(not(test))]
+        {
+            warn_once_per_dtype(&REPACKLESS_SEEN, &REPACKLESS_WARNED, dtype)
+        }
+    };
+    if should_warn {
         tracing::warn!(
             "CPU dispatch without int8 repacks (no_repack loader): {dtype:?} weights \
              take the naive GEMM path. Prefill will be several times slower than it \
@@ -1892,7 +1980,6 @@ unsafe fn rmsnorm_stream_tile16(
 }
 
 /// Tokens per work item in [`rmsnorm_columns`]: one 64-byte cache line of f32.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
 const RMSNORM_COL_TILE: usize = 16;
 
 /// RMS-normalize every token (column) of a column-major `[hs × n]` activation matrix
@@ -1904,7 +1991,6 @@ const RMSNORM_COL_TILE: usize = 16;
 /// every row of the gather and scatter is one 64-byte run, and the items fan out
 /// over the prefill pool. The reduction itself is still `cpu::rmsnorm` on a
 /// contiguous column, so it matches the decode path (n = 1) bit for bit.
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
 pub(crate) fn rmsnorm_columns(
     src: &[f32],
     dst: &mut [f32],
@@ -2275,11 +2361,15 @@ pub(crate) fn quantize_rows(
         dim.is_multiple_of(32),
         "quantize_rows: dim must be divisible by 32"
     );
+    let mat_needed = dim.checked_mul(n).expect("quantize_rows: dim * n overflow");
+    let nb = dim / 32;
+    let scales_needed = n
+        .checked_mul(nb)
+        .expect("quantize_rows: n * (dim / 32) overflow");
     assert!(
-        mat.len() >= dim * n && scales.len() >= n * (dim / 32) && quants.len() >= n * dim,
+        mat.len() >= mat_needed && scales.len() >= scales_needed && quants.len() >= mat_needed,
         "quantize_rows: scratch too small for dim={dim}, n={n}"
     );
-    let nb = dim / 32;
 
     #[cfg(feature = "parallel")]
     {
@@ -2361,7 +2451,6 @@ pub(crate) fn dequantize_row_into(
 /// Whether [`dequantize_row_slice`] has an arm for `dtype`. Loaders that
 /// accept an embedding dtype must check this, since the function panics on an
 /// unsupported one; keep it in step with the match below.
-#[cfg(any(feature = "hexagon", feature = "xdna"))]
 pub(crate) fn supports_row_dequant(dtype: DType) -> bool {
     matches!(
         dtype,
@@ -3330,25 +3419,39 @@ pub(crate) fn forward_attn_block(
         );
     }
 
-    // Output projection: attn_out (n_heads * head_dim) → out (hidden_size).
-    #[cfg(target_arch = "aarch64")]
-    {
-        quantize_to_scratch_bufs(
-            &state.scratch.attn_out[..q_dim],
-            &mut state.scratch.q8_scales,
-            &mut state.scratch.q8_quants,
-        );
-        gemv_preq(
-            gguf,
-            weights.attn_output,
-            &state.scratch.attn_out[..q_dim],
-            &state.scratch.q8_scales,
-            &state.scratch.q8_quants,
-            &mut state.scratch.out[..hidden_size],
-        );
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
+    // Output projection: attn_out (n_heads * head_dim) -> out (hidden_size).
+    let used_preq = {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if !matches!(
+                weights.attn_output.dtype,
+                DType::F32 | DType::F16 | DType::BF16
+            ) && q_dim.is_multiple_of(32)
+            {
+                quantize_to_scratch_bufs(
+                    &state.scratch.attn_out[..q_dim],
+                    &mut state.scratch.q8_scales,
+                    &mut state.scratch.q8_quants,
+                );
+                gemv_preq(
+                    gguf,
+                    weights.attn_output,
+                    &state.scratch.attn_out[..q_dim],
+                    &state.scratch.q8_scales,
+                    &state.scratch.q8_quants,
+                    &mut state.scratch.out[..hidden_size],
+                );
+                true
+            } else {
+                false
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            false
+        }
+    };
+    if !used_preq {
         let out = &mut state.scratch.out[..hidden_size];
         gemv(
             gguf,
@@ -3602,34 +3705,50 @@ pub(crate) fn forward_ffn_block(
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
-    {
-        let nb = intermediate_size / 32;
-        state.scratch.q8_scales.resize(nb, 0.0);
-        state.scratch.q8_quants.resize(intermediate_size, 0);
-        unsafe {
-            crate::backend::simd::neon::quantize_f32_to_q8_0_neon(
-                &state.scratch.gate[..intermediate_size],
-                &mut state.scratch.q8_scales,
-                &mut state.scratch.q8_quants,
-            );
+    let used_preq = {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if !matches!(
+                weights.ffn_down.dtype,
+                DType::F32 | DType::F16 | DType::BF16
+            ) && intermediate_size.is_multiple_of(32)
+            {
+                let nb = intermediate_size / 32;
+                state.scratch.q8_scales.resize(nb, 0.0);
+                state.scratch.q8_quants.resize(intermediate_size, 0);
+                unsafe {
+                    crate::backend::simd::neon::quantize_f32_to_q8_0_neon(
+                        &state.scratch.gate[..intermediate_size],
+                        &mut state.scratch.q8_scales,
+                        &mut state.scratch.q8_quants,
+                    );
+                }
+                gemv_preq(
+                    gguf,
+                    weights.ffn_down,
+                    &state.scratch.gate[..intermediate_size],
+                    &state.scratch.q8_scales,
+                    &state.scratch.q8_quants,
+                    &mut state.scratch.out[..hidden_size],
+                );
+                true
+            } else {
+                false
+            }
         }
-        gemv_preq(
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            false
+        }
+    };
+    if !used_preq {
+        gemv(
             gguf,
             weights.ffn_down,
             &state.scratch.gate[..intermediate_size],
-            &state.scratch.q8_scales,
-            &state.scratch.q8_quants,
             &mut state.scratch.out[..hidden_size],
         );
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    gemv(
-        gguf,
-        weights.ffn_down,
-        &state.scratch.gate[..intermediate_size],
-        &mut state.scratch.out[..hidden_size],
-    );
 
     // LoRA on the down projection (input is the SwiGLU product in `gate`).
     if let Some(lora) = &lora
@@ -3686,6 +3805,11 @@ mod tests {
         assert!(resolve_weight(&g, "x.weight").is_ok());
         let g = gguf_with_one_quantized_tensor(vec![512, 4, 2], 16 * 144);
         assert!(resolve_expert_weight(&g, "x.weight", 1).is_ok());
+        let rank_err = format!("{:#}", resolve_weight(&g, "x.weight").unwrap_err());
+        assert!(
+            rank_err.contains("x.weight") && rank_err.contains("rank 3"),
+            "{rank_err}"
+        );
     }
 
     use super::*;
@@ -4639,10 +4763,6 @@ mod decode_attn_tests {
 #[cfg(test)]
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
 mod repack_flag_tests {
-    use std::sync::{Arc, Mutex};
-
-    use tracing_subscriber::layer::SubscriberExt;
-
     use super::*;
     use crate::backend::cpu;
     use crate::gguf::GgufFile;
@@ -4732,44 +4852,26 @@ mod repack_flag_tests {
         assert_eq!(full.repacked.is_some(), can_repack);
     }
 
-    /// Collects the `message` field of every `WARN` event. Minimal clone of
-    /// the capture in `cera/tests/unbatchable_warning.rs` (an integration
-    /// test whose helper this unit test cannot import); same no-target-
-    /// filter rationale.
-    #[derive(Clone, Default)]
-    struct WarnCapture(Arc<Mutex<Vec<String>>>);
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCapture {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if *event.metadata().level() != tracing::Level::WARN {
-                return;
-            }
-            struct Msg<'a>(&'a mut String);
-            impl tracing::field::Visit for Msg<'_> {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    if field.name() == "message" {
-                        self.0.push_str(&format!("{value:?}"));
-                    }
-                }
-            }
-            let mut msg = String::new();
-            event.record(&mut Msg(&mut msg));
-            if !msg.is_empty() {
-                self.0.lock().unwrap_or_else(|p| p.into_inner()).push(msg);
-            }
-        }
-    }
-
     #[test]
     fn repackless_dispatch_warns_once() {
+        use std::sync::{Mutex, atomic::AtomicU64};
+
+        // Test dedupe logic against a test-local pair first without touching process-global state.
+        let local_seen = Mutex::new(Vec::new());
+        let local_warned = AtomicU64::new(0);
+        assert!(warn_once_per_dtype(&local_seen, &local_warned, DType::Q4_0));
+        assert!(!warn_once_per_dtype(
+            &local_seen,
+            &local_warned,
+            DType::Q4_0
+        ));
+        assert!(warn_once_per_dtype(&local_seen, &local_warned, DType::Q8_0));
+        assert!(!warn_once_per_dtype(
+            &local_seen,
+            &local_warned,
+            DType::Q8_0
+        ));
+
         let (m, k, n) = (32usize, 64usize, 2usize);
         let (gguf, start, size) = synth_q4_0_gguf(m, k);
         if !cpu::q4_0_repack_supported(m, k) {
@@ -4783,19 +4885,10 @@ mod repack_flag_tests {
             eprintln!("SKIP: tier cannot repack Q4_0, no skipped load to warn about");
             return;
         }
-        // Absolute warn counts: decoupled from whatever else ran in this
-        // binary (the dedupe set is process-global).
-        reset_repackless_warned();
-        let capture = WarnCapture::default();
-        let subscriber = tracing_subscriber::registry().with(capture.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
-        let warned = || {
-            capture
-                .0
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
+        let warn_count = |events: &[String]| {
+            events
                 .iter()
-                .filter(|m| m.contains("without int8 repacks"))
+                .filter(|msg| msg.contains("without int8 repacks"))
                 .count()
         };
 
@@ -4806,31 +4899,49 @@ mod repack_flag_tests {
         let full = WeightRef::new(start, size, DType::Q4_0, m, k).with_repack_if(&gguf, true);
         let lite = WeightRef::new(start, size, DType::Q4_0, m, k).with_repack_if(&gguf, false);
         let mut out = vec![9.0f32; n * m];
-        // Full load first: the repacked path runs, and must stay silent.
-        assert!(gemm_preq_rowmajor(
-            &gguf, &full, &scales, &quants, &mut out, n, m, k
-        ));
-        assert_eq!(warned(), 0, "full load warned with repacks present");
-        let full_out = out.clone();
-        // Skipped load: the naive path runs and warns exactly once no
-        // matter how often it is served. Fresh sentinel per dispatch: the
-        // execution pin below must see what THIS dispatch wrote.
-        out.fill(9.0);
-        assert!(gemm_preq_rowmajor(
-            &gguf, &lite, &scales, &quants, &mut out, n, m, k
-        ));
-        assert_eq!(warned(), 1, "skipped load did not warn");
-        let lite_out = out.clone();
-        out.fill(9.0);
-        assert!(gemm_preq_rowmajor(
-            &gguf, &lite, &scales, &quants, &mut out, n, m, k
-        ));
-        assert_eq!(warned(), 1, "warning fired more than once per dtype");
-        // The fallback actually ran: the naive result matches the repacked
-        // one (summation order differs, so closeness, not equality) and is
-        // non-zero (the synthetic weights are painted for this). A lite
-        // path that writes nothing fails the closeness leg (the 9.0
-        // sentinel survives); a zero-emitting stub fails the non-zero leg.
+        let mut lite_out = Vec::new();
+        let mut full_out = Vec::new();
+
+        // Thread-isolated dedupe + global thread-filtered capture avoids racing parallel tests.
+        with_isolated_repackless_warned(|| {
+            let full_events = crate::audio_profile::tests::warnings_of(|| {
+                assert!(gemm_preq_rowmajor(
+                    &gguf, &full, &scales, &quants, &mut out, n, m, k
+                ));
+            });
+            assert_eq!(
+                warn_count(&full_events),
+                0,
+                "full load warned with repacks present: {full_events:?}"
+            );
+            full_out = out.clone();
+
+            out.fill(9.0);
+            let first_events = crate::audio_profile::tests::warnings_of(|| {
+                assert!(gemm_preq_rowmajor(
+                    &gguf, &lite, &scales, &quants, &mut out, n, m, k
+                ));
+            });
+            assert_eq!(
+                warn_count(&first_events),
+                1,
+                "skipped load did not warn: {first_events:?}"
+            );
+            lite_out = out.clone();
+
+            out.fill(9.0);
+            let second_events = crate::audio_profile::tests::warnings_of(|| {
+                assert!(gemm_preq_rowmajor(
+                    &gguf, &lite, &scales, &quants, &mut out, n, m, k
+                ));
+            });
+            assert_eq!(
+                warn_count(&second_events),
+                0,
+                "warning fired more than once per dtype: {second_events:?}"
+            );
+        });
+
         let max_full = full_out.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
         assert!(
             max_full > 1.0,
@@ -4845,30 +4956,32 @@ mod repack_flag_tests {
             max_diff < 1e-3 * max_full,
             "lite diverged from repacked: max_diff={max_diff:.3e} max_full={max_full:.3e}"
         );
-        // Column path (direct `gemm_preq`, the llama prefill shape) warns
-        // too — delta-counted past the row-major legs above.
-        reset_repackless_warned();
-        let before = warned();
-        let mut col_out = vec![7.0f32; m * n];
-        assert!(gemm_preq(
-            &gguf,
-            &lite,
-            &scales,
-            &quants,
-            &mut col_out,
-            m,
-            n,
-            k
-        ));
-        assert_eq!(
-            warned() - before,
-            1,
-            "column path stayed silent on skipped load"
-        );
-        assert!(
-            col_out.iter().any(|&v| v != 7.0),
-            "column dispatch wrote nothing"
-        );
+
+        // Column path (direct `gemm_preq`, the llama prefill shape) warns under a fresh scope.
+        with_isolated_repackless_warned(|| {
+            let mut col_out = vec![7.0f32; m * n];
+            let col_events = crate::audio_profile::tests::warnings_of(|| {
+                assert!(gemm_preq(
+                    &gguf,
+                    &lite,
+                    &scales,
+                    &quants,
+                    &mut col_out,
+                    m,
+                    n,
+                    k
+                ));
+            });
+            assert_eq!(
+                warn_count(&col_events),
+                1,
+                "column path stayed silent on skipped load: {col_events:?}"
+            );
+            assert!(
+                col_out.iter().any(|&v| v != 7.0),
+                "column dispatch wrote nothing"
+            );
+        });
     }
 
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
@@ -4915,5 +5028,30 @@ mod repack_flag_tests {
             ));
             assert_eq!(over_out, exact_out);
         }
+    }
+
+    #[test]
+    fn resolve_weight_rejects_rank_zero_and_unsupported_dtypes() {
+        let rank0 = crate::gguf::GgufBuilder::new()
+            .tensor_f32("scalar.weight", &[], &[1.0])
+            .build();
+        let err_r0 = resolve_weight(&rank0, "scalar.weight")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_r0.contains("rank") || err_r0.contains("expected 1..=2"),
+            "{err_r0}"
+        );
+
+        let i32_gguf = crate::gguf::GgufBuilder::new()
+            .tensor("int.weight", &[32, 1], 26, vec![0u8; 32 * 4])
+            .build();
+        let err_i32 = resolve_weight(&i32_gguf, "int.weight")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_i32.contains("unsupported") || err_i32.contains("row dequant"),
+            "{err_i32}"
+        );
     }
 }

@@ -128,7 +128,7 @@ clippy-xdna:
     cargo clippy -p cera-cli --features xdna --all-targets -- -D warnings
 
 test-xdna:
-    cargo test -p cera --features xdna --lib -- xdna npu_preference_errors_name_every_vendor_that_failed
+    cargo test -p cera --features xdna --lib -- xdna npu_preference_errors_name_every_vendor_that_failed engine::tests::resolve_vocoder_and_accelerator_respects_aux_backend_and_dim_filter engine::tests::from_parts_skips_audio_accelerator_on_vocoder_dim_mismatch_and_builds_on_match engine::tests::r5_g8_lfm2_cpu_vs_npu_errors_preserve_context_cause_chains
     cargo test -p cera-cli --features xdna
 
 # Run all CI checks locally (mirrors GitHub Actions)

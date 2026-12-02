@@ -870,11 +870,39 @@ pub fn attn_scores_turboquant_gqa(
     config: &TurboQuantConfig,
     scratch: &mut QueryRotationScratch,
 ) {
-    debug_assert!(scores_flat.len() >= group_size * seq_len);
+    let need_scores = group_size
+        .checked_mul(seq_len)
+        .expect("attn_scores_turboquant_gqa: score buffer size overflow");
+    assert!(
+        scores_flat.len() >= need_scores,
+        "attn_scores_turboquant_gqa: scores_flat too small ({} < {need_scores})",
+        scores_flat.len()
+    );
 
-    if seq_len == 0 {
+    if seq_len == 0 || group_size == 0 {
         return;
     }
+
+    assert_eq!(
+        compressed.head_dim, head_dim,
+        "attn_scores_turboquant_gqa: head_dim mismatch"
+    );
+    assert!(
+        head_dim > 0 && head_dim.is_multiple_of(8),
+        "attn_scores_turboquant_gqa: head_dim ({head_dim}) must be a positive multiple of 8"
+    );
+    let end_head = group_start
+        .checked_add(group_size)
+        .expect("attn_scores_turboquant_gqa: head index overflow");
+    let need_q = end_head
+        .checked_mul(head_dim)
+        .expect("attn_scores_turboquant_gqa: query extent overflow");
+    assert!(
+        scratch.q_rot.len() >= need_q
+            && scratch.q_jl.len() >= need_q
+            && scratch.q_jl_total_sums.len() >= end_head,
+        "attn_scores_turboquant_gqa: query scratch too small"
+    );
 
     // QJL inner product estimator scaling: sqrt(pi/2) / d (from arXiv:2504.19874).
     // NOTE: this differs from dequantize_key() which uses residual_norm/dir_norm for
@@ -890,6 +918,19 @@ pub fn attn_scores_turboquant_gqa(
     // call × O(n) calls in prefill = O(n²) wasted work.
     let norms_f32 = &compressed.norms_f32[kv_head_idx];
     let residual_norms_f32 = &compressed.residual_norms_f32[kv_head_idx];
+    let need_polar = seq_len
+        .checked_mul(compressed.polar_bytes_per_key())
+        .expect("attn_scores_turboquant_gqa: polar size overflow");
+    let need_jl = seq_len
+        .checked_mul(compressed.jl_bytes_per_key())
+        .expect("attn_scores_turboquant_gqa: jl size overflow");
+    assert!(
+        polar_data.len() >= need_polar
+            && jl_data.len() >= need_jl
+            && norms_f32.len() >= seq_len
+            && residual_norms_f32.len() >= seq_len,
+        "attn_scores_turboquant_gqa: compressed key cache too small"
+    );
 
     // NEON fast path on aarch64 — only for head_dim <= 128 (stack arrays are MAX_VECS=32).
     // Larger head_dim falls through to the scalar fallback.
@@ -1003,9 +1044,27 @@ pub fn attn_values_turboquant_gqa(
     rotation: &RotationState,
     config: &TurboQuantConfig,
 ) {
-    debug_assert!(scores.len() >= group_size * seq_len);
+    let need_scores = group_size
+        .checked_mul(seq_len)
+        .expect("attn_values_turboquant_gqa: score buffer size overflow");
+    assert!(
+        scores.len() >= need_scores,
+        "attn_values_turboquant_gqa: scores too small ({} < {need_scores})",
+        scores.len()
+    );
+    let end_head = group_start
+        .checked_add(group_size)
+        .expect("attn_values_turboquant_gqa: head index overflow");
+    let need_out = end_head
+        .checked_mul(head_dim)
+        .expect("attn_values_turboquant_gqa: output extent overflow");
+    assert!(
+        attn_out.len() >= need_out,
+        "attn_values_turboquant_gqa: attn_out too small ({} < {need_out})",
+        attn_out.len()
+    );
 
-    if seq_len == 0 {
+    if seq_len == 0 || group_size == 0 {
         for g in 0..group_size {
             let h = group_start + g;
             attn_out[h * head_dim..(h + 1) * head_dim].fill(0.0);
@@ -1013,12 +1072,30 @@ pub fn attn_values_turboquant_gqa(
         return;
     }
 
+    assert_eq!(
+        compressed.head_dim, head_dim,
+        "attn_values_turboquant_gqa: head_dim mismatch"
+    );
+    assert!(
+        head_dim > 0 && head_dim.is_multiple_of(4),
+        "attn_values_turboquant_gqa: head_dim ({head_dim}) must be a positive multiple of 4"
+    );
+    let polar_data = &compressed.polar_data[kv_head_idx];
+    let norms_f32 = &compressed.norms_f32[kv_head_idx];
+    let need_polar = seq_len
+        .checked_mul(compressed.polar_bytes_per_value())
+        .expect("attn_values_turboquant_gqa: polar size overflow");
+    assert!(
+        polar_data.len() >= need_polar && norms_f32.len() >= seq_len,
+        "attn_values_turboquant_gqa: compressed value cache too small"
+    );
+
     #[cfg(target_arch = "aarch64")]
     if head_dim <= 128 {
         unsafe {
             crate::backend::cpu::attn_values_turboquant_neon(
-                &compressed.polar_data[kv_head_idx],
-                &compressed.norms_f32[kv_head_idx],
+                polar_data,
+                norms_f32,
                 scores,
                 attn_out,
                 group_start,
@@ -1191,29 +1268,59 @@ pub fn encode_compressed_keys(cache: &CompressedKeyCache) -> Vec<u8> {
     out
 }
 
+/// Conservative upper bound on KV heads accepted from an untrusted `TQK1`/`TQV1`
+/// header before decoding vectors. Prevents `seq_len == 0` forged headers with
+/// huge `n_kv_heads` from triggering multi-gigabyte `Vec::with_capacity` OOMs.
+pub const MAX_TQ1_KV_HEADS: usize = 4096;
+
+fn validate_tq1_header(
+    buf: &[u8],
+    magic: &[u8; 4],
+    head_dim_align: usize,
+    jl_div: usize,
+    norm_bytes_per_tok: usize,
+) -> Option<(usize, usize, usize)> {
+    let h = Tq1Header::parse(buf, magic)?;
+    let n_kv_heads = h.n_kv_heads as usize;
+    let head_dim = h.head_dim as usize;
+    let seq_len = h.seq_len as usize;
+    // Reject corrupted headers up front: n_kv_heads must be in 1..=MAX_TQ1_KV_HEADS
+    // (so seq_len > 0 cannot collapse body_len to 0, and seq_len == 0 cannot reserve
+    // unbounded head vectors), polar packs 4 elements per byte (head_dim/4), keys
+    // also store jl_bytes = head_dim/8, and head_dim must be > 0.
+    if n_kv_heads == 0
+        || n_kv_heads > MAX_TQ1_KV_HEADS
+        || head_dim == 0
+        || !head_dim.is_multiple_of(head_dim_align)
+    {
+        return None;
+    }
+    let payload_per = head_dim / 4 + head_dim.checked_div(jl_div).unwrap_or(0);
+    let per_head = seq_len
+        .checked_mul(payload_per)?
+        .checked_add(norm_bytes_per_tok.checked_mul(seq_len)?)?;
+    let body_len = n_kv_heads.checked_mul(per_head)?;
+    let expected_len = Tq1Header::SIZE.checked_add(body_len)?;
+    if buf.len() != expected_len {
+        return None;
+    }
+    Some((n_kv_heads, head_dim, seq_len))
+}
+
+/// Validate a `TQK1` compressed keys buffer without allocating or decoding its body.
+///
+/// Returns `(n_kv_heads, head_dim, seq_len)` when magic, shape, and byte length match.
+pub fn validate_compressed_keys_header(buf: &[u8]) -> Option<(usize, usize, usize)> {
+    validate_tq1_header(buf, &TQK1_MAGIC, 8, 8, 4)
+}
+
 /// Inverse of [`encode_compressed_keys`]. Re-derives the f32 norm caches
 /// from the u16 (f16-bits) values so the hot attention path doesn't pay
 /// per-call f16→f32 conversion.
 pub fn decode_compressed_keys(buf: &[u8]) -> Option<CompressedKeyCache> {
-    let h = Tq1Header::parse(buf, &TQK1_MAGIC)?;
-    let n_kv_heads = h.n_kv_heads as usize;
-    let head_dim = h.head_dim as usize;
-    let seq_len = h.seq_len as usize;
-    // Reject corrupted headers up front: jl_bytes = head_dim/8 must
-    // be integer, polar packs 4 elements per byte (head_dim/4), and
-    // head_dim must be > 0.
-    if head_dim == 0 || !head_dim.is_multiple_of(8) {
-        return None;
-    }
+    let (n_kv_heads, head_dim, seq_len) = validate_compressed_keys_header(buf)?;
     let polar_per = head_dim / 4;
     let jl_per = head_dim / 8;
-    let per_head = seq_len
-        .checked_mul(polar_per + jl_per)?
-        .checked_add(4usize.checked_mul(seq_len)?)?;
-    let body_len = n_kv_heads.checked_mul(per_head)?;
-    if buf.len() != Tq1Header::SIZE + body_len {
-        return None;
-    }
     let mut o = Tq1Header::SIZE;
 
     let mut polar_data: Vec<Vec<u8>> = Vec::with_capacity(n_kv_heads);
@@ -1300,25 +1407,17 @@ pub fn encode_compressed_values(cache: &CompressedValueCache) -> Vec<u8> {
     out
 }
 
+/// Validate a `TQV1` compressed values buffer without allocating or decoding its body.
+///
+/// Returns `(n_kv_heads, head_dim, seq_len)` when magic, shape, and byte length match.
+pub fn validate_compressed_values_header(buf: &[u8]) -> Option<(usize, usize, usize)> {
+    validate_tq1_header(buf, &TQV1_MAGIC, 4, 0, 2)
+}
+
 /// Inverse of [`encode_compressed_values`].
 pub fn decode_compressed_values(buf: &[u8]) -> Option<CompressedValueCache> {
-    let h = Tq1Header::parse(buf, &TQV1_MAGIC)?;
-    let n_kv_heads = h.n_kv_heads as usize;
-    let head_dim = h.head_dim as usize;
-    let seq_len = h.seq_len as usize;
-    // Reject corrupted headers up front: PolarQuant packs 4 elements
-    // per byte so head_dim must be divisible by 4 (and >0).
-    if head_dim == 0 || !head_dim.is_multiple_of(4) {
-        return None;
-    }
+    let (n_kv_heads, head_dim, seq_len) = validate_compressed_values_header(buf)?;
     let polar_per = head_dim / 4;
-    let per_head = seq_len
-        .checked_mul(polar_per)?
-        .checked_add(2usize.checked_mul(seq_len)?)?;
-    let body_len = n_kv_heads.checked_mul(per_head)?;
-    if buf.len() != Tq1Header::SIZE + body_len {
-        return None;
-    }
     let mut o = Tq1Header::SIZE;
 
     let mut polar_data: Vec<Vec<u8>> = Vec::with_capacity(n_kv_heads);
@@ -1508,27 +1607,28 @@ impl TqLayout {
         words as u64 * 4
     }
 
-    /// Do a decoded blob pair's shapes match this layout and a layer's KV head
-    /// count? `Some(seq_len)` when they do.
+    /// Do an un-decoded `(TQK1, TQV1)` header pair match this layout, a layer's
+    /// KV head count, and the cache capacity? `Some(seq_len)` when they do.
     ///
-    /// Shared by both GPU backends' `restore_layer`, which return `None` — leaving
-    /// the cache untouched — so the caller can treat a mismatch as a prefix-cache
-    /// miss rather than restore a cache the kernels will misread.
-    pub fn blobs_match(
+    /// Shared upfront gate for both GPU backends' `restore_layer`, running before
+    /// any compressed payload allocation so mismatched snapshots fail fast as a
+    /// prefix-cache miss.
+    pub fn validate_restore_headers(
         &self,
-        keys: &CompressedKeyCache,
-        values: &CompressedValueCache,
+        keys_blob: &[u8],
+        values_blob: &[u8],
         n_kv_heads: usize,
         max_seq_len: usize,
     ) -> Option<usize> {
-        let seq_len = keys.seq_len();
-        let ok = keys.head_dim == self.head_dim
-            && values.head_dim == self.head_dim
-            && keys.n_kv_heads == n_kv_heads
-            && values.n_kv_heads == n_kv_heads
-            && values.seq_len() == seq_len
-            && seq_len <= max_seq_len;
-        ok.then_some(seq_len)
+        let (k_heads, k_dim, k_seq) = validate_compressed_keys_header(keys_blob)?;
+        let (v_heads, v_dim, v_seq) = validate_compressed_values_header(values_blob)?;
+        let ok = k_heads == n_kv_heads
+            && v_heads == n_kv_heads
+            && k_dim == self.head_dim
+            && v_dim == self.head_dim
+            && k_seq == v_seq
+            && k_seq <= max_seq_len;
+        ok.then_some(k_seq)
     }
 }
 
@@ -2280,5 +2380,284 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_validate_compressed_headers_match_decode_and_reject_corrupt() {
+        let head_dim = 64;
+        let n_kv = 2;
+        let cfg = TurboQuantConfig::for_head_dim(head_dim);
+        let rot = RotationState::try_from_seed(42, head_dim).unwrap();
+        let mut scratch = EncodeScratch::new(head_dim);
+        let mut kc = CompressedKeyCache::new(n_kv, head_dim, 4);
+        let mut vc = CompressedValueCache::new(n_kv, head_dim, 4);
+        let k_vec: Vec<f32> = (0..n_kv * head_dim)
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+            .collect();
+        let v_vec: Vec<f32> = (0..n_kv * head_dim)
+            .map(|i| ((i % 5) as f32 - 2.0) * 0.2)
+            .collect();
+        for _ in 0..3 {
+            compress_and_append_keys(&k_vec, n_kv, head_dim, &rot, &cfg, &mut kc, &mut scratch);
+            compress_and_append_values(&v_vec, n_kv, head_dim, &rot, &cfg, &mut vc, &mut scratch);
+        }
+        let k_blob = encode_compressed_keys(&kc);
+        let v_blob = encode_compressed_values(&vc);
+        assert_eq!(
+            validate_compressed_keys_header(&k_blob),
+            Some((n_kv, head_dim, 3))
+        );
+        assert_eq!(
+            validate_compressed_values_header(&v_blob),
+            Some((n_kv, head_dim, 3))
+        );
+        assert!(decode_compressed_keys(&k_blob).is_some());
+        assert!(decode_compressed_values(&v_blob).is_some());
+
+        // Truncated payload, wrong magic, wrong version, and trailing garbage must all fail.
+        for bad in [
+            &k_blob[..k_blob.len() - 1],
+            &v_blob[..4],
+            b"BAD1\x01\x00\x00\x00",
+        ] {
+            assert!(validate_compressed_keys_header(bad).is_none());
+            assert!(validate_compressed_values_header(bad).is_none());
+        }
+        let mut bad_magic_k = k_blob.clone();
+        bad_magic_k[0] = b'X';
+        assert!(validate_compressed_keys_header(&bad_magic_k).is_none());
+        let mut extra_k = k_blob.clone();
+        extra_k.push(0);
+        assert!(validate_compressed_keys_header(&extra_k).is_none());
+        let mut bad_magic_v = v_blob.clone();
+        bad_magic_v[0] = b'X';
+        assert!(validate_compressed_values_header(&bad_magic_v).is_none());
+        let mut extra_v = v_blob.clone();
+        extra_v.push(0);
+        assert!(validate_compressed_values_header(&extra_v).is_none());
+    }
+
+    #[test]
+    fn validate_tq1_header_and_gqa_bounds_enforced_in_release() {
+        // Forged TQK1 / TQV1 headers `[magic, n_kv_heads=0, head_dim=64, seq_len=1]`
+        // must be rejected even though `n_kv_heads * seq_len == 0` collapses body_len to 0.
+        let mut zero_k = [0u8; 16];
+        zero_k[..4].copy_from_slice(b"TQK1");
+        zero_k[4..8].copy_from_slice(&0u32.to_le_bytes()); // n_kv_heads = 0
+        zero_k[8..12].copy_from_slice(&64u32.to_le_bytes()); // head_dim = 64
+        zero_k[12..16].copy_from_slice(&1u32.to_le_bytes()); // seq_len = 1
+        assert!(validate_compressed_keys_header(&zero_k).is_none());
+
+        let mut zero_hd_k = zero_k;
+        zero_hd_k[4..8].copy_from_slice(&1u32.to_le_bytes());
+        zero_hd_k[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert!(validate_compressed_keys_header(&zero_hd_k).is_none());
+
+        let mut zero_v = zero_k;
+        zero_v[..4].copy_from_slice(b"TQV1");
+        assert!(validate_compressed_values_header(&zero_v).is_none());
+
+        let mut zero_hd_v = zero_hd_k;
+        zero_hd_v[..4].copy_from_slice(b"TQV1");
+        assert!(validate_compressed_values_header(&zero_hd_v).is_none());
+
+        // GQA score/value bounds checks must reject undersized output and KV caches in release.
+        let head_dim = 32;
+        let cfg = TurboQuantConfig::for_head_dim(head_dim);
+        let rot = RotationState::try_from_seed(7, head_dim).unwrap();
+        let kc = CompressedKeyCache::try_new(1, head_dim, 4).unwrap();
+        let vc = CompressedValueCache::try_new(1, head_dim, 4).unwrap();
+
+        let bad_scores = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut scratch = QueryRotationScratch::try_new(1, head_dim).unwrap();
+            let mut scores = vec![0.0f32; 1];
+            attn_scores_turboquant_gqa(
+                &kc,
+                0,
+                0,
+                1,
+                &mut scores,
+                head_dim,
+                1.0,
+                2,
+                &cfg,
+                &mut scratch,
+            );
+        }));
+        fn assert_tq_panic_contains<T>(res: std::thread::Result<T>, needle: &str) {
+            let err = match res {
+                Ok(_) => panic!("expected panic containing `{needle}`"),
+                Err(e) => e,
+            };
+            let msg = err
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| err.downcast_ref::<&str>().copied())
+                .unwrap_or("<non-string panic>");
+            assert!(
+                msg.contains(needle),
+                "expected panic containing `{needle}`, got: {msg}"
+            );
+        }
+        assert_tq_panic_contains(bad_scores, "attn_scores_turboquant_gqa:");
+
+        let bad_kc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut scratch = QueryRotationScratch::try_new(1, head_dim).unwrap();
+            let mut scores = vec![0.0f32; 2];
+            attn_scores_turboquant_gqa(
+                &kc,
+                0,
+                0,
+                1,
+                &mut scores,
+                head_dim,
+                1.0,
+                2,
+                &cfg,
+                &mut scratch,
+            );
+        }));
+        assert_tq_panic_contains(bad_kc, "attn_scores_turboquant_gqa:");
+
+        let bad_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let scores = vec![0.0f32; 2];
+            let mut out = vec![0.0f32; head_dim - 1];
+            attn_values_turboquant_gqa(&vc, 0, 0, 1, &scores, &mut out, head_dim, 2, &rot, &cfg);
+        }));
+        assert_tq_panic_contains(bad_out, "attn_values_turboquant_gqa:");
+
+        let bad_vc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let scores = vec![0.0f32; 2];
+            let mut out = vec![0.0f32; head_dim];
+            attn_values_turboquant_gqa(&vc, 0, 0, 1, &scores, &mut out, head_dim, 2, &rot, &cfg);
+        }));
+        assert_tq_panic_contains(bad_vc, "attn_values_turboquant_gqa:");
+    }
+
+    #[test]
+    fn decode_tq1_rejects_forged_zero_seq_huge_heads_while_preserving_empty_snapshot() {
+        let mut forged_k = Vec::new();
+        Tq1Header {
+            n_kv_heads: u32::MAX,
+            head_dim: 64,
+            seq_len: 0,
+        }
+        .write(&TQK1_MAGIC, &mut forged_k);
+        assert!(validate_compressed_keys_header(&forged_k).is_none());
+        assert!(decode_compressed_keys(&forged_k).is_none());
+
+        let mut forged_v = Vec::new();
+        Tq1Header {
+            n_kv_heads: u32::MAX,
+            head_dim: 64,
+            seq_len: 0,
+        }
+        .write(&TQV1_MAGIC, &mut forged_v);
+        assert!(validate_compressed_values_header(&forged_v).is_none());
+        assert!(decode_compressed_values(&forged_v).is_none());
+
+        let mut empty_k = Vec::new();
+        Tq1Header {
+            n_kv_heads: 2,
+            head_dim: 64,
+            seq_len: 0,
+        }
+        .write(&TQK1_MAGIC, &mut empty_k);
+        assert_eq!(validate_compressed_keys_header(&empty_k), Some((2, 64, 0)));
+        assert!(decode_compressed_keys(&empty_k).is_some());
+
+        let mut empty_v = Vec::new();
+        Tq1Header {
+            n_kv_heads: 2,
+            head_dim: 64,
+            seq_len: 0,
+        }
+        .write(&TQV1_MAGIC, &mut empty_v);
+        assert_eq!(
+            validate_compressed_values_header(&empty_v),
+            Some((2, 64, 0))
+        );
+        assert!(decode_compressed_values(&empty_v).is_some());
+    }
+
+    #[test]
+    fn validate_restore_headers_checks_magic_shape_and_bounds() {
+        let hd = 64;
+        let n_kv = 2;
+        let seq = 3;
+        let kc = CompressedKeyCache {
+            polar_data: vec![vec![0u8; seq * (hd / 4)]; n_kv],
+            jl_data: vec![vec![0u8; seq * (hd / 8)]; n_kv],
+            norms: vec![vec![0u16; seq]; n_kv],
+            residual_norms: vec![vec![0u16; seq]; n_kv],
+            norms_f32: vec![vec![0.0; seq]; n_kv],
+            residual_norms_f32: vec![vec![0.0; seq]; n_kv],
+            head_dim: hd,
+            n_kv_heads: n_kv,
+        };
+        let vc = CompressedValueCache {
+            polar_data: vec![vec![0u8; seq * (hd / 4)]; n_kv],
+            norms: vec![vec![0u16; seq]; n_kv],
+            norms_f32: vec![vec![0.0; seq]; n_kv],
+            head_dim: hd,
+            n_kv_heads: n_kv,
+        };
+        let k_blob = encode_compressed_keys(&kc);
+        let v_blob = encode_compressed_values(&vc);
+        let layout = TqLayout::new(hd);
+
+        assert_eq!(
+            layout.validate_restore_headers(&k_blob, &v_blob, n_kv, 4),
+            Some(seq)
+        );
+        assert_eq!(
+            layout.validate_restore_headers(&k_blob, &v_blob, n_kv, 2),
+            None
+        );
+        assert_eq!(
+            layout.validate_restore_headers(&k_blob, &v_blob, n_kv + 1, 4),
+            None
+        );
+        assert_eq!(
+            TqLayout::new(128).validate_restore_headers(&k_blob, &v_blob, n_kv, 4),
+            None
+        );
+
+        let vc_mismatch = CompressedValueCache {
+            polar_data: vec![vec![0u8; hd / 4]; n_kv],
+            norms: vec![vec![0u16; 1]; n_kv],
+            norms_f32: vec![vec![0.0; 1]; n_kv],
+            head_dim: hd,
+            n_kv_heads: n_kv,
+        };
+        let v_short = encode_compressed_values(&vc_mismatch);
+        assert_eq!(
+            layout.validate_restore_headers(&k_blob, &v_short, n_kv, 4),
+            None
+        );
+
+        let mut bad_magic = k_blob.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(
+            layout.validate_restore_headers(&bad_magic, &v_blob, n_kv, 4),
+            None
+        );
+        assert_eq!(
+            layout.validate_restore_headers(&k_blob[..k_blob.len() - 1], &v_blob, n_kv, 4),
+            None
+        );
+        let mut extra_v = v_blob.clone();
+        extra_v.push(0);
+        assert_eq!(
+            layout.validate_restore_headers(&k_blob, &extra_v, n_kv, 4),
+            None
+        );
+
+        let empty_kc = encode_compressed_keys(&CompressedKeyCache::new(n_kv, hd, 0));
+        let empty_vc = encode_compressed_values(&CompressedValueCache::new(n_kv, hd, 0));
+        assert_eq!(
+            layout.validate_restore_headers(&empty_kc, &empty_vc, n_kv, 0),
+            Some(0)
+        );
     }
 }

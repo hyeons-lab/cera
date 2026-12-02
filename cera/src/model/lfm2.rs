@@ -247,11 +247,61 @@ fn lfm3_bool(gguf: &GgufFile, key: &str) -> Result<Option<bool>> {
     }
 }
 
-/// `acc + a * b` as decode's short-conv accumulates it: fused on aarch64 (the NEON
-/// kernel uses `vfmaq_f32`), a separate multiply and add elsewhere (the scalar loop).
-/// The multi-tap prefill conv uses it so both paths round alike.
-// Its callers (the multi-tap batched prefill) are compiled only where a batched GEMM
-// exists: aarch64, x86_64 or BLAS.
+/// Evaluate centered zero-padded bidirectional short-conv over row-major `[n, 3 * hs]`
+/// projections (`B | C | x` per token row) into `[n, hs]`. `prefix` shields prefix rows
+/// (`0..prefix`) from reading future text rows (`>= prefix`); non-prefixed callers pass `0`.
+fn eval_bidirectional_shortconv(
+    proj: &[f32],
+    conv_wt: &[f32],
+    hs: usize,
+    n: usize,
+    prefix: usize,
+    bx_all: &mut [f32],
+    out: &mut [f32],
+) {
+    assert!(hs > 0, "shortconv hidden_size must be positive");
+    let kernel_size = conv_wt.len() / hs;
+    assert!(
+        kernel_size >= 2 && conv_wt.len() == kernel_size * hs,
+        "shortconv weight length {} invalid for hidden_size {hs}",
+        conv_wt.len()
+    );
+    assert!(proj.len() >= n * 3 * hs);
+    assert!(bx_all.len() >= n * hs);
+    assert!(out.len() >= n * hs);
+    for t in 0..n {
+        let p = &proj[t * 3 * hs..(t + 1) * 3 * hs];
+        let (b, x) = (&p[..hs], &p[2 * hs..3 * hs]);
+        let bx = &mut bx_all[t * hs..(t + 1) * hs];
+        for i in 0..hs {
+            bx[i] = b[i] * x[i];
+        }
+    }
+    let center = (kernel_size / 2) as isize;
+    for t in 0..n {
+        let c = &proj[t * 3 * hs + hs..t * 3 * hs + 2 * hs];
+        let dst = &mut out[t * hs..(t + 1) * hs];
+        dst.fill(0.0);
+        for (tap_idx, w_tap) in conv_wt.chunks_exact(hs).enumerate() {
+            let src_t = t as isize + (tap_idx as isize - center);
+            if src_t < 0 || src_t >= n as isize {
+                continue;
+            }
+            let src_u = src_t as usize;
+            if t < prefix && src_u >= prefix {
+                continue;
+            }
+            let src_bx = &bx_all[src_u * hs..(src_u + 1) * hs];
+            for i in 0..hs {
+                dst[i] += src_bx[i] * w_tap[i];
+            }
+        }
+        for i in 0..hs {
+            dst[i] *= c[i];
+        }
+    }
+}
+
 /// Parallel row-wise `rmsnorm_into` when batch width justifies pool wakeup.
 #[inline]
 fn par_rmsnorm_into_rows(
@@ -680,7 +730,7 @@ impl LfmModel {
         let arch = gguf
             .get_str("general.architecture")
             .unwrap_or("lfm2")
-            .to_string();
+            .to_ascii_lowercase();
         ensure!(
             matches!(arch.as_str(), "lfm2" | "lfm2moe" | "lfm3"),
             "LfmModel: unsupported architecture {arch}"
@@ -702,6 +752,10 @@ impl LfmModel {
             .with_context(|| format!("missing {prefix}.embedding_length"))?
             as usize;
         ensure!(hidden_size > 0, "{prefix}.embedding_length must be > 0");
+        ensure!(
+            hidden_size.is_multiple_of(32),
+            "{prefix}.embedding_length ({hidden_size}) must be a positive multiple of 32"
+        );
         let intermediate_size = if let Some(info) = gguf.tensors.get("blk.0.ffn_gate.weight") {
             if info.shape.len() > 1 {
                 info.shape[1]
@@ -715,10 +769,22 @@ impl LfmModel {
                 .with_context(|| format!("missing {prefix}.feed_forward_length"))?
                 as usize
         };
+        ensure!(
+            intermediate_size > 0,
+            "{prefix}.feed_forward_length must be > 0"
+        );
+        ensure!(
+            intermediate_size.is_multiple_of(32),
+            "{prefix}.feed_forward_length ({intermediate_size}) must be a positive multiple of 32"
+        );
         let n_heads = gguf
             .get_u32(&format!("{prefix}.attention.head_count"))
             .with_context(|| format!("missing {prefix}.attention.head_count"))?
             as usize;
+        ensure!(
+            n_heads > 0,
+            "{prefix}: attention.head_count must be positive"
+        );
         let vocab_size = if arch == "lfm3" {
             match lfm3_u32(gguf, &format!("{prefix}.vocab_size"))? {
                 Some(v) => v as usize,
@@ -743,7 +809,9 @@ impl LfmModel {
         let gguf_max_seq_len = gguf
             .get_u32(&format!("{prefix}.context_length"))
             .unwrap_or(128000) as usize;
+        ensure!(gguf_max_seq_len > 0, "{prefix}.context_length must be > 0");
         let max_seq_len = context_size.min(gguf_max_seq_len);
+        ensure!(max_seq_len > 0, "context_size must be > 0");
         let rope_theta_key = format!("{prefix}.rope.freq_base");
         let rope_theta = if arch == "lfm3" {
             lfm3_f32(gguf, &rope_theta_key)?
@@ -751,6 +819,10 @@ impl LfmModel {
             gguf.get_f32(&rope_theta_key)
         }
         .unwrap_or(1_000_000.0);
+        ensure!(
+            rope_theta.is_finite() && rope_theta > 0.0,
+            "{rope_theta_key} must be positive and finite, got {rope_theta}"
+        );
         let eps_key = format!("{prefix}.attention.layer_norm_rms_epsilon");
         let rms_norm_eps = if arch == "lfm3" {
             lfm3_f32(gguf, &eps_key)?
@@ -758,6 +830,10 @@ impl LfmModel {
             gguf.get_f32(&eps_key)
         }
         .unwrap_or(1e-5);
+        ensure!(
+            rms_norm_eps.is_finite() && rms_norm_eps > 0.0,
+            "{eps_key} must be positive and finite, got {rms_norm_eps}"
+        );
         let conv_kernel_size = validate_conv_kernel_size(
             prefix,
             gguf.get_u32(&format!("{prefix}.shortconv.l_cache"))
@@ -801,10 +877,6 @@ impl LfmModel {
 
         // LFM2 derives the head width from the hidden size. `lfm3` states it via
         // `attention.key_length`, which may decouple `head_dim * n_heads` from `hidden_size`.
-        ensure!(
-            n_heads > 0,
-            "{prefix}: attention.head_count must be positive"
-        );
         let head_dim = if arch == "lfm3" {
             ensure!(
                 n_heads <= MAX_LFM3_HEADS,
@@ -836,7 +908,16 @@ impl LfmModel {
             );
             key_len
         } else {
-            hidden_size / n_heads
+            ensure!(
+                hidden_size.is_multiple_of(n_heads),
+                "{prefix}: embedding_length ({hidden_size}) must be a multiple of attention.head_count ({n_heads})"
+            );
+            let hd = hidden_size / n_heads;
+            ensure!(
+                hd > 0 && hd.is_multiple_of(2),
+                "{prefix}: head_dim ({hd}) must be positive and even"
+            );
+            hd
         };
 
         let moe_layers: Vec<bool> = (0..n_layers)
@@ -1056,6 +1137,19 @@ impl LfmModel {
         } else {
             false
         };
+        let hs = config.hidden_size;
+        let ff = config.intermediate_size;
+        let q_dim = config.n_heads * config.head_dim;
+        let resolve_checked = |name: String, rows: usize, cols: usize| -> Result<WeightRef> {
+            let w = Self::resolve_weight(gguf, &name)?;
+            ensure!(
+                w.m == rows && w.k == cols,
+                "{name} is {}x{}, expected {rows}x{cols}",
+                w.m,
+                w.k
+            );
+            Ok(w)
+        };
         let mut layer_refs = Vec::with_capacity(config.n_layers);
         for (i, bt) in config.block_types.iter().enumerate() {
             let is_moe = config
@@ -1067,35 +1161,47 @@ impl LfmModel {
             let ffn = if is_moe {
                 let moe_cfg = config.moe.as_ref().unwrap();
                 let n_expert = moe_cfg.n_expert;
-                let expert_refs = |suffix: &str| -> Result<Vec<WeightRef>> {
-                    let name = format!("blk.{i}.{suffix}");
-                    let raw = (0..n_expert)
-                        .map(|e| Self::resolve_expert_weight(gguf, &name, e))
-                        .collect::<Result<Vec<_>>>()?;
-                    if !repack_experts {
-                        return Ok(raw);
-                    }
-                    let slots = Mutex::new(vec![None; n_expert]);
-                    cpu::par_range(n_expert, 4, |start, count| {
-                        let local: Vec<WeightRef> = raw[start..start + count]
-                            .iter()
-                            .cloned()
-                            .map(|w| w.with_repack_if(gguf, true))
-                            .collect();
-                        let mut g = slots.lock().unwrap_or_else(|e| e.into_inner());
-                        for (offset, w) in local.into_iter().enumerate() {
-                            g[start + offset] = Some(w);
+                let expert_refs =
+                    |suffix: &str, rows: usize, cols: usize| -> Result<Vec<WeightRef>> {
+                        let name = format!("blk.{i}.{suffix}");
+                        let raw = (0..n_expert)
+                            .map(|e| {
+                                let w = Self::resolve_expert_weight(gguf, &name, e)?;
+                                ensure!(
+                                    w.m == rows && w.k == cols,
+                                    "{name} expert {e} is {}x{}, expected {rows}x{cols}",
+                                    w.m,
+                                    w.k
+                                );
+                                Ok(w)
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        if !repack_experts {
+                            return Ok(raw);
                         }
-                    });
-                    Ok(slots
-                        .into_inner()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .into_iter()
-                        .map(|w| w.expect("populated expert ref"))
-                        .collect())
-                };
+                        let slots = Mutex::new(vec![None; n_expert]);
+                        cpu::par_range(n_expert, 4, |start, count| {
+                            let local: Vec<WeightRef> = raw[start..start + count]
+                                .iter()
+                                .cloned()
+                                .map(|w| w.with_repack_if(gguf, true))
+                                .collect();
+                            let mut g = slots.lock().unwrap_or_else(|e| e.into_inner());
+                            for (offset, w) in local.into_iter().enumerate() {
+                                g[start + offset] = Some(w);
+                            }
+                        });
+                        Ok(slots
+                            .into_inner()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .into_iter()
+                            .map(|w| w.expect("populated expert ref"))
+                            .collect())
+                    };
 
-                let exp_probs_b = load_f32(gguf, &format!("blk.{i}.exp_probs_b.bias"))?;
+                let exp_probs_name = format!("blk.{i}.exp_probs_b.bias");
+                let _ = Self::resolve_weight(gguf, &exp_probs_name)?;
+                let exp_probs_b = load_f32(gguf, &exp_probs_name)?;
                 ensure!(
                     exp_probs_b.len() == n_expert,
                     "layer {i}: exp_probs_b has {} entries, expected {n_expert}",
@@ -1106,11 +1212,11 @@ impl LfmModel {
                     n_expert,
                     n_expert_used: moe_cfg.n_expert_used,
                     expert_ff_len: moe_cfg.expert_ff_len,
-                    router: Self::resolve_weight(gguf, &format!("blk.{i}.ffn_gate_inp.weight"))?,
+                    router: resolve_checked(format!("blk.{i}.ffn_gate_inp.weight"), n_expert, hs)?,
                     exp_probs_b,
-                    gate: expert_refs("ffn_gate_exps.weight")?,
-                    up: expert_refs("ffn_up_exps.weight")?,
-                    down: expert_refs("ffn_down_exps.weight")?,
+                    gate: expert_refs("ffn_gate_exps.weight", moe_cfg.expert_ff_len, hs)?,
+                    up: expert_refs("ffn_up_exps.weight", moe_cfg.expert_ff_len, hs)?,
+                    down: expert_refs("ffn_down_exps.weight", hs, moe_cfg.expert_ff_len)?,
                     router_f32: std::sync::Arc::new(std::sync::OnceLock::new()),
                     gate_up_f32: (0..n_expert)
                         .map(|_| std::sync::Arc::new(std::sync::OnceLock::new()))
@@ -1118,11 +1224,11 @@ impl LfmModel {
                 }))
             } else {
                 FfnRefs::Dense(DenseFfnRefs {
-                    gate: Self::resolve_weight(gguf, &format!("blk.{i}.ffn_gate.weight"))?
+                    gate: resolve_checked(format!("blk.{i}.ffn_gate.weight"), ff, hs)?
                         .with_repack_if(gguf, repack_ffn),
-                    up: Self::resolve_weight(gguf, &format!("blk.{i}.ffn_up.weight"))?
+                    up: resolve_checked(format!("blk.{i}.ffn_up.weight"), ff, hs)?
                         .with_repack_if(gguf, repack_ffn),
-                    down: Self::resolve_weight(gguf, &format!("blk.{i}.ffn_down.weight"))?
+                    down: resolve_checked(format!("blk.{i}.ffn_down.weight"), hs, ff)?
                         .with_repack_if(gguf, repack_ffn),
                     gate_up_f32: std::sync::Arc::new(std::sync::OnceLock::new()),
                 })
@@ -1132,18 +1238,16 @@ impl LfmModel {
                 if *bt == BlockType::GatedConv {
                     (
                         Some(
-                            Self::resolve_weight(
-                                gguf,
-                                &format!("blk.{i}.shortconv.in_proj.weight"),
+                            resolve_checked(
+                                format!("blk.{i}.shortconv.in_proj.weight"),
+                                3 * hs,
+                                hs,
                             )?
                             .with_repack_if(gguf, repack_op),
                         ),
                         Some(
-                            Self::resolve_weight(
-                                gguf,
-                                &format!("blk.{i}.shortconv.out_proj.weight"),
-                            )?
-                            .with_repack_if(gguf, repack_op),
+                            resolve_checked(format!("blk.{i}.shortconv.out_proj.weight"), hs, hs)?
+                                .with_repack_if(gguf, repack_op),
                         ),
                         None,
                         None,
@@ -1151,23 +1255,24 @@ impl LfmModel {
                         None,
                     )
                 } else {
+                    let kv_dim = config.kv_heads_per_layer[i] * config.head_dim;
                     (
                         None,
                         None,
                         Some(
-                            Self::resolve_weight(gguf, &format!("blk.{i}.attn_q.weight"))?
+                            resolve_checked(format!("blk.{i}.attn_q.weight"), q_dim, hs)?
                                 .with_repack_if(gguf, repack_op),
                         ),
                         Some(
-                            Self::resolve_weight(gguf, &format!("blk.{i}.attn_k.weight"))?
+                            resolve_checked(format!("blk.{i}.attn_k.weight"), kv_dim, hs)?
                                 .with_repack_if(gguf, repack_op),
                         ),
                         Some(
-                            Self::resolve_weight(gguf, &format!("blk.{i}.attn_v.weight"))?
+                            resolve_checked(format!("blk.{i}.attn_v.weight"), kv_dim, hs)?
                                 .with_repack_if(gguf, repack_op),
                         ),
                         Some(
-                            Self::resolve_weight(gguf, &format!("blk.{i}.attn_output.weight"))?
+                            resolve_checked(format!("blk.{i}.attn_output.weight"), hs, q_dim)?
                                 .with_repack_if(gguf, repack_op),
                         ),
                     )
@@ -1338,7 +1443,9 @@ impl LfmModel {
             } else {
                 attn_q_norm_weights.push(None);
                 attn_k_norm_weights.push(None);
-                let w = load_f32(&gguf, &format!("blk.{i}.shortconv.conv.weight"))?;
+                let conv_name = format!("blk.{i}.shortconv.conv.weight");
+                let _ = Self::resolve_weight(&gguf, &conv_name)?;
+                let w = load_f32(&gguf, &conv_name)?;
                 let kernel_size = config.conv_kernel_size.unwrap_or(3);
                 ensure!(
                     w.len() == hs * kernel_size,
@@ -1473,7 +1580,7 @@ impl LfmModel {
     /// `true` layers, and the partial-rotary mask is the `rope_freqs.weight` tensor
     /// shared by every global attention layer. Shared by the CPU and NPU loaders so
     /// they cannot disagree about which layer slides or which base it rotates with.
-    #[cfg(feature = "hexagon")]
+    #[cfg(any(feature = "hexagon", feature = "xdna"))]
     pub(crate) fn lfm3_layout(gguf: &GgufFile, config: &ModelConfig) -> Result<Lfm3Layout> {
         Self::lfm3_layout_with_loader(gguf, config, |g, name| {
             g.get_tensor(name)?
@@ -1560,16 +1667,42 @@ impl LfmModel {
     /// "at least" lengths and would otherwise read a short norm or a wide projection on the
     /// device with no error). A short norm makes `cpu::rmsnorm` return early (plausible,
     /// wrong logits); a wide projection or a long norm panics in the first forward.
+    /// Note: unlike `lfm2`, `lfm3` strictly enforces `token_embd.weight` and `output.weight`
+    /// row counts equal to `config.vocab_size` (padded-vocab LFM3 GGUFs are rejected at load).
     pub(crate) fn validate_lfm3_tensor_shapes(gguf: &GgufFile, config: &ModelConfig) -> Result<()> {
         let hs = config.hidden_size;
         let ff = config.intermediate_size;
         let vector = |name: &str, expected: usize| -> Result<()> {
+            let info = gguf
+                .tensors
+                .get(name)
+                .ok_or_else(|| anyhow::anyhow!("tensor not found: {name}"))?;
+            ensure!(
+                info.size_bytes > 0,
+                "tensor {name} has unsupported GGML type {} ({})",
+                info.ggml_type_id,
+                crate::gguf::ggml_type_name(info.ggml_type_id)
+            );
+            ensure!(
+                transformer::supports_row_dequant(info.dtype),
+                "tensor {name} has unsupported dtype {:?}",
+                info.dtype
+            );
+            ensure!(
+                !info.shape.is_empty(),
+                "tensor {name} has rank 0 (expected 1D or 2D)"
+            );
+            ensure!(
+                info.shape.len() <= 2,
+                "tensor {name} has rank {} > 2 (expected 1D or 2D)",
+                info.shape.len()
+            );
             let len = if gguf.mmap_data().is_empty() {
-                let info = gguf
-                    .tensors
-                    .get(name)
-                    .ok_or_else(|| anyhow::anyhow!("tensor not found: {name}"))?;
-                info.shape.iter().copied().product::<usize>()
+                info.shape
+                    .iter()
+                    .copied()
+                    .try_fold(1usize, |a, b| a.checked_mul(b))
+                    .with_context(|| format!("{name} element count overflow"))?
             } else {
                 gguf.get_tensor(name)?
                     .try_to_f32_vec()
@@ -1645,6 +1778,10 @@ impl LfmModel {
                 }
             }
             if config.block_types[i] != BlockType::Attention {
+                vector(
+                    &format!("blk.{i}.shortconv.conv.weight"),
+                    hs * config.conv_kernel_size.unwrap_or(3),
+                )?;
                 for (name, rows) in [("in_proj", 3 * hs), ("out_proj", hs)] {
                     matrix(format!("blk.{i}.shortconv.{name}.weight"), rows, hs)?;
                 }
@@ -1739,7 +1876,7 @@ impl LfmModel {
 
     /// Resolve a tensor name to a pre-computed byte range in the mmap.
     /// Thin wrapper over the shared `transformer::resolve_weight`.
-    fn resolve_weight(gguf: &GgufFile, name: &str) -> Result<WeightRef> {
+    pub(crate) fn resolve_weight(gguf: &GgufFile, name: &str) -> Result<WeightRef> {
         transformer::resolve_weight(gguf, name)
     }
 
@@ -1848,23 +1985,34 @@ impl LfmModel {
         let selected = std::mem::take(&mut state.scratch.moe_selected);
 
         for &(expert, weight) in &selected {
-            #[cfg(target_arch = "aarch64")]
-            {
-                let gate_data = self.weight_data(&moe.gate[expert]);
-                let up_data = self.weight_data(&moe.up[expert]);
-                cpu::gemv_q4_0_fused2_with_q8(
-                    gate_data,
-                    up_data,
-                    &state.scratch.q8_scales,
-                    &state.scratch.q8_quants,
-                    &mut state.scratch.gate[..ff],
-                    &mut state.scratch.up[..ff],
-                    ff,
-                    hidden_size,
-                );
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
+            let gate_up_done = {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if moe.gate[expert].dtype == DType::Q4_0 && moe.up[expert].dtype == DType::Q4_0
+                    {
+                        let gate_data = self.weight_data(&moe.gate[expert]);
+                        let up_data = self.weight_data(&moe.up[expert]);
+                        cpu::gemv_q4_0_fused2_with_q8(
+                            gate_data,
+                            up_data,
+                            &state.scratch.q8_scales,
+                            &state.scratch.q8_quants,
+                            &mut state.scratch.gate[..ff],
+                            &mut state.scratch.up[..ff],
+                            ff,
+                            hidden_size,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    false
+                }
+            };
+            if !gate_up_done {
                 transformer::gemv(
                     &self.gguf,
                     &moe.gate[expert],
@@ -1907,37 +2055,49 @@ impl LfmModel {
 
             cpu::silu_mul_inplace(&mut state.scratch.gate[..ff], &state.scratch.up[..ff]);
 
-            #[cfg(target_arch = "aarch64")]
-            {
-                // The down projection consumes the SwiGLU product, not the
-                // layer input, so it needs its own Q8_0 quantization into down buffers.
-                let nb = ff / 32;
-                state.scratch.q8_scales_down.resize(nb, 0.0);
-                state.scratch.q8_quants_down.resize(ff, 0);
-                unsafe {
-                    crate::backend::simd::neon::quantize_f32_to_q8_0_neon(
-                        &state.scratch.gate[..ff],
-                        &mut state.scratch.q8_scales_down,
-                        &mut state.scratch.q8_quants_down,
-                    );
+            let down_done = {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    if moe.down[expert].dtype == DType::Q4_0 {
+                        // The down projection consumes the SwiGLU product, not the
+                        // layer input, so it needs its own Q8_0 quantization into down buffers.
+                        let nb = ff / 32;
+                        state.scratch.q8_scales_down.resize(nb, 0.0);
+                        state.scratch.q8_quants_down.resize(ff, 0);
+                        unsafe {
+                            crate::backend::simd::neon::quantize_f32_to_q8_0_neon(
+                                &state.scratch.gate[..ff],
+                                &mut state.scratch.q8_scales_down,
+                                &mut state.scratch.q8_quants_down,
+                            );
+                        }
+                        let down_data = self.weight_data(&moe.down[expert]);
+                        cpu::gemv_q4_0_with_q8(
+                            down_data,
+                            &state.scratch.q8_scales_down,
+                            &state.scratch.q8_quants_down,
+                            &mut state.scratch.moe_expert_out[..hidden_size],
+                            hidden_size,
+                            ff,
+                        );
+                        true
+                    } else {
+                        false
+                    }
                 }
-                let down_data = self.weight_data(&moe.down[expert]);
-                cpu::gemv_q4_0_with_q8(
-                    down_data,
-                    &state.scratch.q8_scales_down,
-                    &state.scratch.q8_quants_down,
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    false
+                }
+            };
+            if !down_done {
+                transformer::gemv(
+                    &self.gguf,
+                    &moe.down[expert],
+                    &state.scratch.gate[..ff],
                     &mut state.scratch.moe_expert_out[..hidden_size],
-                    hidden_size,
-                    ff,
                 );
             }
-            #[cfg(not(target_arch = "aarch64"))]
-            transformer::gemv(
-                &self.gguf,
-                &moe.down[expert],
-                &state.scratch.gate[..ff],
-                &mut state.scratch.moe_expert_out[..hidden_size],
-            );
 
             // LoRA on this expert's down projection. Its input is the SwiGLU
             // product in `gate`, not the layer input, so it must read `gate`
@@ -2227,53 +2387,79 @@ impl LfmModel {
             for (token_j, picks) in token_picks.iter().enumerate() {
                 let tok_in = &ffn_input[token_j * hs..(token_j + 1) * hs];
                 #[cfg(target_arch = "aarch64")]
-                Self::quantize_to_scratch(tok_in, state);
+                if picks.iter().any(|&(e, _)| {
+                    moe.gate[e].dtype == DType::Q4_0 && moe.up[e].dtype == DType::Q4_0
+                }) {
+                    Self::quantize_to_scratch(tok_in, state);
+                }
 
                 for &(e, weight) in picks {
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        let gate_data = self.weight_data(&moe.gate[e]);
-                        let up_data = self.weight_data(&moe.up[e]);
-                        cpu::gemv_q4_0_fused2_with_q8(
-                            gate_data,
-                            up_data,
-                            &state.scratch.q8_scales,
-                            &state.scratch.q8_quants,
-                            &mut exp_gate[..ff],
-                            &mut exp_up[..ff],
-                            ff,
-                            hs,
-                        );
-                    }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    {
+                    let gate_up_done = {
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            if moe.gate[e].dtype == DType::Q4_0 && moe.up[e].dtype == DType::Q4_0 {
+                                let gate_data = self.weight_data(&moe.gate[e]);
+                                let up_data = self.weight_data(&moe.up[e]);
+                                cpu::gemv_q4_0_fused2_with_q8(
+                                    gate_data,
+                                    up_data,
+                                    &state.scratch.q8_scales,
+                                    &state.scratch.q8_quants,
+                                    &mut exp_gate[..ff],
+                                    &mut exp_up[..ff],
+                                    ff,
+                                    hs,
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            false
+                        }
+                    };
+                    if !gate_up_done {
                         self.gemv(&moe.gate[e], tok_in, &mut exp_gate[..ff]);
                         self.gemv(&moe.up[e], tok_in, &mut exp_up[..ff]);
                     }
 
                     cpu::silu_mul_inplace(&mut exp_gate[..ff], &exp_up[..ff]);
 
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        unsafe {
-                            crate::backend::simd::neon::quantize_f32_to_q8_0_neon(
-                                &exp_gate[..ff],
-                                &mut q8_scales_down,
-                                &mut q8_quants_down,
-                            );
+                    let down_done = {
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            if moe.down[e].dtype == DType::Q4_0 {
+                                unsafe {
+                                    crate::backend::simd::neon::quantize_f32_to_q8_0_neon(
+                                        &exp_gate[..ff],
+                                        &mut q8_scales_down,
+                                        &mut q8_quants_down,
+                                    );
+                                }
+                                let down_data = self.weight_data(&moe.down[e]);
+                                cpu::gemv_q4_0_with_q8(
+                                    down_data,
+                                    &q8_scales_down,
+                                    &q8_quants_down,
+                                    &mut exp_down[..hs],
+                                    hs,
+                                    ff,
+                                );
+                                true
+                            } else {
+                                false
+                            }
                         }
-                        let down_data = self.weight_data(&moe.down[e]);
-                        cpu::gemv_q4_0_with_q8(
-                            down_data,
-                            &q8_scales_down,
-                            &q8_quants_down,
-                            &mut exp_down[..hs],
-                            hs,
-                            ff,
-                        );
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            false
+                        }
+                    };
+                    if !down_done {
+                        self.gemv(&moe.down[e], &exp_gate[..ff], &mut exp_down[..hs]);
                     }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    self.gemv(&moe.down[e], &exp_gate[..ff], &mut exp_down[..hs]);
 
                     ffn_out[token_j * hs..(token_j + 1) * hs]
                         .iter_mut()
@@ -2576,14 +2762,20 @@ impl LfmModel {
     }
 
     #[cfg(feature = "xdna")]
+    pub(crate) fn xdna_logits_rows(&self) -> usize {
+        self.logits_ref.m.max(self.config.vocab_size)
+    }
+
+    #[cfg(feature = "xdna")]
     pub(crate) fn xdna_project_logits_into_with_scratch(
         &self,
         hidden: &[f32],
         logits: &mut [f32],
         q8_scratch: Option<(&mut Vec<f32>, &mut Vec<i8>)>,
     ) {
-        if hidden.len() != self.config.hidden_size {
-            let n = logits.len().min(self.config.vocab_size);
+        let vocab = self.config.vocab_size;
+        if hidden.len() != self.config.hidden_size || logits.len() < vocab {
+            let n = logits.len().min(vocab);
             logits[..n].fill(0.0);
             return;
         }
@@ -2603,14 +2795,24 @@ impl LfmModel {
             &self.output_norm_weight,
             self.config.rms_norm_eps,
         );
+        let vocab = self.config.vocab_size;
+        let rows = self.logits_ref.m.max(vocab);
+        let mut padded_tmp = (rows > vocab && logits.len() < rows).then(|| vec![0.0f32; rows]);
+        let gemv_out: &mut [f32] = match padded_tmp.as_deref_mut() {
+            Some(buf) => buf,
+            None => &mut logits[..rows],
+        };
         transformer::gemv_active_with_scratch(
             max_active,
             &self.gguf,
             &self.logits_ref,
             normed_slice,
-            &mut logits[..self.config.vocab_size],
+            gemv_out,
             q8_scratch,
         );
+        if let Some(buf) = padded_tmp {
+            logits[..vocab].copy_from_slice(&buf[..vocab]);
+        }
     }
 
     #[cfg(feature = "xdna")]
@@ -2619,8 +2821,10 @@ impl LfmModel {
         hidden: &[f32],
         q8_scratch: Option<(&mut Vec<f32>, &mut Vec<i8>)>,
     ) -> Vec<f32> {
-        let mut logits = vec![0.0f32; self.config.vocab_size];
+        let vocab = self.config.vocab_size;
+        let mut logits = vec![0.0f32; self.xdna_logits_rows().max(vocab)];
         self.xdna_project_logits_into_with_scratch(hidden, &mut logits, q8_scratch);
+        logits.truncate(vocab);
         logits
     }
 
@@ -2646,9 +2850,9 @@ impl LfmModel {
         let hs = cfg.hidden_size;
         let nb = hs / 32;
         ffn_input.resize(hs, 0.0);
+        state.ensure_ffn_decode_scratch(cfg);
         state.scratch.q8_scales.resize(nb, 0.0);
         state.scratch.q8_quants.resize(hs, 0);
-        state.scratch.out.resize(hs, 0.0);
         cpu::rmsnorm_and_quantize_q8_0(
             &hidden_io[..hs],
             &self.ffn_norm_weights[layer],
@@ -3613,10 +3817,10 @@ impl LfmModel {
         );
         let n = h.len() / hs;
         let weight = |layer: usize, name: &str| -> Vec<f32> {
+            let tensor_name = format!("blk.{layer}.{name}.weight");
             self.gguf
-                .get_tensor(&format!("blk.{layer}.{name}.weight"))
-                .unwrap_or_else(|e| panic!("blk.{layer}.{name}.weight: {e}"))
-                .to_f32_vec()
+                .load_f32_vec(&tensor_name)
+                .unwrap_or_else(|e| panic!("{tensor_name}: {e}"))
         };
         let project = |x: &[f32], w: &[f32], rows: usize, k: usize| -> Vec<f32> {
             let mut out = vec![0f32; n * rows];
@@ -3633,22 +3837,12 @@ impl LfmModel {
                 cpu::rmsnorm(row, &self.attn_norm_weights[layer], cfg.rms_norm_eps);
             }
             let operator = if cfg.block_types[layer] == BlockType::GatedConv {
-                // B, C and x side by side; y = C * conv3(B * x), centred, zero padded
+                // B, C and x side by side; y = C * conv(B * x), centred, zero padded
                 let proj = project(&normed, &weight(layer, "shortconv.in_proj"), 3 * hs, hs);
                 let taps = self.conv_weights[layer].as_ref().expect("conv taps");
-                let (w0, rest) = taps.split_at(hs);
-                let (w1, w2) = rest.split_at(hs);
-                let bx = |t: usize, i: usize| proj[t * 3 * hs + i] * proj[t * 3 * hs + 2 * hs + i];
+                let mut bx = vec![0f32; n * hs];
                 let mut gated = vec![0f32; n * hs];
-                for t in 0..n {
-                    for i in 0..hs {
-                        let prev = if t > 0 { bx(t - 1, i) } else { 0.0 };
-                        let reads_right = t + 1 < n && t + 1 != prefix;
-                        let next = if reads_right { bx(t + 1, i) } else { 0.0 };
-                        gated[t * hs + i] = proj[t * 3 * hs + hs + i]
-                            * (prev * w0[i] + bx(t, i) * w1[i] + next * w2[i]);
-                    }
-                }
+                eval_bidirectional_shortconv(&proj, taps, hs, n, prefix, &mut bx, &mut gated);
                 project(&gated, &weight(layer, "shortconv.out_proj"), hs, hs)
             } else {
                 let n_heads = cfg.n_heads;
@@ -4469,6 +4663,7 @@ impl LfmModel {
         block_out: &mut [f32],
         state: &mut InferenceState,
     ) {
+        self.ensure_layer_decode_scratch(state);
         let refs = &self.layer_refs[layer];
         let cfg = &self.config;
         let hs = cfg.hidden_size;
@@ -4555,79 +4750,234 @@ impl LfmModel {
                     cfg.rope_theta,
                 ),
             }
+            let (tq_rotation, tq_config, mut tq_enc_scratch, kv_f16, layer_state) = (
+                state.tq_rotations.get(layer).and_then(|r| r.as_ref()),
+                state.tq_config.as_ref(),
+                state.tq_encode_scratch.as_mut(),
+                state.kv_f16,
+                &mut state.layers[layer],
+            );
             if let LayerState::Attention {
                 key_cache,
                 value_cache,
                 key_cache_f16,
                 value_cache_f16,
-                ..
-            } = &mut state.layers[layer]
+                compressed_keys,
+                compressed_values,
+            } = layer_state
             {
-                if state.kv_f16 {
-                    key_cache_f16.extend(k.iter().map(|&x| crate::quant::f32_to_f16(x)));
-                    value_cache_f16.extend(v.iter().map(|&x| crate::quant::f32_to_f16(x)));
-                } else {
-                    key_cache.extend_from_slice(k);
-                    value_cache.extend_from_slice(v);
+                let tq_ok =
+                    tq_rotation.is_some() && tq_config.is_some() && tq_enc_scratch.is_some();
+                match (tq_ok, compressed_keys.as_mut()) {
+                    (true, Some(k_cache_tq)) => {
+                        turboquant::compress_and_append_keys(
+                            k,
+                            n_kv_heads,
+                            head_dim,
+                            tq_rotation.unwrap(),
+                            tq_config.unwrap(),
+                            k_cache_tq,
+                            tq_enc_scratch.as_deref_mut().unwrap(),
+                        );
+                    }
+                    _ if kv_f16 => {
+                        key_cache_f16.extend(k.iter().map(|&x| crate::quant::f32_to_f16(x)));
+                    }
+                    _ => {
+                        key_cache.extend_from_slice(k);
+                    }
+                }
+                match (tq_ok, compressed_values.as_mut()) {
+                    (true, Some(v_cache_tq)) => {
+                        turboquant::compress_and_append_values(
+                            v,
+                            n_kv_heads,
+                            head_dim,
+                            tq_rotation.unwrap(),
+                            tq_config.unwrap(),
+                            v_cache_tq,
+                            tq_enc_scratch.unwrap(),
+                        );
+                    }
+                    _ if kv_f16 => {
+                        value_cache_f16.extend(v.iter().map(|&x| crate::quant::f32_to_f16(x)));
+                    }
+                    _ => {
+                        value_cache.extend_from_slice(v);
+                    }
                 }
             }
         }
 
-        let (k_cache_vec, v_cache_vec);
-        let (k_cache, v_cache) = match &state.layers[layer] {
+        let tq_rotation = state.tq_rotations.get(layer).and_then(|r| r.as_ref());
+        let tq_config = state.tq_config.as_ref();
+        let tq_prereq =
+            tq_rotation.is_some() && tq_config.is_some() && state.tq_query_scratch.is_some();
+        let (use_tq_keys, use_tq_values, k_cache_vec, v_cache_vec) = match &state.layers[layer] {
             LayerState::Attention {
-                key_cache,
-                value_cache,
                 key_cache_f16,
                 value_cache_f16,
+                compressed_keys,
+                compressed_values,
                 ..
             } => {
-                if state.kv_f16 {
-                    k_cache_vec = key_cache_f16
-                        .iter()
-                        .map(|&b| crate::quant::f16_to_f32(b))
-                        .collect::<Vec<_>>();
-                    v_cache_vec = value_cache_f16
-                        .iter()
-                        .map(|&b| crate::quant::f16_to_f32(b))
-                        .collect::<Vec<_>>();
-                    (k_cache_vec.as_slice(), v_cache_vec.as_slice())
+                let use_tq_k = tq_prereq && compressed_keys.is_some();
+                let use_tq_v = tq_prereq && compressed_values.is_some();
+                if state.kv_f16 && !use_tq_k && !use_tq_v {
+                    (
+                        false,
+                        false,
+                        key_cache_f16
+                            .iter()
+                            .map(|&b| crate::quant::f16_to_f32(b))
+                            .collect::<Vec<_>>(),
+                        value_cache_f16
+                            .iter()
+                            .map(|&b| crate::quant::f16_to_f32(b))
+                            .collect::<Vec<_>>(),
+                    )
                 } else {
-                    (key_cache.as_slice(), value_cache.as_slice())
+                    (use_tq_k, use_tq_v, Vec::new(), Vec::new())
                 }
             }
             _ => unreachable!(),
         };
-        let seq_len = (start_pos + n).min(k_cache.len() / kv_dim);
+        let (ck, cv, k_cache, v_cache) = match &state.layers[layer] {
+            LayerState::Attention {
+                key_cache,
+                value_cache,
+                compressed_keys,
+                compressed_values,
+                ..
+            } => (
+                compressed_keys.as_ref(),
+                compressed_values.as_ref(),
+                if k_cache_vec.is_empty() {
+                    key_cache.as_slice()
+                } else {
+                    k_cache_vec.as_slice()
+                },
+                if v_cache_vec.is_empty() {
+                    value_cache.as_slice()
+                } else {
+                    v_cache_vec.as_slice()
+                },
+            ),
+            _ => unreachable!(),
+        };
+        let cache_seq_len = if use_tq_keys {
+            ck.unwrap().seq_len()
+        } else if use_tq_values {
+            cv.unwrap().seq_len()
+        } else {
+            k_cache.len() / kv_dim
+        };
+        let seq_len = (start_pos + n).min(cache_seq_len);
         for j in 0..n {
             let q = &q_all[j * q_dim..(j + 1) * q_dim];
             let attn_out = &mut state.scratch.attn_out[..q_dim];
             let scores = &mut state.scratch.scores;
-            scores.resize(seq_len, 0.0);
-            for h in 0..cfg.n_heads {
-                let kv_h = h / group_size;
-                let q_head = &q[h * head_dim..(h + 1) * head_dim];
-                let kv_h_offset = kv_h * head_dim;
-                cpu::attn_scores(
-                    q_head,
-                    k_cache,
-                    scores,
-                    kv_dim,
-                    kv_h_offset,
-                    head_dim,
-                    scale,
-                    seq_len,
-                );
-                cpu::softmax_inplace(scores);
-                cpu::attn_values(
-                    scores,
-                    v_cache,
-                    &mut attn_out[h * head_dim..(h + 1) * head_dim],
-                    kv_dim,
-                    kv_h_offset,
-                    head_dim,
-                    seq_len,
-                );
+            if use_tq_keys || use_tq_values {
+                let rotation = tq_rotation.unwrap();
+                let cfg_tq = tq_config.unwrap();
+                let qr_scratch = state.tq_query_scratch.as_mut().unwrap();
+                if use_tq_keys {
+                    turboquant::rotate_queries(q, cfg.n_heads, head_dim, rotation, qr_scratch);
+                }
+                scores.resize(seq_len * group_size, 0.0);
+                for kv_h in 0..n_kv_heads {
+                    let group_start = kv_h * group_size;
+                    let kv_h_offset = kv_h * head_dim;
+                    if use_tq_keys {
+                        turboquant::attn_scores_turboquant_gqa(
+                            ck.unwrap(),
+                            kv_h,
+                            group_start,
+                            group_size,
+                            scores,
+                            head_dim,
+                            scale,
+                            seq_len,
+                            cfg_tq,
+                            qr_scratch,
+                        );
+                    } else {
+                        for g in 0..group_size {
+                            let h = group_start + g;
+                            let q_head = &q[h * head_dim..(h + 1) * head_dim];
+                            let head_scores = &mut scores[g * seq_len..(g + 1) * seq_len];
+                            cpu::attn_scores(
+                                q_head,
+                                k_cache,
+                                head_scores,
+                                kv_dim,
+                                kv_h_offset,
+                                head_dim,
+                                scale,
+                                seq_len,
+                            );
+                        }
+                    }
+                    for g in 0..group_size {
+                        let head_scores = &mut scores[g * seq_len..(g + 1) * seq_len];
+                        cpu::softmax_inplace(head_scores);
+                    }
+                    if use_tq_values {
+                        turboquant::attn_values_turboquant_gqa(
+                            cv.unwrap(),
+                            kv_h,
+                            group_start,
+                            group_size,
+                            scores,
+                            attn_out,
+                            head_dim,
+                            seq_len,
+                            rotation,
+                            cfg_tq,
+                        );
+                    } else {
+                        for g in 0..group_size {
+                            let h = group_start + g;
+                            let head_scores = &scores[g * seq_len..(g + 1) * seq_len];
+                            cpu::attn_values(
+                                head_scores,
+                                v_cache,
+                                &mut attn_out[h * head_dim..(h + 1) * head_dim],
+                                kv_dim,
+                                kv_h_offset,
+                                head_dim,
+                                seq_len,
+                            );
+                        }
+                    }
+                }
+            } else {
+                scores.resize(seq_len, 0.0);
+                for h in 0..cfg.n_heads {
+                    let kv_h = h / group_size;
+                    let q_head = &q[h * head_dim..(h + 1) * head_dim];
+                    let kv_h_offset = kv_h * head_dim;
+                    cpu::attn_scores(
+                        q_head,
+                        k_cache,
+                        scores,
+                        kv_dim,
+                        kv_h_offset,
+                        head_dim,
+                        scale,
+                        seq_len,
+                    );
+                    cpu::softmax_inplace(scores);
+                    cpu::attn_values(
+                        scores,
+                        v_cache,
+                        &mut attn_out[h * head_dim..(h + 1) * head_dim],
+                        kv_dim,
+                        kv_h_offset,
+                        head_dim,
+                        seq_len,
+                    );
+                }
             }
             if lfm3_attn.is_some() {
                 let gate = &gate_all[j * cfg.n_heads..(j + 1) * cfg.n_heads];
@@ -4645,6 +4995,102 @@ impl LfmModel {
             }
         }
     }
+
+    /// Fallback multi-token bidirectional GatedConv block when the batched GEMM path is
+    /// unavailable (e.g. F32/F16 weights or non-SIMD targets).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_conv_bidir_batch(
+        &self,
+        layer: usize,
+        normed: &[f32],
+        n: usize,
+        proj_mat: &mut [f32],
+        bx_scratch: &mut [f32],
+        out_proj_input: &mut [f32],
+        block_out: &mut [f32],
+        state: &mut InferenceState,
+    ) {
+        self.ensure_layer_decode_scratch(state);
+        let hs = self.config.hidden_size;
+        let refs = &self.layer_refs[layer];
+        let in_proj = refs.shortconv_in_proj.as_ref().unwrap();
+        let out_proj = refs.shortconv_out_proj.as_ref().unwrap();
+        let conv_wt = self.conv_weights[layer].as_ref().unwrap();
+        let lora = state.lora.clone();
+
+        for j in 0..n {
+            let col = &normed[j * hs..(j + 1) * hs];
+            let proj = &mut proj_mat[j * 3 * hs..(j + 1) * 3 * hs];
+            #[cfg(target_arch = "aarch64")]
+            {
+                Self::quantize_to_scratch(col, state);
+                self.gemv_preq(
+                    in_proj,
+                    col,
+                    &state.scratch.q8_scales,
+                    &state.scratch.q8_quants,
+                    proj,
+                );
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            self.gemv(in_proj, col, proj);
+            if let Some(lora) = &lora
+                && let Some(t) = lora.get(layer, crate::lora::LoraTarget::ShortconvInProj)
+            {
+                crate::lora::apply_decode(t, col, proj, &mut state.scratch.lora_tmp);
+            }
+        }
+
+        eval_bidirectional_shortconv(
+            &proj_mat[..n * 3 * hs],
+            conv_wt,
+            hs,
+            n,
+            0,
+            &mut bx_scratch[..n * hs],
+            &mut out_proj_input[..n * hs],
+        );
+
+        for j in 0..n {
+            let op_in = &out_proj_input[j * hs..(j + 1) * hs];
+            let out = &mut block_out[j * hs..(j + 1) * hs];
+            #[cfg(target_arch = "aarch64")]
+            {
+                Self::quantize_to_scratch(op_in, state);
+                self.gemv_preq(
+                    out_proj,
+                    op_in,
+                    &state.scratch.q8_scales,
+                    &state.scratch.q8_quants,
+                    out,
+                );
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            self.gemv(out_proj, op_in, out);
+            if let Some(lora) = &lora
+                && let Some(t) = lora.get(layer, crate::lora::LoraTarget::ShortconvOutProj)
+            {
+                crate::lora::apply_decode(t, op_in, out, &mut state.scratch.lora_tmp);
+            }
+        }
+    }
+    /// Ensure per-token decode and GatedConv scratch buffers satisfy `self.config`
+    /// without eagerly allocating vocab-sized logits scratch.
+    fn ensure_layer_decode_scratch(&self, state: &mut InferenceState) {
+        let cfg = &self.config;
+        let hs = cfg.hidden_size;
+        state.ensure_hidden_decode_scratch(cfg);
+        if cfg.block_types.contains(&BlockType::GatedConv) {
+            let conv_need = hs.saturating_mul(3);
+            if state.scratch.conv_proj.len() < conv_need {
+                state.scratch.conv_proj.resize(conv_need, 0.0);
+            }
+            if state.scratch.conv_scratch.len() < hs {
+                state.scratch.conv_scratch.resize(hs, 0.0);
+            }
+        }
+    }
+
     /// Run all layers + output norm on a hidden state vector. Shared by
     /// forward(), forward_embedding(), and forward_hidden_from_embedding().
     fn run_layers(&self, hidden: &mut [f32], pos: usize, state: &mut InferenceState) {
@@ -4652,6 +5098,7 @@ impl LfmModel {
         let hs = cfg.hidden_size;
         // Decode has started: a large prefill working set is dead weight now.
         state.prefill_scratch.release_if_large();
+        self.ensure_layer_decode_scratch(state);
         let lfm3 = self.lfm3.as_ref();
         // Reuse pre-allocated scratch from InferenceState instead of allocating
         // fresh Vecs on every call. Take them out of `state.scratch` to avoid
@@ -4842,6 +5289,12 @@ impl LfmModel {
         state: &mut InferenceState,
     ) {
         let cfg = &self.config;
+        if !cfg.is_causal || !self.is_causal_for(state) {
+            assert_eq!(
+                start_pos, 0,
+                "bidirectional prefill must run in one pass from start_pos == 0"
+            );
+        }
         let hs = cfg.hidden_size;
 
         // Cloned once (cheap Arc bump) so the adapter can be read after each
@@ -5077,168 +5530,19 @@ impl LfmModel {
                         let kernel_size = cfg.conv_kernel_size.unwrap_or(3);
                         let d_conv = kernel_size - 1;
                         let conv_wt = self.conv_weights[layer].as_ref().unwrap();
-                        let (conv_w0, rest_w) = conv_wt.split_at(hs);
-                        let (conv_w1, conv_w2) = rest_w.split_at(hs);
 
                         let is_causal = self.is_causal_for(state);
 
                         if !is_causal {
-                            // Reuse pre-allocated ffn_input as scratch for bx_all;
-                            // ffn_input is completely idle during the conv phase.
-                            let bx_all = &mut ffn_input[..n * hs];
-                            for j in 0..n {
-                                let proj = &proj_mat[j * 3 * hs..(j + 1) * 3 * hs];
-                                let b_slice = &proj[..hs];
-                                let x_slice = &proj[2 * hs..3 * hs];
-                                let bx_slice = &mut bx_all[j * hs..(j + 1) * hs];
-                                for i in 0..hs {
-                                    bx_slice[i] = b_slice[i] * x_slice[i];
-                                }
-                            }
-                            for j in 0..n {
-                                let proj = &proj_mat[j * 3 * hs..(j + 1) * 3 * hs];
-                                let c_slice = &proj[hs..2 * hs];
-                                let out_in = &mut out_proj_input[j * hs..(j + 1) * hs];
-
-                                let prev_bx = if j > 0 {
-                                    Some(&bx_all[(j - 1) * hs..j * hs])
-                                } else {
-                                    None
-                                };
-                                let curr_bx = &bx_all[j * hs..(j + 1) * hs];
-                                let next_bx = if j + 1 < n {
-                                    Some(&bx_all[(j + 1) * hs..(j + 2) * hs])
-                                } else {
-                                    None
-                                };
-
-                                #[cfg(target_arch = "aarch64")]
-                                unsafe {
-                                    use core::arch::aarch64::*;
-                                    let n_chunks = hs / 4;
-                                    let c_ptr = c_slice.as_ptr();
-                                    let curr_ptr = curr_bx.as_ptr();
-                                    let w0_ptr = conv_w0.as_ptr();
-                                    let w1_ptr = conv_w1.as_ptr();
-                                    let w2_ptr = conv_w2.as_ptr();
-                                    let out_ptr = out_in.as_mut_ptr();
-
-                                    match (prev_bx, next_bx) {
-                                        (Some(prev), Some(next)) => {
-                                            let prev_ptr = prev.as_ptr();
-                                            let next_ptr = next.as_ptr();
-                                            for i in 0..n_chunks {
-                                                let offset = i * 4;
-                                                let curr_v = vld1q_f32(curr_ptr.add(offset));
-                                                let w1_v = vld1q_f32(w1_ptr.add(offset));
-                                                let prev_v = vld1q_f32(prev_ptr.add(offset));
-                                                let w0_v = vld1q_f32(w0_ptr.add(offset));
-                                                let next_v = vld1q_f32(next_ptr.add(offset));
-                                                let w2_v = vld1q_f32(w2_ptr.add(offset));
-
-                                                let conv_v = vfmaq_f32(
-                                                    vfmaq_f32(
-                                                        vmulq_f32(curr_v, w1_v),
-                                                        prev_v,
-                                                        w0_v,
-                                                    ),
-                                                    next_v,
-                                                    w2_v,
-                                                );
-                                                let c_v = vld1q_f32(c_ptr.add(offset));
-                                                vst1q_f32(
-                                                    out_ptr.add(offset),
-                                                    vmulq_f32(c_v, conv_v),
-                                                );
-                                            }
-                                        }
-                                        (None, Some(next)) => {
-                                            let next_ptr = next.as_ptr();
-                                            for i in 0..n_chunks {
-                                                let offset = i * 4;
-                                                let curr_v = vld1q_f32(curr_ptr.add(offset));
-                                                let w1_v = vld1q_f32(w1_ptr.add(offset));
-                                                let next_v = vld1q_f32(next_ptr.add(offset));
-                                                let w2_v = vld1q_f32(w2_ptr.add(offset));
-
-                                                let conv_v = vfmaq_f32(
-                                                    vmulq_f32(curr_v, w1_v),
-                                                    next_v,
-                                                    w2_v,
-                                                );
-                                                let c_v = vld1q_f32(c_ptr.add(offset));
-                                                vst1q_f32(
-                                                    out_ptr.add(offset),
-                                                    vmulq_f32(c_v, conv_v),
-                                                );
-                                            }
-                                        }
-                                        (Some(prev), None) => {
-                                            let prev_ptr = prev.as_ptr();
-                                            for i in 0..n_chunks {
-                                                let offset = i * 4;
-                                                let curr_v = vld1q_f32(curr_ptr.add(offset));
-                                                let w1_v = vld1q_f32(w1_ptr.add(offset));
-                                                let prev_v = vld1q_f32(prev_ptr.add(offset));
-                                                let w0_v = vld1q_f32(w0_ptr.add(offset));
-
-                                                let conv_v = vfmaq_f32(
-                                                    vmulq_f32(curr_v, w1_v),
-                                                    prev_v,
-                                                    w0_v,
-                                                );
-                                                let c_v = vld1q_f32(c_ptr.add(offset));
-                                                vst1q_f32(
-                                                    out_ptr.add(offset),
-                                                    vmulq_f32(c_v, conv_v),
-                                                );
-                                            }
-                                        }
-                                        (None, None) => {
-                                            for i in 0..n_chunks {
-                                                let offset = i * 4;
-                                                let curr_v = vld1q_f32(curr_ptr.add(offset));
-                                                let w1_v = vld1q_f32(w1_ptr.add(offset));
-                                                let conv_v = vmulq_f32(curr_v, w1_v);
-                                                let c_v = vld1q_f32(c_ptr.add(offset));
-                                                vst1q_f32(
-                                                    out_ptr.add(offset),
-                                                    vmulq_f32(c_v, conv_v),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-
-                                #[cfg(not(target_arch = "aarch64"))]
-                                match (prev_bx, next_bx) {
-                                    (Some(prev), Some(next)) => {
-                                        for i in 0..hs {
-                                            out_in[i] = c_slice[i]
-                                                * (curr_bx[i] * conv_w1[i]
-                                                    + prev[i] * conv_w0[i]
-                                                    + next[i] * conv_w2[i]);
-                                        }
-                                    }
-                                    (None, Some(next)) => {
-                                        for i in 0..hs {
-                                            out_in[i] = c_slice[i]
-                                                * (curr_bx[i] * conv_w1[i] + next[i] * conv_w2[i]);
-                                        }
-                                    }
-                                    (Some(prev), None) => {
-                                        for i in 0..hs {
-                                            out_in[i] = c_slice[i]
-                                                * (curr_bx[i] * conv_w1[i] + prev[i] * conv_w0[i]);
-                                        }
-                                    }
-                                    (None, None) => {
-                                        for i in 0..hs {
-                                            out_in[i] = c_slice[i] * (curr_bx[i] * conv_w1[i]);
-                                        }
-                                    }
-                                }
-                            }
+                            eval_bidirectional_shortconv(
+                                &proj_mat[..n * 3 * hs],
+                                conv_wt,
+                                hs,
+                                n,
+                                0,
+                                &mut ffn_input[..n * hs],
+                                &mut out_proj_input[..n * hs],
+                            );
                         } else if d_conv > 0 {
                             let LayerState::Conv { buffer, history } = &mut state.layers[layer]
                             else {
@@ -6500,7 +6804,6 @@ impl LfmModel {
                             )
                         });
                         if !used_fast_rope && n >= 4 {
-                            let q_ptr = q_mat.as_mut_ptr() as usize;
                             let k_ptr = k_mat.as_mut_ptr() as usize;
                             let n_heads = cfg.n_heads;
                             let rope_theta = cfg.rope_theta;
@@ -6515,12 +6818,8 @@ impl LfmModel {
                                 hs,
                                 4,
                                 max_active,
-                                move |(j, _)| unsafe {
+                                move |(j, q)| unsafe {
                                     let pos = start_pos + j;
-                                    let q = core::slice::from_raw_parts_mut(
-                                        (q_ptr as *mut f32).add(j * hs),
-                                        hs,
-                                    );
                                     let k = core::slice::from_raw_parts_mut(
                                         (k_ptr as *mut f32).add(j * kv_dim),
                                         kv_dim,
@@ -6930,12 +7229,17 @@ impl LfmModel {
                                 let use_tq_keys = will_read_compressed_kv && ck.is_some();
                                 let use_tq_values = will_read_compressed_kv && cv.is_some();
 
-                                let seq_len = if use_tq_keys {
+                                let total_seq_len = if use_tq_keys {
                                     ck.unwrap().seq_len()
                                 } else if use_tq_values {
                                     cv.unwrap().seq_len()
                                 } else {
                                     k_cache.len() / kv_dim
+                                };
+                                let seq_len = if is_causal {
+                                    (eff_start_pos + j + 1).min(total_seq_len)
+                                } else {
+                                    total_seq_len
                                 };
                                 let attn_out = &mut out_proj_input[j * hs..(j + 1) * hs];
                                 let scores = &mut state.scratch.scores;
@@ -7201,11 +7505,26 @@ impl LfmModel {
                 // batched GEMM do not read as free in the profile.
                 let t_fallback = profile_prefill.then(Instant::now);
                 block_out.fill(0.0);
-                if !is_conv && self.layer_is_non_causal(layer) && n > 1 {
+                if !is_conv
+                    && (!self.is_causal_for(state) || self.layer_is_non_causal(layer))
+                    && n > 1
+                {
                     self.forward_attn_block_bidir_batch(
                         layer, normed, start_pos, n, block_out, state,
                     );
+                } else if is_conv && !self.is_causal_for(state) {
+                    self.forward_conv_bidir_batch(
+                        layer,
+                        normed,
+                        n,
+                        proj_mat,
+                        ffn_input,
+                        out_proj_input,
+                        block_out,
+                        state,
+                    );
                 } else {
+                    self.ensure_layer_decode_scratch(state);
                     for j in 0..n {
                         col.copy_from_slice(&normed[j * hs..(j + 1) * hs]);
                         #[cfg(target_arch = "aarch64")]
@@ -7335,6 +7654,7 @@ impl LfmModel {
                 let dense = match &refs.ffn {
                     FfnRefs::Dense(d) => d,
                     FfnRefs::Moe(moe) => {
+                        state.ensure_ffn_decode_scratch(cfg);
                         self.prefill_moe_ffn(layer, moe, hs, n, ffn_input, ffn_out, col, state);
                         break 'dense_ffn;
                     }
@@ -7460,12 +7780,6 @@ impl LfmModel {
         state: &mut InferenceState,
     ) -> Vec<f32> {
         let cfg = &self.config;
-        if self.lfm3.is_some() && !cfg.is_causal {
-            assert_eq!(
-                start_pos, 0,
-                "bidirectional prefill must run in one pass from start_pos == 0"
-            );
-        }
         let hs = cfg.hidden_size;
         self.prefill_layers_loop(&mut hidden, n, start_pos, state);
 
@@ -7474,22 +7788,7 @@ impl LfmModel {
         last_hidden.copy_from_slice(&hidden[(n - 1) * hs..n * hs]);
         cpu::rmsnorm(&mut last_hidden, &self.output_norm_weight, cfg.rms_norm_eps);
 
-        let mut logits = vec![0.0f32; cfg.vocab_size];
-        #[cfg(target_arch = "aarch64")]
-        {
-            Self::quantize_to_scratch(&last_hidden, state);
-            self.gemv_preq(
-                &self.logits_ref,
-                &last_hidden,
-                &state.scratch.q8_scales,
-                &state.scratch.q8_quants,
-                &mut logits,
-            );
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        self.gemv(&self.logits_ref, &last_hidden, &mut logits);
-
-        logits
+        self.project_logits_to_scratch(&last_hidden, state).to_vec()
     }
 
     /// Batched projection of post-RMSnorm row-major activations `[n × hs]`
@@ -7558,25 +7857,30 @@ impl LfmModel {
         let mut all_logits = vec![0.0f32; n * cfg.vocab_size];
         for j in 0..n {
             let tok_h = &hidden[j * hs..(j + 1) * hs];
-            let tok_l = &mut all_logits[j * cfg.vocab_size..(j + 1) * cfg.vocab_size];
-            #[cfg(target_arch = "aarch64")]
-            {
-                Self::quantize_to_scratch(tok_h, state);
-                self.gemv_preq(
-                    &self.logits_ref,
-                    tok_h,
-                    &state.scratch.q8_scales,
-                    &state.scratch.q8_quants,
-                    tok_l,
-                );
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            self.gemv(&self.logits_ref, tok_h, tok_l);
+            let proj = self.project_logits_to_scratch(tok_h, state);
+            all_logits[j * cfg.vocab_size..(j + 1) * cfg.vocab_size].copy_from_slice(proj);
         }
         all_logits
     }
 
-    /// Lock-free body of `Model::forward_prefill` — does the actual
+    /// Validate that `state` matches `self.config` (layer count, variants,
+    /// head dimensions, and optional position or compression invariants).
+    pub(crate) fn validate_state(
+        &self,
+        state: &InferenceState,
+        expected_pos: Option<usize>,
+        allow_compressed: bool,
+    ) {
+        super::assert_valid_forward_state(
+            "LfmModel",
+            state,
+            &self.config,
+            expected_pos,
+            allow_compressed,
+        );
+    }
+
+    /// Lock-free body of `Model::forward_prefill`: does the actual
     /// embed + layer loop without consulting the prefix cache.
     /// `forward_prefill` wraps this with cache lookup/insert; cache
     /// hits bypass embedding the prefix tokens entirely and re-enter
@@ -7594,17 +7898,19 @@ impl LfmModel {
             !tokens.is_empty(),
             "forward_prefill_inner requires at least one token"
         );
+        if !self.config.is_causal || !self.is_causal_for(state) {
+            assert_eq!(
+                start_pos, 0,
+                "bidirectional / classifier-LoRA prefill must run in one pass from start_pos == 0"
+            );
+        }
+        self.validate_state(state, Some(start_pos), true);
         #[cfg(test)]
         PREFILLED_TOKENS.with(|count| count.set(count.get() + n));
 
         let mut hidden = vec![0.0f32; hs * n];
         for (j, &token_id) in tokens.iter().enumerate() {
-            let token_id = token_id as usize;
-            assert!(
-                token_id < self.embd_ref.m,
-                "token_id {token_id} out of range for vocab size {}",
-                self.embd_ref.m
-            );
+            let token_id = self.assert_valid_token(token_id, "forward_prefill_inner");
             self.dequantize_row_into(&self.embd_ref, token_id, &mut hidden[j * hs..(j + 1) * hs]);
         }
 
@@ -7634,6 +7940,13 @@ impl LfmModel {
             "forward_prefill_logits_all: start_pos ({start_pos}) must equal state.seq_len ({})",
             state.seq_len
         );
+        if !self.config.is_causal || !self.is_causal_for(state) {
+            assert_eq!(
+                start_pos, 0,
+                "bidirectional / classifier-LoRA prefill must run in one pass from start_pos == 0"
+            );
+        }
+        self.validate_state(state, Some(start_pos), true);
 
         // A small batch is a speculative verify: it never goes through
         // `run_layers`, so a large earlier prefill working set would be pinned
@@ -7645,28 +7958,76 @@ impl LfmModel {
 
         let mut hidden = vec![0.0f32; hs * n];
         for (j, &token_id) in tokens.iter().enumerate() {
-            let token_id = token_id as usize;
-            assert!(
-                token_id < self.embd_ref.m,
-                "token_id {token_id} out of range for vocab size {}",
-                self.embd_ref.m
-            );
+            let token_id = self.assert_valid_token(token_id, "forward_prefill_logits_all_inner");
             self.dequantize_row_into(&self.embd_ref, token_id, &mut hidden[j * hs..(j + 1) * hs]);
         }
 
         self.prefill_layers_and_all_logits(hidden, n, start_pos, state)
     }
 
+    #[inline]
+    pub(crate) fn is_valid_token(&self, token_id: u32) -> bool {
+        let id = token_id as usize;
+        id < self.config.vocab_size && id < self.embd_ref.m
+    }
+
+    #[inline]
+    pub(crate) fn assert_valid_token(&self, token_id: u32, caller: &str) -> usize {
+        let id = token_id as usize;
+        assert!(
+            self.is_valid_token(token_id),
+            "{caller}: token_id {id} out of range (vocab_size={}, embd_rows={})",
+            self.config.vocab_size,
+            self.embd_ref.m
+        );
+        id
+    }
+
+    pub(crate) fn assert_valid_tokens(&self, tokens: &[u32], caller: &str) {
+        for &token_id in tokens {
+            self.assert_valid_token(token_id, caller);
+        }
+    }
+
     /// Validate `tokens` and dequantize each row directly into `out[..tokens.len() * hidden_size]`.
     pub(crate) fn embed_token_rows_into(&self, tokens: &[u32], out: &mut [f32]) -> bool {
         let hs = self.config.hidden_size;
-        if tokens.iter().any(|&t| t as usize >= self.embd_ref.m) || out.len() < tokens.len() * hs {
+        if tokens.iter().any(|&t| !self.is_valid_token(t)) || out.len() < tokens.len() * hs {
             return false;
         }
         for (j, &t) in tokens.iter().enumerate() {
             self.dequantize_row_into(&self.embd_ref, t as usize, &mut out[j * hs..(j + 1) * hs]);
         }
         true
+    }
+    /// Project post-norm `hidden` through `self.logits_ref` into `state.scratch.logits`,
+    /// sizing the scratch buffer for padded embedding/head rows (`self.logits_ref.m`) and
+    /// returning the logical `&state.scratch.logits[..self.config.vocab_size]` slice.
+    fn project_logits_to_scratch<'a>(
+        &self,
+        hidden: &[f32],
+        state: &'a mut InferenceState,
+    ) -> &'a [f32] {
+        let vocab = self.config.vocab_size;
+        let rows = self.logits_ref.m.max(vocab);
+        if state.scratch.logits.len() < rows {
+            state.scratch.logits.resize(rows, 0.0);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self::quantize_to_scratch(hidden, state);
+            let s = &mut state.scratch;
+            self.gemv_preq(
+                &self.logits_ref,
+                hidden,
+                &s.q8_scales,
+                &s.q8_quants,
+                &mut s.logits[..rows],
+            );
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        self.gemv(&self.logits_ref, hidden, &mut state.scratch.logits[..rows]);
+        &state.scratch.logits[..vocab]
     }
 }
 
@@ -7686,7 +8047,7 @@ impl Model for LfmModel {
         len: usize,
     ) -> Result<(), crate::kv_cache::KvRewindError> {
         self.check_rewind_mode(state)?;
-        state.check_truncate_to(len)
+        state.check_rewind_for_config(&self.config, len)
     }
 
     fn try_truncate_kv(
@@ -7695,9 +8056,11 @@ impl Model for LfmModel {
         len: usize,
     ) -> Result<(), crate::kv_cache::KvRewindError> {
         self.check_rewind_mode(state)?;
-        state.try_truncate_to(len)
+        state.try_truncate_for_config(&self.config, len)
     }
 
+    /// Multi-token logits projection is supported (`start_pos == 0` required when
+    /// running a bidirectional `lfm3` model).
     fn supports_all_logits(&self) -> bool {
         true
     }
@@ -7750,12 +8113,8 @@ impl Model for LfmModel {
         h.resize(prefix.len() + tokens.len() * hs, 0.0);
         for (i, &token) in tokens.iter().enumerate() {
             let row = prefix.len() + i * hs;
-            assert!(
-                (token as usize) < self.config.vocab_size,
-                "token_id {token} out of range (vocab_size={})",
-                self.config.vocab_size
-            );
-            self.dequantize_row_into(&self.embd_ref, token as usize, &mut h[row..row + hs]);
+            let token_id = self.assert_valid_token(token, "hidden_states_with_prefix");
+            self.dequantize_row_into(&self.embd_ref, token_id, &mut h[row..row + hs]);
         }
         let mut out = self.float_trunk(h, prefix_rows);
         out.drain(..prefix.len());
@@ -7792,6 +8151,8 @@ impl Model for LfmModel {
             !tokens.is_empty(),
             "hidden_states requires at least one token"
         );
+        self.validate_state(state, Some(0), true);
+        self.assert_valid_tokens(tokens, "hidden_states");
         let cfg = &self.config;
         let hs = cfg.hidden_size;
 
@@ -7800,12 +8161,7 @@ impl Model for LfmModel {
             let n = tokens.len();
             let mut hidden = vec![0.0f32; n * hs];
             for (i, &token) in tokens.iter().enumerate() {
-                let token_id = token as usize;
-                assert!(
-                    token_id < cfg.vocab_size,
-                    "token_id {token_id} out of range (vocab_size={})",
-                    cfg.vocab_size
-                );
+                let token_id = self.assert_valid_token(token, "hidden_states");
                 self.dequantize_row_into(
                     &self.embd_ref,
                     token_id,
@@ -7834,12 +8190,7 @@ impl Model for LfmModel {
         // Reuse one embedding buffer across tokens instead of a per-token Vec.
         let mut hidden = vec![0.0f32; hs];
         for &token in tokens {
-            let token_id = token as usize;
-            assert!(
-                token_id < cfg.vocab_size,
-                "token_id {token_id} out of range (vocab_size={})",
-                cfg.vocab_size
-            );
+            let token_id = self.assert_valid_token(token, "hidden_states");
             self.dequantize_row_into(&self.embd_ref, token_id, &mut hidden);
             // `run_layers` ropes at `pos == seq_len` and appends one cell,
             // bumping seq_len; a cleared state walks positions 0..n.
@@ -7937,13 +8288,9 @@ impl Model for LfmModel {
 
     fn forward(&self, tokens: &[u32], pos: usize, state: &mut InferenceState) -> Vec<f32> {
         assert_eq!(tokens.len(), 1, "LFM2 forward expects single token");
-        let token_id = tokens[0] as usize;
+        self.validate_state(state, Some(pos), true);
         let cfg = &self.config;
-        assert!(
-            token_id < cfg.vocab_size,
-            "token_id {token_id} out of range (vocab_size={})",
-            cfg.vocab_size
-        );
+        let token_id = self.assert_valid_token(tokens[0], "forward");
 
         // 1. Embedding lookup → layers → output norm
         let mut hidden_stack = [0.0f32; 4096];
@@ -7961,36 +8308,22 @@ impl Model for LfmModel {
         self.run_layers(hidden, pos, state);
 
         // 2. Output projection (the tied embedding, or an lfm3 file's output.weight)
-        if state.scratch.logits.len() < cfg.vocab_size {
-            state.scratch.logits.resize(cfg.vocab_size, 0.0);
-        }
-        #[cfg(target_arch = "aarch64")]
-        self.gemv_preq(
-            &self.logits_ref,
-            hidden,
-            &state.scratch.q8_scales,
-            &state.scratch.q8_quants,
-            &mut state.scratch.logits[..cfg.vocab_size],
-        );
-        #[cfg(not(target_arch = "aarch64"))]
-        self.gemv(
-            &self.logits_ref,
-            hidden,
-            &mut state.scratch.logits[..cfg.vocab_size],
-        );
-        if self.lfm3.is_some() && transformer::oracle_dump::is_active() {
-            transformer::oracle_dump::record(
-                "result_output",
-                &state.scratch.logits[..cfg.vocab_size],
-            );
+        let is_lfm3 = self.lfm3.is_some();
+        let logits = self.project_logits_to_scratch(hidden, state);
+        if is_lfm3 && transformer::oracle_dump::is_active() {
+            transformer::oracle_dump::record("result_output", logits);
         }
 
-        state.scratch.logits[..cfg.vocab_size].to_vec()
+        logits.to_vec()
     }
 
     fn forward_greedy(&self, tokens: &[u32], pos: usize, state: &mut InferenceState) -> u32 {
         if tokens.is_empty() {
             return 0;
+        }
+        self.validate_state(state, Some(pos), true);
+        for &t in tokens {
+            self.assert_valid_token(t, "forward_greedy");
         }
         if tokens.len() > 1 {
             if transformer::oracle_dump::is_active() {
@@ -8008,11 +8341,7 @@ impl Model for LfmModel {
                     &mut hidden_heap[..]
                 };
                 for (i, &t) in tokens[..tokens.len() - 1].iter().enumerate() {
-                    let token_id = t as usize;
-                    if token_id >= cfg.vocab_size {
-                        continue;
-                    }
-                    self.dequantize_row_into(&self.embd_ref, token_id, hidden);
+                    self.dequantize_row_into(&self.embd_ref, t as usize, hidden);
                     self.run_layers(hidden, pos + i, state);
                 }
             }
@@ -8024,10 +8353,6 @@ impl Model for LfmModel {
         }
         let token_id = tokens[0] as usize;
         let cfg = &self.config;
-        if token_id >= cfg.vocab_size {
-            let logits = self.forward(tokens, pos, state);
-            return crate::sampler::argmax(&logits);
-        }
 
         let mut hidden_stack = [0.0f32; 4096];
         let mut hidden_heap;
@@ -8041,7 +8366,10 @@ impl Model for LfmModel {
         self.run_layers(hidden, pos, state);
 
         #[cfg(target_arch = "aarch64")]
-        if self.logits_ref.dtype == DType::Q6K && self.config.scalars.logit > 0.0 {
+        if self.logits_ref.dtype == DType::Q6K
+            && self.config.scalars.logit > 0.0
+            && self.logits_ref.m == cfg.vocab_size
+        {
             let profile = Self::profile_decode_enabled();
             let t_lm = std::time::Instant::now();
             let res = transformer::gemv_preq_argmax(
@@ -8060,25 +8388,7 @@ impl Model for LfmModel {
             return res;
         }
 
-        if state.scratch.logits.len() < cfg.vocab_size {
-            state.scratch.logits.resize(cfg.vocab_size, 0.0);
-        }
-        #[cfg(target_arch = "aarch64")]
-        self.gemv_preq(
-            &self.logits_ref,
-            hidden,
-            &state.scratch.q8_scales,
-            &state.scratch.q8_quants,
-            &mut state.scratch.logits[..cfg.vocab_size],
-        );
-        #[cfg(not(target_arch = "aarch64"))]
-        self.gemv(
-            &self.logits_ref,
-            hidden,
-            &mut state.scratch.logits[..cfg.vocab_size],
-        );
-
-        crate::sampler::argmax(&state.scratch.logits[..cfg.vocab_size])
+        crate::sampler::argmax(self.project_logits_to_scratch(hidden, state))
     }
 
     fn supports_embedding_input(&self) -> bool {
@@ -8091,28 +8401,20 @@ impl Model for LfmModel {
         _pos: usize,
         state: &mut InferenceState,
     ) -> Vec<f32> {
-        let cfg = &self.config;
+        assert_eq!(
+            embedding.len(),
+            self.config.hidden_size,
+            "forward_from_embedding: embedding len {} != hidden_size {}",
+            embedding.len(),
+            self.config.hidden_size
+        );
+        self.validate_state(state, Some(state.seq_len), true);
         let mut hidden = embedding.to_vec();
         let pos = state.seq_len;
         self.run_layers(&mut hidden, pos, state);
 
         // Output projection (the tied embedding, or an lfm3 file's output.weight)
-        let mut logits = vec![0.0f32; cfg.vocab_size];
-        #[cfg(target_arch = "aarch64")]
-        {
-            Self::quantize_to_scratch(&hidden, state);
-            self.gemv_preq(
-                &self.logits_ref,
-                &hidden,
-                &state.scratch.q8_scales,
-                &state.scratch.q8_quants,
-                &mut logits,
-            );
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        self.gemv(&self.logits_ref, &hidden, &mut logits);
-
-        logits
+        self.project_logits_to_scratch(&hidden, state).to_vec()
     }
 
     fn forward_embedding(
@@ -8122,7 +8424,8 @@ impl Model for LfmModel {
         state: &mut InferenceState,
     ) -> Vec<f32> {
         assert_eq!(tokens.len(), 1);
-        let token_id = tokens[0] as usize;
+        self.validate_state(state, Some(state.seq_len), true);
+        let token_id = self.assert_valid_token(tokens[0], "forward_embedding");
         let mut hidden = self.dequantize_row(&self.embd_ref, token_id);
         let pos = state.seq_len;
         self.run_layers(&mut hidden, pos, state);
@@ -8135,6 +8438,14 @@ impl Model for LfmModel {
         _pos: usize,
         state: &mut InferenceState,
     ) -> Vec<f32> {
+        assert_eq!(
+            embedding.len(),
+            self.config.hidden_size,
+            "forward_hidden_from_embedding: embedding len {} != hidden_size {}",
+            embedding.len(),
+            self.config.hidden_size
+        );
+        self.validate_state(state, Some(state.seq_len), true);
         let mut hidden = embedding.to_vec();
         let pos = state.seq_len;
         self.run_layers(&mut hidden, pos, state);
@@ -8151,6 +8462,14 @@ impl Model for LfmModel {
             !tokens.is_empty(),
             "forward_prefill requires at least one token"
         );
+        if !self.config.is_causal || !self.is_causal_for(state) {
+            assert_eq!(
+                start_pos, 0,
+                "bidirectional / classifier-LoRA prefill must run in one pass from start_pos == 0"
+            );
+        }
+        self.validate_state(state, Some(start_pos), true);
+        self.assert_valid_tokens(tokens, "forward_prefill");
 
         // Cache participation gate: only on a fresh prefill
         // (`start_pos == 0`). Continuation prefills (chunked /
@@ -8216,7 +8535,12 @@ impl Model for LfmModel {
                 };
                 if !compatible {
                     // skip; fall through to cold prefill.
-                } else if prefix_len < tokens.len() && prefix_len > 0 {
+                } else if prefix_len < tokens.len()
+                    && prefix_len > 0
+                    && snapshot.seq_len == prefix_len
+                    && snapshot.validate_for_model(&self.config).is_ok()
+                    && state.validate_snapshot(&snapshot).is_ok()
+                {
                     // Strict-prefix-only: a `prefix_len == tokens.len()`
                     // hit would force `use_len = tokens.len() - 1`, but
                     // the restored conv rolling buffer reflects "after
@@ -8371,14 +8695,24 @@ impl Model for LfmModel {
             n > 0,
             "forward_prefill_from_embeddings requires at least one frame"
         );
+        let expected_elems = n
+            .checked_mul(hs)
+            .expect("forward_prefill_from_embeddings: n_tokens * hidden_size overflow");
         assert_eq!(
             embeddings.len(),
-            n * hs,
+            expected_elems,
             "embeddings.len() ({}) != n_tokens ({}) * hidden_size ({})",
             embeddings.len(),
             n,
             hs
         );
+        if !self.config.is_causal || !self.is_causal_for(state) {
+            assert_eq!(
+                start_pos, 0,
+                "bidirectional / classifier-LoRA prefill must run in one pass from start_pos == 0"
+            );
+        }
+        self.validate_state(state, Some(start_pos), true);
 
         let mut hidden = embeddings.to_vec();
         if need_logits {
@@ -8402,12 +8736,25 @@ impl Model for LfmModel {
         // CPU LFM2 implements shift with RoPE re-rotation. The wgpu and
         // Metal overrides mirror this with a GPU-side shift shader, and
         // report `false` only while a TurboQuant cache is active. `lfm3` rotates
-        // each layer on its own base and mask, which the single-schedule
-        // re-rotation in `shift_kv` does not know.
-        self.lfm3.is_none()
+        // each layer on its own base and mask, and non-causal models do not use
+        // causal RoPE KV shifting.
+        self.lfm3.is_none() && self.config.is_causal
     }
 
     fn shift_kv(&self, state: &mut crate::kv_cache::InferenceState, n_keep: usize, shift: usize) {
+        if !self.supports_kv_shift() {
+            tracing::warn!(
+                "shift_kv unsupported for model configuration (lfm3={}, is_causal={}); skipping unscaled RoPE rotation",
+                self.lfm3.is_some(),
+                self.config.is_causal
+            );
+            eprintln!(
+                "[cera::lfm2] shift_kv unsupported for model configuration (lfm3={}, is_causal={}); skipping unscaled RoPE rotation",
+                self.lfm3.is_some(),
+                self.config.is_causal
+            );
+            return;
+        }
         let head_dim = self.config.hidden_size / self.config.n_heads;
         state.shift_kv_with_rope(
             n_keep,
@@ -8441,6 +8788,9 @@ impl crate::model::gpu_weight_source::GpuWeightSource for LfmModel {
     }
     fn gguf(&self) -> &GgufFile {
         &self.gguf
+    }
+    fn supports_kv_shift(&self) -> bool {
+        Model::supports_kv_shift(self)
     }
 
     fn output_norm_weight(&self) -> &[f32] {
@@ -8566,6 +8916,12 @@ impl crate::model::gpu_weight_source::GpuWeightSource for LfmModel {
     }
 
     fn gpu_unsupported_reason(&self) -> Option<String> {
+        if self.is_classifier() {
+            return Some(
+                "the GPU backends do not support token classification (`classifier.weight`) models (CPU only)"
+                    .to_string(),
+            );
+        }
         if !self.config.is_causal
             && (self.config.moe.is_some() || self.config.architecture == "lfm2moe")
         {
@@ -8764,6 +9120,33 @@ mod loader_tests {
                 .contains("lfm2.embedding_length must be > 0"),
             "unexpected error: {err}"
         );
+    }
+
+    #[cfg(any(
+        feature = "gpu",
+        all(feature = "metal", any(target_os = "macos", target_os = "ios")),
+        feature = "hexagon"
+    ))]
+    #[test]
+    fn gpu_unsupported_reason_rejects_classifier_models() {
+        use crate::model::Model;
+        use crate::model::gpu_weight_source::GpuWeightSource;
+
+        let mut gguf = super::release_tests::synthetic_lfm2_gguf();
+        let norm = gguf.tensors["token_embd_norm.weight"].clone();
+        gguf.tensors.insert(
+            "classifier.weight".into(),
+            crate::gguf::TensorInfo {
+                name: "classifier.weight".into(),
+                ..norm
+            },
+        );
+        let model = LfmModel::from_gguf(gguf, 64).unwrap();
+        assert!(model.is_classifier());
+        let reason = model
+            .gpu_unsupported_reason()
+            .expect("classifier.weight LFM2 model must decline GPU execution");
+        assert!(reason.contains("classifier.weight"), "{reason}");
     }
 }
 
@@ -9168,13 +9551,28 @@ pub(crate) mod bidirectional_float_tests {
     /// 4 heads of 32 and 2 of 64: the second takes the head_dim 64 attention kernels.
     /// Shared by the Metal and wgpu bidirectional tests so a fixture shape change touches one
     /// line.
-    #[cfg(all(any(feature = "gpu", feature = "metal"), not(target_arch = "wasm32")))]
+    #[cfg(all(
+        any(
+            feature = "gpu",
+            all(feature = "metal", any(target_os = "macos", target_os = "ios"))
+        ),
+        not(target_arch = "wasm32")
+    ))]
     pub(crate) const BIDIRECTIONAL_SHAPES: [(usize, usize); 2] = [(4, 32), (2, 64)];
 
     pub(crate) fn bidirectional_gguf_with(
         q8_projections: bool,
         n_heads: usize,
         head_dim: usize,
+    ) -> GgufFile {
+        bidirectional_gguf_with_kernel(q8_projections, n_heads, head_dim, 3)
+    }
+
+    pub(crate) fn bidirectional_gguf_with_kernel(
+        q8_projections: bool,
+        n_heads: usize,
+        head_dim: usize,
+        conv_kernel_size: usize,
     ) -> GgufFile {
         assert_eq!(
             n_heads * head_dim,
@@ -9200,7 +9598,7 @@ pub(crate) mod bidirectional_float_tests {
             .kv_u32("lfm2.feed_forward_length", INTER as u32)
             .kv_u32("lfm2.attention.head_count", n_heads as u32)
             .kv_i32_array("lfm2.attention.head_count_kv", vec![0, 1, 1])
-            .kv_u32("lfm2.shortconv.l_cache", 3)
+            .kv_u32("lfm2.shortconv.l_cache", conv_kernel_size as u32)
             .kv_f32("lfm2.attention.layer_norm_rms_epsilon", 1e-5)
             .kv_f32("lfm2.rope.freq_base", 10_000.0)
             .kv_u32("lfm2.context_length", 4096)
@@ -9281,8 +9679,8 @@ pub(crate) mod bidirectional_float_tests {
                 );
                 b = b.tensor_f32(
                     n("shortconv.conv.weight"),
-                    &[3, HS],
-                    &values(3 * HS, 0.3, 0.0),
+                    &[conv_kernel_size, HS],
+                    &values(conv_kernel_size * HS, 0.3, 0.0),
                 );
             }
             b = projection(
@@ -9475,6 +9873,99 @@ pub(crate) mod bidirectional_float_tests {
             let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
             let cosine = dot / (norm(f) * norm(q));
             assert!(cosine > 0.995, "token {t}: cosine {cosine}");
+        }
+    }
+
+    #[test]
+    fn bidirectional_shortconv_supports_kernel_sizes_two_and_four() {
+        for kernel_size in [2usize, 4usize] {
+            let hs = 4usize;
+            let n = 5usize;
+            let proj: Vec<f32> = (0..n * 3 * hs)
+                .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+                .collect();
+            let taps: Vec<f32> = (0..kernel_size * hs)
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.25)
+                .collect();
+
+            let mut bx = vec![0.0f32; n * hs];
+            let mut got = vec![0.0f32; n * hs];
+            eval_bidirectional_shortconv(&proj, &taps, hs, n, 0, &mut bx, &mut got);
+
+            // Reference matches centered window (`center = kernel_size / 2`) without panics or OOB reads.
+            let center = (kernel_size / 2) as isize;
+            for t in 0..n {
+                for ch in 0..hs {
+                    let mut sum = 0.0f32;
+                    for tap in 0..kernel_size {
+                        let src_t = t as isize + (tap as isize - center);
+                        if src_t >= 0 && src_t < n as isize {
+                            let su = src_t as usize;
+                            let b = proj[su * 3 * hs + ch];
+                            let x = proj[su * 3 * hs + 2 * hs + ch];
+                            sum += b * x * taps[tap * hs + ch];
+                        }
+                    }
+                    let c = proj[t * 3 * hs + hs + ch];
+                    let expected = sum * c;
+                    assert!(
+                        (got[t * hs + ch] - expected).abs() < 1e-6,
+                        "k={kernel_size} t={t} ch={ch}: {} vs {expected}",
+                        got[t * hs + ch]
+                    );
+                }
+            }
+
+            // Prefix shielding stops prefix rows (< 2) from reading future rows (>= 2).
+            let mut got_pref = vec![0.0f32; n * hs];
+            eval_bidirectional_shortconv(&proj, &taps, hs, n, 2, &mut bx, &mut got_pref);
+            let mut proj_future_mut = proj.clone();
+            for v in &mut proj_future_mut[2 * 3 * hs..] {
+                *v *= -3.0;
+            }
+            let mut got_pref_mut = vec![0.0f32; n * hs];
+            eval_bidirectional_shortconv(
+                &proj_future_mut,
+                &taps,
+                hs,
+                n,
+                2,
+                &mut bx,
+                &mut got_pref_mut,
+            );
+            assert_eq!(got_pref[..2 * hs], got_pref_mut[..2 * hs]);
+
+            // Full model test: `conv_kernel_size == Some(kernel_size)` in both float and batched Q8_0 paths.
+            let f32_gguf = bidirectional_gguf_with_kernel(false, N_HEADS, HEAD_DIM, kernel_size);
+            let f32_model = LfmModel::from_gguf(f32_gguf, 256).unwrap();
+            assert_eq!(f32_model.config().conv_kernel_size, Some(kernel_size));
+            let tokens = [3u32, 7, 9, 12, 5];
+            let f32_hs = hidden(
+                bidirectional_gguf_with_kernel(false, N_HEADS, HEAD_DIM, kernel_size),
+                &tokens,
+            );
+            assert_ne!(
+                f32_model.float_trunk(f32_hs.clone(), 0),
+                f32_model.float_trunk(f32_hs.clone(), 2)
+            );
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
+            if transformer::batched_gemm_supports(crate::tensor::DType::Q8_0, HS) {
+                let q8_hs = hidden(
+                    bidirectional_gguf_with_kernel(true, N_HEADS, HEAD_DIM, kernel_size),
+                    &tokens,
+                );
+                for (f, q) in f32_hs
+                    .as_chunks::<HS>()
+                    .0
+                    .iter()
+                    .zip(q8_hs.as_chunks::<HS>().0.iter())
+                {
+                    let dot: f32 = f.iter().zip(q).map(|(a, b)| a * b).sum();
+                    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    let cosine = dot / (norm(f) * norm(q));
+                    assert!(cosine > 0.995, "k={kernel_size} cosine={cosine}");
+                }
+            }
         }
     }
 
@@ -9702,6 +10193,14 @@ pub(crate) mod bidirectional_float_tests {
         pooled.fill(7.5);
         model.xdna_project_logits_into_with_scratch(&oversize, &mut pooled, None);
         assert!(pooled.iter().all(|&v| v == 0.0));
+
+        // Short logits buffer (len < vocab_size) with valid hidden size zeroes caller slice without OOB panic.
+        let mut short_logits = vec![7.5f32; VOCAB - 1];
+        model.xdna_project_logits_into_with_scratch(&hidden, &mut short_logits, None);
+        assert!(short_logits.iter().all(|&v| v == 0.0));
+
+        let mut empty_logits: Vec<f32> = Vec::new();
+        model.xdna_project_logits_into_with_scratch(&hidden, &mut empty_logits, None);
     }
 
     #[cfg(feature = "xdna")]
@@ -9806,7 +10305,7 @@ pub(crate) mod bidirectional_float_tests {
     #[cfg(feature = "xdna")]
     #[test]
     fn xdna_prefill_moe_ffn_grouped_matches_forward_moe_ffn() {
-        use crate::convert::writer::GGML_TYPE_Q4_0;
+        use crate::convert::writer::{GGML_TYPE_Q4_0, GGML_TYPE_Q8_0};
 
         const MOE_HS: usize = 128;
         const MOE_INTER: usize = 256;
@@ -9825,17 +10324,14 @@ pub(crate) mod bidirectional_float_tests {
                 .collect()
         }
 
-        let make_q4_0_tensor = |data: &[f32]| -> Vec<u8> {
+        let make_quant_tensor = |ggml_type: u32, data: &[f32]| -> Vec<u8> {
             let mut out =
-                vec![
-                    0u8;
-                    crate::convert::TargetQuant::compute_tensor_bytes(GGML_TYPE_Q4_0, data.len(),)
-                ];
-            crate::convert::quantize_tensor_data(data, GGML_TYPE_Q4_0, &mut out).unwrap();
+                vec![0u8; crate::convert::TargetQuant::compute_tensor_bytes(ggml_type, data.len())];
+            crate::convert::quantize_tensor_data(data, ggml_type, &mut out).unwrap();
             out
         };
 
-        let build_moe_gguf = |use_q4_experts: bool, router: &[f32]| -> GgufFile {
+        let build_moe_gguf = |expert_ggml_type: Option<u32>, router: &[f32]| -> GgufFile {
             let mut seed = 0x517c_c1b7_2722_0a95u64;
             let mut b = crate::gguf::GgufBuilder::new()
                 .kv_str("general.architecture", "lfm2moe")
@@ -9929,25 +10425,25 @@ pub(crate) mod bidirectional_float_tests {
                         .tensor_f32("blk.1.attn_k_norm.weight", &[32], &[1.0f32; 32])
                         .tensor_f32("blk.1.ffn_gate_inp.weight", &[MOE_HS, N_EXPERT], router)
                         .tensor_f32("blk.1.exp_probs_b.bias", &[N_EXPERT], &[0.0; N_EXPERT]);
-                    if use_q4_experts {
+                    if let Some(ggml_type) = expert_ggml_type {
                         b = b
                             .tensor(
                                 "blk.1.ffn_gate_exps.weight",
                                 &[MOE_HS, MOE_EXPERT_FF, N_EXPERT],
-                                GGML_TYPE_Q4_0,
-                                make_q4_0_tensor(&gate_w),
+                                ggml_type,
+                                make_quant_tensor(ggml_type, &gate_w),
                             )
                             .tensor(
                                 "blk.1.ffn_up_exps.weight",
                                 &[MOE_HS, MOE_EXPERT_FF, N_EXPERT],
-                                GGML_TYPE_Q4_0,
-                                make_q4_0_tensor(&up_w),
+                                ggml_type,
+                                make_quant_tensor(ggml_type, &up_w),
                             )
                             .tensor(
                                 "blk.1.ffn_down_exps.weight",
                                 &[MOE_EXPERT_FF, MOE_HS, N_EXPERT],
-                                GGML_TYPE_Q4_0,
-                                make_q4_0_tensor(&down_w),
+                                ggml_type,
+                                make_quant_tensor(ggml_type, &down_w),
                             )
                             .tensor_f32(
                                 "blk.1.test_f32_gate.weight",
@@ -10117,7 +10613,7 @@ pub(crate) mod bidirectional_float_tests {
         };
 
         let repacked = LfmModel::from_gguf_with_id_ffn_repack(
-            build_moe_gguf(true, &router),
+            build_moe_gguf(Some(GGML_TYPE_Q4_0), &router),
             128,
             String::new(),
         )
@@ -10129,7 +10625,9 @@ pub(crate) mod bidirectional_float_tests {
             "q4_0-ffn-repack",
         );
 
-        let unrepacked = LfmModel::from_gguf_no_repack(build_moe_gguf(true, &router), 128).unwrap();
+        let unrepacked =
+            LfmModel::from_gguf_no_repack(build_moe_gguf(Some(GGML_TYPE_Q4_0), &router), 128)
+                .unwrap();
         check_parity(
             &unrepacked,
             unrepacked.xdna_moe_refs(1).expect("layer 1 must be MoE"),
@@ -10159,16 +10657,1709 @@ pub(crate) mod bidirectional_float_tests {
             LfmModel::resolve_weight(&unrepacked.gguf, "blk.1.test_f32_down.weight").unwrap();
         check_parity(&unrepacked, &mixed_moe, true, "mixed-q4_0-f32-experts");
 
-        #[cfg(not(target_arch = "aarch64"))]
+        let q8_exps =
+            LfmModel::from_gguf_no_repack(build_moe_gguf(Some(GGML_TYPE_Q8_0), &router), 128)
+                .unwrap();
+        check_parity(
+            &q8_exps,
+            q8_exps.xdna_moe_refs(1).expect("layer 1 must be MoE"),
+            true,
+            "q8_0-scalar-ref",
+        );
+        check_parity(
+            &q8_exps,
+            q8_exps.xdna_moe_refs(1).expect("layer 1 must be MoE"),
+            false,
+            "q8_0-forward-moe-ffn",
+        );
+
+        let float_exps = LfmModel::from_gguf_no_repack(build_moe_gguf(None, &router), 128).unwrap();
+        check_parity(
+            &float_exps,
+            float_exps.xdna_moe_refs(1).expect("layer 1 must be MoE"),
+            true,
+            "f32-scalar-ref",
+        );
+        check_parity(
+            &float_exps,
+            float_exps.xdna_moe_refs(1).expect("layer 1 must be MoE"),
+            false,
+            "f32-forward-moe-ffn",
+        );
+    }
+}
+
+#[cfg(test)]
+mod padded_vocab_tests {
+    use super::*;
+
+    fn tiny_padded_vocab_lfm2_model(logical_vocab: usize, padded_rows: usize) -> LfmModel {
+        const HS: usize = 32;
+        const INTER: usize = 64;
+
+        let mut embd_data: Vec<f32> = (0..(padded_rows * HS))
+            .map(|i| {
+                let row = i / HS;
+                let col = i % HS;
+                if row < logical_vocab {
+                    ((row * 7 + col) % 13) as f32 * 0.02 - 0.1
+                } else {
+                    // Make padded rows strongly aligned with col=0 so any leaked logits would pick them.
+                    if col == 0 { 10.0 } else { 0.05 }
+                }
+            })
+            .collect();
+        for c in 0..HS {
+            embd_data[2 * HS + c] = if c == 0 { 1.0 } else { 0.01 };
+        }
+        let b = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "lfm2")
+            .kv_u32("lfm2.block_count", 1)
+            .kv_u32("lfm2.embedding_length", HS as u32)
+            .kv_u32("lfm2.feed_forward_length", INTER as u32)
+            .kv_u32("lfm2.attention.head_count", 4)
+            .kv_i32_array("lfm2.attention.head_count_kv", vec![0])
+            .kv_u32("lfm2.shortconv.l_cache", 3)
+            .kv_f32("lfm2.attention.layer_norm_rms_epsilon", 1e-5)
+            .kv_f32("lfm2.rope.freq_base", 10_000.0)
+            .kv_u32("lfm2.context_length", 32)
+            .kv_u32("lfm2.vocab_size", logical_vocab as u32)
+            .tensor_f32("token_embd.weight", &[HS, padded_rows], &embd_data)
+            .tensor_f32("token_embd_norm.weight", &[HS], &[1.0f32; HS])
+            .tensor_f32("blk.0.attn_norm.weight", &[HS], &[1.0f32; HS])
+            .tensor_f32("blk.0.ffn_norm.weight", &[HS], &[1.0f32; HS])
+            .tensor_f32(
+                "blk.0.shortconv.in_proj.weight",
+                &[HS, 3 * HS],
+                &vec![0.01f32; 3 * HS * HS],
+            )
+            .tensor_f32(
+                "blk.0.shortconv.out_proj.weight",
+                &[HS, HS],
+                &vec![0.01f32; HS * HS],
+            )
+            .tensor_f32(
+                "blk.0.shortconv.conv.weight",
+                &[3, HS],
+                &vec![0.1f32; 3 * HS],
+            )
+            .tensor_f32(
+                "blk.0.ffn_gate.weight",
+                &[HS, INTER],
+                &vec![0.01f32; HS * INTER],
+            )
+            .tensor_f32(
+                "blk.0.ffn_up.weight",
+                &[HS, INTER],
+                &vec![0.01f32; HS * INTER],
+            )
+            .tensor_f32(
+                "blk.0.ffn_down.weight",
+                &[INTER, HS],
+                &vec![0.01f32; INTER * HS],
+            );
+
+        LfmModel::from_gguf_no_repack(b.build(), 32).unwrap()
+    }
+
+    #[test]
+    fn padded_vocab_accepts_logical_and_rejects_pad_rows_before_state_advance() {
+        const HS: usize = 32;
+        const LOGICAL_VOCAB: usize = 8;
+        const PADDED_ROWS: usize = 16;
+
+        let model = tiny_padded_vocab_lfm2_model(LOGICAL_VOCAB, PADDED_ROWS);
+        assert_eq!(model.config.vocab_size, LOGICAL_VOCAB);
+        assert_eq!(model.embd_ref.m, PADDED_ROWS);
+
+        assert!(model.embed_token_rows(&[0, 7]).is_some());
+        assert!(model.embed_token_rows(&[LOGICAL_VOCAB as u32]).is_none());
+        assert!(
+            model
+                .embed_token_rows(&[(PADDED_ROWS - 1) as u32])
+                .is_none()
+        );
+        assert!(model.embed_token_rows(&[PADDED_ROWS as u32]).is_none());
+
+        let mut out = vec![0.0f32; HS];
+        assert!(model.embed_token_rows_into(&[7], &mut out));
+        assert!(!model.embed_token_rows_into(&[LOGICAL_VOCAB as u32], &mut out));
+        assert!(!model.embed_token_rows_into(&[(PADDED_ROWS - 1) as u32], &mut out));
+        assert!(!model.embed_token_rows_into(&[PADDED_ROWS as u32], &mut out));
+
+        // Happy-path logits and argmax stay bounded within LOGICAL_VOCAB.
+        let mut s_greedy = InferenceState::from_config(model.config()).unwrap();
+        let tok = model.forward_greedy(&[0, 2], 0, &mut s_greedy);
+        assert!(
+            (tok as usize) < LOGICAL_VOCAB,
+            "forward_greedy winner {tok} must stay < {LOGICAL_VOCAB}"
+        );
+        assert_eq!(s_greedy.seq_len, 2);
+
+        let mut s_prefill = InferenceState::from_config(model.config()).unwrap();
+        let logits = model.forward_prefill(&[0, 2], 0, &mut s_prefill);
+        assert_eq!(logits.len(), LOGICAL_VOCAB);
+        assert_eq!(s_prefill.seq_len, 2);
+        assert_eq!(crate::sampler::argmax(&logits), tok);
+
+        let mut s_all = InferenceState::from_config(model.config()).unwrap();
+        let all_logits = model.forward_prefill_logits_all(&[0, 2], 0, &mut s_all);
+        assert_eq!(all_logits.len(), 2 * LOGICAL_VOCAB);
+        assert_eq!(s_all.seq_len, 2);
+
+        let mut s_hs = InferenceState::from_config(model.config()).unwrap();
+        let h_states = model.hidden_states(&[0, 2], &mut s_hs);
+        assert_eq!(h_states.len(), 2 * HS);
+        assert_eq!(s_hs.seq_len, 2);
+
+        let mut s_fwd = InferenceState::from_config(model.config()).unwrap();
+        let fwd_logits = model.forward(&[0], 0, &mut s_fwd);
+        assert_eq!(fwd_logits.len(), LOGICAL_VOCAB);
+        assert!((crate::sampler::argmax(&fwd_logits) as usize) < LOGICAL_VOCAB);
+        assert_eq!(s_fwd.seq_len, 1);
+        for bad_tok in [LOGICAL_VOCAB as u32, (PADDED_ROWS - 1) as u32] {
+            let res_fwd = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward(&[bad_tok], 1, &mut s_fwd)
+            }));
+            assert_panics_with(
+                res_fwd,
+                "out of range",
+                &format!("forward must reject {bad_tok}"),
+            );
+            assert_eq!(s_fwd.seq_len, 1);
+        }
+
+        // Warm-prefix suffix OOB and padded-row rejection + corrupt snapshot fallback for `forward_prefill`.
+        let mut cold_ref = InferenceState::from_config(model.config()).unwrap();
+        let expected_logits = model.forward_prefill(&[0, 1, 2], 0, &mut cold_ref);
+        assert_eq!(cold_ref.seq_len, 3);
+
+        for bad_tok in [LOGICAL_VOCAB as u32, (PADDED_ROWS - 1) as u32] {
+            let mut st_hit = InferenceState::from_config(model.config()).unwrap();
+            let res_hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_prefill(&[0, 1, bad_tok], 0, &mut st_hit)
+            }));
+            assert_panics_with(
+                res_hit,
+                "out of range",
+                &format!(
+                    "warm-cached [0, 1] + OOB suffix {bad_tok} at start_pos=0 must reject cleanly"
+                ),
+            );
+            assert_eq!(st_hit.seq_len, 0);
+
+            let mut st_warm = InferenceState::from_config(model.config()).unwrap();
+            let _ = model.forward_prefill(&[0, 1], 0, &mut st_warm);
+            let res_warm = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_prefill(&[bad_tok], 2, &mut st_warm)
+            }));
+            assert_panics_with(
+                res_warm,
+                "out of range",
+                &format!("continuation suffix {bad_tok} at start_pos=2 must reject cleanly"),
+            );
+            assert_eq!(st_warm.seq_len, 2);
+        }
+
+        // Inject wrong-seq_len snapshot (`seq_len = 1` for 2-token prefix `[0, 1]`) and empty-layer snapshot;
+        // warm `forward_prefill` must reject them cleanly and fall back to cold prefill matching reference logits.
+        let mut wrong_len_snap = cold_ref.snapshot().unwrap();
+        wrong_len_snap.seq_len = 1;
+        for bad_snap in [
+            wrong_len_snap,
+            crate::kv_cache::StateSnapshot::new(Vec::new(), 2),
+        ] {
+            {
+                let mut cache = model.prefix_cache.lock().unwrap();
+                cache.clear();
+                cache.insert(&[0, 1], bad_snap);
+            }
+            let mut st_fallback = InferenceState::from_config(model.config()).unwrap();
+            let got_logits = model.forward_prefill(&[0, 1, 2], 0, &mut st_fallback);
+            assert_eq!(st_fallback.seq_len, 3);
+            assert_eq!(got_logits, expected_logits);
+        }
+
+        #[cfg(feature = "xdna")]
         {
-            let float_exps =
-                LfmModel::from_gguf_no_repack(build_moe_gguf(false, &router), 128).unwrap();
-            check_parity(
-                &float_exps,
-                float_exps.xdna_moe_refs(1).expect("layer 1 must be MoE"),
-                false,
-                "f32-non-batched",
+            assert_eq!(model.xdna_logits_rows(), PADDED_ROWS);
+            let mut h_col0 = vec![0.0f32; HS];
+            h_col0[0] = 1.0;
+            let x_from = model.xdna_project_logits_from_hidden_with_scratch(&h_col0, None);
+            assert_eq!(x_from.len(), LOGICAL_VOCAB);
+            assert!(x_from.capacity() >= PADDED_ROWS);
+            assert!((crate::sampler::argmax(&x_from) as usize) < LOGICAL_VOCAB);
+            let mut x_into = vec![0.0f32; LOGICAL_VOCAB];
+            model.xdna_project_logits_into_with_scratch(&h_col0, &mut x_into, None);
+            assert_eq!(x_into, x_from);
+        }
+
+        // Both prefix and suffix OOB / padded-row tokens must panic without advancing state.
+        for bad_seq in [
+            vec![0, LOGICAL_VOCAB as u32, 1],
+            vec![0, 1, LOGICAL_VOCAB as u32],
+            vec![0, (PADDED_ROWS - 1) as u32],
+            vec![0, PADDED_ROWS as u32],
+        ] {
+            let mut st = InferenceState::from_config(model.config()).unwrap();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_greedy(&bad_seq, 0, &mut st)
+            }));
+            assert_panics_with(
+                res,
+                "out of range",
+                &format!("forward_greedy must panic on {bad_seq:?}"),
+            );
+            assert_eq!(st.seq_len, 0, "forward_greedy mutated state on {bad_seq:?}");
+
+            let mut st_hs = InferenceState::from_config(model.config()).unwrap();
+            let res_hs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.hidden_states(&bad_seq, &mut st_hs)
+            }));
+            assert_panics_with(
+                res_hs,
+                "out of range",
+                &format!("hidden_states must panic on {bad_seq:?}"),
+            );
+            assert_eq!(
+                st_hs.seq_len, 0,
+                "hidden_states mutated state on {bad_seq:?}"
+            );
+
+            let mut st_pf = InferenceState::from_config(model.config()).unwrap();
+            let res_pf = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_prefill(&bad_seq, 0, &mut st_pf)
+            }));
+            assert_panics_with(
+                res_pf,
+                "out of range",
+                &format!("forward_prefill must panic on {bad_seq:?}"),
+            );
+            assert_eq!(
+                st_pf.seq_len, 0,
+                "forward_prefill mutated state on {bad_seq:?}"
+            );
+
+            let mut st_all = InferenceState::from_config(model.config()).unwrap();
+            let res_all = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_prefill_logits_all(&bad_seq, 0, &mut st_all)
+            }));
+            assert_panics_with(
+                res_all,
+                "out of range",
+                &format!("forward_prefill_logits_all must panic on {bad_seq:?}"),
+            );
+            assert_eq!(
+                st_all.seq_len, 0,
+                "forward_prefill_logits_all mutated state on {bad_seq:?}"
             );
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "out of range")]
+    fn forward_embedding_rejects_padded_vocab_row() {
+        let model = tiny_padded_vocab_lfm2_model(8, 16);
+        let mut state = InferenceState::from_config(model.config()).unwrap();
+        let _ = model.forward_embedding(&[8], 0, &mut state);
+    }
+
+    fn panic_msg(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            String::new()
+        }
+    }
+
+    fn assert_panics_with<T: std::fmt::Debug>(
+        res: std::thread::Result<T>,
+        needle: &str,
+        ctx: &str,
+    ) {
+        let msg = panic_msg(res.expect_err(ctx));
+        assert!(
+            msg.contains(needle),
+            "{ctx}: unexpected panic {msg:?} (want {needle:?})"
+        );
+    }
+
+    #[test]
+    fn embedding_inputs_reject_short_and_empty_slices_before_advancing_state() {
+        let model = tiny_padded_vocab_lfm2_model(8, 16);
+        let hs = model.config().hidden_size;
+        for bad in [
+            &[][..],
+            &vec![0.0f32; hs - 1][..],
+            &vec![0.0f32; hs + 1][..],
+        ] {
+            let mut st1 = InferenceState::from_config(model.config()).unwrap();
+            let r1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_from_embedding(bad, 0, &mut st1)
+            }));
+            let m1 = panic_msg(r1.expect_err("forward_from_embedding must panic on bad len"));
+            assert!(
+                m1.contains("forward_from_embedding") && m1.contains("embedding len"),
+                "unexpected panic payload: {m1}"
+            );
+            assert_eq!(st1.seq_len, 0);
+
+            let mut st2 = InferenceState::from_config(model.config()).unwrap();
+            let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_hidden_from_embedding(bad, 0, &mut st2)
+            }));
+            let m2 =
+                panic_msg(r2.expect_err("forward_hidden_from_embedding must panic on bad len"));
+            assert!(
+                m2.contains("forward_hidden_from_embedding") && m2.contains("embedding len"),
+                "unexpected panic payload: {m2}"
+            );
+            assert_eq!(st2.seq_len, 0);
+        }
+    }
+
+    fn tiny_cpu_lfm3_gguf(hs: usize, inter: usize, vocab: usize) -> GgufFile {
+        let hd = hs / 4;
+        let ones_h = vec![1.0f32; hs];
+        let ones_hd = vec![1.0f32; hd];
+        crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "lfm3")
+            .kv_u32("lfm3.block_count", 2)
+            .kv_u32("lfm3.embedding_length", hs as u32)
+            .kv_u32("lfm3.feed_forward_length", inter as u32)
+            .kv_u32("lfm3.attention.head_count", 4)
+            .kv_i32_array("lfm3.attention.head_count_kv", vec![0, 2])
+            .kv_u32("lfm3.attention.key_length", hd as u32)
+            .kv_u32("lfm3.attention.value_length", hd as u32)
+            .kv_u32("lfm3.shortconv.l_cache", 7)
+            .kv_f32("lfm3.attention.layer_norm_rms_epsilon", 1e-5)
+            .kv_f32("lfm3.rope.freq_base", 10_000.0)
+            .kv_u32("lfm3.context_length", 32)
+            .kv_u32("lfm3.vocab_size", vocab as u32)
+            .tensor_f32(
+                "token_embd.weight",
+                &[hs, vocab],
+                &vec![0.01f32; hs * vocab],
+            )
+            .tensor_f32("output_norm.weight", &[hs], &ones_h)
+            .tensor_f32("rope_freqs.weight", &[hd / 2], &vec![1.0f32; hd / 2])
+            .tensor_f32("blk.0.attn_norm.weight", &[hs], &ones_h)
+            .tensor_f32("blk.0.ffn_norm.weight", &[hs], &ones_h)
+            .tensor_f32(
+                "blk.0.shortconv.in_proj.weight",
+                &[hs, 3 * hs],
+                &vec![0.01f32; 3 * hs * hs],
+            )
+            .tensor_f32(
+                "blk.0.shortconv.out_proj.weight",
+                &[hs, hs],
+                &vec![0.01f32; hs * hs],
+            )
+            .tensor_f32(
+                "blk.0.shortconv.conv.weight",
+                &[7, hs],
+                &vec![0.1f32; 7 * hs],
+            )
+            .tensor_f32(
+                "blk.0.ffn_gate.weight",
+                &[hs, inter],
+                &vec![0.01f32; hs * inter],
+            )
+            .tensor_f32(
+                "blk.0.ffn_up.weight",
+                &[hs, inter],
+                &vec![0.01f32; hs * inter],
+            )
+            .tensor_f32(
+                "blk.0.ffn_down.weight",
+                &[inter, hs],
+                &vec![0.01f32; inter * hs],
+            )
+            .tensor_f32("blk.1.attn_norm.weight", &[hs], &ones_h)
+            .tensor_f32("blk.1.ffn_norm.weight", &[hs], &ones_h)
+            .tensor_f32("blk.1.attn_q_norm.weight", &[hd], &ones_hd)
+            .tensor_f32("blk.1.attn_k_norm.weight", &[hd], &ones_hd)
+            .tensor_f32(
+                "blk.1.attn_q.weight",
+                &[hs, 4 * hd],
+                &vec![0.01f32; hs * 4 * hd],
+            )
+            .tensor_f32(
+                "blk.1.attn_k.weight",
+                &[hs, 2 * hd],
+                &vec![0.01f32; hs * 2 * hd],
+            )
+            .tensor_f32(
+                "blk.1.attn_v.weight",
+                &[hs, 2 * hd],
+                &vec![0.01f32; hs * 2 * hd],
+            )
+            .tensor_f32(
+                "blk.1.attn_output.weight",
+                &[4 * hd, hs],
+                &vec![0.01f32; 4 * hd * hs],
+            )
+            .tensor_f32("blk.1.attn_gate.weight", &[hs, 4], &vec![0.01f32; hs * 4])
+            .tensor_f32(
+                "blk.1.ffn_gate.weight",
+                &[hs, inter],
+                &vec![0.01f32; hs * inter],
+            )
+            .tensor_f32(
+                "blk.1.ffn_up.weight",
+                &[hs, inter],
+                &vec![0.01f32; hs * inter],
+            )
+            .tensor_f32(
+                "blk.1.ffn_down.weight",
+                &[inter, hs],
+                &vec![0.01f32; inter * hs],
+            )
+            .build()
+    }
+
+    #[test]
+    fn bidirectional_lfm3_rejects_nonzero_start_pos_even_without_logits() {
+        let mut gguf = tiny_cpu_lfm3_gguf(32, 64, 8);
+        gguf.metadata.insert(
+            "lfm3.attention.causal".into(),
+            crate::gguf::GgufValue::Bool(false),
+        );
+        gguf.metadata.insert(
+            "lfm3.decision.type".into(),
+            crate::gguf::GgufValue::String("lfm3-d1".into()),
+        );
+        let model = LfmModel::from_gguf_no_repack(gguf, 32).unwrap();
+        let mut st = InferenceState::from_config(model.config()).unwrap();
+        let embs = vec![0.1f32; model.config().hidden_size];
+        let _ = model.forward_prefill_from_embeddings_chunk(&embs, 1, 0, &mut st, false);
+        assert_eq!(st.seq_len, 1);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            model.forward_prefill_from_embeddings_chunk(&embs, 1, 1, &mut st, false)
+        }));
+        let msg =
+            panic_msg(res.expect_err("nonzero start_pos must fail even with need_logits=false"));
+        assert!(msg.contains("start_pos"), "unexpected panic: {msg}");
+        assert_eq!(st.seq_len, 1);
+    }
+
+    #[test]
+    fn shift_kv_noops_and_warns_for_lfm3_and_bidirectional_lfm2() {
+        let bidir = LfmModel::from_gguf_no_repack(
+            super::bidirectional_float_tests::bidirectional_gguf(false),
+            64,
+        )
+        .unwrap();
+        assert!(!bidir.supports_kv_shift());
+        let mut st_bi = InferenceState::from_config(bidir.config()).unwrap();
+        st_bi.seq_len = 2;
+        bidir.shift_kv(&mut st_bi, 1, 1);
+        assert_eq!(st_bi.seq_len, 2);
+
+        let lfm3 = LfmModel::from_gguf_no_repack(tiny_cpu_lfm3_gguf(32, 64, 8), 32).unwrap();
+        assert!(!lfm3.supports_kv_shift());
+        let mut st_3 = InferenceState::from_config(lfm3.config()).unwrap();
+        st_3.seq_len = 2;
+        lfm3.shift_kv(&mut st_3, 1, 1);
+        assert_eq!(st_3.seq_len, 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shift_kv_unsupported_stderr_child() {
+        let lfm3 = LfmModel::from_gguf_no_repack(tiny_cpu_lfm3_gguf(32, 64, 8), 32).unwrap();
+        let mut st = InferenceState::from_config(lfm3.config()).unwrap();
+        st.seq_len = 2;
+        lfm3.shift_kv(&mut st, 1, 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shift_kv_unsupported_writes_stderr_without_subscriber() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("model::lfm2::padded_vocab_tests::shift_kv_unsupported_stderr_child")
+            .arg("--nocapture")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("[cera::lfm2] shift_kv unsupported"),
+            "stderr missing shift_kv warning: {stderr:?}"
+        );
+    }
+
+    #[test]
+    fn lfm2_lfm2moe_and_streaming_lfm3_reject_bad_ranks_and_dtypes() {
+        let mut rank0_gguf = tiny_cpu_lfm3_gguf(32, 64, 8);
+        rank0_gguf
+            .tensors
+            .get_mut("output_norm.weight")
+            .unwrap()
+            .shape
+            .clear();
+        let err_r0 = LfmModel::validate_lfm3_tensor_shapes(
+            &rank0_gguf,
+            &LfmModel::parse_config(&rank0_gguf, 32).unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_r0.contains("rank 0"), "{err_r0}");
+
+        // LFM2 with DType::I32 weight rejected upfront.
+        let bad_i32 = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "lfm2")
+            .kv_u32("lfm2.block_count", 1)
+            .kv_u32("lfm2.embedding_length", 32)
+            .kv_u32("lfm2.feed_forward_length", 64)
+            .kv_u32("lfm2.attention.head_count", 4)
+            .kv_i32_array("lfm2.attention.head_count_kv", vec![0])
+            .kv_u32("lfm2.shortconv.l_cache", 3)
+            .kv_f32("lfm2.attention.layer_norm_rms_epsilon", 1e-5)
+            .kv_f32("lfm2.rope.freq_base", 10_000.0)
+            .kv_u32("lfm2.context_length", 32)
+            .kv_u32("lfm2.vocab_size", 8)
+            .tensor_f32("token_embd.weight", &[32, 8], &vec![0.01f32; 256])
+            .tensor_f32("token_embd_norm.weight", &[32], &[1.0f32; 32])
+            .tensor_f32("blk.0.attn_norm.weight", &[32], &[1.0f32; 32])
+            .tensor_f32("blk.0.ffn_norm.weight", &[32], &[1.0f32; 32])
+            .tensor_f32(
+                "blk.0.shortconv.in_proj.weight",
+                &[32, 96],
+                &vec![0.01f32; 3072],
+            )
+            .tensor_f32(
+                "blk.0.shortconv.out_proj.weight",
+                &[32, 32],
+                &vec![0.01f32; 1024],
+            )
+            .tensor_f32("blk.0.shortconv.conv.weight", &[3, 32], &vec![0.1f32; 96])
+            .tensor(
+                "blk.0.ffn_gate.weight",
+                &[32, 64],
+                26,
+                vec![0u8; 32 * 64 * 4],
+            )
+            .tensor_f32("blk.0.ffn_up.weight", &[32, 64], &vec![0.01f32; 2048])
+            .tensor_f32("blk.0.ffn_down.weight", &[64, 32], &vec![0.01f32; 2048])
+            .build();
+        let err_lfm2 = LfmModel::from_gguf_no_repack(bad_i32, 32)
+            .err()
+            .expect("i32 lfm2 must fail")
+            .to_string();
+        assert!(
+            err_lfm2.contains("unsupported") || err_lfm2.contains("dequant"),
+            "{err_lfm2}"
+        );
+
+        // LFM2MoE with DType::I32 stacked expert weight rejected upfront.
+        let bad_moe = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "lfm2moe")
+            .kv_u32("lfm2moe.block_count", 1)
+            .kv_u32("lfm2moe.embedding_length", 32)
+            .kv_u32("lfm2moe.feed_forward_length", 64)
+            .kv_u32("lfm2moe.expert_feed_forward_length", 64)
+            .kv_u32("lfm2moe.expert_count", 2)
+            .kv_u32("lfm2moe.expert_used_count", 1)
+            .kv_u32("lfm2moe.expert_gating_func", 2)
+            .kv_u32("lfm2moe.leading_dense_block_count", 0)
+            .kv_u32("lfm2moe.attention.head_count", 4)
+            .kv_i32_array("lfm2moe.attention.head_count_kv", vec![0])
+            .kv_u32("lfm2moe.shortconv.l_cache", 3)
+            .kv_f32("lfm2moe.attention.layer_norm_rms_epsilon", 1e-5)
+            .kv_f32("lfm2moe.rope.freq_base", 10_000.0)
+            .kv_u32("lfm2moe.context_length", 32)
+            .kv_u32("lfm2moe.vocab_size", 8)
+            .tensor_f32("token_embd.weight", &[32, 8], &vec![0.01f32; 256])
+            .tensor_f32("token_embd_norm.weight", &[32], &[1.0f32; 32])
+            .tensor_f32("output_norm.weight", &[32], &[1.0f32; 32])
+            .tensor_f32("blk.0.attn_norm.weight", &[32], &[1.0f32; 32])
+            .tensor_f32("blk.0.ffn_norm.weight", &[32], &[1.0f32; 32])
+            .tensor_f32(
+                "blk.0.shortconv.in_proj.weight",
+                &[32, 96],
+                &vec![0.01f32; 3072],
+            )
+            .tensor_f32(
+                "blk.0.shortconv.out_proj.weight",
+                &[32, 32],
+                &vec![0.01f32; 1024],
+            )
+            .tensor_f32("blk.0.shortconv.conv.weight", &[3, 32], &vec![0.1f32; 96])
+            .tensor_f32("blk.0.ffn_gate_inp.weight", &[32, 2], &vec![0.01f32; 64])
+            .tensor_f32("blk.0.exp_probs_b.bias", &[2], &[0.0f32; 2])
+            .tensor(
+                "blk.0.ffn_gate_exps.weight",
+                &[32, 64, 2],
+                26,
+                vec![0u8; 32 * 64 * 2 * 4],
+            )
+            .tensor_f32(
+                "blk.0.ffn_up_exps.weight",
+                &[32, 64, 2],
+                &vec![0.01f32; 4096],
+            )
+            .tensor_f32(
+                "blk.0.ffn_down_exps.weight",
+                &[64, 32, 2],
+                &vec![0.01f32; 4096],
+            )
+            .build();
+        let err_moe = LfmModel::from_gguf_no_repack(bad_moe, 32)
+            .err()
+            .expect("i32 moe must fail")
+            .to_string();
+        assert!(
+            err_moe.contains("unsupported") || err_moe.contains("dequant"),
+            "{err_moe}"
+        );
+
+        // Streaming LFM3 (`mmap_data().is_empty()`) rejects Q2_K and shape overflow.
+        let full = tiny_cpu_lfm3_gguf(32, 64, 8);
+        let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(full.mmap_data().to_vec());
+        let file_size = bytes.len() as u64;
+        let mut q2k = GgufFile::from_header_bytes(bytes.clone(), file_size).unwrap();
+        assert!(q2k.mmap_data().is_empty());
+        let cfg = LfmModel::parse_config(&q2k, 32).unwrap();
+        let info = q2k.tensors.get_mut("output_norm.weight").unwrap();
+        info.ggml_type_id = 10; // Q2_K (row dequant unsupported)
+        info.dtype = crate::tensor::DType::U8;
+        info.size_bytes = 0;
+        let err_q2k = LfmModel::validate_lfm3_tensor_shapes(&q2k, &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_q2k.contains("unsupported") || err_q2k.contains("Q2_K"),
+            "{err_q2k}"
+        );
+
+        let mut overflow = GgufFile::from_header_bytes(bytes, file_size).unwrap();
+        overflow
+            .tensors
+            .get_mut("output_norm.weight")
+            .unwrap()
+            .shape = vec![usize::MAX / 2, 4];
+        let err_ov = LfmModel::validate_lfm3_tensor_shapes(&overflow, &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err_ov.contains("overflow"), "{err_ov}");
+    }
+
+    #[cfg(feature = "xdna")]
+    #[test]
+    fn xdna_forward_ffn_step_leaves_non_ffn_and_logits_scratch_unallocated() {
+        let model = tiny_padded_vocab_lfm2_model(8, 16);
+        let cfg = model.config();
+        let mut state = InferenceState::from_config(cfg).unwrap();
+        state.scratch = InferenceState::new(cfg.n_layers).scratch;
+        assert_eq!(state.scratch.logits.capacity(), 0);
+
+        let mut hidden_io = vec![0.5f32; cfg.hidden_size];
+        let mut ffn_input = Vec::new();
+        model.xdna_forward_ffn_step(0, &mut hidden_io, &mut ffn_input, &mut state);
+
+        assert_eq!(state.scratch.logits.capacity(), 0);
+        assert_eq!(state.scratch.q.capacity(), 0);
+        assert_eq!(state.scratch.k.capacity(), 0);
+        assert_eq!(state.scratch.v.capacity(), 0);
+        assert_eq!(state.scratch.conv_proj.capacity(), 0);
+        assert!(state.scratch.gate.capacity() >= cfg.intermediate_size);
+        assert!(state.scratch.up.capacity() >= cfg.intermediate_size);
+        assert!(state.scratch.out.capacity() >= cfg.hidden_size);
+    }
+
+    #[test]
+    fn parse_config_rejects_non_positive_or_non_finite_rope_theta_and_rms_eps() {
+        for arch in ["lfm2", "lfm3"] {
+            let mut base = tiny_cpu_lfm3_gguf(32, 64, 8);
+            if arch == "lfm2" {
+                let mut b = crate::gguf::GgufBuilder::new()
+                    .kv_str("general.architecture", "lfm2")
+                    .kv_u32("lfm2.block_count", 2)
+                    .kv_u32("lfm2.embedding_length", 32)
+                    .kv_u32("lfm2.feed_forward_length", 64)
+                    .kv_u32("lfm2.attention.head_count", 4)
+                    .kv_i32_array("lfm2.attention.head_count_kv", vec![0, 2])
+                    .kv_u32("lfm2.attention.key_length", 8)
+                    .kv_u32("lfm2.attention.value_length", 8)
+                    .kv_u32("lfm2.shortconv.l_cache", 3)
+                    .kv_f32("lfm2.attention.layer_norm_rms_epsilon", 1e-5)
+                    .kv_f32("lfm2.rope.freq_base", 10_000.0)
+                    .kv_u32("lfm2.context_length", 32)
+                    .kv_u32("lfm2.vocab_size", 8);
+                for (name, info) in &base.tensors {
+                    b = b.tensor(
+                        name.as_str(),
+                        &info.shape,
+                        info.ggml_type_id,
+                        base.tensor_data(name).unwrap().to_vec(),
+                    );
+                }
+                base = b.build();
+            }
+            for bad_val in [0.0f32, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut g_theta = base.clone();
+                g_theta.metadata.insert(
+                    format!("{arch}.rope.freq_base"),
+                    crate::gguf::GgufValue::F32(bad_val),
+                );
+                let err_t = LfmModel::parse_config(&g_theta, 32)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err_t.contains("rope.freq_base") && err_t.contains("finite"),
+                    "{arch} bad theta {bad_val}: {err_t}"
+                );
+
+                let mut g_eps = base.clone();
+                g_eps.metadata.insert(
+                    format!("{arch}.attention.layer_norm_rms_epsilon"),
+                    crate::gguf::GgufValue::F32(bad_val),
+                );
+                let err_e = LfmModel::parse_config(&g_eps, 32).unwrap_err().to_string();
+                assert!(
+                    err_e.contains("rms_epsilon") && err_e.contains("finite"),
+                    "{arch} bad eps {bad_val}: {err_e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn moe_forward_non_q4_experts_q8_0_and_q4_k_match_scalar_reference() {
+        use crate::convert::writer::{GGML_TYPE_Q4_K, GGML_TYPE_Q8_0};
+        const HS_K: usize = 256;
+        const EXP_FF: usize = 256;
+        const EXP_CNT: usize = 2;
+        const EXP_USED: usize = 2;
+
+        let make_quant = |ggml_type: u32, data: &[f32]| -> Vec<u8> {
+            let mut out =
+                vec![0u8; crate::convert::TargetQuant::compute_tensor_bytes(ggml_type, data.len())];
+            crate::convert::quantize_tensor_data(data, ggml_type, &mut out).unwrap();
+            out
+        };
+
+        for ggml_type in [GGML_TYPE_Q8_0, GGML_TYPE_Q4_K] {
+            let gate_w: Vec<f32> = (0..EXP_CNT * EXP_FF * HS_K)
+                .map(|i| ((i * 7 + 3) % 29) as f32 * 0.01 - 0.14)
+                .collect();
+            let up_w: Vec<f32> = (0..EXP_CNT * EXP_FF * HS_K)
+                .map(|i| ((i * 11 + 5) % 31) as f32 * 0.01 - 0.15)
+                .collect();
+            let down_w: Vec<f32> = (0..EXP_CNT * HS_K * EXP_FF)
+                .map(|i| ((i * 13 + 1) % 23) as f32 * 0.01 - 0.11)
+                .collect();
+            let gguf = crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "lfm2moe")
+                .kv_u32("lfm2moe.block_count", 1)
+                .kv_u32("lfm2moe.embedding_length", HS_K as u32)
+                .kv_u32("lfm2moe.feed_forward_length", EXP_FF as u32)
+                .kv_u32("lfm2moe.leading_dense_block_count", 0)
+                .kv_u32("lfm2moe.expert_count", EXP_CNT as u32)
+                .kv_u32("lfm2moe.expert_used_count", EXP_USED as u32)
+                .kv_u32("lfm2moe.expert_feed_forward_length", EXP_FF as u32)
+                .kv_u32("lfm2moe.expert_gating_func", 2)
+                .kv_u32("lfm2moe.attention.head_count", 4)
+                .kv_i32_array("lfm2moe.attention.head_count_kv", vec![2])
+                .kv_u32("lfm2moe.shortconv.l_cache", 3)
+                .kv_u32("lfm2moe.vocab_size", 8)
+                .kv_u32("lfm2moe.context_length", 32)
+                .tensor_f32("token_embd.weight", &[HS_K, 8], &vec![0.02f32; HS_K * 8])
+                .tensor_f32("token_embd_norm.weight", &[HS_K], &[1.0f32; HS_K])
+                .tensor_f32("output_norm.weight", &[HS_K], &[1.0f32; HS_K])
+                .tensor_f32("blk.0.attn_norm.weight", &[HS_K], &[1.0f32; HS_K])
+                .tensor_f32("blk.0.ffn_norm.weight", &[HS_K], &[1.0f32; HS_K])
+                .tensor_f32(
+                    "blk.0.attn_q.weight",
+                    &[HS_K, HS_K],
+                    &vec![0.01f32; HS_K * HS_K],
+                )
+                .tensor_f32(
+                    "blk.0.attn_k.weight",
+                    &[HS_K, 128],
+                    &vec![0.01f32; HS_K * 128],
+                )
+                .tensor_f32(
+                    "blk.0.attn_v.weight",
+                    &[HS_K, 128],
+                    &vec![0.01f32; HS_K * 128],
+                )
+                .tensor_f32(
+                    "blk.0.attn_output.weight",
+                    &[HS_K, HS_K],
+                    &vec![0.01f32; HS_K * HS_K],
+                )
+                .tensor_f32("blk.0.attn_q_norm.weight", &[64], &[1.0f32; 64])
+                .tensor_f32("blk.0.attn_k_norm.weight", &[64], &[1.0f32; 64])
+                .tensor_f32(
+                    "blk.0.ffn_gate_inp.weight",
+                    &[HS_K, EXP_CNT],
+                    &vec![0.1f32; HS_K * EXP_CNT],
+                )
+                .tensor_f32("blk.0.exp_probs_b.bias", &[EXP_CNT], &[0.5f32, -0.25])
+                .tensor(
+                    "blk.0.ffn_gate_exps.weight",
+                    &[HS_K, EXP_FF, EXP_CNT],
+                    ggml_type,
+                    make_quant(ggml_type, &gate_w),
+                )
+                .tensor(
+                    "blk.0.ffn_up_exps.weight",
+                    &[HS_K, EXP_FF, EXP_CNT],
+                    ggml_type,
+                    make_quant(ggml_type, &up_w),
+                )
+                .tensor(
+                    "blk.0.ffn_down_exps.weight",
+                    &[EXP_FF, HS_K, EXP_CNT],
+                    ggml_type,
+                    make_quant(ggml_type, &down_w),
+                )
+                .build();
+
+            let model = LfmModel::from_gguf_no_repack(gguf, 32).unwrap();
+            let moe = match &model.layer_refs[0].ffn {
+                FfnRefs::Moe(m) => m,
+                FfnRefs::Dense(_) => panic!("expected MoE layer 0"),
+            };
+            let x: Vec<f32> = (0..HS_K).map(|i| (i as f32 - 128.0) * 0.01).collect();
+
+            let mut st_ref = InferenceState::from_config(model.config()).unwrap();
+            model.route_experts(0, moe, None, &x, &mut st_ref);
+            st_ref.scratch.out[..HS_K].fill(0.0);
+            let sel = std::mem::take(&mut st_ref.scratch.moe_selected);
+            for &(e, w) in &sel {
+                model.gemv(&moe.gate[e], &x, &mut st_ref.scratch.gate[..EXP_FF]);
+                model.gemv(&moe.up[e], &x, &mut st_ref.scratch.up[..EXP_FF]);
+                crate::backend::cpu::silu_mul_inplace(
+                    &mut st_ref.scratch.gate[..EXP_FF],
+                    &st_ref.scratch.up[..EXP_FF],
+                );
+                model.gemv(
+                    &moe.down[e],
+                    &st_ref.scratch.gate[..EXP_FF],
+                    &mut st_ref.scratch.moe_expert_out[..HS_K],
+                );
+                crate::backend::cpu::axpy_inplace(
+                    &mut st_ref.scratch.out[..HS_K],
+                    &st_ref.scratch.moe_expert_out[..HS_K],
+                    w,
+                );
+            }
+
+            let mut st_got = InferenceState::from_config(model.config()).unwrap();
+            #[cfg(target_arch = "aarch64")]
+            LfmModel::quantize_to_scratch(&x, &mut st_got);
+            model.forward_moe_ffn(0, moe, HS_K, &x, &mut st_got);
+
+            for i in 0..HS_K {
+                let diff = (st_got.scratch.out[i] - st_ref.scratch.out[i]).abs();
+                assert!(
+                    diff < 1e-4,
+                    "ggml_type={ggml_type} dim {i}: got={} ref={} diff={diff}",
+                    st_got.scratch.out[i],
+                    st_ref.scratch.out[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lfm2_validate_state_rejects_invalid_states_without_mutation() {
+        let model = LfmModel::from_gguf_no_repack(tiny_cpu_lfm3_gguf(32, 64, 8), 32).unwrap();
+        let cfg = model.config();
+
+        let make_bad_st = |tag: &str| -> InferenceState {
+            match tag {
+                "wrong_layers" => InferenceState::new(cfg.n_layers + 1),
+                "wrong_variant" => {
+                    let mut st = InferenceState::from_config(cfg).unwrap();
+                    st.layers[0] = crate::kv_cache::LayerState::Attention {
+                        key_cache: Vec::new(),
+                        value_cache: Vec::new(),
+                        key_cache_f16: Vec::new(),
+                        value_cache_f16: Vec::new(),
+                        compressed_keys: None,
+                        compressed_values: None,
+                    };
+                    st
+                }
+                "k_len>v_len" => {
+                    let mut st = InferenceState::from_config(cfg).unwrap();
+                    st.append_kv(1, &vec![0.0; cfg.kv_heads_per_layer[1] * cfg.head_dim], &[]);
+                    st.seq_len = 1;
+                    st
+                }
+                "bad_conv" => {
+                    let mut st = InferenceState::from_config(cfg).unwrap();
+                    st.layers[0] = crate::kv_cache::LayerState::Conv {
+                        buffer: vec![0.0; 1],
+                        history: crate::kv_cache::ConvHistory::new(1),
+                    };
+                    st
+                }
+                _ => unreachable!(),
+            }
+        };
+        let bad_emb = vec![0.1f32; cfg.hidden_size];
+
+        for tag in ["wrong_layers", "wrong_variant", "k_len>v_len", "bad_conv"] {
+            for op in 0..7 {
+                let mut st = make_bad_st(tag);
+                let saved_pos = st.seq_len;
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
+                    0 => {
+                        let _ = model.forward(&[0], saved_pos, &mut st);
+                    }
+                    1 => {
+                        let _ = model.forward_greedy(&[0], saved_pos, &mut st);
+                    }
+                    2 => {
+                        let _ = model.forward_prefill(&[0, 1], saved_pos, &mut st);
+                    }
+                    3 => {
+                        let _ = model.forward_prefill_logits_all(&[0, 1], saved_pos, &mut st);
+                    }
+                    4 => {
+                        let _ = model.forward_embedding(&[0], saved_pos, &mut st);
+                    }
+                    5 => {
+                        let _ = model.forward_from_embedding(&bad_emb, saved_pos, &mut st);
+                    }
+                    _ => {
+                        let _ = model.forward_hidden_from_embedding(&bad_emb, saved_pos, &mut st);
+                    }
+                }));
+                assert_panics_with(
+                    res,
+                    "LfmModel: invalid inference state",
+                    &format!("{tag} op={op}"),
+                );
+                assert_eq!(st.seq_len, saved_pos, "{tag} op={op} mutated seq_len");
+            }
+        }
+
+        // Divergent pos and bad embedding len on valid state rejected cleanly across entrypoints.
+        let mut st_pos = InferenceState::from_config(cfg).unwrap();
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = model.forward(&[0], 1, &mut st_pos);
+            })),
+            "LfmModel: invalid inference state",
+            "divergent forward",
+        );
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = model.forward_greedy(&[0], 1, &mut st_pos);
+            })),
+            "LfmModel: invalid inference state",
+            "divergent forward_greedy",
+        );
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = model.forward_prefill(&[0, 1], 1, &mut st_pos);
+            })),
+            "LfmModel: invalid inference state",
+            "divergent forward_prefill",
+        );
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = model.forward_prefill_logits_all(&[0, 1], 1, &mut st_pos);
+            })),
+            "forward_prefill_logits_all: start_pos (1) must equal state.seq_len (0)",
+            "divergent forward_prefill_logits_all",
+        );
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = model.forward_embedding(&[], 0, &mut st_pos);
+            })),
+            "right: 1",
+            "empty forward_embedding",
+        );
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = model.forward_from_embedding(&bad_emb[..1], 0, &mut st_pos);
+            })),
+            "forward_from_embedding: embedding len",
+            "bad len forward_from_embedding",
+        );
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = model.forward_hidden_from_embedding(&bad_emb[..1], 0, &mut st_pos);
+            })),
+            "forward_hidden_from_embedding: embedding len",
+            "bad len forward_hidden_from_embedding",
+        );
+        assert_eq!(st_pos.seq_len, 0);
+    }
+
+    #[test]
+    fn causal_lfm2_classifier_lora_fallback_and_turboquant_run_bidirectionally() {
+        let hs = 128usize;
+        let inter = 256usize;
+        let n_heads = 4usize;
+        let n_kv_heads = 2usize;
+        let hd = hs / n_heads;
+        let kv_dim = n_kv_heads * hd;
+        let vocab = 8usize;
+
+        let build_causal_lfm2 = |q8_projections: bool| -> crate::gguf::GgufFile {
+            use crate::convert::TargetQuant;
+            use crate::convert::writer::GGML_TYPE_Q8_0;
+            use crate::gguf::GgufBuilder;
+
+            let mut seed = 0x2545_f491u64;
+            let mut values = move |n: usize, scale: f32, base: f32| -> Vec<f32> {
+                (0..n)
+                    .map(|_| {
+                        seed = seed
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        base + (((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5) * 2.0 * scale
+                    })
+                    .collect()
+            };
+            let proj = |b: GgufBuilder, name: String, dims: [usize; 2], w: Vec<f32>| {
+                if q8_projections {
+                    let mut out =
+                        vec![0u8; TargetQuant::compute_tensor_bytes(GGML_TYPE_Q8_0, w.len())];
+                    crate::convert::quantize_tensor_data(&w, GGML_TYPE_Q8_0, &mut out).unwrap();
+                    b.tensor(name, &dims, GGML_TYPE_Q8_0, out)
+                } else {
+                    b.tensor_f32(name, &dims, &w)
+                }
+            };
+
+            let mut b = GgufBuilder::new()
+                .kv_str("general.architecture", "lfm2")
+                .kv_u32("lfm2.block_count", 3)
+                .kv_u32("lfm2.embedding_length", hs as u32)
+                .kv_u32("lfm2.feed_forward_length", inter as u32)
+                .kv_u32("lfm2.attention.head_count", n_heads as u32)
+                .kv_i32_array(
+                    "lfm2.attention.head_count_kv",
+                    vec![0, n_kv_heads as i32, n_kv_heads as i32],
+                )
+                .kv_u32("lfm2.shortconv.l_cache", 3)
+                .kv_u32("lfm2.attention.key_length", hd as u32)
+                .kv_u32("lfm2.attention.value_length", hd as u32)
+                .kv_f32("lfm2.attention.layer_norm_rms_epsilon", 1e-5)
+                .kv_f32("lfm2.rope.freq_base", 10_000.0)
+                .kv_u32("lfm2.context_length", 64)
+                .kv_u32("lfm2.vocab_size", vocab as u32)
+                .tensor_f32(
+                    "token_embd.weight",
+                    &[hs, vocab],
+                    &values(vocab * hs, 0.8, 0.0),
+                )
+                .tensor_f32("output_norm.weight", &[hs], &values(hs, 0.1, 1.0));
+
+            for layer in 0..3 {
+                let n = |s: &str| format!("blk.{layer}.{s}");
+                b = b
+                    .tensor_f32(n("attn_norm.weight"), &[hs], &values(hs, 0.1, 1.0))
+                    .tensor_f32(n("ffn_norm.weight"), &[hs], &values(hs, 0.1, 1.0));
+                if layer == 0 {
+                    b = proj(
+                        b,
+                        n("shortconv.in_proj.weight"),
+                        [hs, 3 * hs],
+                        values(hs * 3 * hs, 0.12, 0.0),
+                    );
+                    b = proj(
+                        b,
+                        n("shortconv.out_proj.weight"),
+                        [hs, hs],
+                        values(hs * hs, 0.12, 0.0),
+                    );
+                    b = b.tensor_f32(
+                        n("shortconv.conv.weight"),
+                        &[3, hs],
+                        &values(3 * hs, 0.3, 0.0),
+                    );
+                } else {
+                    b = proj(b, n("attn_q.weight"), [hs, hs], values(hs * hs, 0.12, 0.0));
+                    b = proj(
+                        b,
+                        n("attn_k.weight"),
+                        [hs, kv_dim],
+                        values(hs * kv_dim, 0.12, 0.0),
+                    );
+                    b = proj(
+                        b,
+                        n("attn_v.weight"),
+                        [hs, kv_dim],
+                        values(hs * kv_dim, 0.12, 0.0),
+                    );
+                    b = proj(
+                        b,
+                        n("attn_output.weight"),
+                        [hs, hs],
+                        values(hs * hs, 0.12, 0.0),
+                    );
+                    b = b
+                        .tensor_f32(n("attn_q_norm.weight"), &[hd], &values(hd, 0.1, 1.0))
+                        .tensor_f32(n("attn_k_norm.weight"), &[hd], &values(hd, 0.1, 1.0));
+                }
+                b = proj(
+                    b,
+                    n("ffn_gate.weight"),
+                    [hs, inter],
+                    values(hs * inter, 0.12, 0.0),
+                );
+                b = proj(
+                    b,
+                    n("ffn_up.weight"),
+                    [hs, inter],
+                    values(hs * inter, 0.12, 0.0),
+                );
+                b = proj(
+                    b,
+                    n("ffn_down.weight"),
+                    [inter, hs],
+                    values(inter * hs, 0.12, 0.0),
+                );
+            }
+            b.build()
+        };
+
+        let model =
+            LfmModel::from_gguf(build_causal_lfm2(false), 64).expect("load causal F32 LFM2");
+        assert!(model.config().is_causal);
+        assert!(model.supports_classifier_lora());
+        assert!(model.bidirectional_needs_float_path());
+        assert!(!model.layer_is_non_causal(1));
+        assert!(!model.layer_is_non_causal(2));
+
+        let cls_w: Vec<f32> = (0..2 * hs)
+            .map(|i| 0.04 * ((i as f32 * 0.29 + 4.3).sin()))
+            .collect();
+        let cls_b = vec![0.1, -0.2];
+        let cls_lora = crate::lora::LoraAdapterWeights::new_classifier_for_testing(
+            cls_w,
+            Some(cls_b),
+            vec!["O".to_string(), "PER".to_string()],
+        );
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let cosine = |a: &[f32], b: &[f32]| -> f32 {
+            let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+            let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+            dot / (na * nb)
+        };
+
+        // Future token mutation `[0, 1, 2]` vs `[0, 1, 3]` must affect token 0 hidden states
+        // and classification logits when classifier LoRA flips `is_causal_for(state)` to false.
+        let mut st_a = InferenceState::from_config(model.config()).unwrap();
+        st_a.lora = Some(std::sync::Arc::clone(&cls_lora));
+        assert!(!model.is_causal_for(&st_a));
+        let mut st_b = InferenceState::from_config(model.config()).unwrap();
+        st_b.lora = Some(std::sync::Arc::clone(&cls_lora));
+        let h_abc = model.hidden_states(&[0, 1, 2], &mut st_a);
+        let h_abd = model.hidden_states(&[0, 1, 3], &mut st_b);
+        assert_eq!(st_a.seq_len, 3);
+        assert_eq!(st_b.seq_len, 3);
+        assert!(
+            max_diff(&h_abc[..hs], &h_abd[..hs]) > 1e-4,
+            "token 0 hidden states ignored future token change under classifier LoRA fallback"
+        );
+
+        let mut st_c = InferenceState::from_config(model.config()).unwrap();
+        st_c.lora = Some(std::sync::Arc::clone(&cls_lora));
+        let mut st_d = InferenceState::from_config(model.config()).unwrap();
+        st_d.lora = Some(std::sync::Arc::clone(&cls_lora));
+        let cls_abc = model.classify_tokens(&[0, 1, 2], &mut st_c).unwrap();
+        let cls_abd = model.classify_tokens(&[0, 1, 3], &mut st_d).unwrap();
+        assert!(
+            max_diff(&cls_abc[..2], &cls_abd[..2]) > 1e-4,
+            "token 0 classifier logits ignored future token change under classifier LoRA fallback"
+        );
+
+        // `forward_prefill` on a 3-layer causal model must diverge between `lora = None` (causal)
+        // and `lora = Some(cls_lora)` (bidirectional fallback through layers 0 and 1).
+        let mut st_causal = InferenceState::from_config(model.config()).unwrap();
+        let mut st_cls = InferenceState::from_config(model.config()).unwrap();
+        st_cls.lora = Some(std::sync::Arc::clone(&cls_lora));
+        let log_causal = model.forward_prefill(&[0, 1, 2], 0, &mut st_causal);
+        let log_cls = model.forward_prefill(&[0, 1, 2], 0, &mut st_cls);
+        assert_eq!(log_causal.len(), vocab);
+        assert_eq!(log_cls.len(), vocab);
+        assert_eq!(st_cls.seq_len, 3);
+        assert!(
+            max_diff(&log_causal, &log_cls) > 1e-4,
+            "forward_prefill stayed causal even with classifier LoRA attached"
+        );
+
+        // TurboQuant + classifier LoRA via fallback must populate compressed KV (never f32 KV)
+        // across every attention layer and still propagate future-token context.
+        let tq = crate::kv_cache::KvCompression::turboquant(7);
+        let mut st_tq1 = InferenceState::from_config(model.config()).unwrap();
+        model.try_reset_kv(&mut st_tq1, &tq, 64).unwrap();
+        st_tq1.lora = Some(std::sync::Arc::clone(&cls_lora));
+        let mut st_tq2 = InferenceState::from_config(model.config()).unwrap();
+        model.try_reset_kv(&mut st_tq2, &tq, 64).unwrap();
+        st_tq2.lora = Some(std::sync::Arc::clone(&cls_lora));
+        let h_tq1 = model.hidden_states(&[0, 1, 2], &mut st_tq1);
+        let h_tq2 = model.hidden_states(&[0, 1, 3], &mut st_tq2);
+        assert!(st_tq1.is_fully_compressed());
+        model.validate_state(&st_tq1, Some(3), true);
+        for attn_layer in [1usize, 2usize] {
+            match &st_tq1.layers[attn_layer] {
+                crate::kv_cache::LayerState::Attention {
+                    key_cache,
+                    value_cache,
+                    compressed_keys: Some(ck),
+                    compressed_values: Some(cv),
+                    ..
+                } => {
+                    assert_eq!(ck.seq_len(), 3);
+                    assert_eq!(cv.seq_len(), 3);
+                    assert!(key_cache.is_empty());
+                    assert!(value_cache.is_empty());
+                }
+                _ => panic!("expected compressed Attention layer state at layer {attn_layer}"),
+            }
+        }
+        assert!(
+            max_diff(&h_tq1[..hs], &h_tq2[..hs]) > 1e-4,
+            "TurboQuant classifier-LoRA fallback ignored future token change"
+        );
+
+        // Quantized `Q8_0` causal LFM2 + classifier LoRA: must take the batched GEMM path on
+        // supported targets, preserve bidirectional sensitivity, and agree with the `F32` fallback.
+        let q8_model =
+            LfmModel::from_gguf(build_causal_lfm2(true), 64).expect("load causal Q8_0 LFM2");
+        assert!(q8_model.config().is_causal);
+        assert!(q8_model.supports_classifier_lora());
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
+        if transformer::batched_gemm_supports(crate::tensor::DType::Q8_0, hs) {
+            assert!(
+                !q8_model.bidirectional_needs_float_path(),
+                "Q8_0 causal LFM2 must take the batched path rather than comparing float against float"
+            );
+        }
+
+        let mut st_q8_a = InferenceState::from_config(q8_model.config()).unwrap();
+        st_q8_a.lora = Some(std::sync::Arc::clone(&cls_lora));
+        let mut st_q8_b = InferenceState::from_config(q8_model.config()).unwrap();
+        st_q8_b.lora = Some(std::sync::Arc::clone(&cls_lora));
+        let h_q8_abc = q8_model.hidden_states(&[0, 1, 2], &mut st_q8_a);
+        let h_q8_abd = q8_model.hidden_states(&[0, 1, 3], &mut st_q8_b);
+        assert!(
+            max_diff(&h_q8_abc[..hs], &h_q8_abd[..hs]) > 1e-4,
+            "Q8_0 token 0 hidden states ignored future token under classifier LoRA"
+        );
+        for tok in 0..3 {
+            let c = cosine(
+                &h_abc[tok * hs..(tok + 1) * hs],
+                &h_q8_abc[tok * hs..(tok + 1) * hs],
+            );
+            assert!(
+                c > 0.99,
+                "token {tok} F32 fallback vs Q8_0 batched cosine {c}"
+            );
+        }
+
+        let mut st_q8_causal = InferenceState::from_config(q8_model.config()).unwrap();
+        let mut st_q8_cls = InferenceState::from_config(q8_model.config()).unwrap();
+        st_q8_cls.lora = Some(std::sync::Arc::clone(&cls_lora));
+        let log_q8_causal = q8_model.forward_prefill(&[0, 1, 2], 0, &mut st_q8_causal);
+        let log_q8_cls = q8_model.forward_prefill(&[0, 1, 2], 0, &mut st_q8_cls);
+        assert!(
+            max_diff(&log_q8_causal, &log_q8_cls) > 1e-4,
+            "Q8_0 forward_prefill stayed causal with classifier LoRA attached"
+        );
+        let prefill_cos = cosine(&log_cls, &log_q8_cls);
+        assert!(
+            prefill_cos > 0.99,
+            "forward_prefill F32 fallback vs Q8_0 batched cosine {prefill_cos}"
+        );
+    }
+
+    #[test]
+    fn lfm2_pos0_raw_inference_state_and_cleared_conv_scratch_succeed() {
+        let hs = 32usize;
+        let inter = 64usize;
+        let hd = hs / 4;
+        let vocab = 8usize;
+        let attn_only_gguf = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "lfm2")
+            .kv_u32("lfm2.block_count", 1)
+            .kv_u32("lfm2.embedding_length", hs as u32)
+            .kv_u32("lfm2.feed_forward_length", inter as u32)
+            .kv_u32("lfm2.attention.head_count", 4)
+            .kv_i32_array("lfm2.attention.head_count_kv", vec![2])
+            .kv_u32("lfm2.attention.key_length", hd as u32)
+            .kv_u32("lfm2.attention.value_length", hd as u32)
+            .kv_f32("lfm2.attention.layer_norm_rms_epsilon", 1e-5)
+            .kv_f32("lfm2.rope.freq_base", 10_000.0)
+            .kv_u32("lfm2.context_length", 32)
+            .kv_u32("lfm2.vocab_size", vocab as u32)
+            .tensor_f32("token_embd.weight", &[hs, vocab], &vec![0.02; hs * vocab])
+            .tensor_f32("output_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.0.attn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.0.ffn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.0.attn_q.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32(
+                "blk.0.attn_k.weight",
+                &[hs, 2 * hd],
+                &vec![0.01; hs * 2 * hd],
+            )
+            .tensor_f32(
+                "blk.0.attn_v.weight",
+                &[hs, 2 * hd],
+                &vec![0.01; hs * 2 * hd],
+            )
+            .tensor_f32("blk.0.attn_output.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.0.attn_q_norm.weight", &[hd], &vec![1.0; hd])
+            .tensor_f32("blk.0.attn_k_norm.weight", &[hd], &vec![1.0; hd])
+            .tensor_f32(
+                "blk.0.ffn_gate.weight",
+                &[hs, inter],
+                &vec![0.01; hs * inter],
+            )
+            .tensor_f32("blk.0.ffn_up.weight", &[hs, inter], &vec![0.01; hs * inter])
+            .tensor_f32(
+                "blk.0.ffn_down.weight",
+                &[inter, hs],
+                &vec![0.01; inter * hs],
+            )
+            .build();
+        let attn_model = LfmModel::from_gguf(attn_only_gguf, 32).unwrap();
+        let mut ref_st = InferenceState::from_config(attn_model.config()).unwrap();
+        let mut raw_st = InferenceState::new(attn_model.config().n_layers);
+        assert_eq!(
+            attn_model.forward(&[1], 0, &mut raw_st),
+            attn_model.forward(&[1], 0, &mut ref_st)
+        );
+        assert_eq!(raw_st.seq_len, 1);
+
+        let mut raw_prefill = InferenceState::new(attn_model.config().n_layers);
+        let mut ref_prefill = InferenceState::from_config(attn_model.config()).unwrap();
+        assert_eq!(
+            attn_model.forward_prefill(&[1, 2], 0, &mut raw_prefill),
+            attn_model.forward_prefill(&[1, 2], 0, &mut ref_prefill)
+        );
+
+        let mut raw_emb = InferenceState::new(attn_model.config().n_layers);
+        let mut ref_emb = InferenceState::from_config(attn_model.config()).unwrap();
+        assert_eq!(
+            attn_model.forward_embedding(&[1], 0, &mut raw_emb),
+            attn_model.forward_embedding(&[1], 0, &mut ref_emb)
+        );
+        assert_eq!(raw_emb.scratch.logits.capacity(), 0);
+
+        let conv_model = LfmModel::from_gguf(tiny_cpu_lfm3_gguf(32, 64, 8), 32).unwrap();
+        let mut conv_ref = InferenceState::from_config(conv_model.config()).unwrap();
+        let mut conv_cleared = InferenceState::from_config(conv_model.config()).unwrap();
+        conv_cleared.scratch = InferenceState::new(conv_model.config().n_layers).scratch;
+        assert_eq!(
+            conv_model.forward(&[1], 0, &mut conv_cleared),
+            conv_model.forward(&[1], 0, &mut conv_ref)
+        );
+
+        let r_ovf = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut st = InferenceState::from_config(attn_model.config()).unwrap();
+            let _ = attn_model.forward_prefill_from_embeddings(&[], usize::MAX, 0, &mut st);
+        }));
+        let msg_ovf = panic_msg(r_ovf.expect_err("n_tokens * hidden_size overflow must panic"));
+        assert!(msg_ovf.contains("overflow"), "{msg_ovf}");
+
+        // Classifier-LoRA prefill (`!is_causal_for`) must force `ubatch = 0` and reject `start_pos > 0`.
+        let cls_lora = crate::lora::LoraAdapterWeights::new_classifier_for_testing(
+            vec![0.1f32; 2 * hs],
+            None,
+            vec!["a".into(), "b".into()],
+        );
+        let mut st_chunked = InferenceState::from_config(attn_model.config()).unwrap();
+        let mut st_single = InferenceState::from_config(attn_model.config()).unwrap();
+        st_chunked.lora = Some(cls_lora.clone());
+        st_single.lora = Some(cls_lora.clone());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (done_c, log_c) = <LfmModel as Model>::forward_prefill_chunked(
+            &attn_model,
+            &[1, 2, 3, 4],
+            0,
+            &mut st_chunked,
+            1,
+            &cancel,
+        );
+        let (done_s, log_s) = <LfmModel as Model>::forward_prefill_chunked(
+            &attn_model,
+            &[1, 2, 3, 4],
+            0,
+            &mut st_single,
+            0,
+            &cancel,
+        );
+        assert_eq!(done_c, 4);
+        assert_eq!(done_s, 4);
+        assert_eq!(log_c, log_s);
+
+        // Bidirectional attention fallback (`cls_lora`) must also ensure decode scratch
+        // on raw `InferenceState::new` and cleared `state.scratch` without OOB panics.
+        for use_cleared in [false, true] {
+            let mk_state = || {
+                let mut st = if use_cleared {
+                    let mut s = InferenceState::from_config(attn_model.config()).unwrap();
+                    s.scratch = InferenceState::new(attn_model.config().n_layers).scratch;
+                    s
+                } else {
+                    InferenceState::new(attn_model.config().n_layers)
+                };
+                st.lora = Some(cls_lora.clone());
+                st
+            };
+            let mut st_raw_p = mk_state();
+            let mut st_ref_p = InferenceState::from_config(attn_model.config()).unwrap();
+            st_ref_p.lora = Some(cls_lora.clone());
+            assert_eq!(
+                attn_model.forward_prefill(&[1, 2], 0, &mut st_raw_p),
+                attn_model.forward_prefill(&[1, 2], 0, &mut st_ref_p)
+            );
+            let mut st_raw_all = mk_state();
+            let mut st_ref_all = InferenceState::from_config(attn_model.config()).unwrap();
+            st_ref_all.lora = Some(cls_lora.clone());
+            assert_eq!(
+                attn_model.forward_prefill_logits_all(&[1, 2], 0, &mut st_raw_all),
+                attn_model.forward_prefill_logits_all(&[1, 2], 0, &mut st_ref_all)
+            );
+            let mut st_raw_h = mk_state();
+            let mut st_ref_h = InferenceState::from_config(attn_model.config()).unwrap();
+            st_ref_h.lora = Some(cls_lora.clone());
+            assert_eq!(
+                attn_model.hidden_states(&[1, 2], &mut st_raw_h),
+                attn_model.hidden_states(&[1, 2], &mut st_ref_h)
+            );
+        }
+
+        let r_start = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut st_bad = InferenceState::from_config(attn_model.config()).unwrap();
+            let _ = attn_model.forward_prefill(&[1, 2], 0, &mut st_bad);
+            st_bad.lora = Some(cls_lora.clone());
+            let _ = attn_model.forward_prefill(&[3, 4], 2, &mut st_bad);
+        }));
+        let msg_start =
+            panic_msg(r_start.expect_err("classifier-LoRA prefill with start_pos > 0 must panic"));
+        assert!(msg_start.contains("start_pos == 0"), "{msg_start}");
+
+        let mut st_bad_all = InferenceState::from_config(attn_model.config()).unwrap();
+        let _ = attn_model.forward_prefill(&[1, 2], 0, &mut st_bad_all);
+        st_bad_all.lora = Some(cls_lora.clone());
+        st_bad_all.prefill_scratch.normed = Vec::with_capacity(
+            crate::kv_cache::PrefillScratch::RELEASE_THRESHOLD_BYTES / std::mem::size_of::<f32>()
+                + 1,
+        );
+        let r_all_start = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = attn_model.forward_prefill_logits_all(&[3, 4], 2, &mut st_bad_all);
+        }));
+        let msg_all_start = panic_msg(r_all_start.expect_err(
+            "classifier-LoRA forward_prefill_logits_all with start_pos > 0 must panic",
+        ));
+        assert!(msg_all_start.contains("start_pos == 0"), "{msg_all_start}");
+        assert!(
+            st_bad_all.prefill_scratch.normed.capacity() > 0,
+            "start_pos == 0 guard must fire before release_if_large()"
+        );
+
+        let hs = attn_model.config().hidden_size;
+        let r_emb_start = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut st_bad_emb = InferenceState::from_config(attn_model.config()).unwrap();
+            let _ = attn_model.forward_prefill(&[1, 2], 0, &mut st_bad_emb);
+            st_bad_emb.lora = Some(cls_lora);
+            let _ = attn_model.forward_prefill_from_embeddings(
+                &vec![0.1f32; 2 * hs],
+                2,
+                2,
+                &mut st_bad_emb,
+            );
+        }));
+        let msg_emb_start = panic_msg(r_emb_start.expect_err(
+            "classifier-LoRA forward_prefill_from_embeddings with start_pos > 0 must panic",
+        ));
+        assert!(msg_emb_start.contains("start_pos == 0"), "{msg_emb_start}");
+    }
+
+    #[test]
+    fn non_causal_lfm3_forces_single_pass_ubatch_and_rejects_nonzero_start_pos() {
+        let mut gguf = tiny_cpu_lfm3_gguf(32, 64, 8);
+        gguf.metadata.insert(
+            "lfm3.attention.causal".into(),
+            crate::gguf::GgufValue::Bool(false),
+        );
+        gguf.metadata.insert(
+            "lfm3.decision.type".into(),
+            crate::gguf::GgufValue::String("lfm3-d1".into()),
+        );
+        let model = std::sync::Arc::new(LfmModel::from_gguf_no_repack(gguf, 32).unwrap());
+        assert!(!model.config().is_causal);
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut st_c = InferenceState::from_config(model.config()).unwrap();
+        let mut st_s = InferenceState::from_config(model.config()).unwrap();
+        let (done_c, log_c) = <LfmModel as Model>::forward_prefill_chunked(
+            &*model,
+            &[1, 2, 3, 4],
+            0,
+            &mut st_c,
+            1,
+            &cancel,
+        );
+        let (done_s, log_s) = <LfmModel as Model>::forward_prefill_chunked(
+            &*model,
+            &[1, 2, 3, 4],
+            0,
+            &mut st_s,
+            0,
+            &cancel,
+        );
+        assert_eq!(done_c, 4);
+        assert_eq!(done_s, 4);
+        assert_eq!(log_c, log_s);
+
+        let tok = std::sync::Arc::new(crate::tokenizer::BpeTokenizer::empty_for_test());
+        let cfg = crate::session::SessionConfig {
+            ubatch_size: 1,
+            ..crate::session::SessionConfig::default()
+        };
+        let mut sess_tok = crate::session::Session::new(
+            model.clone(),
+            tok.clone(),
+            crate::session::ModalityCapabilities::text_only(),
+            cfg.clone(),
+        )
+        .unwrap();
+        sess_tok.append_tokens(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(sess_tok.position(), 4);
+
+        let mut sess_emb = crate::session::Session::new(
+            model.clone(),
+            tok,
+            crate::session::ModalityCapabilities::text_only(),
+            cfg,
+        )
+        .unwrap();
+        sess_emb
+            .append_embeddings(&vec![0.1f32; 4 * 32], 4)
+            .unwrap();
+        assert_eq!(sess_emb.position(), 4);
+
+        let r_pos = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut st_bad = InferenceState::from_config(model.config()).unwrap();
+            let _ = model.forward_prefill(&[1, 2], 0, &mut st_bad);
+            let _ = model.forward_prefill(&[3, 4], 2, &mut st_bad);
+        }));
+        let msg_pos =
+            panic_msg(r_pos.expect_err("non-causal LFM3 prefill with start_pos > 0 must panic"));
+        assert!(msg_pos.contains("start_pos == 0"), "{msg_pos}");
+
+        let mut st_bad_all = InferenceState::from_config(model.config()).unwrap();
+        let _ = model.forward_prefill(&[1, 2], 0, &mut st_bad_all);
+        st_bad_all.prefill_scratch.normed = Vec::with_capacity(
+            crate::kv_cache::PrefillScratch::RELEASE_THRESHOLD_BYTES / std::mem::size_of::<f32>()
+                + 1,
+        );
+        let r_all = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = model.forward_prefill_logits_all(&[3, 4], 2, &mut st_bad_all);
+        }));
+        let msg_all = panic_msg(r_all.expect_err(
+            "non-causal LFM3 forward_prefill_logits_all with start_pos > 0 must panic",
+        ));
+        assert!(msg_all.contains("start_pos == 0"), "{msg_all}");
+        assert!(
+            st_bad_all.prefill_scratch.normed.capacity() > 0,
+            "start_pos == 0 guard must fire before release_if_large()"
+        );
+
+        let r_emb = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut st_bad_emb = InferenceState::from_config(model.config()).unwrap();
+            let _ = model.forward_prefill(&[1, 2], 0, &mut st_bad_emb);
+            let _ =
+                model.forward_prefill_from_embeddings(&vec![0.1f32; 2 * 32], 2, 2, &mut st_bad_emb);
+        }));
+        let msg_emb = panic_msg(r_emb.expect_err(
+            "non-causal LFM3 forward_prefill_from_embeddings with start_pos > 0 must panic",
+        ));
+        assert!(msg_emb.contains("start_pos == 0"), "{msg_emb}");
+
+        let r_emb_chunk = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut st_bad_chunk = InferenceState::from_config(model.config()).unwrap();
+            let _ = model.forward_prefill(&[1, 2], 0, &mut st_bad_chunk);
+            let _ = model.forward_prefill_from_embeddings_chunk(
+                &vec![0.1f32; 2 * 32],
+                2,
+                2,
+                &mut st_bad_chunk,
+                false,
+            );
+        }));
+        let msg_emb_chunk = panic_msg(r_emb_chunk.expect_err(
+            "non-causal LFM3 forward_prefill_from_embeddings_chunk with start_pos > 0 must panic",
+        ));
+        assert!(msg_emb_chunk.contains("start_pos == 0"), "{msg_emb_chunk}");
+    }
+
+    #[test]
+    fn bidirectional_lfm2_shortconv_lora_fallback_and_chunking_contract() {
+        use std::sync::atomic::AtomicBool;
+        let model = LfmModel::from_gguf(
+            super::bidirectional_float_tests::bidirectional_gguf(false),
+            64,
+        )
+        .unwrap();
+        assert!(!model.config().is_causal);
+        assert!(model.supports_lora());
+        assert!(model.supports_classifier_lora());
+
+        let tokens = [1u32, 2, 3, 4];
+        let mut st_full = InferenceState::from_config(model.config()).unwrap();
+        let want = model.forward_prefill(&tokens, 0, &mut st_full);
+
+        // Model::forward_prefill_chunked must force `ubatch = 0` when `!config.is_causal`.
+        let mut st_chunk = InferenceState::from_config(model.config()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (done, got_chunk) = <LfmModel as Model>::forward_prefill_chunked(
+            &model,
+            &tokens,
+            0,
+            &mut st_chunk,
+            2,
+            &cancel,
+        );
+        assert_eq!(done, tokens.len());
+        assert_eq!(got_chunk.as_deref(), Some(want.as_slice()));
+        assert_eq!(st_chunk.seq_len, tokens.len());
+
+        // Non-zero start_pos on bidirectional LFM2 prefill must panic rather than silently shifting.
+        let r_pos = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut st_nz = InferenceState::from_config(model.config()).unwrap();
+            let _ = model.forward_prefill(&tokens[..1], 0, &mut st_nz);
+            let _ = model.forward_prefill(&tokens[..2], 1, &mut st_nz);
+        }));
+        let msg_pos =
+            panic_msg(r_pos.expect_err("bidirectional prefill with start_pos != 0 must panic"));
+        assert!(msg_pos.contains("start_pos"), "{msg_pos}");
+
+        // With `F32` weights (`need_block_fallback == true`) + attached LoRA, conv layers must
+        // execute `forward_conv_bidir_batch` cleanly and match non-LoRA bidirectional output.
+        let mut st_lora = InferenceState::from_config(model.config()).unwrap();
+        st_lora.lora = Some(crate::lora::LoraAdapterWeights::new_classifier_for_testing(
+            vec![0.0; 2],
+            None,
+            vec!["c".into()],
+        ));
+        let got_lora = model.forward_prefill(&tokens, 0, &mut st_lora);
+        assert_eq!(got_lora, want);
     }
 }

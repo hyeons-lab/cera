@@ -1959,6 +1959,14 @@ fn lfm3_resets_on_a_turboquant_request_but_lfm2_refuses_it() {
         InferenceState::from_config_capped(&lfm2.config, &KvCompression::None, 64).unwrap();
     let err = lfm2.try_reset_kv(&mut state, &tq, 64).unwrap_err();
     assert!(err.to_string().contains("TurboQuant"), "{err}");
+
+    let err_f16 = lfm2
+        .try_reset_kv(&mut state, &KvCompression::F16, 64)
+        .unwrap_err();
+    assert!(
+        err_f16.to_string().contains("f16 KV cache") || err_f16.to_string().contains("Unsupported"),
+        "{err_f16}"
+    );
 }
 
 /// The host-RoPE route (`CERA_HEXAGON_CPU_ROPE=1`) rotates lfm3's global layer with the
@@ -2816,8 +2824,9 @@ fn lfm3_d1_all_backends_match_cpu() {
 
         let emb = gpu.embed_token_rows(&tokens).unwrap();
         let mut bidir_s = InferenceState::from_config(Model::config(&gpu)).unwrap();
-        let got_bidir_logits =
-            gpu.bidirectional_prefill_logits_locked(&emb, tokens.len(), &mut bidir_s, true, true);
+        let got_bidir_logits = gpu
+            .bidirectional_prefill_logits_locked(&emb, tokens.len(), &mut bidir_s, true, true)
+            .0;
         check_cosine(
             "wgpu d1 bidirectional_prefill_logits",
             &cpu_logits,

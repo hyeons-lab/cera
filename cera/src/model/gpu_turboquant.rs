@@ -956,15 +956,18 @@ impl TqGpuCache {
         values_blob: &[u8],
     ) -> Option<usize> {
         let l = self.layer(layer)?;
-        let keys = decode_compressed_keys(keys_blob)?;
-        let values = decode_compressed_values(values_blob)?;
-        // Shape gate lives on `TqLayout` so both GPU backends apply the same one.
-        let seq_len = self
-            .layout
-            .blobs_match(&keys, &values, l.n_kv_heads, self.max_seq_len)?;
+        // Shape gate lives on `TqLayout` so both GPU backends validate headers before decoding.
+        let seq_len = self.layout.validate_restore_headers(
+            keys_blob,
+            values_blob,
+            l.n_kv_heads,
+            self.max_seq_len,
+        )?;
         if seq_len == 0 {
             return Some(0);
         }
+        let keys = decode_compressed_keys(keys_blob)?;
+        let values = decode_compressed_values(values_blob)?;
 
         let pw = self.layout.polar_words;
         let jw = self.layout.jl_words;

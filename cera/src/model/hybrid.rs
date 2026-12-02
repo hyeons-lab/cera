@@ -95,7 +95,10 @@ impl HybridModel {
             .get_u32(&format!("{prefix}.attention.head_count"))
             .unwrap_or(1) as usize;
 
-        ensure!(n_layers > 0, "block_count must be > 0");
+        ensure!(
+            n_layers > 0 && n_layers <= 512,
+            "block_count {n_layers} out of supported range 1..=512"
+        );
         ensure!(hidden_size > 0, "embedding_length must be > 0");
         ensure!(
             hidden_size.is_multiple_of(32),
@@ -130,7 +133,10 @@ impl HybridModel {
             .get_u32(&format!("{prefix}.attention.key_length"))
             .map(|v| v as usize)
             .unwrap_or_else(|| hidden_size.checked_div(n_heads).unwrap_or(hidden_size));
-        ensure!(head_dim > 0, "head_dim must be > 0");
+        ensure!(
+            head_dim > 0 && head_dim.is_multiple_of(2),
+            "head_dim ({head_dim}) must be a positive even integer"
+        );
 
         let vocab_size = match gguf.get_u32(&format!("{prefix}.vocab_size")) {
             Some(v) => v as usize,
@@ -148,16 +154,27 @@ impl HybridModel {
             }
         };
 
+        ensure!(vocab_size > 0, "vocab_size must be > 0");
+
         let gguf_max_seq_len = gguf
             .get_u32(&format!("{prefix}.context_length"))
             .unwrap_or(2048) as usize;
         let max_seq_len = context_size.min(gguf_max_seq_len);
+        ensure!(max_seq_len > 0, "max_seq_len must be > 0");
         let rope_theta = gguf
             .get_f32(&format!("{prefix}.rope.freq_base"))
             .unwrap_or(10000.0);
+        ensure!(
+            rope_theta.is_finite() && rope_theta > 0.0,
+            "rope_theta must be positive and finite: {rope_theta}"
+        );
         let rms_norm_eps = gguf
             .get_f32(&format!("{prefix}.attention.layer_norm_rms_epsilon"))
             .unwrap_or(1e-5);
+        ensure!(
+            rms_norm_eps.is_finite() && rms_norm_eps > 0.0,
+            "rms_norm_eps must be positive and finite: {rms_norm_eps}"
+        );
 
         let scalars = ScalarMultipliers::from_gguf(&gguf, prefix, n_layers, hidden_size)?;
 
@@ -247,6 +264,16 @@ impl HybridModel {
                     BlockType::Attention
                 }
             };
+            if matches!(
+                bt,
+                BlockType::Attention | BlockType::ParallelAttentionMamba2
+            ) {
+                let kv_heads = kv_heads_per_layer[i];
+                ensure!(
+                    kv_heads > 0 && n_heads.is_multiple_of(kv_heads),
+                    "blk.{i} attention head_count ({n_heads}) must be a positive multiple of head_count_kv ({kv_heads})"
+                );
+            }
             block_types.push(bt);
         }
 
@@ -256,10 +283,15 @@ impl HybridModel {
             RopeType::Norm
         };
 
-        let rope_freqs = gguf
-            .get_tensor("rope_freqs.weight")
-            .ok()
-            .map(|t| t.to_f32_vec());
+        let rope_freqs = gguf.load_optional_f32_vec("rope_freqs.weight")?;
+        if let Some(ref freqs) = rope_freqs {
+            ensure!(
+                freqs.len() == head_dim / 2 && freqs.iter().all(|v| v.is_finite() && *v > 0.0),
+                "rope_freqs.weight length {} must equal head_dim/2 ({}) and contain positive finite values",
+                freqs.len(),
+                head_dim / 2
+            );
+        }
 
         let config = ModelConfig {
             architecture: arch.clone(),
@@ -283,7 +315,7 @@ impl HybridModel {
             class_labels: Vec::new(),
         };
 
-        let output_norm_weight = gguf.get_tensor("output_norm.weight")?.to_f32_vec();
+        let output_norm_weight = gguf.load_f32_vec("output_norm.weight")?;
         ensure!(
             output_norm_weight.len() == hidden_size,
             "output_norm.weight length {} does not match hidden_size {hidden_size}",
@@ -314,9 +346,7 @@ impl HybridModel {
             let has_attn = bt == BlockType::Attention || bt == BlockType::ParallelAttentionMamba2;
             let has_ssm = bt == BlockType::Mamba2 || bt == BlockType::ParallelAttentionMamba2;
 
-            let attn_norm = gguf
-                .get_tensor(&format!("blk.{i}.attn_norm.weight"))?
-                .to_f32_vec();
+            let attn_norm = gguf.load_f32_vec(&format!("blk.{i}.attn_norm.weight"))?;
             ensure!(
                 attn_norm.len() == hidden_size,
                 "blk.{i}.attn_norm.weight length {} does not match hidden_size {hidden_size}",
@@ -324,10 +354,10 @@ impl HybridModel {
             );
             attn_norm_weights.push(attn_norm);
 
-            let ffn_norm = gguf
-                .get_tensor(&format!("blk.{i}.ffn_norm.weight"))
-                .or_else(|_| gguf.get_tensor(&format!("blk.{i}.ffn_norm")))?
-                .to_f32_vec();
+            let ffn_norm = gguf.load_first_f32_vec(&[
+                format!("blk.{i}.ffn_norm.weight"),
+                format!("blk.{i}.ffn_norm"),
+            ])?;
             ensure!(
                 ffn_norm.len() == hidden_size,
                 "blk.{i}.ffn_norm.weight length {} does not match hidden_size {hidden_size}",
@@ -338,9 +368,7 @@ impl HybridModel {
             // SSM tensors
             if has_ssm {
                 let conv_dim = d_inner + 2 * n_group * d_state;
-                let conv1d_w = gguf
-                    .get_tensor(&format!("blk.{i}.ssm_conv1d.weight"))?
-                    .to_f32_vec();
+                let conv1d_w = gguf.load_f32_vec(&format!("blk.{i}.ssm_conv1d.weight"))?;
                 ensure!(
                     conv1d_w.len() == conv_dim * d_conv,
                     "blk.{i}.ssm_conv1d.weight length {} does not match expected conv_dim * d_conv ({})",
@@ -349,10 +377,7 @@ impl HybridModel {
                 );
                 ssm_conv1d_weights.push(Some(conv1d_w));
 
-                let conv1d_b = gguf
-                    .get_tensor(&format!("blk.{i}.ssm_conv1d.bias"))
-                    .ok()
-                    .map(|t| t.to_f32_vec());
+                let conv1d_b = gguf.load_optional_f32_vec(&format!("blk.{i}.ssm_conv1d.bias"))?;
                 if let Some(ref b) = conv1d_b {
                     ensure!(
                         b.len() == conv_dim,
@@ -362,9 +387,7 @@ impl HybridModel {
                 }
                 ssm_conv1d_biases.push(conv1d_b);
 
-                let dt_b = gguf
-                    .get_tensor(&format!("blk.{i}.ssm_dt.bias"))?
-                    .to_f32_vec();
+                let dt_b = gguf.load_f32_vec(&format!("blk.{i}.ssm_dt.bias"))?;
                 ensure!(
                     dt_b.len() == dt_rank,
                     "blk.{i}.ssm_dt.bias length {} does not match dt_rank ({dt_rank})",
@@ -372,10 +395,10 @@ impl HybridModel {
                 );
                 ssm_dt_biases.push(Some(dt_b));
 
-                let a = gguf
-                    .get_tensor(&format!("blk.{i}.ssm_a"))
-                    .or_else(|_| gguf.get_tensor(&format!("blk.{i}.ssm_a.weight")))?
-                    .to_f32_vec();
+                let a = gguf.load_first_f32_vec(&[
+                    format!("blk.{i}.ssm_a"),
+                    format!("blk.{i}.ssm_a.weight"),
+                ])?;
                 ensure!(
                     a.len() == dt_rank,
                     "blk.{i}.ssm_a length {} does not match dt_rank ({dt_rank})",
@@ -383,10 +406,10 @@ impl HybridModel {
                 );
                 ssm_a_weights.push(Some(a));
 
-                let d = gguf
-                    .get_tensor(&format!("blk.{i}.ssm_d"))
-                    .or_else(|_| gguf.get_tensor(&format!("blk.{i}.ssm_d.weight")))?
-                    .to_f32_vec();
+                let d = gguf.load_first_f32_vec(&[
+                    format!("blk.{i}.ssm_d"),
+                    format!("blk.{i}.ssm_d.weight"),
+                ])?;
                 ensure!(
                     d.len() == dt_rank,
                     "blk.{i}.ssm_d length {} does not match dt_rank ({dt_rank})",
@@ -394,11 +417,10 @@ impl HybridModel {
                 );
                 ssm_d_weights.push(Some(d));
 
-                let norm = gguf
-                    .get_tensor(&format!("blk.{i}.ssm_norm.weight"))
-                    .or_else(|_| gguf.get_tensor(&format!("blk.{i}.ssm_norm")))
-                    .ok()
-                    .map(|t| t.to_f32_vec());
+                let norm = gguf.load_first_optional_f32_vec(&[
+                    format!("blk.{i}.ssm_norm.weight"),
+                    format!("blk.{i}.ssm_norm"),
+                ])?;
                 if let Some(ref w) = norm {
                     let group_size = d_inner / n_group;
                     ensure!(
@@ -417,61 +439,48 @@ impl HybridModel {
                 ssm_norm_weights.push(None);
             }
 
-            // Attention biases
-            if has_attn {
-                attn_q_bias.push(
-                    gguf.get_tensor(&format!("blk.{i}.attn_q.bias"))
-                        .ok()
-                        .map(|t| t.to_f32_vec()),
-                );
-                attn_k_bias.push(
-                    gguf.get_tensor(&format!("blk.{i}.attn_k.bias"))
-                        .ok()
-                        .map(|t| t.to_f32_vec()),
-                );
-                attn_v_bias.push(
-                    gguf.get_tensor(&format!("blk.{i}.attn_v.bias"))
-                        .ok()
-                        .map(|t| t.to_f32_vec()),
-                );
-                attn_out_bias.push(
-                    gguf.get_tensor(&format!("blk.{i}.attn_output.bias"))
-                        .ok()
-                        .map(|t| t.to_f32_vec()),
-                );
-            } else {
-                attn_q_bias.push(None);
-                attn_k_bias.push(None);
-                attn_v_bias.push(None);
-                attn_out_bias.push(None);
-            }
-
             // FFN biases
-            ffn_gate_bias.push(
-                gguf.get_tensor(&format!("blk.{i}.ffn_gate.bias"))
-                    .ok()
-                    .map(|t| t.to_f32_vec()),
-            );
-            ffn_up_bias.push(
-                gguf.get_tensor(&format!("blk.{i}.ffn_up.bias"))
-                    .ok()
-                    .map(|t| t.to_f32_vec()),
-            );
-            ffn_down_bias.push(
-                gguf.get_tensor(&format!("blk.{i}.ffn_down.bias"))
-                    .ok()
-                    .map(|t| t.to_f32_vec()),
-            );
+            let fg_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.ffn_gate.bias"))?;
+            if let Some(ref b) = fg_bias {
+                ensure!(
+                    b.len() == intermediate_size,
+                    "blk.{i}.ffn_gate.bias length {} != intermediate_size {intermediate_size}",
+                    b.len()
+                );
+            }
+            let fu_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.ffn_up.bias"))?;
+            if let Some(ref b) = fu_bias {
+                ensure!(
+                    b.len() == intermediate_size,
+                    "blk.{i}.ffn_up.bias length {} != intermediate_size {intermediate_size}",
+                    b.len()
+                );
+            }
+            let fd_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.ffn_down.bias"))?;
+            if let Some(ref b) = fd_bias {
+                ensure!(
+                    b.len() == hidden_size,
+                    "blk.{i}.ffn_down.bias length {} != hidden_size {hidden_size}",
+                    b.len()
+                );
+            }
+            ffn_gate_bias.push(fg_bias);
+            ffn_up_bias.push(fu_bias);
+            ffn_down_bias.push(fd_bias);
 
-            // Layer weight refs
+            // Layer weight refs & attention biases
             let (attn_q, attn_k, attn_v, attn_output) = if has_attn {
                 let q = transformer::resolve_weight(&gguf, &format!("blk.{i}.attn_q.weight"))?;
                 let k = transformer::resolve_weight(&gguf, &format!("blk.{i}.attn_k.weight"))?;
                 let v = transformer::resolve_weight(&gguf, &format!("blk.{i}.attn_v.weight"))?;
                 let out =
                     transformer::resolve_weight(&gguf, &format!("blk.{i}.attn_output.weight"))?;
-                let q_dim = n_heads * head_dim;
-                let kv_dim = kv_heads_per_layer[i] * head_dim;
+                let q_dim = n_heads
+                    .checked_mul(head_dim)
+                    .context("hybrid q_dim overflow")?;
+                let kv_dim = kv_heads_per_layer[i]
+                    .checked_mul(head_dim)
+                    .context("hybrid kv_dim overflow")?;
                 ensure!(
                     q.k == hidden_size && q.m == q_dim,
                     "blk.{i}.attn_q shape mismatch: expected ({q_dim}, {hidden_size}), got ({}, {})",
@@ -496,8 +505,48 @@ impl HybridModel {
                     out.m,
                     out.k
                 );
+                let q_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.attn_q.bias"))?;
+                if let Some(ref b) = q_bias {
+                    ensure!(
+                        b.len() == q_dim,
+                        "blk.{i}.attn_q.bias length {} != q_dim {q_dim}",
+                        b.len()
+                    );
+                }
+                let k_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.attn_k.bias"))?;
+                if let Some(ref b) = k_bias {
+                    ensure!(
+                        b.len() == kv_dim,
+                        "blk.{i}.attn_k.bias length {} != kv_dim {kv_dim}",
+                        b.len()
+                    );
+                }
+                let v_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.attn_v.bias"))?;
+                if let Some(ref b) = v_bias {
+                    ensure!(
+                        b.len() == kv_dim,
+                        "blk.{i}.attn_v.bias length {} != kv_dim {kv_dim}",
+                        b.len()
+                    );
+                }
+                let out_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.attn_output.bias"))?;
+                if let Some(ref b) = out_bias {
+                    ensure!(
+                        b.len() == hidden_size,
+                        "blk.{i}.attn_output.bias length {} != hidden_size {hidden_size}",
+                        b.len()
+                    );
+                }
+                attn_q_bias.push(q_bias);
+                attn_k_bias.push(k_bias);
+                attn_v_bias.push(v_bias);
+                attn_out_bias.push(out_bias);
                 (Some(q), Some(k), Some(v), Some(out))
             } else {
+                attn_q_bias.push(None);
+                attn_k_bias.push(None);
+                attn_v_bias.push(None);
+                attn_out_bias.push(None);
                 (None, None, None, None)
             };
 
@@ -564,7 +613,7 @@ impl HybridModel {
             embd_ref.m,
             embd_ref.k
         );
-        let output_ref = transformer::resolve_weight(&gguf, "output.weight").ok();
+        let output_ref = transformer::try_resolve_weight(&gguf, "output.weight")?;
         if let Some(ref out) = output_ref {
             ensure!(
                 out.k == hidden_size && out.m >= vocab_size,
@@ -963,10 +1012,12 @@ impl HybridModel {
 impl Model for HybridModel {
     fn forward(&self, tokens: &[u32], pos: usize, state: &mut InferenceState) -> Vec<f32> {
         assert_eq!(tokens.len(), 1, "forward() expects exactly 1 token");
-        assert_eq!(
-            pos, state.seq_len,
-            "forward: pos ({pos}) must match state.seq_len ({})",
-            state.seq_len
+        super::assert_valid_forward_state("HybridModel", state, &self.config, Some(pos), false);
+        super::assert_valid_token(
+            tokens[0],
+            self.config.vocab_size,
+            self.embd_ref.m,
+            "HybridModel::forward",
         );
         let hidden = self.forward_token(tokens[0] as usize, pos, state);
         self.project_logits(&hidden, state)
@@ -982,10 +1033,18 @@ impl Model for HybridModel {
             !tokens.is_empty(),
             "forward_prefill requires at least one token"
         );
-        assert_eq!(
-            start_pos, state.seq_len,
-            "start_pos ({start_pos}) must match state.seq_len ({})",
-            state.seq_len
+        super::assert_valid_forward_state(
+            "HybridModel",
+            state,
+            &self.config,
+            Some(start_pos),
+            false,
+        );
+        super::assert_valid_tokens(
+            tokens,
+            self.config.vocab_size,
+            self.embd_ref.m,
+            "HybridModel::forward_prefill",
         );
         let mut last_hidden = Vec::new();
         for (i, &token) in tokens.iter().enumerate() {
@@ -1008,6 +1067,10 @@ impl Model for HybridModel {
         true
     }
 
+    fn supports_classifier_lora(&self) -> bool {
+        false
+    }
+
     fn supports_all_logits(&self) -> bool {
         false
     }
@@ -1026,7 +1089,7 @@ impl Model for HybridModel {
         state: &InferenceState,
         len: usize,
     ) -> Result<(), crate::kv_cache::KvRewindError> {
-        state.check_truncate_to(len)
+        state.check_rewind_for_config(&self.config, len)
     }
 
     fn try_truncate_kv(
@@ -1034,10 +1097,340 @@ impl Model for HybridModel {
         state: &mut InferenceState,
         len: usize,
     ) -> Result<(), crate::kv_cache::KvRewindError> {
-        state.try_truncate_to(len)
+        state.try_truncate_for_config(&self.config, len)
     }
 
     fn truncate_kv(&self, state: &mut InferenceState, len: usize) {
         state.truncate_to(len);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::GgufBuilder;
+    use crate::kv_cache::{ConvHistory, KvCompression, LayerState};
+
+    fn hybrid_builder(vocab: usize, ctx: u32, rope_theta: f32, eps: f32) -> GgufBuilder {
+        let hs = 32usize;
+        let inter = 64usize;
+        GgufBuilder::new()
+            .kv_str("general.architecture", "hybrid")
+            .kv_u32("hybrid.block_count", 1)
+            .kv_u32("hybrid.embedding_length", hs as u32)
+            .kv_u32("hybrid.feed_forward_length", inter as u32)
+            .kv_u32("hybrid.attention.head_count", 2)
+            .kv_i32_array("hybrid.attention.head_count_kv", vec![2])
+            .kv_u32("hybrid.attention.key_length", 16)
+            .kv_u32("hybrid.vocab_size", vocab as u32)
+            .kv_u32("hybrid.context_length", ctx)
+            .kv_f32("hybrid.rope.freq_base", rope_theta)
+            .kv_f32("hybrid.attention.layer_norm_rms_epsilon", eps)
+            .tensor_f32(
+                "token_embd.weight",
+                &[hs, vocab.max(1)],
+                &vec![0.02; hs * vocab.max(1)],
+            )
+            .tensor_f32("output_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.0.attn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.0.ffn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.0.attn_q.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.0.attn_k.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.0.attn_v.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.0.attn_output.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32(
+                "blk.0.ffn_gate.weight",
+                &[hs, inter],
+                &vec![0.01; hs * inter],
+            )
+            .tensor_f32("blk.0.ffn_up.weight", &[hs, inter], &vec![0.01; hs * inter])
+            .tensor_f32(
+                "blk.0.ffn_down.weight",
+                &[inter, hs],
+                &vec![0.01; inter * hs],
+            )
+    }
+
+    #[test]
+    fn hybrid_rejects_bad_metadata_and_corrupt_optional_weights() {
+        let e0 = format!(
+            "{:#}",
+            HybridModel::from_gguf(hybrid_builder(8, 16, 10_000.0, 1e-5).build(), 0)
+                .err()
+                .expect("context=0 must fail")
+        );
+        assert!(e0.contains("max_seq_len"), "{e0}");
+        let e_ctx = format!(
+            "{:#}",
+            HybridModel::from_gguf(hybrid_builder(8, 0, 10_000.0, 1e-5).build(), 16)
+                .err()
+                .expect("gguf ctx=0 must fail")
+        );
+        assert!(e_ctx.contains("max_seq_len"), "{e_ctx}");
+        let e_vocab = format!(
+            "{:#}",
+            HybridModel::from_gguf(hybrid_builder(0, 16, 10_000.0, 1e-5).build(), 16)
+                .err()
+                .expect("vocab=0 must fail")
+        );
+        assert!(e_vocab.contains("vocab_size"), "{e_vocab}");
+        let e_rope0 = format!(
+            "{:#}",
+            HybridModel::from_gguf(hybrid_builder(8, 16, 0.0, 1e-5).build(), 16)
+                .err()
+                .expect("rope_theta=0 must fail")
+        );
+        assert!(e_rope0.contains("rope_theta"), "{e_rope0}");
+        let e_rope_nan = format!(
+            "{:#}",
+            HybridModel::from_gguf(hybrid_builder(8, 16, f32::NAN, 1e-5).build(), 16)
+                .err()
+                .expect("rope_theta=NaN must fail")
+        );
+        assert!(e_rope_nan.contains("rope_theta"), "{e_rope_nan}");
+        let e_eps0 = format!(
+            "{:#}",
+            HybridModel::from_gguf(hybrid_builder(8, 16, 10_000.0, 0.0).build(), 16)
+                .err()
+                .expect("rms_norm_eps=0 must fail")
+        );
+        assert!(e_eps0.contains("rms_norm_eps"), "{e_eps0}");
+        let e_eps_neg = format!(
+            "{:#}",
+            HybridModel::from_gguf(hybrid_builder(8, 16, 10_000.0, -1e-5).build(), 16)
+                .err()
+                .expect("rms_norm_eps<0 must fail")
+        );
+        assert!(e_eps_neg.contains("rms_norm_eps"), "{e_eps_neg}");
+
+        // R8-G3b/c negative pins: huge block_count, odd head_dim, bad rope_freqs, bad bias lengths.
+        let huge_blocks = hybrid_builder(8, 16, 10_000.0, 1e-5)
+            .kv_u32("hybrid.block_count", 1 << 30)
+            .build();
+        let e_blocks = format!(
+            "{:#}",
+            HybridModel::from_gguf(huge_blocks, 16)
+                .err()
+                .expect("huge block_count must fail")
+        );
+        assert!(e_blocks.contains("block_count"), "{e_blocks}");
+
+        let odd_hd = hybrid_builder(8, 16, 10_000.0, 1e-5)
+            .kv_u32("hybrid.attention.key_length", 15)
+            .build();
+        let e_hd = format!(
+            "{:#}",
+            HybridModel::from_gguf(odd_hd, 16)
+                .err()
+                .expect("odd head_dim must fail")
+        );
+        assert!(e_hd.contains("head_dim"), "{e_hd}");
+
+        let bad_rope_len = hybrid_builder(8, 16, 10_000.0, 1e-5)
+            .tensor_f32("rope_freqs.weight", &[4], &[1.0; 4])
+            .build();
+        let e_rfl = format!(
+            "{:#}",
+            HybridModel::from_gguf(bad_rope_len, 16)
+                .err()
+                .expect("wrong rope_freqs length must fail")
+        );
+        assert!(e_rfl.contains("rope_freqs.weight"), "{e_rfl}");
+
+        let bad_rope_val = hybrid_builder(8, 16, 10_000.0, 1e-5)
+            .tensor_f32(
+                "rope_freqs.weight",
+                &[8],
+                &[1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            )
+            .build();
+        let e_rfv = format!(
+            "{:#}",
+            HybridModel::from_gguf(bad_rope_val, 16)
+                .err()
+                .expect("non-positive rope_freqs must fail")
+        );
+        assert!(e_rfv.contains("rope_freqs.weight"), "{e_rfv}");
+
+        let bad_q_bias_len = hybrid_builder(8, 16, 10_000.0, 1e-5)
+            .tensor_f32("blk.0.attn_q.bias", &[8], &[0.0; 8])
+            .build();
+        let e_qb_len = format!(
+            "{:#}",
+            HybridModel::from_gguf(bad_q_bias_len, 16)
+                .err()
+                .expect("short attn_q.bias must fail")
+        );
+        assert!(e_qb_len.contains("blk.0.attn_q.bias"), "{e_qb_len}");
+
+        let bad_fg_bias_len = hybrid_builder(8, 16, 10_000.0, 1e-5)
+            .tensor_f32("blk.0.ffn_gate.bias", &[8], &[0.0; 8])
+            .build();
+        let e_fg_len = format!(
+            "{:#}",
+            HybridModel::from_gguf(bad_fg_bias_len, 16)
+                .err()
+                .expect("short ffn_gate.bias must fail")
+        );
+        assert!(e_fg_len.contains("blk.0.ffn_gate.bias"), "{e_fg_len}");
+
+        // Present corrupt/unsupported optional `output.weight` must error instead of `None`.
+        let bad_out = hybrid_builder(8, 16, 10_000.0, 1e-5)
+            .tensor("output.weight", &[32, 8], 6, vec![0u8; 22])
+            .build();
+        let e_out = format!(
+            "{:#}",
+            HybridModel::from_gguf(bad_out, 16)
+                .err()
+                .expect("corrupt output.weight must fail")
+        );
+        assert!(e_out.contains("output.weight"), "{e_out}");
+
+        // Present corrupt/unsupported optional `blk.0.attn_q.bias` must error instead of `None`.
+        let bad_bias = hybrid_builder(8, 16, 10_000.0, 1e-5)
+            .tensor("blk.0.attn_q.bias", &[32], 26, vec![0u8; 128])
+            .build();
+        let e_bias = format!(
+            "{:#}",
+            HybridModel::from_gguf(bad_bias, 16)
+                .err()
+                .expect("I32 attn_q.bias must fail")
+        );
+        assert!(
+            e_bias.contains("blk.0.attn_q.bias") && e_bias.contains("I32"),
+            "{e_bias}"
+        );
+
+        // Attention layers must reject kv_heads == 0 or non-divisible n_heads.
+        let zero_kv = hybrid_builder(8, 16, 10_000.0, 1e-5)
+            .kv_i32_array("hybrid.attention.head_count_kv", vec![0])
+            .build();
+        let e_zkv = format!(
+            "{:#}",
+            HybridModel::from_gguf(zero_kv, 16)
+                .err()
+                .expect("zero kv_heads must fail")
+        );
+        assert!(e_zkv.contains("head_count_kv"), "{e_zkv}");
+
+        let indivisible_kv = hybrid_builder(8, 16, 10_000.0, 1e-5)
+            .kv_u32("hybrid.attention.head_count", 4)
+            .kv_i32_array("hybrid.attention.head_count_kv", vec![3])
+            .build();
+        let e_ikv = format!(
+            "{:#}",
+            HybridModel::from_gguf(indivisible_kv, 16)
+                .err()
+                .expect("indivisible kv_heads must fail")
+        );
+        assert!(e_ikv.contains("head_count"), "{e_ikv}");
+
+        // Granitehybrid pure Mamba-2 layer with kv_heads == 0 stays valid.
+        let granite_mamba = GgufBuilder::new()
+            .kv_str("general.architecture", "granitehybrid")
+            .kv_u32("granitehybrid.block_count", 1)
+            .kv_u32("granitehybrid.embedding_length", 32)
+            .kv_u32("granitehybrid.feed_forward_length", 64)
+            .kv_u32("granitehybrid.attention.head_count", 2)
+            .kv_i32_array("granitehybrid.attention.head_count_kv", vec![0])
+            .kv_u32("granitehybrid.vocab_size", 8)
+            .kv_u32("granitehybrid.context_length", 16)
+            .kv_u32("granitehybrid.ssm.conv_kernel", 2)
+            .kv_u32("granitehybrid.ssm.state_size", 4)
+            .kv_u32("granitehybrid.ssm.time_step_rank", 2)
+            .kv_u32("granitehybrid.ssm.group_count", 1)
+            .kv_u32("granitehybrid.ssm.inner_size", 32)
+            .tensor_f32("token_embd.weight", &[32, 8], &[0.01; 32 * 8])
+            .tensor_f32("output_norm.weight", &[32], &[1.0; 32])
+            .tensor_f32("blk.0.attn_norm.weight", &[32], &[1.0; 32])
+            .tensor_f32("blk.0.ffn_norm.weight", &[32], &[1.0; 32])
+            .tensor_f32("blk.0.ssm_conv1d.weight", &[40, 2], &[0.01; 80])
+            .tensor_f32("blk.0.ssm_dt.bias", &[2], &[0.1; 2])
+            .tensor_f32("blk.0.ssm_a", &[2], &[-0.1; 2])
+            .tensor_f32("blk.0.ssm_d", &[2], &[1.0; 2])
+            .tensor_f32("blk.0.ssm_in.weight", &[32, 74], &[0.01; 32 * 74])
+            .tensor_f32("blk.0.ssm_out.weight", &[32, 32], &[0.01; 32 * 32])
+            .tensor_f32("blk.0.ffn_gate.weight", &[32, 64], &[0.01; 32 * 64])
+            .tensor_f32("blk.0.ffn_up.weight", &[32, 64], &[0.01; 32 * 64])
+            .tensor_f32("blk.0.ffn_down.weight", &[64, 32], &[0.01; 64 * 32])
+            .build();
+        assert!(HybridModel::from_gguf(granite_mamba, 16).is_ok());
+    }
+
+    #[test]
+    fn hybrid_rejects_invalid_state_and_oob_tokens_atomically() {
+        let model =
+            HybridModel::from_gguf(hybrid_builder(8, 16, 10_000.0, 1e-5).build(), 16).unwrap();
+        let cfg = model.config();
+
+        fn assert_panics_with<T: std::fmt::Debug>(
+            res: std::thread::Result<T>,
+            needle: &str,
+            ctx: &str,
+        ) {
+            let payload = res.expect_err(ctx);
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            assert!(
+                msg.contains(needle),
+                "{ctx}: unexpected panic {msg:?} (want {needle:?})"
+            );
+        }
+
+        let mut wrong_layers = InferenceState::new(cfg.n_layers + 1);
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward(&[0], 0, &mut wrong_layers)
+            })),
+            "HybridModel: invalid inference state",
+            "wrong_layers forward",
+        );
+        assert_eq!(wrong_layers.seq_len, 0);
+
+        let mut wrong_variant = InferenceState::from_config(cfg).unwrap();
+        wrong_variant.layers[0] = LayerState::Conv {
+            buffer: Vec::new(),
+            history: ConvHistory::new(0),
+        };
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_prefill(&[0, 1], 0, &mut wrong_variant)
+            })),
+            "HybridModel: invalid inference state",
+            "wrong_variant prefill",
+        );
+        assert_eq!(wrong_variant.seq_len, 0);
+
+        let mut compressed =
+            InferenceState::from_config_with_compression(cfg, &KvCompression::turboquant(5))
+                .unwrap();
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_greedy(&[0], 0, &mut compressed)
+            })),
+            "HybridModel: invalid inference state",
+            "compressed forward_greedy",
+        );
+        assert_eq!(compressed.seq_len, 0);
+
+        let mut st = InferenceState::from_config(cfg).unwrap();
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward(&[8], 0, &mut st)
+            })),
+            "out of range",
+            "oob forward",
+        );
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_prefill(&[0, 8], 0, &mut st)
+            })),
+            "out of range",
+            "oob prefill",
+        );
+        assert_eq!(st.seq_len, 0);
     }
 }

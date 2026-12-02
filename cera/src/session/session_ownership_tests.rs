@@ -487,6 +487,52 @@ fn default_f16_applies_only_to_models_that_honor_it() {
     assert_eq!(session(false, None), std::slice::from_ref(&none));
     // An explicit full-precision request is never upgraded.
     assert_eq!(session(true, Some(KvCompression::None)), [none]);
-    // Nor is another mode rewritten.
+    // Nor is another mode rewritten when supported.
     assert_eq!(session(false, Some(KvCompression::turboquant(7))), [tq]);
+}
+
+struct NonTqProbe(SharedModel, std::sync::Mutex<Vec<KvCompression>>);
+
+impl Model for NonTqProbe {
+    fn config(&self) -> &ModelConfig {
+        self.0.config()
+    }
+    fn forward(&self, tokens: &[u32], pos: usize, state: &mut InferenceState) -> Vec<f32> {
+        self.0.forward(tokens, pos, state)
+    }
+    fn turboquant_supported(&self) -> bool {
+        false
+    }
+    fn configure_kv_compression(&self, c: &KvCompression) -> Result<(), CeraError> {
+        self.1.lock().unwrap().push(c.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn session_new_normalizes_unsupported_turboquant_after_model_configure_hook() {
+    let model = Arc::new(NonTqProbe(SharedModel(config()), Default::default()));
+    let mut cfg = SessionConfig::default();
+    let req_tq = KvCompression::turboquant(7);
+    cfg.kv_compression = req_tq.clone();
+    let session = Session::new(
+        model.clone(),
+        Arc::new(BpeTokenizer::empty_for_test()),
+        ModalityCapabilities::text_only(),
+        cfg,
+    )
+    .unwrap();
+    let seen_tags: Vec<_> = model
+        .1
+        .lock()
+        .unwrap()
+        .iter()
+        .map(KvCompression::cache_tag)
+        .collect();
+    assert_eq!(seen_tags, [req_tq.cache_tag()]);
+    assert!(
+        matches!(session.config.kv_compression, KvCompression::None)
+            && !session.state.is_compressed(),
+        "session must normalize unsupported TurboQuant to KvCompression::None after configuring model"
+    );
 }

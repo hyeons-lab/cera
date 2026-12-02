@@ -145,8 +145,12 @@ impl MetalAudioDecoder {
     ) -> Result<(DetokenizerConfig, Vec<f32>, Vec<f32>)> {
         let (_, _, conv_in_cols, _) = gguf.tensor_meta("lfm.layers.0.conv.in_proj.weight")?;
         let n_embd = conv_in_cols;
-        let q_norm_t = gguf.get_tensor("lfm.layers.2.self_attn.q_layernorm.weight")?;
-        let head_dim = *q_norm_t.shape().first().unwrap_or(&0);
+        let q_norm_info = gguf.tensor_info("lfm.layers.2.self_attn.q_layernorm.weight")?;
+        crate::model::audio_decoder::check_gguf_tensor_decodable_to_f32(
+            q_norm_info,
+            "lfm.layers.2.self_attn.q_layernorm.weight",
+        )?;
+        let head_dim = *q_norm_info.shape.first().unwrap_or(&0);
         let (_, q_rows, _, _) = gguf.tensor_meta("lfm.layers.2.self_attn.q_proj.weight")?;
         let (_, k_rows, _, _) = gguf.tensor_meta("lfm.layers.2.self_attn.k_proj.weight")?;
         let (_, ffn_rows, _, _) = gguf.tensor_meta("lfm.layers.0.feed_forward.w1.weight")?;
@@ -2141,7 +2145,32 @@ mod tests {
                 *ty = 26;
             }
         });
-        assert!(MetalAudioDecoder::prevalidate_detokenizer_gguf(&i32_bias).is_err());
+        let bias_err = format!(
+            "{:#}",
+            MetalAudioDecoder::prevalidate_detokenizer_gguf(&i32_bias)
+                .expect_err("I32 lin.bias must error")
+        );
+        assert!(
+            bias_err.contains("lin.bias") && bias_err.contains("I32"),
+            "{bias_err}"
+        );
+
+        // I32 q_layernorm rejected upfront mentioning both tensor name and I32.
+        let i32_qnorm = build_detok(8, 4, 2, 1, 16, |name, ty| {
+            if name == "lfm.layers.2.self_attn.q_layernorm.weight" {
+                *ty = 26;
+            }
+        });
+        let qnorm_err = format!(
+            "{:#}",
+            MetalAudioDecoder::prevalidate_detokenizer_gguf(&i32_qnorm)
+                .expect_err("I32 q_layernorm must error")
+        );
+        assert!(
+            qnorm_err.contains("lfm.layers.2.self_attn.q_layernorm.weight")
+                && qnorm_err.contains("I32"),
+            "{qnorm_err}"
+        );
 
         // Full entry point prepare_gguf + from_gguf reject empty/corrupt GGUF BEFORE MetalContext::new().
         let empty = Arc::new(crate::gguf::GgufBuilder::new().build());

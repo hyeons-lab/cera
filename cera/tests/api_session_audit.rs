@@ -316,6 +316,9 @@ impl Model for CompressedProbe {
     fn config(&self) -> &ModelConfig {
         &self.cfg
     }
+    fn turboquant_supported(&self) -> bool {
+        true
+    }
     fn forward(&self, tokens: &[u32], _: usize, state: &mut InferenceState) -> Vec<f32> {
         use cera::turboquant::{
             attn_values_turboquant_gqa, compress_and_append_keys, compress_and_append_values,

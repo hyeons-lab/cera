@@ -183,15 +183,45 @@ fn recovery_expired_convolution_checkpoint_resets_before_reuse() {
 
 #[test]
 fn recovery_noncausal_models_reset_instead_of_claiming_restoration() {
-    let bytes = fixture::tiny_attention_lfm2(false);
-    let loaded = load(bytes.clone());
+    // 1. Permanently bidirectional models reject a second append upfront without mutating KV.
+    let bidir_bytes = fixture::tiny_attention_lfm2(false);
+    let bidir_loaded = load(bidir_bytes);
     let config = config(KvCompression::None, 1, 16);
+    let mut bidir = bidir_loaded.create_session(config.clone()).unwrap();
+    bidir.append_tokens(&[0, 1]).unwrap();
+    assert!(matches!(
+        bidir.append_user_message(&message("abab")),
+        Err(CeraError::Backend(_))
+    ));
+    assert_eq!(
+        bidir.last_ingest_recovery().unwrap().outcome,
+        RecoveryOutcome::Unchanged
+    );
+    assert_eq!(bidir.position(), 2);
+
+    // 2. Causal base models switched to bidirectional mode via classifier LoRA reject
+    // tail rewind (`NonCausal`) and reset rather than claiming `Restored`.
+    let bytes = fixture::tiny_attention_lfm2(true);
+    let loaded = load(bytes.clone());
     let mut actual = loaded.create_session(config.clone()).unwrap();
     let mut reference = load(bytes).create_session(config).unwrap();
-    actual.append_tokens(&[0, 1]).unwrap();
+    let cls_adapter = crate::lora::LoraAdapterWeights::new_classifier_for_testing(
+        vec![0.5; 32 * 2],
+        None,
+        vec!["first".into(), "second".into()],
+    );
+    for s in [&mut actual, &mut reference] {
+        s.attach_lora_adapters(cls_adapter.clone()).unwrap();
+    }
     actual.cancel();
+    // Classifier-LoRA (`!is_causal_for`) prefill must run atomically (`ubatch = 0`) because
+    // chunking corrupts bidirectional attention; simulate a mid-ingest cancellation after the
+    // atomic prefill has mutated KV so recovery still exercises `NonCausal` reset.
     assert!(matches!(
-        actual.append_user_message(&message("abab")),
+        actual.with_ingest_recovery(|s| {
+            s.append_tokens(&[0, 1])?;
+            Err(CeraError::Cancelled)
+        }),
         Err(CeraError::Cancelled)
     ));
     let recovery = actual.last_ingest_recovery().unwrap();
@@ -200,9 +230,11 @@ fn recovery_noncausal_models_reset_instead_of_claiming_restoration() {
         recovery.rewind_error,
         Some(crate::kv_cache::KvRewindError::NonCausal)
     );
+    assert!(actual.is_usable() && actual.has_lora_adapters());
+    assert_eq!(actual.position(), 0);
     actual.clear_cancel();
     for s in [&mut actual, &mut reference] {
-        s.append_tokens(&[1, 0]).unwrap();
+        s.append_tokens(&[1]).unwrap();
     }
     same_live(&actual, &reference);
 }

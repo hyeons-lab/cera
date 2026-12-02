@@ -3794,4 +3794,204 @@ mod tests {
             );
         }
     }
+
+    #[cfg(feature = "xdna")]
+    #[test]
+    fn r5_g8_lfm2_cpu_vs_npu_errors_preserve_context_cause_chains() {
+        use crate::backend::xdna::sys::fake::{self, Config as FakeConfig};
+        use crate::gguf::GgufBuilder;
+
+        let make_xdna_lfm2_bytes =
+            |ctx_len: u32, rope_theta: f32, is_causal: bool, bad_cls: bool| -> Vec<u8> {
+                const H: usize = 2048;
+                const FFN: usize = 64;
+                const NH: usize = 32;
+                const NKV: usize = 8;
+                const HD: usize = 64;
+                const KV_DIM: usize = NKV * HD;
+                const VOCAB: usize = 64;
+                let q4 = |rows: usize, cols: usize| vec![0u8; rows * (cols / 32) * 18];
+                let ones_h = vec![1.0f32; H];
+                let ones_hd = vec![1.0f32; HD];
+                let mut b = GgufBuilder::new()
+                    .kv_str("general.architecture", "lfm2")
+                    .kv_string_array(
+                        "tokenizer.ggml.tokens",
+                        (0..VOCAB).map(|i| format!("t{i}")).collect(),
+                    )
+                    .kv_u32("lfm2.block_count", 2)
+                    .kv_u32("lfm2.embedding_length", H as u32)
+                    .kv_u32("lfm2.feed_forward_length", FFN as u32)
+                    .kv_u32("lfm2.attention.head_count", NH as u32)
+                    .kv_i32_array("lfm2.attention.head_count_kv", vec![0, NKV as i32])
+                    .kv_u32("lfm2.vocab_size", VOCAB as u32)
+                    .kv_u32("lfm2.context_length", ctx_len)
+                    .kv_f32("lfm2.rope.freq_base", rope_theta)
+                    .kv_f32("lfm2.attention.layer_norm_rms_epsilon", 1e-5)
+                    .kv_u32("lfm2.shortconv.l_cache", 3)
+                    .kv_bool("lfm2.attention.causal", is_causal)
+                    .tensor("token_embd.weight", &[H, VOCAB], 2, q4(VOCAB, H))
+                    .tensor_f32("token_embd_norm.weight", &[H], &ones_h);
+                if bad_cls {
+                    b = b.tensor_f32("classifier.weight", &[1], &[1.0]);
+                }
+                for l in 0..2 {
+                    b = b
+                        .tensor_f32(format!("blk.{l}.attn_norm.weight"), &[H], &ones_h)
+                        .tensor_f32(format!("blk.{l}.ffn_norm.weight"), &[H], &ones_h)
+                        .tensor(format!("blk.{l}.ffn_gate.weight"), &[H, FFN], 2, q4(FFN, H))
+                        .tensor(format!("blk.{l}.ffn_up.weight"), &[H, FFN], 2, q4(FFN, H))
+                        .tensor(format!("blk.{l}.ffn_down.weight"), &[FFN, H], 2, q4(H, FFN));
+                    if l == 0 {
+                        b = b
+                            .tensor(
+                                "blk.0.shortconv.in_proj.weight",
+                                &[H, 3 * H],
+                                2,
+                                q4(3 * H, H),
+                            )
+                            .tensor("blk.0.shortconv.out_proj.weight", &[H, H], 2, q4(H, H))
+                            .tensor_f32("blk.0.shortconv.conv.weight", &[3, H], &vec![0.1; 3 * H]);
+                    } else {
+                        b = b
+                            .tensor("blk.1.attn_q.weight", &[H, H], 2, q4(H, H))
+                            .tensor("blk.1.attn_k.weight", &[H, KV_DIM], 2, q4(KV_DIM, H))
+                            .tensor("blk.1.attn_v.weight", &[H, KV_DIM], 2, q4(KV_DIM, H))
+                            .tensor("blk.1.attn_output.weight", &[H, H], 2, q4(H, H))
+                            .tensor_f32("blk.1.attn_q_norm.weight", &[HD], &ones_hd)
+                            .tensor_f32("blk.1.attn_k_norm.weight", &[HD], &ones_hd);
+                    }
+                }
+                b.build_bytes()
+            };
+
+        // 1a. `rope.freq_base = 0.0`: fails `LfmModel::parse_config` in both CPU load and XDNA preflight,
+        // preserving exact cause under both backends.
+        let bad_theta = make_xdna_lfm2_bytes(128, 0.0, true, false);
+        let cpu_err = CeraEngine::from_bytes(
+            bad_theta.clone(),
+            EngineConfig {
+                context_size: 128,
+                backend: BackendPreference::Cpu,
+                ..EngineConfig::default()
+            },
+        )
+        .err()
+        .expect("CPU engine load must fail on zero rope.freq_base")
+        .to_string();
+        assert!(
+            cpu_err.contains("CPU model load failed") && cpu_err.contains("rope.freq_base"),
+            "cpu_err: {cpu_err}"
+        );
+        let (npu_err, _) = fake::with_shim(FakeConfig::default(), || {
+            CeraEngine::from_bytes(
+                bad_theta,
+                EngineConfig {
+                    context_size: 128,
+                    backend: BackendPreference::Npu,
+                    ..EngineConfig::default()
+                },
+            )
+            .err()
+            .expect("NPU engine load must fail on zero rope.freq_base")
+            .to_string()
+        });
+        assert!(
+            npu_err.contains("no NPU backend could load this model")
+                && npu_err.contains("XDNA:")
+                && npu_err.contains("rope.freq_base"),
+            "npu_err: {npu_err}"
+        );
+
+        // 1b. `classifier.weight` len 1: passes XDNA preflight, fails inner `LfmModel::from_gguf`,
+        // preserving outer `"failed to load CPU LFM2 weights for XDNA"` + `"classifier.weight"` cause.
+        let bad_cls = make_xdna_lfm2_bytes(128, 1_000_000.0, true, true);
+        let (npu_cls_err, _) = fake::with_shim(FakeConfig::default(), || {
+            CeraEngine::from_bytes(
+                bad_cls,
+                EngineConfig {
+                    context_size: 128,
+                    backend: BackendPreference::Npu,
+                    ..EngineConfig::default()
+                },
+            )
+            .err()
+            .expect("NPU engine load must fail on invalid classifier.weight")
+            .to_string()
+        });
+        assert!(
+            npu_cls_err.contains("failed to load CPU LFM2 weights for XDNA")
+                && npu_cls_err.contains("classifier.weight"),
+            "npu_cls_err: {npu_cls_err}"
+        );
+
+        // 2. Non-causal LFM2: loads on CPU cleanly, fails XDNA validation with both wrapper + causal cause.
+        let non_causal = make_xdna_lfm2_bytes(128, 1_000_000.0, false, false);
+        assert!(
+            CeraEngine::from_bytes(
+                non_causal.clone(),
+                EngineConfig {
+                    context_size: 128,
+                    backend: BackendPreference::Cpu,
+                    ..EngineConfig::default()
+                },
+            )
+            .is_ok()
+        );
+        let (npu_nc_err, _) = fake::with_shim(FakeConfig::default(), || {
+            CeraEngine::from_bytes(
+                non_causal,
+                EngineConfig {
+                    context_size: 128,
+                    backend: BackendPreference::Npu,
+                    ..EngineConfig::default()
+                },
+            )
+            .err()
+            .expect("NPU engine load must reject non-causal LFM2")
+            .to_string()
+        });
+        assert!(
+            npu_nc_err.contains("no NPU backend could load this model")
+                && npu_nc_err.contains("XDNA:")
+                && npu_nc_err.contains("causal attention"),
+            "npu_nc_err: {npu_nc_err}"
+        );
+
+        // 3. Oversized context length (> LFM2_MAX_TOKENS = i32::MAX): loads on CPU cleanly when capped,
+        // fails XDNA preflight preserving exact message.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let over_len = crate::backend::xdna::kernels::LFM2_MAX_TOKENS + 1;
+            let over_ctx = make_xdna_lfm2_bytes(over_len as u32, 1_000_000.0, true, false);
+            assert!(
+                CeraEngine::from_bytes(
+                    over_ctx.clone(),
+                    EngineConfig {
+                        context_size: 128,
+                        backend: BackendPreference::Cpu,
+                        ..EngineConfig::default()
+                    },
+                )
+                .is_ok()
+            );
+            let (npu_ctx_err, _) = fake::with_shim(FakeConfig::default(), || {
+                CeraEngine::from_bytes(
+                    over_ctx,
+                    EngineConfig {
+                        context_size: over_len,
+                        backend: BackendPreference::Npu,
+                        ..EngineConfig::default()
+                    },
+                )
+                .err()
+                .expect("NPU engine load must reject oversized context length")
+                .to_string()
+            });
+            assert!(
+                npu_ctx_err.contains("unsupported context length"),
+                "npu_ctx_err: {npu_ctx_err}"
+            );
+        }
+    }
 }

@@ -471,15 +471,20 @@ impl Nemotron3Weights {
         let tf_d = req_u32(g, "nemotron3.head.hidden_size")?;
         let n_spk = req_u32(g, "nemotron3.max_speakers")?;
         expect_eq("max_speakers", n_spk, MAX_SPEAKERS)?;
+        ensure!(n_embd > 0, "nemotron3.embedding_length must be > 0");
         ensure!(
             n_head > 0 && n_embd % n_head == 0,
             "nemotron3.attention.head_count {n_head} must be > 0 and divide \
              nemotron3.embedding_length {n_embd}"
         );
+        let head_dim = n_embd / n_head;
         ensure!(
-            n_embd / n_head <= 64,
-            "nemotron3 head dimension {} ({n_embd} / {n_head}) exceeds maximum supported accumulator width 64",
-            n_embd / n_head
+            head_dim.is_multiple_of(2),
+            "nemotron3 head dimension {head_dim} ({n_embd} / {n_head}) must be even for RoPE"
+        );
+        ensure!(
+            head_dim <= 64,
+            "nemotron3 head dimension {head_dim} ({n_embd} / {n_head}) exceeds maximum supported accumulator width 64",
         );
         ensure!(n_ff > 0, "nemotron3.feed_forward_length must be > 0");
         ensure!(tf_d > 0, "nemotron3.head.hidden_size must be > 0");
@@ -604,9 +609,8 @@ impl Nemotron3Weights {
 
         // Mel tables, exactly as the checkpoint ships them.
         let win = g
-            .get_tensor("nd.mel.window")
-            .context("loading nd.mel.window")?
-            .to_f32_vec();
+            .load_f32_vec("nd.mel.window")
+            .context("loading nd.mel.window")?;
         ensure!(
             win.len() == WINDOW_LEN,
             "nd.mel.window has {} taps",
@@ -615,10 +619,7 @@ impl Nemotron3Weights {
         let lo = (N_FFT - WINDOW_LEN) / 2;
         let mut window = vec![0.0f32; N_FFT];
         window[lo..lo + WINDOW_LEN].copy_from_slice(&win);
-        let mel_fb = g
-            .get_tensor("nd.mel.fb")
-            .context("loading nd.mel.fb")?
-            .to_f32_vec();
+        let mel_fb = g.load_f32_vec("nd.mel.fb").context("loading nd.mel.fb")?;
         ensure!(
             mel_fb.len() == n_mel_bins * N_FFT_BINS,
             "nd.mel.fb has {} values, expected {n_mel_bins} x {N_FFT_BINS}",
@@ -3012,6 +3013,17 @@ mod tests {
                 "exceeds maximum supported accumulator width 64",
             ),
             (
+                vec![("nemotron3.embedding_length", KvValue::U32(0))],
+                "embedding_length must be > 0",
+            ),
+            (
+                vec![
+                    ("nemotron3.embedding_length", KvValue::U32(6)),
+                    ("nemotron3.attention.head_count", KvValue::U32(2)),
+                ],
+                "must be even for RoPE",
+            ),
+            (
                 vec![(
                     "nemotron3.attention.layer_norm_epsilon",
                     KvValue::F32(f32::NAN),
@@ -3065,5 +3077,139 @@ mod tests {
             err.contains("missing GGUF key `nemotron3.rope.theta`"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn loader_refuses_i32_q2k_weights_and_truncated_norm_and_mel_tables() {
+        fn valid_nemotron3_builder(drop_or_patch: &str) -> crate::gguf::GgufBuilder {
+            const H: usize = 8;
+            const MEL: usize = 4;
+            const FF: usize = 8;
+            const TF_D: usize = 4;
+            const SPK: usize = MAX_SPEAKERS;
+            let mut b = crate::gguf::GgufBuilder::new();
+            for (k, v) in mock_kv() {
+                b = b.kv(k, v);
+            }
+            if drop_or_patch == "i32_proj" {
+                b = b.tensor(
+                    "nd.embed.proj.weight",
+                    &[MEL * SUBSAMPLING, H],
+                    26,
+                    vec![0u8; MEL * SUBSAMPLING * H * 4],
+                );
+            } else if drop_or_patch == "q2k_proj" {
+                b = b.tensor(
+                    "nd.embed.proj.weight",
+                    &[MEL * SUBSAMPLING, H],
+                    10,
+                    Vec::new(),
+                );
+            } else {
+                b = b.tensor_f32(
+                    "nd.embed.proj.weight",
+                    &[MEL * SUBSAMPLING, H],
+                    &vec![0.01; MEL * SUBSAMPLING * H],
+                );
+            }
+            if drop_or_patch == "trunc_norm" {
+                b = b.tensor_f32("nd.input_norm.weight", &[H - 1], &[1.0; H - 1]);
+            } else {
+                b = b.tensor_f32("nd.input_norm.weight", &[H], &[1.0; H]);
+            }
+            b = b
+                .tensor_f32("nd.input_norm.bias", &[H], &[0.0; H])
+                .tensor_f32("nd.final_norm.weight", &[H], &[1.0; H])
+                .tensor_f32("nd.final_norm.bias", &[H], &[0.0; H])
+                .tensor_f32("nd.blk.0.ln1.weight", &[H], &[1.0; H])
+                .tensor_f32("nd.blk.0.ln1.bias", &[H], &[0.0; H])
+                .tensor_f32("nd.blk.0.attn_q.weight", &[H, H], &vec![0.01; H * H])
+                .tensor_f32("nd.blk.0.attn_k.weight", &[H, H], &vec![0.01; H * H])
+                .tensor_f32("nd.blk.0.attn_v.weight", &[H, H], &vec![0.01; H * H])
+                .tensor_f32("nd.blk.0.attn_o.weight", &[H, H], &vec![0.01; H * H])
+                .tensor_f32("nd.blk.0.attn_o.bias", &[H], &[0.0; H])
+                .tensor_f32("nd.blk.0.ln2.weight", &[H], &[1.0; H])
+                .tensor_f32("nd.blk.0.ln2.bias", &[H], &[0.0; H])
+                .tensor_f32("nd.blk.0.mlp_up.weight", &[H, FF], &vec![0.01; H * FF])
+                .tensor_f32("nd.blk.0.mlp_up.bias", &[FF], &[0.0; FF])
+                .tensor_f32("nd.blk.0.mlp_down.weight", &[FF, H], &vec![0.01; FF * H])
+                .tensor_f32("nd.blk.0.mlp_down.bias", &[H], &[0.0; H])
+                .tensor_f32("nd.proj.weight", &[H, TF_D], &[0.01; H * TF_D])
+                .tensor_f32(
+                    "nd.upsample.weight",
+                    &[TF_D * UPSAMPLE_KERNEL, TF_D * SUBSAMPLING],
+                    &vec![0.01; TF_D * UPSAMPLE_KERNEL * TF_D * SUBSAMPLING],
+                )
+                .tensor_f32(
+                    "nd.classifier.dense.weight",
+                    &[TF_D, TF_D],
+                    &[0.01; TF_D * TF_D],
+                )
+                .tensor_f32(
+                    "nd.classifier.out.weight",
+                    &[TF_D, SPK],
+                    &[0.01; TF_D * SPK],
+                )
+                .tensor_f32("nd.proj.bias", &[TF_D], &[0.0; TF_D])
+                .tensor_f32(
+                    "nd.upsample.bias",
+                    &[TF_D * SUBSAMPLING],
+                    &[0.0; TF_D * SUBSAMPLING],
+                )
+                .tensor_f32("nd.classifier.dense.bias", &[TF_D], &[0.0; TF_D])
+                .tensor_f32("nd.classifier.out.bias", &[SPK], &[0.0; SPK])
+                .tensor_f32("nd.silence_embeds", &[H], &[0.0; H]);
+            if drop_or_patch == "trunc_win" {
+                b = b.tensor_f32(
+                    "nd.mel.window",
+                    &[WINDOW_LEN - 1],
+                    &vec![0.0; WINDOW_LEN - 1],
+                );
+            } else {
+                b = b.tensor_f32("nd.mel.window", &[WINDOW_LEN], &vec![0.0; WINDOW_LEN]);
+            }
+            if drop_or_patch == "trunc_fb" {
+                b = b.tensor_f32(
+                    "nd.mel.fb",
+                    &[MEL * N_FFT_BINS - 1],
+                    &vec![0.0; MEL * N_FFT_BINS - 1],
+                );
+            } else {
+                b = b.tensor_f32(
+                    "nd.mel.fb",
+                    &[MEL, N_FFT_BINS],
+                    &vec![0.0; MEL * N_FFT_BINS],
+                );
+            }
+            b
+        }
+
+        // Complete fixture loads cleanly.
+        let ok = Arc::new(valid_nemotron3_builder("").build());
+        assert!(Nemotron3Weights::from_gguf(&ok).is_ok());
+
+        for (tag, want1, want2) in [
+            ("i32_proj", "nd.embed.proj.weight", "I32"),
+            (
+                "q2k_proj",
+                "nd.embed.proj.weight",
+                "unsupported GGML type 10",
+            ),
+            ("trunc_norm", "nd.input_norm.weight", "expected 8"),
+            ("trunc_win", "nd.mel.window", "taps"),
+            ("trunc_fb", "nd.mel.fb", "expected 4"),
+        ] {
+            let g = Arc::new(valid_nemotron3_builder(tag).build());
+            let err = format!(
+                "{:#}",
+                Nemotron3Weights::from_gguf(&g)
+                    .err()
+                    .unwrap_or_else(|| panic!("{tag} must fail"))
+            );
+            assert!(
+                err.contains(want1) && err.contains(want2),
+                "{tag}: expected `{want1}` and `{want2}` in `{err}`"
+            );
+        }
     }
 }

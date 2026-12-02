@@ -908,13 +908,22 @@ mod tests {
                 // (the lavapipe leg, whose adapter runs flash) either is a failure, not a
                 // skip. Inline env read: this ungated test compiles without the `gpu`
                 // feature, where the `backend::wgpu` helper does not exist.
-                if backend == BackendPreference::Gpu {
-                    assert!(
-                        std::env::var("CERA_REQUIRE_FLASH")
-                            .unwrap_or_default()
-                            .is_empty(),
-                        "CERA_REQUIRE_FLASH is set but the Gpu fast stack was refused"
-                    );
+                match backend {
+                    BackendPreference::Metal => {
+                        assert!(
+                            std::env::var("CERA_REQUIRE_METAL").as_deref() != Ok("1"),
+                            "CERA_REQUIRE_METAL=1 is set but the Metal fast stack is unavailable"
+                        );
+                    }
+                    BackendPreference::Gpu => {
+                        assert!(
+                            std::env::var("CERA_REQUIRE_FLASH")
+                                .unwrap_or_default()
+                                .is_empty(),
+                            "CERA_REQUIRE_FLASH is set but the Gpu fast stack was refused"
+                        );
+                    }
+                    _ => {}
                 }
                 eprintln!("SKIPPED {backend:?}: no GPU with fast attention is available");
                 continue;

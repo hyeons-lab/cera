@@ -158,13 +158,14 @@ pub enum KvCompression {
 }
 
 /// Whether a state built from `config` can hold a TurboQuant cache: the Walsh-Hadamard
-/// transform needs a power-of-two `head_dim`, and `lfm3` is excluded because its
+/// transform needs a power-of-two `head_dim`, attention must be causal (the compressed read
+/// path only supports causal autoregressive masking), and `lfm3` is excluded because its
 /// sliding-window layers are not masked on the compressed read path (a compressed cache
 /// would attend outside the window and return plausible, wrong text). The allocator and
 /// [`KvCompression::resolved_for`] both ask this, so no entry point can build a
 /// compressed state for a model that cannot read one.
 pub(crate) fn turboquant_capable(config: &ModelConfig) -> bool {
-    config.head_dim.is_power_of_two() && config.architecture != "lfm3"
+    config.is_causal && config.head_dim.is_power_of_two() && config.architecture != "lfm3"
 }
 
 impl KvCompression {
@@ -278,16 +279,46 @@ pub struct ConvHistory {
     buf_len: usize,
 }
 
-impl ConvHistory {
-    /// Create a new pre-allocated history ring buffer for a convolution layer with `buf_len` elements.
-    pub fn new(buf_len: usize) -> Self {
+#[cfg(feature = "xdna")]
+pub(crate) struct ConvHistoryPartial {
+    head: usize,
+    count: usize,
+    buf_len: usize,
+    positions: [usize; CONV_HISTORY_CAPACITY],
+    saved_slots: Vec<usize>,
+    saved_data: Vec<f32>,
+}
+
+#[cfg(feature = "xdna")]
+impl Default for ConvHistoryPartial {
+    fn default() -> Self {
         Self {
-            snapshots: vec![0.0f32; CONV_HISTORY_CAPACITY * buf_len],
+            head: 0,
+            count: 0,
+            buf_len: 0,
+            positions: [0; CONV_HISTORY_CAPACITY],
+            saved_slots: Vec::new(),
+            saved_data: Vec::new(),
+        }
+    }
+}
+
+impl ConvHistory {
+    /// Fallibly allocate a pre-allocated history ring buffer for a convolution layer with `buf_len` elements.
+    pub fn try_new(buf_len: usize) -> Result<Self, CeraError> {
+        let total = checked_elems::<f32>(CONV_HISTORY_CAPACITY, buf_len)?;
+        Ok(Self {
+            snapshots: zeroed_f32(total)?,
             positions: [0; CONV_HISTORY_CAPACITY],
             head: 0,
             count: 0,
             buf_len,
-        }
+        })
+    }
+
+    /// Create a new pre-allocated history ring buffer for a convolution layer with `buf_len` elements.
+    pub fn new(buf_len: usize) -> Self {
+        Self::try_new(buf_len).expect("ConvHistory allocation failed")
     }
 
     #[cfg(feature = "xdna")]
@@ -374,6 +405,46 @@ impl ConvHistory {
     pub fn clear(&mut self) {
         self.head = 0;
         self.count = 0;
+    }
+
+    #[cfg(feature = "xdna")]
+    pub(crate) fn capture_partial(&self, n_tokens: usize, dst: &mut ConvHistoryPartial) {
+        dst.head = self.head;
+        dst.count = self.count;
+        dst.buf_len = self.buf_len;
+        dst.positions = self.positions;
+        dst.saved_slots.clear();
+        dst.saved_data.clear();
+        let write_span = n_tokens.min(CONV_HISTORY_CAPACITY);
+        let empty = CONV_HISTORY_CAPACITY.saturating_sub(self.count);
+        if write_span > empty && self.buf_len > 0 {
+            let n_save = write_span - empty;
+            dst.saved_slots.reserve(n_save);
+            dst.saved_data.reserve(n_save * self.buf_len);
+            for offset in empty..write_span {
+                let slot = (self.head + offset) % CONV_HISTORY_CAPACITY;
+                let off = slot * self.buf_len;
+                dst.saved_slots.push(slot);
+                dst.saved_data
+                    .extend_from_slice(&self.snapshots[off..off + self.buf_len]);
+            }
+        }
+    }
+
+    #[cfg(feature = "xdna")]
+    pub(crate) fn restore_partial(&mut self, src: &ConvHistoryPartial) {
+        if self.buf_len != src.buf_len {
+            return;
+        }
+        self.head = src.head;
+        self.count = src.count;
+        self.positions = src.positions;
+        for (i, &slot) in src.saved_slots.iter().enumerate() {
+            let dst_off = slot * self.buf_len;
+            let src_off = i * self.buf_len;
+            self.snapshots[dst_off..dst_off + self.buf_len]
+                .copy_from_slice(&src.saved_data[src_off..src_off + self.buf_len]);
+        }
     }
 }
 
@@ -499,6 +570,97 @@ pub struct ScratchBuffers {
     /// Gather buffers for partial-rotary RoPE (`n_rot < head_dim`). Stay empty
     /// for models that rotate whole heads.
     pub(crate) rope_gather: crate::model::llama::RopeGather,
+}
+
+#[derive(Clone, Copy)]
+enum DecodeScratchMode {
+    Full,
+    FfnOnly,
+    HiddenDecode,
+}
+
+impl ScratchBuffers {
+    /// Ensure single-token decode scratch buffers meet `config` sizes without
+    /// shrinking any existing allocation.
+    pub fn ensure_decode(&mut self, config: &ModelConfig) {
+        self.ensure_decode_inner(config, DecodeScratchMode::Full);
+    }
+
+    /// Ensure host FFN single-token decode scratch buffers meet `config` sizes
+    /// without allocating unused attention/conv/SSM or logits buffers.
+    pub fn ensure_ffn_decode(&mut self, config: &ModelConfig) {
+        self.ensure_decode_inner(config, DecodeScratchMode::FfnOnly);
+    }
+
+    /// Ensure per-token hidden-state decode scratch buffers meet `config` sizes
+    /// without allocating logits, short-conv, SSM, or hidden_in buffers.
+    pub fn ensure_hidden_decode(&mut self, config: &ModelConfig) {
+        self.ensure_decode_inner(config, DecodeScratchMode::HiddenDecode);
+    }
+
+    fn ensure_decode_inner(&mut self, config: &ModelConfig, mode: DecodeScratchMode) {
+        let hs = config.hidden_size;
+        let ffn_len = config
+            .intermediate_size
+            .max(config.moe.as_ref().map_or(0, |m| m.expert_ff_len));
+
+        if !matches!(mode, DecodeScratchMode::FfnOnly) {
+            let head_dim = if config.head_dim > 0 {
+                config.head_dim
+            } else {
+                hs.checked_div(config.n_heads).unwrap_or(0)
+            };
+            let q_dim = config.n_heads.saturating_mul(head_dim);
+            let max_kv_dim = config
+                .kv_heads_per_layer
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(config.n_kv_heads)
+                .saturating_mul(head_dim);
+
+            Self::ensure_min_f32(&mut self.normed, hs);
+            Self::ensure_min_f32(&mut self.ffn_input, hs);
+            Self::ensure_min_f32(&mut self.q, q_dim);
+            Self::ensure_min_f32(&mut self.k, max_kv_dim);
+            Self::ensure_min_f32(&mut self.v, max_kv_dim);
+            Self::ensure_min_f32(&mut self.attn_out, q_dim);
+            if matches!(mode, DecodeScratchMode::Full) {
+                Self::ensure_min_f32(&mut self.conv_proj, hs.saturating_mul(3));
+                Self::ensure_min_f32(&mut self.conv_scratch, hs);
+                if let Some(ssm) = &config.ssm {
+                    if let Ok(d_in_proj) = mamba2_d_in_proj(ssm) {
+                        Self::ensure_min_f32(&mut self.ssm_in_proj, d_in_proj);
+                    }
+                    if let Ok(conv_dim) = mamba2_conv_dim(ssm) {
+                        Self::ensure_min_f32(&mut self.ssm_conv_out, conv_dim);
+                    }
+                    Self::ensure_min_f32(&mut self.ssm_y, ssm.d_inner);
+                    Self::ensure_min_f32(&mut self.ssm_branch_out, hs);
+                }
+                Self::ensure_min_f32(&mut self.logits, config.vocab_size);
+                Self::ensure_min_f32(&mut self.hidden_in, hs);
+            }
+        }
+        Self::ensure_min_f32(&mut self.gate, ffn_len);
+        Self::ensure_min_f32(&mut self.up, ffn_len);
+        Self::ensure_min_f32(&mut self.out, hs);
+        if let Some(moe) = &config.moe {
+            Self::ensure_min_f32(&mut self.moe_probs, moe.n_expert);
+            Self::ensure_min_f32(&mut self.moe_expert_out, hs);
+            if self.moe_selected.capacity() < moe.n_expert_used {
+                self.moe_selected
+                    .reserve(moe.n_expert_used.saturating_sub(self.moe_selected.len()));
+            }
+        }
+    }
+
+    #[inline]
+    fn ensure_min_f32(vec: &mut Vec<f32>, min_len: usize) {
+        if vec.len() < min_len {
+            vec.resize(min_len, 0.0);
+        }
+    }
 }
 
 /// Pre-allocated scratch buffers reused across prefill layers and turns.
@@ -1040,7 +1202,7 @@ impl InferenceState {
                         let buf_len = checked_elems::<f32>(d_conv, config.hidden_size)?;
                         Ok(LayerState::Conv {
                             buffer: zeroed_f32(buf_len)?,
-                            history: ConvHistory::new(buf_len),
+                            history: ConvHistory::try_new(buf_len)?,
                         })
                     }
                     BlockType::Mamba2 => {
@@ -1210,7 +1372,8 @@ impl InferenceState {
                 moe_selected: config
                     .moe
                     .as_ref()
-                    .map(|m| Vec::with_capacity(m.n_expert_used))
+                    .map(|m| try_alloc::<(usize, f32)>(m.n_expert_used))
+                    .transpose()?
                     .unwrap_or_default(),
                 logits: zeroed_f32(config.vocab_size)?,
                 hidden_in: zeroed_f32(config.hidden_size)?,
@@ -1236,6 +1399,24 @@ impl InferenceState {
             lora: None,
             kv_f16: use_f16,
         })
+    }
+
+    /// Ensure single-token decode scratch buffers satisfy `config` without
+    /// shrinking pre-allocated buffers.
+    pub fn ensure_decode_scratch(&mut self, config: &ModelConfig) {
+        self.scratch.ensure_decode(config);
+    }
+
+    /// Ensure host FFN single-token decode scratch buffers satisfy `config`
+    /// without allocating unused attention/conv/SSM or logits buffers.
+    pub fn ensure_ffn_decode_scratch(&mut self, config: &ModelConfig) {
+        self.scratch.ensure_ffn_decode(config);
+    }
+
+    /// Ensure per-token hidden-state decode scratch buffers satisfy `config`
+    /// without allocating logits, short-conv, SSM, or hidden_in buffers.
+    pub fn ensure_hidden_decode_scratch(&mut self, config: &ModelConfig) {
+        self.scratch.ensure_hidden_decode(config);
     }
 
     /// Append K and V vectors to an attention layer's cache (uncompressed path).
@@ -1592,6 +1773,99 @@ impl InferenceState {
         Some(StateSnapshot::new(layers, self.seq_len))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn validate_attention_layer_snap(
+        idx: usize,
+        kv_f16: bool,
+        compressed_keys: Option<&CompressedKeyCache>,
+        compressed_values: Option<&CompressedValueCache>,
+        expected_seq_len: usize,
+        snap: &LayerSnapshot,
+    ) -> Result<(), String> {
+        match snap {
+            LayerSnapshot::Attention { k_data, v_data } => {
+                if kv_f16 {
+                    return Err(format!(
+                        "layer {idx}: f32 Attention snapshot restored into an f16 state \
+                         (cannot be restored into an f16 state)"
+                    ));
+                }
+                if compressed_keys.is_some() || compressed_values.is_some() {
+                    return Err(format!(
+                        "layer {idx}: uncompressed Attention snapshot cannot be restored into a compressed state"
+                    ));
+                }
+                if !k_data.len().is_multiple_of(4) || !v_data.len().is_multiple_of(4) {
+                    return Err(format!(
+                        "layer {idx}: Attention byte lengths are not multiples of 4"
+                    ));
+                }
+            }
+            LayerSnapshot::AttentionF16 { k_data, v_data } => {
+                if !kv_f16 {
+                    return Err(format!(
+                        "layer {idx}: AttentionF16 snapshot cannot be restored into a non-f16 state \
+                         (AttentionF16 snapshot restored into a non-f16 state)"
+                    ));
+                }
+                if compressed_keys.is_some() || compressed_values.is_some() {
+                    return Err(format!(
+                        "layer {idx}: AttentionF16 snapshot cannot be restored into a compressed state"
+                    ));
+                }
+                if !k_data.len().is_multiple_of(2) || !v_data.len().is_multiple_of(2) {
+                    return Err(format!(
+                        "layer {idx}: AttentionF16 byte lengths are not multiples of 2"
+                    ));
+                }
+            }
+            LayerSnapshot::AttentionCompressed { keys, values } => {
+                let (Some(live_k), Some(live_v)) = (compressed_keys, compressed_values) else {
+                    return Err(format!(
+                        "layer {idx}: compressed snapshot provided but state is not compressed"
+                    ));
+                };
+                if kv_f16 {
+                    return Err(format!(
+                        "layer {idx}: compressed snapshot provided but state is configured for f16"
+                    ));
+                }
+                let (kh, kd, k_seq) = crate::turboquant::validate_compressed_keys_header(keys)
+                    .ok_or_else(|| {
+                        format!(
+                            "layer {idx}: invalid TQK1/TQV1 compressed blob in snapshot \
+                             (invalid TQK1 compressed keys blob in snapshot)"
+                        )
+                    })?;
+                let (vh, vd, v_seq) = crate::turboquant::validate_compressed_values_header(values)
+                    .ok_or_else(|| {
+                        format!(
+                            "layer {idx}: invalid TQK1/TQV1 compressed blob in snapshot \
+                             (invalid TQV1 compressed values blob in snapshot)"
+                        )
+                    })?;
+                if k_seq != expected_seq_len
+                    || v_seq != expected_seq_len
+                    || kh != live_k.n_kv_heads
+                    || kd != live_k.head_dim
+                    || vh != live_v.n_kv_heads
+                    || vd != live_v.head_dim
+                {
+                    return Err(format!(
+                        "layer {idx}: invalid TQK1/TQV1 compressed blob in snapshot \
+                         (compressed dimensions/seq_len do not match state)"
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "layer {idx}: snapshot layer kind does not match Attention state"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Validate that a `StateSnapshot` is structurally compatible with this state
     /// before attempting to restore it. Checks layer count, layer variant matches,
     /// byte alignments, and vector dimensions without panicking.
@@ -1604,70 +1878,29 @@ impl InferenceState {
             ));
         }
         let kv_f16 = self.kv_f16;
+        let expected_seq_len = snapshot.seq_len;
         for (idx, (layer, snap)) in self.layers.iter().zip(&snapshot.layers).enumerate() {
             match (layer, snap) {
                 (
                     LayerState::Attention {
-                        compressed_keys, ..
+                        compressed_keys,
+                        compressed_values,
+                        ..
                     },
                     snap,
-                ) => match snap {
-                    LayerSnapshot::Attention { k_data, v_data } => {
-                        if kv_f16 {
-                            return Err(format!(
-                                "layer {idx}: f32 Attention snapshot cannot be restored into an f16 state"
-                            ));
-                        }
-                        if compressed_keys.is_some() {
-                            return Err(format!(
-                                "layer {idx}: uncompressed Attention snapshot cannot be restored into a compressed state"
-                            ));
-                        }
-                        if !k_data.len().is_multiple_of(4) || !v_data.len().is_multiple_of(4) {
-                            return Err(format!(
-                                "layer {idx}: Attention byte lengths are not multiples of 4"
-                            ));
-                        }
-                    }
-                    LayerSnapshot::AttentionF16 { k_data, v_data } => {
-                        if !kv_f16 {
-                            return Err(format!(
-                                "layer {idx}: AttentionF16 snapshot cannot be restored into a non-f16 state"
-                            ));
-                        }
-                        if !k_data.len().is_multiple_of(2) || !v_data.len().is_multiple_of(2) {
-                            return Err(format!(
-                                "layer {idx}: AttentionF16 byte lengths are not multiples of 2"
-                            ));
-                        }
-                    }
-                    LayerSnapshot::AttentionCompressed { keys, values } => {
-                        if compressed_keys.is_none() {
-                            return Err(format!(
-                                "layer {idx}: compressed snapshot provided but state is not compressed"
-                            ));
-                        }
-                        if crate::turboquant::decode_compressed_keys(keys).is_none() {
-                            return Err(format!(
-                                "layer {idx}: invalid TQK1 compressed keys blob in snapshot"
-                            ));
-                        }
-                        if crate::turboquant::decode_compressed_values(values).is_none() {
-                            return Err(format!(
-                                "layer {idx}: invalid TQV1 compressed values blob in snapshot"
-                            ));
-                        }
-                    }
-                    _ => {
+                ) => Self::validate_attention_layer_snap(
+                    idx,
+                    kv_f16,
+                    compressed_keys.as_ref(),
+                    compressed_values.as_ref(),
+                    expected_seq_len,
+                    snap,
+                )?,
+                (LayerState::Conv { .. }, LayerSnapshot::Conv { buffer }) => {
+                    if !buffer.len().is_multiple_of(4) {
                         return Err(format!(
-                            "layer {idx}: snapshot layer kind does not match Attention state"
-                        ));
-                    }
-                },
-                (LayerState::Conv { buffer: live, .. }, LayerSnapshot::Conv { buffer }) => {
-                    if buffer.len() != live.len() * 4 {
-                        return Err(format!(
-                            "layer {idx}: Conv byte length does not match state dimensions"
+                            "layer {idx}: Conv byte length {} is not a multiple of 4",
+                            buffer.len()
                         ));
                     }
                 }
@@ -1697,26 +1930,22 @@ impl InferenceState {
                     }
                 }
                 (
-                    LayerState::DeltaNet {
-                        conv_state,
-                        ssm_state,
-                    },
+                    LayerState::DeltaNet { .. },
                     LayerSnapshot::DeltaNet {
                         conv_state: snap_conv,
                         ssm_state: snap_ssm,
                     },
                 ) => {
-                    if snap_conv.len() != conv_state.len() * 4
-                        || snap_ssm.len() != ssm_state.len() * 4
-                    {
+                    if !snap_conv.len().is_multiple_of(4) || !snap_ssm.len().is_multiple_of(4) {
                         return Err(format!(
-                            "layer {idx}: DeltaNet byte lengths do not match state dimensions"
+                            "layer {idx}: DeltaNet byte lengths are not multiples of 4"
                         ));
                     }
                 }
                 (
                     LayerState::ParallelAttentionMamba2 {
                         compressed_keys,
+                        compressed_values,
                         conv_state,
                         ssm_state,
                         ..
@@ -1727,59 +1956,14 @@ impl InferenceState {
                         ssm_state: snap_ssm,
                     },
                 ) => {
-                    match &**snap {
-                        LayerSnapshot::Attention { k_data, v_data } => {
-                            if kv_f16 {
-                                return Err(format!(
-                                    "layer {idx}: f32 Attention snapshot cannot be restored into an f16 state"
-                                ));
-                            }
-                            if compressed_keys.is_some() {
-                                return Err(format!(
-                                    "layer {idx}: uncompressed Attention snapshot cannot be restored into a compressed state"
-                                ));
-                            }
-                            if !k_data.len().is_multiple_of(4) || !v_data.len().is_multiple_of(4) {
-                                return Err(format!(
-                                    "layer {idx}: Attention byte lengths are not multiples of 4"
-                                ));
-                            }
-                        }
-                        LayerSnapshot::AttentionF16 { k_data, v_data } => {
-                            if !kv_f16 {
-                                return Err(format!(
-                                    "layer {idx}: AttentionF16 snapshot cannot be restored into a non-f16 state"
-                                ));
-                            }
-                            if !k_data.len().is_multiple_of(2) || !v_data.len().is_multiple_of(2) {
-                                return Err(format!(
-                                    "layer {idx}: AttentionF16 byte lengths are not multiples of 2"
-                                ));
-                            }
-                        }
-                        LayerSnapshot::AttentionCompressed { keys, values } => {
-                            if compressed_keys.is_none() {
-                                return Err(format!(
-                                    "layer {idx}: compressed snapshot provided but state is not compressed"
-                                ));
-                            }
-                            if crate::turboquant::decode_compressed_keys(keys).is_none() {
-                                return Err(format!(
-                                    "layer {idx}: invalid TQK1 compressed keys blob in snapshot"
-                                ));
-                            }
-                            if crate::turboquant::decode_compressed_values(values).is_none() {
-                                return Err(format!(
-                                    "layer {idx}: invalid TQV1 compressed values blob in snapshot"
-                                ));
-                            }
-                        }
-                        _ => {
-                            return Err(format!(
-                                "layer {idx}: snapshot layer kind does not match Attention state"
-                            ));
-                        }
-                    }
+                    Self::validate_attention_layer_snap(
+                        idx,
+                        kv_f16,
+                        compressed_keys.as_ref(),
+                        compressed_values.as_ref(),
+                        expected_seq_len,
+                        snap,
+                    )?;
                     if snap_conv.len() != conv_state.len() * 4 {
                         return Err(format!(
                             "layer {idx}: mismatched ParallelAttentionMamba2 conv_state byte length"
@@ -1808,13 +1992,9 @@ impl InferenceState {
     /// 4 bytes); compressed blobs are validated via the magic bytes
     /// in their headers.
     pub fn restore(&mut self, snapshot: &StateSnapshot) {
-        assert_eq!(
-            snapshot.layers.len(),
-            self.layers.len(),
-            "snapshot layer count {} doesn't match state layer count {}",
-            snapshot.layers.len(),
-            self.layers.len()
-        );
+        if let Err(msg) = self.validate_snapshot(snapshot) {
+            panic!("{msg}");
+        }
         // `bytemuck::cast_slice::<u8, f32>` requires 4-byte alignment of
         // the source, which `Vec<u8>` doesn't guarantee. Decode element-
         // wise so we don't depend on the snapshot's allocator alignment.
@@ -1847,12 +2027,6 @@ impl InferenceState {
             }
         }
 
-        // Captured before the mutable layer borrow; the `AttentionF16` arm
-        // asserts on it (symmetric with the compressed arm's slot assert) so a
-        // mode-mismatched snapshot panics loudly instead of silently writing
-        // f16 bytes into an f32-configured state. The lfm2.rs compatibility gate
-        // is the primary guard; this is the backstop.
-        let kv_f16 = self.kv_f16;
         for (layer, snap) in self.layers.iter_mut().zip(snapshot.layers.iter()) {
             match (layer, snap) {
                 (
@@ -1861,26 +2035,19 @@ impl InferenceState {
                         value_cache,
                         key_cache_f16,
                         value_cache_f16,
-                        ..
+                        compressed_keys,
+                        compressed_values,
                     },
                     LayerSnapshot::Attention { k_data, v_data },
                 ) => {
-                    // Symmetric backstop to the AttentionF16 arm: an f32
-                    // snapshot must not restore into an f16 state (it would
-                    // populate the f32 slots while the model reads the empty
-                    // f16 slots → silent garbage). The lfm2 gate is the primary
-                    // guard; panic loudly if it's ever bypassed.
-                    assert!(
-                        !kv_f16,
-                        "f32 Attention snapshot restored into an f16 state: \
-                         caller must gate on the snapshot/live compression mode"
-                    );
                     decode_f32_into(key_cache, k_data);
                     decode_f32_into(value_cache, v_data);
-                    // Keep the two representations from ever coexisting (f16
-                    // slots stay empty on the f32 path).
+                    // Keep the two representations from ever coexisting (f16 and
+                    // compressed slots stay clear on the f32 path).
                     key_cache_f16.clear();
                     value_cache_f16.clear();
+                    *compressed_keys = None;
+                    *compressed_values = None;
                 }
                 (
                     LayerState::Attention {
@@ -1888,42 +2055,29 @@ impl InferenceState {
                         value_cache,
                         key_cache_f16,
                         value_cache_f16,
-                        ..
+                        compressed_keys,
+                        compressed_values,
                     },
                     LayerSnapshot::AttentionF16 { k_data, v_data },
                 ) => {
-                    assert!(
-                        kv_f16,
-                        "AttentionF16 snapshot restored into a non-f16 state: \
-                         caller must gate on `LayerSnapshot::is_f16()` matching \
-                         the live `kv_f16` mode"
-                    );
                     decode_u16_into(key_cache_f16, k_data);
                     decode_u16_into(value_cache_f16, v_data);
-                    // f32 caches are unused under f16; clear them so stale data
-                    // from a prior uncompressed restore can't leak.
                     key_cache.clear();
                     value_cache.clear();
+                    *compressed_keys = None;
+                    *compressed_values = None;
                 }
                 (
                     LayerState::Attention {
                         key_cache,
                         value_cache,
+                        key_cache_f16,
+                        value_cache_f16,
                         compressed_keys,
                         compressed_values,
-                        ..
                     },
                     LayerSnapshot::AttentionCompressed { keys, values },
                 ) => {
-                    // The live state's compressed slots must already
-                    // be allocated by `from_config_with_compression`;
-                    // we don't allocate them here because the
-                    // associated rotation/scratch state lives
-                    // elsewhere on `InferenceState` and would be
-                    // missing. A `None` slot means the live state
-                    // isn't TurboQuant-configured; the caller
-                    // should have detected the incompatibility
-                    // before calling restore (see `LayerSnapshot::is_compressed`
                     if let (Some(ck), Some(cv)) = (
                         crate::turboquant::decode_compressed_keys(keys),
                         crate::turboquant::decode_compressed_values(values),
@@ -1932,6 +2086,8 @@ impl InferenceState {
                         *compressed_values = Some(cv);
                         key_cache.clear();
                         value_cache.clear();
+                        key_cache_f16.clear();
+                        value_cache_f16.clear();
                     } else {
                         panic!(
                             "invalid TQK1/TQV1 compressed blob in snapshot: caller must validate with `validate_snapshot` before calling `restore`"
@@ -1958,16 +2114,6 @@ impl InferenceState {
                         ssm_state: snap_ssm,
                     },
                 ) => {
-                    assert_eq!(
-                        snap_conv.len(),
-                        conv_state.len() * 4,
-                        "mismatched Mamba2 conv_state byte length in snapshot"
-                    );
-                    assert_eq!(
-                        snap_ssm.len(),
-                        ssm_state.len() * 4,
-                        "mismatched Mamba2 ssm_state byte length in snapshot"
-                    );
                     decode_f32_into(conv_state, snap_conv);
                     decode_f32_into(ssm_state, snap_ssm);
                 }
@@ -2007,21 +2153,20 @@ impl InferenceState {
                 ) => {
                     match &**snap {
                         LayerSnapshot::Attention { k_data, v_data } => {
-                            assert!(!kv_f16, "f32 Attention snapshot restored into an f16 state");
                             decode_f32_into(key_cache, k_data);
                             decode_f32_into(value_cache, v_data);
                             key_cache_f16.clear();
                             value_cache_f16.clear();
+                            *compressed_keys = None;
+                            *compressed_values = None;
                         }
                         LayerSnapshot::AttentionF16 { k_data, v_data } => {
-                            assert!(
-                                kv_f16,
-                                "AttentionF16 snapshot restored into a non-f16 state"
-                            );
                             decode_u16_into(key_cache_f16, k_data);
                             decode_u16_into(value_cache_f16, v_data);
                             key_cache.clear();
                             value_cache.clear();
+                            *compressed_keys = None;
+                            *compressed_values = None;
                         }
                         LayerSnapshot::AttentionCompressed { keys, values } => {
                             if let (Some(ck), Some(cv)) = (
@@ -2032,24 +2177,16 @@ impl InferenceState {
                                 *compressed_values = Some(cv);
                                 key_cache.clear();
                                 value_cache.clear();
+                                key_cache_f16.clear();
+                                value_cache_f16.clear();
                             } else {
-                                tracing::error!(
-                                    "invalid TQK1/TQV1 compressed blob in snapshot; skipping layer restore"
+                                panic!(
+                                    "invalid TQK1/TQV1 compressed blob in snapshot: caller must validate with `validate_snapshot` before calling `restore`"
                                 );
                             }
                         }
                         _ => panic!("snapshot layer kind doesn't match state layer kind"),
                     }
-                    assert_eq!(
-                        snap_conv.len(),
-                        conv_state.len() * 4,
-                        "mismatched ParallelAttentionMamba2 conv_state byte length in snapshot"
-                    );
-                    assert_eq!(
-                        snap_ssm.len(),
-                        ssm_state.len() * 4,
-                        "mismatched ParallelAttentionMamba2 ssm_state byte length in snapshot"
-                    );
                     decode_f32_into(conv_state, snap_conv);
                     decode_f32_into(ssm_state, snap_ssm);
                 }
@@ -2269,7 +2406,9 @@ impl InferenceState {
         // panic deep inside `Vec::drain`.
         assert!(shift > 0, "shift must be > 0");
         assert!(
-            n_keep + shift <= self.seq_len,
+            n_keep
+                .checked_add(shift)
+                .is_some_and(|end| end <= self.seq_len),
             "shift range out of bounds: n_keep={n_keep} + shift={shift} > seq_len={}",
             self.seq_len
         );
@@ -2352,7 +2491,10 @@ impl InferenceState {
                         kv_dim
                     );
                     let drop_start = n_keep * kv_dim;
-                    let drop_end = (n_keep + shift) * kv_dim;
+                    let drop_end = n_keep
+                        .checked_add(shift)
+                        .and_then(|end| end.checked_mul(kv_dim))
+                        .expect("f16 shift range overflow");
                     key_cache_f16.drain(drop_start..drop_end);
                     value_cache_f16.drain(drop_start..drop_end);
 
@@ -2434,7 +2576,10 @@ impl InferenceState {
                     kv_dim
                 );
                 let drop_start = n_keep * kv_dim;
-                let drop_end = (n_keep + shift) * kv_dim;
+                let drop_end = n_keep
+                    .checked_add(shift)
+                    .and_then(|end| end.checked_mul(kv_dim))
+                    .expect("shift range overflow");
                 // `Vec::drain` on a contiguous range is a memmove of
                 // the tail: no reallocation, one pass.
                 key_cache.drain(drop_start..drop_end);
@@ -2745,16 +2890,18 @@ impl StateSnapshot {
                     }
                 }
                 LayerSnapshot::AttentionCompressed { keys, values } => {
-                    let k = crate::turboquant::decode_compressed_keys(keys)
-                        .ok_or_else(|| format!("layer {i}: invalid compressed keys"))?;
-                    let v = crate::turboquant::decode_compressed_values(values)
-                        .ok_or_else(|| format!("layer {i}: invalid compressed values"))?;
-                    if k.seq_len() != self.seq_len
-                        || v.seq_len() != self.seq_len
-                        || k.head_dim != key_head_dim
-                        || v.head_dim != value_head_dim
-                        || k.n_kv_heads != heads
-                        || v.n_kv_heads != heads
+                    let (k_heads, k_dim, k_seq) =
+                        crate::turboquant::validate_compressed_keys_header(keys)
+                            .ok_or_else(|| format!("layer {i}: invalid compressed keys"))?;
+                    let (v_heads, v_dim, v_seq) =
+                        crate::turboquant::validate_compressed_values_header(values)
+                            .ok_or_else(|| format!("layer {i}: invalid compressed values"))?;
+                    if k_seq != self.seq_len
+                        || v_seq != self.seq_len
+                        || k_dim != key_head_dim
+                        || v_dim != value_head_dim
+                        || k_heads != heads
+                        || v_heads != heads
                     {
                         return Err(format!(
                             "layer {i}: compressed KV dimensions do not match model"
@@ -2978,12 +3125,54 @@ struct CacheEntry {
     last_used: Cell<u64>,
 }
 
+#[cfg(feature = "disk-cache")]
+static COLD_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "disk-cache")]
+fn is_stale_cold_tmp_file(entry: &std::fs::DirEntry, name_str: &str) -> bool {
+    const STALE_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    let pid = name_str
+        .split_once(".kvcache.tmp.")
+        .and_then(|(_, rest)| rest.split('.').next())
+        .and_then(|s| s.parse::<u32>().ok());
+
+    #[cfg(unix)]
+    if let Some(pid) = pid
+        && pid > 0
+        && pid != std::process::id()
+        && let Ok(pid_t) = libc::pid_t::try_from(pid)
+    {
+        // SAFETY: kill(pid, 0) sends no signal and probes process existence.
+        let rc = unsafe { libc::kill(pid_t, 0) };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return true;
+        }
+    }
+
+    let is_old_enough = entry
+        .metadata()
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(crate::time::elapsed_since_modified)
+        .is_some_and(|age| age >= STALE_TMP_AGE);
+
+    if pid == Some(std::process::id()) && !is_old_enough {
+        return false;
+    }
+
+    is_old_enough
+}
+
 /// Two-tier KV prefix cache: warm (memory) + cold (disk via FlatBuffers).
 #[cfg_attr(not(feature = "disk-cache"), allow(dead_code))]
 pub struct KvPrefixCache {
     warm: HashMap<u64, CacheEntry>,
     pub config: KvCacheConfig,
     model_fingerprint: u64,
+    max_seq_len: usize,
+    expected_block_types: Vec<BlockType>,
+    asymmetric_kv: bool,
     warm_bytes: u64,
     tick: Cell<u64>,
 }
@@ -2992,9 +3181,18 @@ impl KvPrefixCache {
     /// Construct a cache with a caller-managed namespace. For disk caching, the
     /// caller must identify the weights as well as the backend and KV format.
     pub fn new(config: KvCacheConfig, model_config: &ModelConfig, model_id: &str) -> Self {
+        let expected_block_types =
+            if model_config.block_types.is_empty() && model_config.n_layers > 0 {
+                vec![BlockType::Attention; model_config.n_layers]
+            } else {
+                model_config.block_types.clone()
+            };
         Self {
             warm: HashMap::new(),
             model_fingerprint: model_fingerprint(model_config, model_id),
+            max_seq_len: model_config.max_seq_len,
+            expected_block_types,
+            asymmetric_kv: model_config.architecture.starts_with("bailingmoe"),
             config,
             warm_bytes: 0,
             tick: Cell::new(0),
@@ -3175,32 +3373,36 @@ impl KvPrefixCache {
         !(self.config.max_warm_entries == 0 && self.config.cache_dir.is_none())
     }
 
-    /// Cache a prefix's state. Stores in warm tier; optionally persists to cold.
+    /// Cache a prefix's state. Stores in warm tier (subject to warm caps); optionally persists to cold.
     pub fn insert(&mut self, tokens: &[u32], snapshot: StateSnapshot) {
         // Skip if cache is disabled (max_warm_entries == 0 and no disk).
         if !self.stores_entries() {
             return;
         }
-        let hash = hash_tokens(tokens);
-        let snap_bytes = snapshot.byte_size() as u64;
-        let is_anchor = snapshot.anchor_depth > 0 || snapshot.boundary_kind > 0;
-
-        // Remove old entry first if present so warm_bytes and capacity checks are 100% exact
-        if let Some(old) = self.warm.remove(&hash) {
-            self.warm_bytes = self
-                .warm_bytes
-                .saturating_sub(old.snapshot.byte_size() as u64);
-        }
-
-        // Evict from warm if needed.
-        self.evict_warm_if_needed(snap_bytes, is_anchor);
-
         // Save to cold tier (if `disk-cache` feature on; otherwise no-op).
         #[cfg(feature = "disk-cache")]
         if let Some(dir) = &self.config.cache_dir {
             self.save_cold(dir, tokens, &snapshot);
         }
+        self.insert_warm(hash_tokens(tokens), tokens, snapshot);
+    }
 
+    fn insert_warm(&mut self, hash: u64, tokens: &[u32], snapshot: StateSnapshot) {
+        let snap_bytes = snapshot.byte_size() as u64;
+        // Remove old entry first if present so warm_bytes stays exact even when warm cap disables reinsertion.
+        if let Some(old) = self.warm.remove(&hash) {
+            self.warm_bytes = self
+                .warm_bytes
+                .saturating_sub(old.snapshot.byte_size() as u64);
+        }
+        if self.config.max_warm_entries == 0
+            || self.config.max_warm_bytes == 0
+            || snap_bytes > self.config.max_warm_bytes
+        {
+            return;
+        }
+        let is_anchor = snapshot.anchor_depth > 0 || snapshot.boundary_kind > 0;
+        self.evict_warm_if_needed(snap_bytes, is_anchor);
         let tick = self.next_tick();
         self.warm.insert(
             hash,
@@ -3240,28 +3442,20 @@ impl KvPrefixCache {
     }
 
     fn promote_cold_to_warm(&mut self, snapshot: &StateSnapshot, tokens: &[u32]) {
-        if self.config.max_warm_entries == 0 || self.config.max_warm_bytes == 0 {
-            return;
-        }
-        let is_anchor = snapshot.anchor_depth > 0 || snapshot.boundary_kind > 0;
         let hash = hash_tokens(tokens);
         let snap_bytes = snapshot.byte_size() as u64;
-        if let Some(old) = self.warm.remove(&hash) {
-            self.warm_bytes = self
-                .warm_bytes
-                .saturating_sub(old.snapshot.byte_size() as u64);
+        if self.config.max_warm_entries == 0
+            || self.config.max_warm_bytes == 0
+            || snap_bytes > self.config.max_warm_bytes
+        {
+            if let Some(old) = self.warm.remove(&hash) {
+                self.warm_bytes = self
+                    .warm_bytes
+                    .saturating_sub(old.snapshot.byte_size() as u64);
+            }
+            return;
         }
-        self.evict_warm_if_needed(snap_bytes, is_anchor);
-        let tick = self.next_tick();
-        self.warm.insert(
-            hash,
-            CacheEntry {
-                tokens: tokens.to_vec(),
-                snapshot: snapshot.clone(),
-                last_used: Cell::new(tick),
-            },
-        );
-        self.warm_bytes += snap_bytes;
+        self.insert_warm(hash, tokens, snapshot.clone());
     }
 
     fn evict_warm_if_needed(&mut self, new_bytes: u64, is_anchor: bool) {
@@ -3416,11 +3610,18 @@ impl KvPrefixCache {
         let data = builder.finished_data();
         let hash = hash_tokens(tokens);
         let target_path = dir.join(self.cold_filename(hash));
+        let seq = COLD_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let thread_tag: String = format!("{:?}", std::thread::current().id())
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
         let tmp_path = dir.join(format!(
-            "{:016x}_{:016x}.kvcache.tmp.{}",
+            "{:016x}_{:016x}.kvcache.tmp.{}.{}.{}",
             self.model_fingerprint,
             hash,
-            std::process::id()
+            std::process::id(),
+            thread_tag,
+            seq
         ));
         if std::fs::write(&tmp_path, data).is_ok() {
             // Cache inserts must be atomic. If rename fails (e.g. cross-device link),
@@ -3497,8 +3698,8 @@ impl KvPrefixCache {
         let cached_tokens = entry.tokens()?;
         let seq_len = entry.seq_len() as usize;
 
-        // Validate seq_len matches token count.
-        if seq_len != cached_tokens.len() {
+        // Validate seq_len bounds and match with cached token count.
+        if seq_len == 0 || seq_len > self.max_seq_len || seq_len != cached_tokens.len() {
             return None;
         }
 
@@ -3512,79 +3713,111 @@ impl KvPrefixCache {
             }
         }
 
-        // Reconstruct snapshot.
+        // Reconstruct snapshot, validating layout, sizes, alignment, and headers
+        // before allocating `.to_vec()` buffers on corrupt entries.
         let layers_fb = entry.layers()?;
+        if layers_fb.len() != self.expected_block_types.len() {
+            return None;
+        }
+        let mut attn_tag: Option<u8> = None;
         let mut layers = Vec::with_capacity(layers_fb.len());
-        for l in layers_fb {
-            match l.type_tag() {
+        for (idx, l) in layers_fb.iter().enumerate() {
+            let tag = l.type_tag();
+            let expected = self.expected_block_types[idx];
+            let tag_matches = match expected {
+                BlockType::Attention => matches!(tag, 0 | 2 | 3),
+                BlockType::GatedConv => tag == 1,
+                BlockType::Mamba2 => tag == 4,
+                BlockType::DeltaNet => tag == 5,
+                BlockType::ParallelAttentionMamba2 => false,
+            };
+            if !tag_matches {
+                return None;
+            }
+            if matches!(tag, 0 | 2 | 3) {
+                if let Some(prev) = attn_tag {
+                    if prev != tag {
+                        return None;
+                    }
+                } else {
+                    attn_tag = Some(tag);
+                }
+            }
+            match tag {
                 0 => {
-                    let k_bytes = l.k_data()?.bytes().to_vec();
-                    let v_bytes = l.v_data()?.bytes().to_vec();
-                    if !k_bytes.len().is_multiple_of(4) || !v_bytes.len().is_multiple_of(4) {
+                    let k_slice = l.k_data()?.bytes();
+                    let v_slice = l.v_data()?.bytes();
+                    if !k_slice.len().is_multiple_of(4)
+                        || !v_slice.len().is_multiple_of(4)
+                        || (!self.asymmetric_kv && k_slice.len() != v_slice.len())
+                    {
                         return None;
                     }
                     layers.push(LayerSnapshot::Attention {
-                        k_data: k_bytes,
-                        v_data: v_bytes,
+                        k_data: k_slice.to_vec(),
+                        v_data: v_slice.to_vec(),
                     });
                 }
                 1 => {
-                    let buf_bytes = l.k_data()?.bytes().to_vec();
-                    if !buf_bytes.len().is_multiple_of(4) {
+                    let buf_slice = l.k_data()?.bytes();
+                    if !buf_slice.len().is_multiple_of(4) {
                         return None;
                     }
-                    layers.push(LayerSnapshot::Conv { buffer: buf_bytes });
+                    layers.push(LayerSnapshot::Conv {
+                        buffer: buf_slice.to_vec(),
+                    });
                 }
                 2 => {
-                    let keys = l.k_data()?.bytes().to_vec();
-                    let values = l.v_data()?.bytes().to_vec();
-                    // Validate the encoded blob shape at load time so a
-                    // corrupted disk entry surfaces as a cache miss
-                    // (return None) rather than a panic later in
-                    // `InferenceState::restore`'s `decode_*().expect(...)`.
-                    if crate::turboquant::decode_compressed_keys(&keys).is_none()
-                        || crate::turboquant::decode_compressed_values(&values).is_none()
+                    let keys_slice = l.k_data()?.bytes();
+                    let values_slice = l.v_data()?.bytes();
+                    // Zero-alloc header validation before cloning payload buffers.
+                    let (k_heads, k_dim, k_seq) =
+                        crate::turboquant::validate_compressed_keys_header(keys_slice)?;
+                    let (v_heads, v_dim, v_seq) =
+                        crate::turboquant::validate_compressed_values_header(values_slice)?;
+                    if k_seq != seq_len || v_seq != seq_len || k_heads != v_heads || k_dim != v_dim
                     {
                         return None;
                     }
-                    layers.push(LayerSnapshot::AttentionCompressed { keys, values });
+                    layers.push(LayerSnapshot::AttentionCompressed {
+                        keys: keys_slice.to_vec(),
+                        values: values_slice.to_vec(),
+                    });
                 }
                 3 => {
-                    let k_data = l.k_data()?.bytes().to_vec();
-                    let v_data = l.v_data()?.bytes().to_vec();
-                    // Validate the f16 blob shape at load time (mirrors the
-                    // tag-2 TurboQuant validation): u16 half-bits are 2 bytes
-                    // each and K/V are the same length, so a corrupted entry
-                    // surfaces as a cache miss (None) here instead of panicking
-                    // later in `restore`'s `decode_u16_into` (`len % 2 == 0`).
-                    if !k_data.len().is_multiple_of(2)
-                        || !v_data.len().is_multiple_of(2)
-                        || k_data.len() != v_data.len()
+                    let k_slice = l.k_data()?.bytes();
+                    let v_slice = l.v_data()?.bytes();
+                    if !k_slice.len().is_multiple_of(2)
+                        || !v_slice.len().is_multiple_of(2)
+                        || (!self.asymmetric_kv && k_slice.len() != v_slice.len())
                     {
                         return None;
                     }
-                    layers.push(LayerSnapshot::AttentionF16 { k_data, v_data });
+                    layers.push(LayerSnapshot::AttentionF16 {
+                        k_data: k_slice.to_vec(),
+                        v_data: v_slice.to_vec(),
+                    });
                 }
                 4 => {
-                    let conv_state = l.k_data()?.bytes().to_vec();
-                    let ssm_state = l.v_data()?.bytes().to_vec();
-                    if !conv_state.len().is_multiple_of(4) || !ssm_state.len().is_multiple_of(4) {
+                    let conv_slice = l.k_data()?.bytes();
+                    let ssm_slice = l.v_data()?.bytes();
+                    if !conv_slice.len().is_multiple_of(4) || !ssm_slice.len().is_multiple_of(4) {
                         return None;
                     }
                     layers.push(LayerSnapshot::Mamba2 {
-                        conv_state,
-                        ssm_state,
+                        conv_state: conv_slice.to_vec(),
+                        ssm_state: ssm_slice.to_vec(),
                     });
                 }
                 5 => {
-                    let conv_state = l.k_data()?.bytes().to_vec();
-                    let ssm_state = l.v_data()?.bytes().to_vec();
-                    if !conv_state.len().is_multiple_of(4) || !ssm_state.len().is_multiple_of(4) {
+                    let conv_slice = l.k_data()?.bytes();
+                    let ssm_slice = l.v_data()?.bytes();
+                    if !conv_slice.len().is_multiple_of(4) || !ssm_slice.len().is_multiple_of(4) {
                         return None;
                     }
                     layers.push(LayerSnapshot::DeltaNet {
-                        conv_state,
-                        ssm_state,
+                        conv_state: conv_slice.to_vec(),
+                        ssm_state: ssm_slice.to_vec(),
                     });
                 }
                 _ => return None,
@@ -3613,7 +3846,9 @@ impl KvPrefixCache {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if name_str.contains(".kvcache.tmp.") {
-                let _ = std::fs::remove_file(entry.path());
+                if is_stale_cold_tmp_file(&entry, &name_str) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
                 continue;
             }
             if name_str.starts_with(&fp_prefix)
@@ -3874,9 +4109,23 @@ mod tests {
                     ..KvCacheConfig::default()
                 };
                 let namespace = format!("{backend}{}model-a", compression.cache_tag());
+                let snap = || {
+                    StateSnapshot::new(
+                        vec![
+                            LayerSnapshot::Attention {
+                                k_data: vec![0u8; 4],
+                                v_data: vec![0u8; 4],
+                            },
+                            LayerSnapshot::Conv {
+                                buffer: vec![0u8; 4],
+                            },
+                        ],
+                        2,
+                    )
+                };
                 // The public constructor supplies the historical on-disk format.
                 let mut old = KvPrefixCache::new(config.clone(), &cfg, &namespace);
-                old.insert(&[1, 2], StateSnapshot::new(Vec::new(), 2));
+                old.insert(&[1, 2], snap());
                 drop(old);
                 let mut same =
                     KvPrefixCache::for_model(config.clone(), &cfg, "model-a", &namespace);
@@ -3886,7 +4135,7 @@ mod tests {
                 let other_namespace = format!("{backend}{}model-b", compression.cache_tag());
                 let mut other = KvPrefixCache::for_model(config, &cfg, "model-b", &other_namespace);
                 assert!(other.find_longest_prefix(&[1, 2, 3]).is_none());
-                other.insert(&[1, 2], StateSnapshot::new(Vec::new(), 2));
+                other.insert(&[1, 2], snap());
                 assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
                 same.clear();
                 assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -3911,7 +4160,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cera_cold_strict_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cache = KvPrefixCache::new(KvCacheConfig::default(), &cfg, "cpu:test");
-        let snapshot = |seq_len: usize| StateSnapshot::new(Vec::new(), seq_len);
+        let snapshot = |seq_len: usize| {
+            StateSnapshot::new(
+                vec![
+                    LayerSnapshot::Attention {
+                        k_data: vec![0u8; 4],
+                        v_data: vec![0u8; 4],
+                    },
+                    LayerSnapshot::Conv {
+                        buffer: vec![0u8; 4],
+                    },
+                ],
+                seq_len,
+            )
+        };
         let tokens = [7u32, 8, 9];
 
         // Saved at exactly the query length → unusable, must not be returned.
@@ -3956,7 +4218,20 @@ mod tests {
             &cfg,
             "test",
         );
-        let snapshot = |seq_len: usize| StateSnapshot::new(Vec::new(), seq_len);
+        let snapshot = |seq_len: usize| {
+            StateSnapshot::new(
+                vec![
+                    LayerSnapshot::Attention {
+                        k_data: vec![0u8; 4],
+                        v_data: vec![0u8; 4],
+                    },
+                    LayerSnapshot::Conv {
+                        buffer: vec![0u8; 4],
+                    },
+                ],
+                seq_len,
+            )
+        };
         let tokens = [1u32, 2, 3, 4];
 
         // Only a full-length entry exists → no usable hit.
@@ -4686,6 +4961,64 @@ mod tests {
     }
 
     #[test]
+    fn conv_history_try_new_rejects_overflow() {
+        let too_large = usize::MAX / (CONV_HISTORY_CAPACITY * std::mem::size_of::<f32>()) + 1;
+        let err = ConvHistory::try_new(too_large).expect_err("byte-size overflow must fail");
+        assert!(matches!(err, CeraError::OutOfMemory { .. }), "got {err:?}");
+        let slots_overflow = usize::MAX / CONV_HISTORY_CAPACITY + 1;
+        let err_slots =
+            ConvHistory::try_new(slots_overflow).expect_err("slot-count overflow must fail");
+        assert!(
+            matches!(err_slots, CeraError::OutOfMemory { .. }),
+            "got {err_slots:?}"
+        );
+        let ok = ConvHistory::try_new(4).expect("small ConvHistory must succeed");
+        assert_eq!(ok.buf_len, 4);
+    }
+
+    #[test]
+    fn ensure_ffn_decode_allocates_only_ffn_scratch() {
+        let cfg = tiny_config(2, 64);
+        let mut st = InferenceState::from_config(&cfg).unwrap();
+        st.scratch = InferenceState::new(cfg.n_layers).scratch;
+        assert_eq!(st.scratch.logits.capacity(), 0);
+
+        st.ensure_ffn_decode_scratch(&cfg);
+        assert_eq!(st.scratch.logits.capacity(), 0);
+        assert_eq!(st.scratch.q.capacity(), 0);
+        assert_eq!(st.scratch.k.capacity(), 0);
+        assert_eq!(st.scratch.v.capacity(), 0);
+        assert_eq!(st.scratch.conv_proj.capacity(), 0);
+        assert_eq!(st.scratch.scores.capacity(), 0);
+        assert!(st.scratch.gate.capacity() >= cfg.intermediate_size);
+        assert!(st.scratch.up.capacity() >= cfg.intermediate_size);
+        assert!(st.scratch.out.capacity() >= cfg.hidden_size);
+
+        let mut moe_cfg = tiny_config(2, 64);
+        moe_cfg.moe = Some(crate::model::MoeConfig {
+            n_expert: 4,
+            n_expert_used: 2,
+            expert_ff_len: 32,
+            is_moe_layer: vec![false, true],
+        });
+        let mut st_moe = InferenceState::from_config(&moe_cfg).unwrap();
+        st_moe.scratch = InferenceState::new(moe_cfg.n_layers).scratch;
+        st_moe.ensure_ffn_decode_scratch(&moe_cfg);
+        assert_eq!(st_moe.scratch.logits.capacity(), 0);
+        assert_eq!(st_moe.scratch.q.capacity(), 0);
+        assert_eq!(st_moe.scratch.k.capacity(), 0);
+        assert_eq!(st_moe.scratch.v.capacity(), 0);
+        assert_eq!(st_moe.scratch.conv_proj.capacity(), 0);
+        assert_eq!(st_moe.scratch.scores.capacity(), 0);
+        assert!(st_moe.scratch.gate.capacity() >= moe_cfg.intermediate_size);
+        assert!(st_moe.scratch.up.capacity() >= moe_cfg.intermediate_size);
+        assert!(st_moe.scratch.out.capacity() >= moe_cfg.hidden_size);
+        assert!(st_moe.scratch.moe_selected.capacity() >= 2);
+        assert!(st_moe.scratch.moe_probs.capacity() >= 4);
+        assert!(st_moe.scratch.moe_expert_out.capacity() >= moe_cfg.hidden_size);
+    }
+
+    #[test]
     fn conv_history_ring_buffer_wraparound() {
         let buf_len = 8;
         let mut history = ConvHistory::new(buf_len);
@@ -4720,7 +5053,20 @@ mod tests {
             &cfg,
             "test_anchor",
         );
-        let snapshot = |seq_len: usize| StateSnapshot::new(Vec::new(), seq_len);
+        let snapshot = |seq_len: usize| {
+            StateSnapshot::new(
+                vec![
+                    LayerSnapshot::Attention {
+                        k_data: vec![0u8; 4],
+                        v_data: vec![0u8; 4],
+                    },
+                    LayerSnapshot::Conv {
+                        buffer: vec![0u8; 4],
+                    },
+                ],
+                seq_len,
+            )
+        };
         let tokens = [10u32, 20, 30, 40, 50, 60, 70];
 
         // Insert non-anchor prefix at len 5
@@ -4847,8 +5193,18 @@ mod tests {
             dt_rank: 4,
             n_group: 2,
         };
-        assert!(mamba2_conv_dim(&overflow_ssm).is_err());
-        assert!(mamba2_d_in_proj(&overflow_ssm).is_err());
+        assert!(matches!(
+            mamba2_conv_dim(&overflow_ssm),
+            Err(crate::CeraError::OutOfMemory {
+                requested_bytes: u64::MAX
+            })
+        ));
+        assert!(matches!(
+            mamba2_d_in_proj(&overflow_ssm),
+            Err(crate::CeraError::OutOfMemory {
+                requested_bytes: u64::MAX
+            })
+        ));
     }
 
     #[test]
@@ -4942,5 +5298,961 @@ mod tests {
         );
 
         state.restore(&invalid_snapshot);
+    }
+
+    #[test]
+    fn ensure_decode_reserves_moe_selected_from_len_and_uses_n_kv_heads_when_per_layer_empty() {
+        let mut cfg = tiny_config(1, 32);
+        cfg.n_heads = 4;
+        cfg.n_kv_heads = 2;
+        cfg.head_dim = 8;
+        cfg.kv_heads_per_layer.clear();
+        cfg.moe = Some(crate::model::MoeConfig {
+            n_expert: 8,
+            n_expert_used: 4,
+            expert_ff_len: 16,
+            is_moe_layer: vec![true],
+        });
+
+        let mut scratch = InferenceState::new(1).scratch;
+        // Pre-size with 0 < capacity (2) < n_expert_used (4) <= 2 * capacity.
+        // Previously `reserve(4 - capacity)` with `len == 0` was a silent no-op.
+        scratch.moe_selected = Vec::with_capacity(2);
+        assert_eq!(scratch.moe_selected.len(), 0);
+        assert!(scratch.moe_selected.capacity() >= 2);
+        assert!(scratch.moe_selected.capacity() < 4);
+
+        scratch.ensure_decode(&cfg);
+        assert!(
+            scratch.moe_selected.capacity() >= 4,
+            "moe_selected capacity {} must reach n_expert_used=4",
+            scratch.moe_selected.capacity()
+        );
+        assert_eq!(
+            scratch.k.len(),
+            cfg.n_kv_heads * cfg.head_dim,
+            "empty kv_heads_per_layer must fall back to config.n_kv_heads"
+        );
+        assert_eq!(scratch.v.len(), cfg.n_kv_heads * cfg.head_dim);
+    }
+
+    #[test]
+    fn shift_kv_with_rope_rejects_n_keep_plus_shift_overflow() {
+        let panic_msg = |payload: Box<dyn std::any::Any + Send>| -> String {
+            if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                String::new()
+            }
+        };
+        let cfg = tiny_config(2, 16); // layer 0 is Attention (kv_dim = 2*4 = 8), layer 1 Conv
+        let kv_dim = cfg.kv_heads_per_layer[0] * cfg.head_dim;
+        let mut state = InferenceState::from_config(&cfg).unwrap();
+        for t in 0..4 {
+            state.append_kv(0, &vec![t as f32; kv_dim], &vec![-(t as f32); kv_dim]);
+        }
+        state.seq_len = 4;
+
+        let res0 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.shift_kv_with_rope(
+                2,
+                0,
+                cfg.rope_theta,
+                cfg.head_dim,
+                &cfg.kv_heads_per_layer,
+                crate::backend::cpu::RopeType::Neox,
+                None,
+            );
+        }));
+        let msg0 = panic_msg(res0.expect_err("shift == 0 must panic cleanly"));
+        assert!(
+            msg0.contains("shift must be > 0"),
+            "unexpected panic: {msg0}"
+        );
+        assert_eq!(state.seq_len, 4);
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.shift_kv_with_rope(
+                2,
+                usize::MAX,
+                cfg.rope_theta,
+                cfg.head_dim,
+                &cfg.kv_heads_per_layer,
+                crate::backend::cpu::RopeType::Neox,
+                None,
+            );
+        }));
+        let msg = panic_msg(res.expect_err("n_keep + usize::MAX overflow must panic cleanly"));
+        assert!(
+            msg.contains("shift range out of bounds"),
+            "unexpected panic: {msg}"
+        );
+        assert_eq!(state.seq_len, 4);
+
+        let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.shift_kv_with_rope(
+                usize::MAX - 1,
+                4,
+                cfg.rope_theta,
+                cfg.head_dim,
+                &cfg.kv_heads_per_layer,
+                crate::backend::cpu::RopeType::Neox,
+                None,
+            );
+        }));
+        let msg2 = panic_msg(res2.expect_err("(usize::MAX - 1) + 4 overflow must panic cleanly"));
+        assert!(
+            msg2.contains("shift range out of bounds"),
+            "unexpected panic: {msg2}"
+        );
+        assert_eq!(state.seq_len, 4);
+    }
+
+    #[test]
+    fn parallel_attention_mamba2_restore_is_atomic_on_error() {
+        let mut cfg = tiny_config(2, 16);
+        cfg.block_types = vec![
+            BlockType::ParallelAttentionMamba2,
+            BlockType::ParallelAttentionMamba2,
+        ];
+        cfg.kv_heads_per_layer = vec![2, 2];
+        cfg.ssm = Some(crate::model::SsmConfig {
+            d_conv: 3,
+            d_inner: 16,
+            d_state: 4,
+            dt_rank: 2,
+            n_group: 1,
+        });
+        let kv_dim = cfg.kv_heads_per_layer[0] * cfg.head_dim;
+        let mut state = InferenceState::from_config(&cfg).unwrap();
+        for l in 0..2 {
+            state.append_kv(l, &vec![1.25f32; kv_dim], &vec![2.5f32; kv_dim]);
+            if let LayerState::ParallelAttentionMamba2 {
+                conv_state,
+                ssm_state,
+                ..
+            } = &mut state.layers[l]
+            {
+                conv_state.fill(3.5f32 + l as f32);
+                ssm_state.fill(7.5f32 + l as f32);
+            }
+        }
+        state.seq_len = 1;
+
+        let mut bad_snap = state.snapshot().expect("snapshot ParallelAttentionMamba2");
+        if let LayerSnapshot::ParallelAttentionMamba2 { conv_state, .. } = &mut bad_snap.layers[1] {
+            conv_state.pop();
+        } else {
+            panic!("expected ParallelAttentionMamba2 snapshot layer 1");
+        }
+        if let LayerSnapshot::ParallelAttentionMamba2 {
+            snap, conv_state, ..
+        } = &mut bad_snap.layers[0]
+        {
+            conv_state.fill(0);
+            if let LayerSnapshot::Attention { k_data, .. } = snap.as_mut() {
+                k_data.fill(0);
+            }
+        }
+        let snap_err = state
+            .validate_snapshot(&bad_snap)
+            .expect_err("mismatched layer 1 conv_state must fail validate_snapshot");
+        assert!(snap_err.contains("conv_state"), "{snap_err}");
+
+        let Err(panic_err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.restore(&bad_snap);
+        })) else {
+            panic!("mismatched layer 1 conv_state must panic restore");
+        };
+        let panic_msg = panic_err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic_err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            panic_msg.contains("mismatched ParallelAttentionMamba2 conv_state"),
+            "{panic_msg}"
+        );
+        assert_eq!(state.seq_len, 1);
+        if let LayerState::ParallelAttentionMamba2 {
+            key_cache,
+            conv_state,
+            ssm_state,
+            ..
+        } = &state.layers[0]
+        {
+            assert!(key_cache.iter().all(|&x| x == 1.25f32));
+            assert!(conv_state.iter().all(|&x| x == 3.5f32));
+            assert!(ssm_state.iter().all(|&x| x == 7.5f32));
+        } else {
+            panic!("expected layer 0 ParallelAttentionMamba2");
+        }
+    }
+
+    #[cfg(feature = "disk-cache")]
+    #[test]
+    fn load_cold_file_rejects_corrupt_entries_and_tmp_names_stay_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = tiny_config(2, 16);
+        let mut config = KvCacheConfig {
+            cache_dir: Some(dir.path().to_owned()),
+            max_cold_bytes: 16 * 1024 * 1024,
+            ..KvCacheConfig::default()
+        };
+        let mut cache = KvPrefixCache::new(config.clone(), &cfg, "cold-validate");
+        let path = dir.path().join(cache.cold_filename(hash_tokens(&[1, 2])));
+
+        let write_entry =
+            |path: &Path, fp: u64, seq_len: u32, tokens: &[u32], tags: &[(u8, &[u8], &[u8])]| {
+                let mut builder = flatbuffers::FlatBufferBuilder::new();
+                let mut layer_offsets = Vec::with_capacity(tags.len());
+                for &(tag, k, v) in tags {
+                    let ko = builder.create_vector(k);
+                    let vo = builder.create_vector(v);
+                    layer_offsets.push(crate::generated::cera::cache::LayerData::create(
+                        &mut builder,
+                        &crate::generated::cera::cache::LayerDataArgs {
+                            type_tag: tag,
+                            k_data: Some(ko),
+                            v_data: Some(vo),
+                        },
+                    ));
+                }
+                let layers_vec = builder.create_vector(&layer_offsets);
+                let tokens_vec = builder.create_vector(tokens);
+                let entry = crate::generated::cera::cache::KvCacheEntry::create(
+                    &mut builder,
+                    &crate::generated::cera::cache::KvCacheEntryArgs {
+                        model_fingerprint: fp,
+                        seq_len,
+                        tokens: Some(tokens_vec),
+                        layers: Some(layers_vec),
+                        format_version: 2,
+                        ..Default::default()
+                    },
+                );
+                builder.finish(entry, None);
+                std::fs::write(path, builder.finished_data()).unwrap();
+            };
+
+        // 1. Corrupt Attention unaligned k_data byte len (not multiple of 4).
+        write_entry(
+            &path,
+            cache.model_fingerprint,
+            2,
+            &[1, 2],
+            &[(0, &[1u8; 6], &[2u8; 6]), (1, &[3u8; 8], &[])],
+        );
+        assert!(cache.find_longest_prefix(&[1, 2, 3]).is_none());
+
+        // 2. Corrupt f16 Attention odd byte len / mismatched K vs V.
+        write_entry(
+            &path,
+            cache.model_fingerprint,
+            2,
+            &[1, 2],
+            &[(3, &[1u8; 4], &[2u8; 6]), (1, &[3u8; 8], &[])],
+        );
+        assert!(cache.find_longest_prefix(&[1, 2, 3]).is_none());
+
+        // 3. Mismatched layer type_tag (Conv tag 1 where Attention expected).
+        write_entry(
+            &path,
+            cache.model_fingerprint,
+            2,
+            &[1, 2],
+            &[(1, &[1u8; 8], &[]), (1, &[3u8; 8], &[])],
+        );
+        assert!(cache.find_longest_prefix(&[1, 2, 3]).is_none());
+
+        // 4. Corrupt compressed tag 2 blob triggers miss rather than restore panic.
+        write_entry(
+            &path,
+            cache.model_fingerprint,
+            2,
+            &[1, 2],
+            &[(2, b"badk", b"badv"), (1, &[3u8; 8], &[])],
+        );
+        assert!(cache.find_longest_prefix(&[1, 2, 3]).is_none());
+
+        // 5. Empty layers_fb rejected cleanly.
+        write_entry(&path, cache.model_fingerprint, 2, &[1, 2], &[]);
+        assert!(cache.find_longest_prefix(&[1, 2, 3]).is_none());
+
+        // 6. Tag 0 asymmetric k_data.len() != v_data.len() rejected when !asymmetric_kv.
+        write_entry(
+            &path,
+            cache.model_fingerprint,
+            2,
+            &[1, 2],
+            &[(0, &[1u8; 8], &[2u8; 16]), (1, &[3u8; 8], &[])],
+        );
+        assert!(cache.find_longest_prefix(&[1, 2, 3]).is_none());
+
+        // 7. Tag 2 valid TQK1/TQV1 headers whose seq_len / head dims disagree with entry rejected.
+        let tq_cfg = ModelConfig {
+            architecture: "llama".to_string(),
+            n_layers: 2,
+            hidden_size: 16,
+            intermediate_size: 32,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 8,
+            vocab_size: 16,
+            max_seq_len: 16,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+            block_types: vec![BlockType::Attention, BlockType::Attention],
+            conv_kernel_size: None,
+            ssm: None,
+            kv_heads_per_layer: vec![2, 2],
+            scalars: crate::model::ScalarMultipliers::default(),
+            moe: None,
+            is_causal: true,
+            class_labels: Vec::new(),
+        };
+        let mut tq_k_bad_seq = crate::turboquant::CompressedKeyCache::try_new(2, 8, 2).unwrap();
+        let mut tq_v_bad_seq = crate::turboquant::CompressedValueCache::try_new(2, 8, 2).unwrap();
+        for h in 0..2 {
+            tq_k_bad_seq.append(h, &[0u8; 2], &[0u8; 1], 0, 0);
+            tq_v_bad_seq.append(h, &[0u8; 2], 0);
+        }
+        let tq_k_bytes = crate::turboquant::encode_compressed_keys(&tq_k_bad_seq);
+        let tq_v_bytes = crate::turboquant::encode_compressed_values(&tq_v_bad_seq);
+        let mut tq_k_1h = crate::turboquant::CompressedKeyCache::try_new(1, 8, 2).unwrap();
+        tq_k_1h.append(0, &[0u8; 2], &[0u8; 1], 0, 0);
+        let mut tq_v_2h = crate::turboquant::CompressedValueCache::try_new(2, 8, 2).unwrap();
+        tq_v_2h.append(0, &[0u8; 2], 0);
+        tq_v_2h.append(1, &[0u8; 2], 0);
+        let mut tq_v_d16 = crate::turboquant::CompressedValueCache::try_new(2, 16, 2).unwrap();
+        tq_v_d16.append(0, &[0u8; 4], 0);
+        tq_v_d16.append(1, &[0u8; 4], 0);
+        let mut attn2_cache = KvPrefixCache::new(config.clone(), &tq_cfg, "cold-tq");
+        let attn2_path = dir
+            .path()
+            .join(attn2_cache.cold_filename(hash_tokens(&[11, 12])));
+        // seq_len = 2 in entry vs k_seq = 1 in TQK1/TQV1 headers.
+        write_entry(
+            &attn2_path,
+            attn2_cache.model_fingerprint,
+            2,
+            &[11, 12],
+            &[(2, &tq_k_bytes, &tq_v_bytes), (2, &tq_k_bytes, &tq_v_bytes)],
+        );
+        assert!(attn2_cache.find_longest_prefix(&[11, 12, 13]).is_none());
+        // Mismatched n_kv_heads between TQK1 (1) and TQV1 (2) with matching seq_len = 1.
+        let path_11 = dir
+            .path()
+            .join(attn2_cache.cold_filename(hash_tokens(&[11])));
+        let mismatched_heads = &(
+            2u8,
+            crate::turboquant::encode_compressed_keys(&tq_k_1h),
+            crate::turboquant::encode_compressed_values(&tq_v_2h),
+        );
+        write_entry(
+            &path_11,
+            attn2_cache.model_fingerprint,
+            1,
+            &[11],
+            &[
+                (2, &mismatched_heads.1, &mismatched_heads.2),
+                (2, &mismatched_heads.1, &mismatched_heads.2),
+            ],
+        );
+        assert!(attn2_cache.find_longest_prefix(&[11, 12]).is_none());
+        // Mismatched head_dim between TQK1 (8) and TQV1 (16).
+        let mismatched_dim = &(
+            crate::turboquant::encode_compressed_keys(&tq_k_bad_seq),
+            crate::turboquant::encode_compressed_values(&tq_v_d16),
+        );
+        write_entry(
+            &path_11,
+            attn2_cache.model_fingerprint,
+            1,
+            &[11],
+            &[
+                (2, &mismatched_dim.0, &mismatched_dim.1),
+                (2, &mismatched_dim.0, &mismatched_dim.1),
+            ],
+        );
+        assert!(attn2_cache.find_longest_prefix(&[11, 12]).is_none());
+        // Valid TQK1/TQV1 with matching k_heads=1/v_heads=1 still fails StateSnapshot dim check against n_kv_heads=2.
+        let mut tq_v_1h = crate::turboquant::CompressedValueCache::try_new(1, 8, 2).unwrap();
+        tq_v_1h.append(0, &[0u8; 2], 0);
+        let tq_state_2h =
+            InferenceState::from_config_with_compression(&tq_cfg, &KvCompression::turboquant(3))
+                .unwrap();
+        let bad_dim_snap = StateSnapshot::new(
+            vec![
+                LayerSnapshot::AttentionCompressed {
+                    keys: crate::turboquant::encode_compressed_keys(&tq_k_1h),
+                    values: crate::turboquant::encode_compressed_values(&tq_v_1h),
+                },
+                LayerSnapshot::AttentionCompressed {
+                    keys: crate::turboquant::encode_compressed_keys(&tq_k_1h),
+                    values: crate::turboquant::encode_compressed_values(&tq_v_1h),
+                },
+            ],
+            1,
+        );
+        let dim_err = tq_state_2h
+            .validate_snapshot(&bad_dim_snap)
+            .expect_err("compressed head-count mismatch must fail validate_snapshot");
+        assert!(
+            dim_err.contains("compressed dimensions/seq_len do not match state"),
+            "{dim_err}"
+        );
+        let _ = std::fs::remove_file(&path_11);
+        // Mixed Attention tags (tag 0 on layer 0, tag 3 on layer 1) rejected.
+        write_entry(
+            &attn2_path,
+            attn2_cache.model_fingerprint,
+            2,
+            &[11, 12],
+            &[(0, &[1u8; 16], &[2u8; 16]), (3, &[1u8; 8], &[2u8; 8])],
+        );
+        assert!(attn2_cache.find_longest_prefix(&[11, 12, 13]).is_none());
+        let _ = std::fs::remove_file(&attn2_path);
+
+        let _ = std::fs::remove_file(&path);
+        // Live same-PID `.kvcache.tmp.<pid>...` file must NOT be treated as stale by eviction,
+        // while an aged stale `.kvcache.tmp.<pid>...` (> 60s old) IS evicted cleanly.
+        let live_tmp = dir.path().join(format!(
+            "{:016x}_deadbeef.kvcache.tmp.{}.t1.999",
+            cache.model_fingerprint,
+            std::process::id()
+        ));
+        std::fs::write(&live_tmp, b"inflight").unwrap();
+        let stale_tmp = dir.path().join(format!(
+            "{:016x}_stale000.kvcache.tmp.{}.t1.998",
+            cache.model_fingerprint,
+            std::process::id()
+        ));
+        {
+            let f = std::fs::File::create(&stale_tmp).unwrap();
+            use std::io::Write;
+            let mut f = f;
+            f.write_all(b"stale").unwrap();
+            let now_mtime = std::fs::metadata(&live_tmp).unwrap().modified().unwrap();
+            f.set_modified(now_mtime - std::time::Duration::from_secs(120))
+                .unwrap();
+        }
+        config.max_cold_bytes = 1;
+        let two_layer_snap = StateSnapshot::new(
+            vec![
+                LayerSnapshot::Attention {
+                    k_data: vec![0u8; 4],
+                    v_data: vec![0u8; 4],
+                },
+                LayerSnapshot::Conv {
+                    buffer: vec![0u8; 4],
+                },
+            ],
+            2,
+        );
+        let mut small_cache = KvPrefixCache::new(config, &cfg, "cold-validate");
+        small_cache.insert(&[4, 5], two_layer_snap.clone());
+        small_cache.insert(&[6, 7], two_layer_snap.clone());
+        assert!(
+            live_tmp.exists(),
+            "in-flight live-PID tmp file must survive cold eviction"
+        );
+        assert!(
+            !stale_tmp.exists(),
+            "aged stale tmp file (>= 60s) must be removed by cold eviction"
+        );
+        let _ = std::fs::remove_file(&live_tmp);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let dir_path = dir.path().to_owned();
+            std::thread::scope(|s| {
+                for tid in 0..4u32 {
+                    let b = std::sync::Arc::clone(&barrier);
+                    let dp = dir_path.clone();
+                    let cfg_ref = &cfg;
+                    let snap_ref = &two_layer_snap;
+                    s.spawn(move || {
+                        let c = KvPrefixCache::new(
+                            KvCacheConfig {
+                                cache_dir: Some(dp.clone()),
+                                ..KvCacheConfig::default()
+                            },
+                            cfg_ref,
+                            "cold-conc",
+                        );
+                        b.wait();
+                        c.save_cold(&dp, &[777, 888], snap_ref);
+                        for iter in 0..5u32 {
+                            let toks = [100 + tid, 200 + iter];
+                            c.save_cold(&dp, &toks, snap_ref);
+                        }
+                    });
+                }
+            });
+            let mut c_check = KvPrefixCache::new(
+                KvCacheConfig {
+                    cache_dir: Some(dir.path().to_owned()),
+                    ..KvCacheConfig::default()
+                },
+                &cfg,
+                "cold-conc",
+            );
+            assert!(c_check.find_longest_prefix(&[777, 888, 999]).is_some());
+            for tid in 0..4u32 {
+                for iter in 0..5u32 {
+                    assert!(
+                        c_check
+                            .find_longest_prefix(&[100 + tid, 200 + iter, 999])
+                            .is_some()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_hidden_decode_scratch_allocates_hidden_buffers_only() {
+        let cfg = crate::model::ModelConfig {
+            architecture: "lfm2".to_string(),
+            n_layers: 3,
+            hidden_size: 16,
+            intermediate_size: 32,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 4,
+            vocab_size: 64,
+            max_seq_len: 16,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+            block_types: vec![
+                crate::model::BlockType::GatedConv,
+                crate::model::BlockType::Attention,
+                crate::model::BlockType::Mamba2,
+            ],
+            conv_kernel_size: Some(3),
+            ssm: Some(crate::model::SsmConfig {
+                d_conv: 4,
+                d_inner: 16,
+                d_state: 8,
+                dt_rank: 2,
+                n_group: 1,
+            }),
+            kv_heads_per_layer: vec![0, 2, 0],
+            scalars: crate::model::ScalarMultipliers::default(),
+            moe: Some(crate::model::MoeConfig {
+                n_expert: 4,
+                n_expert_used: 2,
+                expert_ff_len: 48,
+                is_moe_layer: vec![false, true, false],
+            }),
+            is_causal: true,
+            class_labels: Vec::new(),
+        };
+        let mut state = InferenceState::new(cfg.n_layers);
+        assert_eq!(state.scratch.logits.capacity(), 0);
+        state.ensure_hidden_decode_scratch(&cfg);
+
+        assert!(state.scratch.normed.capacity() >= 16);
+        assert!(state.scratch.ffn_input.capacity() >= 16);
+        assert!(state.scratch.q.capacity() >= 16);
+        assert!(state.scratch.k.capacity() >= 8);
+        assert!(state.scratch.v.capacity() >= 8);
+        assert!(state.scratch.attn_out.capacity() >= 16);
+        assert!(state.scratch.gate.capacity() >= 48);
+        assert!(state.scratch.up.capacity() >= 48);
+        assert!(state.scratch.out.capacity() >= 16);
+        assert!(state.scratch.moe_probs.capacity() >= 4);
+        assert!(state.scratch.moe_expert_out.capacity() >= 16);
+        assert!(state.scratch.moe_selected.capacity() >= 2);
+
+        assert_eq!(state.scratch.logits.capacity(), 0);
+        assert_eq!(state.scratch.conv_proj.capacity(), 0);
+        assert_eq!(state.scratch.conv_scratch.capacity(), 0);
+        assert_eq!(state.scratch.ssm_in_proj.capacity(), 0);
+        assert_eq!(state.scratch.ssm_conv_out.capacity(), 0);
+        assert_eq!(state.scratch.ssm_y.capacity(), 0);
+        assert_eq!(state.scratch.ssm_branch_out.capacity(), 0);
+        assert_eq!(state.scratch.hidden_in.capacity(), 0);
+    }
+
+    #[test]
+    fn single_sided_compressed_attention_rejected_across_snapshot_and_restore() {
+        let cfg = crate::model::ModelConfig {
+            architecture: "llama".to_string(),
+            n_layers: 1,
+            hidden_size: 16,
+            intermediate_size: 32,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 8,
+            vocab_size: 16,
+            max_seq_len: 8,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+            block_types: vec![crate::model::BlockType::Attention],
+            conv_kernel_size: None,
+            ssm: None,
+            kv_heads_per_layer: vec![2],
+            scalars: crate::model::ScalarMultipliers::default(),
+            moe: None,
+            is_causal: true,
+            class_labels: Vec::new(),
+        };
+        let both_state = InferenceState::from_config_with_compression(
+            &cfg,
+            &KvCompression::TurboQuant {
+                seed: 7,
+                keys: true,
+                values: true,
+            },
+        )
+        .unwrap();
+        let comp_snap = both_state
+            .snapshot()
+            .expect("both-sided compressed snapshot");
+        let f32_snap = StateSnapshot::new(
+            vec![LayerSnapshot::Attention {
+                k_data: Vec::new(),
+                v_data: Vec::new(),
+            }],
+            0,
+        );
+        let f16_snap = StateSnapshot::new(
+            vec![LayerSnapshot::AttentionF16 {
+                k_data: Vec::new(),
+                v_data: Vec::new(),
+            }],
+            0,
+        );
+
+        for compression in [
+            KvCompression::TurboQuant {
+                seed: 7,
+                keys: true,
+                values: false,
+            },
+            KvCompression::TurboQuant {
+                seed: 7,
+                keys: false,
+                values: true,
+            },
+        ] {
+            let mut state =
+                InferenceState::from_config_with_compression(&cfg, &compression).unwrap();
+            assert!(state.snapshot().is_none());
+            for snap in [&comp_snap, &f32_snap, &f16_snap] {
+                let snap_err = state
+                    .validate_snapshot(snap)
+                    .expect_err("mismatched compression snapshot must fail validation");
+                assert!(snap_err.contains("layer 0:"), "{snap_err}");
+                let Err(panic_err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    state.restore(snap);
+                })) else {
+                    panic!("mismatched compression snapshot must panic restore");
+                };
+                let panic_msg = panic_err
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic_err.downcast_ref::<&str>().copied())
+                    .unwrap_or("");
+                assert!(panic_msg.contains("layer 0:"), "{panic_msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn restore_failure_on_conv_or_compressed_mismatch_remains_atomic() {
+        let hybrid_cfg = crate::model::ModelConfig {
+            architecture: "lfm2".to_string(),
+            n_layers: 2,
+            hidden_size: 8,
+            intermediate_size: 16,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 4,
+            vocab_size: 16,
+            max_seq_len: 8,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+            block_types: vec![
+                crate::model::BlockType::Attention,
+                crate::model::BlockType::GatedConv,
+            ],
+            conv_kernel_size: Some(3),
+            ssm: None,
+            kv_heads_per_layer: vec![2, 0],
+            scalars: crate::model::ScalarMultipliers::default(),
+            moe: None,
+            is_causal: true,
+            class_labels: Vec::new(),
+        };
+        let mut hybrid_state = InferenceState::from_config(&hybrid_cfg).unwrap();
+        hybrid_state.append_kv(0, &[42.0f32; 8], &[-7.0f32; 8]);
+        hybrid_state.seq_len = 1;
+
+        let valid_snap = hybrid_state.snapshot().unwrap();
+        let mut bad_conv_layers = valid_snap.layers.clone();
+        bad_conv_layers[0] = LayerSnapshot::Attention {
+            k_data: bytemuck::cast_slice(&[99.0f32; 8]).to_vec(),
+            v_data: bytemuck::cast_slice(&[88.0f32; 8]).to_vec(),
+        };
+        bad_conv_layers[1] = LayerSnapshot::Conv {
+            buffer: vec![0u8; 3], // unaligned byte length (not a multiple of 4)
+        };
+        let bad_conv_snap = StateSnapshot::new(bad_conv_layers, 1);
+        let Err(conv_panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hybrid_state.restore(&bad_conv_snap);
+        })) else {
+            panic!("unaligned Conv snapshot must panic restore");
+        };
+        let conv_msg = conv_panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| conv_panic.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            conv_msg.contains("Conv byte length 3 is not a multiple of 4"),
+            "{conv_msg}"
+        );
+        assert_eq!(hybrid_state.seq_len, 1);
+        let (k_after, v_after) = hybrid_state.kv_cache(0);
+        assert_eq!(k_after, &[42.0f32; 8]);
+        assert_eq!(v_after, &[-7.0f32; 8]);
+
+        let comp_cfg = crate::model::ModelConfig {
+            architecture: "llama".to_string(),
+            n_layers: 2,
+            hidden_size: 16,
+            intermediate_size: 32,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 8,
+            vocab_size: 16,
+            max_seq_len: 8,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+            block_types: vec![
+                crate::model::BlockType::Attention,
+                crate::model::BlockType::Attention,
+            ],
+            conv_kernel_size: None,
+            ssm: None,
+            kv_heads_per_layer: vec![2, 2],
+            scalars: crate::model::ScalarMultipliers::default(),
+            moe: None,
+            is_causal: true,
+            class_labels: Vec::new(),
+        };
+        let mut comp_state =
+            InferenceState::from_config_with_compression(&comp_cfg, &KvCompression::turboquant(9))
+                .unwrap();
+        let mut rot_other =
+            InferenceState::from_config_with_compression(&comp_cfg, &KvCompression::turboquant(9))
+                .unwrap();
+        if let LayerState::Attention {
+            compressed_keys: Some(ck),
+            compressed_values: Some(cv),
+            ..
+        } = &mut rot_other.layers[0]
+        {
+            for h in 0..2 {
+                ck.append(h, &[0u8; 2], &[0u8; 1], 0x3c00, 0x3800);
+                cv.append(h, &[0u8; 2], 0x3c00);
+            }
+        } else {
+            panic!("expected compressed layer 0");
+        }
+        rot_other.seq_len = 1;
+        let valid_layer0_len1 = rot_other.snapshot().unwrap().layers[0].clone();
+        let other_snap = StateSnapshot::new(
+            vec![
+                valid_layer0_len1,
+                LayerSnapshot::AttentionCompressed {
+                    keys: vec![0u8; 8],
+                    values: vec![0u8; 8],
+                },
+            ],
+            1,
+        );
+        let Err(comp_panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            comp_state.restore(&other_snap);
+        })) else {
+            panic!("corrupt compressed snapshot must panic restore");
+        };
+        let comp_msg = comp_panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| comp_panic.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            comp_msg.contains("invalid TQK1/TQV1 compressed blob in snapshot"),
+            "{comp_msg}"
+        );
+        assert_eq!(comp_state.seq_len, 0);
+        let (k_len0, v_len0) = match &comp_state.layers[0] {
+            LayerState::Attention {
+                compressed_keys: Some(ck),
+                compressed_values: Some(cv),
+                ..
+            } => (ck.seq_len(), cv.seq_len()),
+            _ => panic!("expected compressed layer 0"),
+        };
+        assert_eq!((k_len0, v_len0), (0, 0));
+    }
+
+    #[test]
+    fn turboquant_capable_requires_causal_attention() {
+        let mut cfg = tiny_config(2, 16);
+        assert!(turboquant_capable(&cfg));
+        cfg.is_causal = false;
+        assert!(!turboquant_capable(&cfg));
+    }
+
+    #[cfg(feature = "disk-cache")]
+    #[test]
+    fn load_cold_file_tag3_rejects_mismatched_kv_unless_asymmetric_kv() {
+        let dir = tempfile::tempdir().unwrap();
+        let sym_cfg = tiny_config(2, 16);
+        let mut asym_cfg = tiny_config(2, 16);
+        asym_cfg.architecture = "bailingmoe3".to_string();
+        let config = KvCacheConfig {
+            cache_dir: Some(dir.path().to_owned()),
+            max_cold_bytes: 16 * 1024 * 1024,
+            ..KvCacheConfig::default()
+        };
+        let mut sym_cache = KvPrefixCache::new(config.clone(), &sym_cfg, "cold-tag3-sym");
+        let mut asym_cache = KvPrefixCache::new(config, &asym_cfg, "cold-tag3-asym");
+        let write_entry = |path: &Path, fp: u64| {
+            let mut builder = flatbuffers::FlatBufferBuilder::new();
+            let ko = builder.create_vector(&[0u8; 8]);
+            let vo = builder.create_vector(&[0u8; 4]);
+            let l0 = crate::generated::cera::cache::LayerData::create(
+                &mut builder,
+                &crate::generated::cera::cache::LayerDataArgs {
+                    type_tag: 3,
+                    k_data: Some(ko),
+                    v_data: Some(vo),
+                },
+            );
+            let k1 = builder.create_vector(&[0u8; 8]);
+            let v1 = builder.create_vector::<u8>(&[]);
+            let l1 = crate::generated::cera::cache::LayerData::create(
+                &mut builder,
+                &crate::generated::cera::cache::LayerDataArgs {
+                    type_tag: 1,
+                    k_data: Some(k1),
+                    v_data: Some(v1),
+                },
+            );
+            let layers_vec = builder.create_vector(&[l0, l1]);
+            let tokens_vec = builder.create_vector(&[1u32, 2]);
+            let entry = crate::generated::cera::cache::KvCacheEntry::create(
+                &mut builder,
+                &crate::generated::cera::cache::KvCacheEntryArgs {
+                    model_fingerprint: fp,
+                    seq_len: 2,
+                    tokens: Some(tokens_vec),
+                    layers: Some(layers_vec),
+                    format_version: 2,
+                    ..Default::default()
+                },
+            );
+            builder.finish(entry, None);
+            std::fs::write(path, builder.finished_data()).unwrap();
+        };
+        let sym_path = dir
+            .path()
+            .join(sym_cache.cold_filename(hash_tokens(&[1, 2])));
+        write_entry(&sym_path, sym_cache.model_fingerprint);
+        assert!(sym_cache.find_longest_prefix(&[1, 2, 3]).is_none());
+
+        let asym_path = dir
+            .path()
+            .join(asym_cache.cold_filename(hash_tokens(&[1, 2])));
+        write_entry(&asym_path, asym_cache.model_fingerprint);
+        assert!(asym_cache.find_longest_prefix(&[1, 2, 3]).is_some());
+    }
+
+    #[test]
+    fn kv_prefix_cache_insert_respects_zero_warm_caps_and_byte_cap() {
+        let cfg = tiny_config(2, 16);
+        let mut st = InferenceState::from_config(&cfg).unwrap();
+        st.append_kv(0, &[1.0f32; 16], &[-1.0f32; 16]);
+        st.seq_len = 2;
+        let snap = st.snapshot().unwrap();
+        let snap_bytes = snap.byte_size() as u64;
+        assert!(snap_bytes > 0);
+
+        // Zero max_warm_entries skips warm tier cleanly (and still writes cold tier when enabled).
+        #[cfg(feature = "disk-cache")]
+        let cold_dir = tempfile::tempdir().unwrap();
+        let zero_entries_cfg = KvCacheConfig {
+            #[cfg(feature = "disk-cache")]
+            cache_dir: Some(cold_dir.path().to_owned()),
+            #[cfg(not(feature = "disk-cache"))]
+            cache_dir: None,
+            max_warm_entries: 0,
+            max_warm_bytes: 1024 * 1024,
+            ..KvCacheConfig::default()
+        };
+        let mut zero_entries = KvPrefixCache::new(zero_entries_cfg, &cfg, "zero-entries");
+        zero_entries.insert(&[1, 2], snap.clone());
+        assert_eq!(zero_entries.warm_count(), 0);
+        assert_eq!(zero_entries.warm_bytes(), 0);
+        #[cfg(feature = "disk-cache")]
+        {
+            let (_cold_hit, matched) = zero_entries.find_longest_prefix(&[1, 2, 3]).unwrap();
+            assert_eq!(matched, 2);
+            // Cold promotion must also respect zero warm cap.
+            assert_eq!(zero_entries.warm_count(), 0);
+            assert_eq!(zero_entries.warm_bytes(), 0);
+        }
+
+        // Zero max_warm_bytes skips warm tier cleanly.
+        let zero_bytes_cfg = KvCacheConfig {
+            cache_dir: None,
+            max_warm_entries: 8,
+            max_warm_bytes: 0,
+            ..KvCacheConfig::default()
+        };
+        let mut zero_bytes = KvPrefixCache::new(zero_bytes_cfg, &cfg, "zero-bytes");
+        zero_bytes.insert(&[1, 2], snap.clone());
+        assert_eq!(zero_bytes.warm_count(), 0);
+        assert_eq!(zero_bytes.warm_bytes(), 0);
+
+        // Entry larger than max_warm_bytes skips warm tier cleanly.
+        let too_small_cfg = KvCacheConfig {
+            cache_dir: None,
+            max_warm_entries: 8,
+            max_warm_bytes: snap_bytes - 1,
+            ..KvCacheConfig::default()
+        };
+        let mut too_small = KvPrefixCache::new(too_small_cfg, &cfg, "too-small");
+        too_small.insert(&[1, 2], snap.clone());
+        too_small.promote_cold_to_warm(&snap, &[1, 2]);
+        assert_eq!(too_small.warm_count(), 0);
+        assert_eq!(too_small.warm_bytes(), 0);
+
+        st.append_kv(0, &[1.0f32; 16], &[-1.0f32; 16]);
+        st.seq_len = 4;
+        let snap_big = st.snapshot().unwrap();
+        assert!(snap_big.byte_size() as u64 > snap_bytes);
+        let exact_fit_cfg = KvCacheConfig {
+            cache_dir: None,
+            max_warm_entries: 8,
+            max_warm_bytes: snap_bytes,
+            ..KvCacheConfig::default()
+        };
+        let mut exact_fit = KvPrefixCache::new(exact_fit_cfg, &cfg, "exact-fit");
+        exact_fit.insert(&[1, 2], snap);
+        assert_eq!(exact_fit.warm_count(), 1);
+        assert_eq!(exact_fit.warm_bytes(), snap_bytes);
+        exact_fit.promote_cold_to_warm(&snap_big, &[1, 2]);
+        assert_eq!(exact_fit.warm_count(), 0);
+        assert_eq!(exact_fit.warm_bytes(), 0);
     }
 }
