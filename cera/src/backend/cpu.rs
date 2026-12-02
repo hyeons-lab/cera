@@ -1244,7 +1244,6 @@ pub fn gemv_q4_0_f32(
     );
     let a_quant = &a_quant[..need_bytes];
     let y = &mut y[..m];
-    let row_bytes = blocks_per_row * size_of::<BlockQ4_0>();
 
     #[cfg(target_arch = "aarch64")]
     {
@@ -1257,6 +1256,7 @@ pub fn gemv_q4_0_f32(
 
     #[cfg(not(target_arch = "aarch64"))]
     {
+        let row_bytes = blocks_per_row * size_of::<BlockQ4_0>();
         // x86 int8: quantize the activation to Q8_0 once, then keep the whole
         // dot product in int8 instead of widening every weight to f32 —
         // `dpbusd` on the VNNI arm, the `maddubs` emulation on the AVX2 one.
@@ -5700,7 +5700,6 @@ pub fn gemv_q8_0_f32(
     );
     let a_quant = &a_quant[..need_bytes];
     let y = &mut y[..m];
-    let row_bytes = blocks_per_row * size_of::<BlockQ8_0>();
 
     #[cfg(target_arch = "aarch64")]
     {
@@ -5713,6 +5712,7 @@ pub fn gemv_q8_0_f32(
 
     #[cfg(not(target_arch = "aarch64"))]
     {
+        let row_bytes = blocks_per_row * size_of::<BlockQ8_0>();
         // x86 VNNI int8 path — see the note in `gemv_q4_0_f32`.
         // `vnni_int8_available()`, not a hand-rolled tier compare: this predicate
         // and the one selecting the quantizer must not drift, and since the AVX2
@@ -16166,8 +16166,8 @@ mod tests {
             #[cfg(not(target_arch = "aarch64"))]
             let expect_aarch64_kquant = false;
             #[cfg(target_arch = "aarch64")]
-            let expect_smmla =
-                super::cpu_features::cpu_features().tier == super::cpu_features::CpuTier::NeonI8mm;
+            let expect_smmla = crate::backend::cpu_features::cpu_features().tier
+                == crate::backend::cpu_features::CpuTier::NeonI8mm;
             #[cfg(not(target_arch = "aarch64"))]
             let expect_smmla = false;
             let expect_lin16 = avx512_vnni_lin16_available();

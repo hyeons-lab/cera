@@ -1685,7 +1685,7 @@ impl LfmModel {
             );
             ensure!(
                 transformer::supports_row_dequant(info.dtype),
-                "tensor {name} has unsupported dtype {:?}",
+                "{name} cannot be read as f32 (unsupported dtype {:?})",
                 info.dtype
             );
             ensure!(
@@ -11209,6 +11209,24 @@ mod padded_vocab_tests {
         .unwrap_err()
         .to_string();
         assert!(err_r0.contains("rank 0"), "{err_r0}");
+
+        let mut i32_norm_gguf = tiny_cpu_lfm3_gguf(32, 64, 8);
+        i32_norm_gguf
+            .tensors
+            .get_mut("output_norm.weight")
+            .unwrap()
+            .dtype = crate::tensor::DType::I32;
+        let err_i32_norm = LfmModel::validate_lfm3_tensor_shapes(
+            &i32_norm_gguf,
+            &LfmModel::parse_config(&i32_norm_gguf, 32).unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_i32_norm.contains("output_norm.weight cannot be read as f32")
+                && err_i32_norm.contains("unsupported dtype"),
+            "{err_i32_norm}"
+        );
 
         // LFM2 with DType::I32 weight rejected upfront.
         let bad_i32 = crate::gguf::GgufBuilder::new()
