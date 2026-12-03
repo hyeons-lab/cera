@@ -1313,7 +1313,7 @@ impl AudioPipeline {
             self.utterance_buffer.clear();
             if self.utterance_buffer.capacity() < 32_000 {
                 self.utterance_buffer
-                    .reserve(32_000 - self.utterance_buffer.capacity());
+                    .reserve(32_000usize.saturating_sub(self.utterance_buffer.len()));
             }
         }
         let mut transcription_result = Ok(());

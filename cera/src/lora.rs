@@ -1007,19 +1007,18 @@ impl LoraAdapterWeights {
                     info.shape.len()
                 ),
             };
-            let data = gguf.get_tensor(name)?.to_f32_vec();
+            let data = gguf.load_f32_vec(name)?;
             let factor = Factor::new(data, rows, cols, n_slices)
                 .with_context(|| format!("LoRA tensor {name}"))?;
             builder.add_factor(layer, target, is_a, factor);
         }
 
         let (classifier_weight, classifier_bias, num_classes) =
-            if let Ok(tensor) = gguf.get_tensor("classifier.weight") {
-                let w = tensor.to_f32_vec();
-                let b = gguf
-                    .get_tensor("classifier.bias")
-                    .ok()
-                    .map(|t| t.to_f32_vec());
+            if let Some(tensor) = gguf.try_get_tensor("classifier.weight")? {
+                let w = tensor
+                    .try_to_f32_vec()
+                    .context("failed to decode classifier.weight as f32")?;
+                let b = gguf.load_optional_f32_vec("classifier.bias")?;
                 let n_cls = b
                     .as_ref()
                     .map(|v| v.len())

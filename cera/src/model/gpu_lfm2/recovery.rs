@@ -30,6 +30,7 @@ impl GpuLfmModel {
             ));
         }
         self.gpu_state.seq_len.store(0, Ordering::Relaxed);
+        let _ = self.ctx.take_readback_fault();
         *state = fresh;
         Ok(())
     }

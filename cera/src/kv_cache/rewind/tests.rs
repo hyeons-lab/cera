@@ -373,3 +373,261 @@ fn non_causal_and_classifier_rewinds_are_rejected() {
         Err(KvRewindError::NonCausal)
     );
 }
+
+fn test_rewind_model_config(
+    architecture: &str,
+    block_types: Vec<crate::model::BlockType>,
+    kv_heads_per_layer: Vec<usize>,
+    head_dim: usize,
+) -> crate::model::ModelConfig {
+    let n_layers = block_types.len();
+    crate::model::ModelConfig {
+        architecture: architecture.to_string(),
+        n_layers,
+        hidden_size: 16,
+        intermediate_size: 32,
+        n_heads: 4,
+        n_kv_heads: kv_heads_per_layer.iter().copied().max().unwrap_or(0),
+        head_dim,
+        vocab_size: 16,
+        max_seq_len: 16,
+        rope_theta: 10000.0,
+        rms_norm_eps: 1e-5,
+        block_types,
+        conv_kernel_size: Some(3),
+        ssm: None,
+        kv_heads_per_layer,
+        scalars: crate::model::ScalarMultipliers::default(),
+        moe: None,
+        is_causal: true,
+        class_labels: Vec::new(),
+    }
+}
+
+#[test]
+fn check_rewind_for_config_validates_layout_gemma4_shared_and_device_kv() {
+    use crate::kv_cache::{InferenceState, KvCompression, KvRewindError, LayerState};
+    use crate::model::{BlockType, SsmConfig};
+
+    // 1. Wrong layer count / BlockType / Conv width / Mamba2 / DeltaNet width mismatches.
+    let hybrid_cfg = test_rewind_model_config(
+        "lfm2",
+        vec![BlockType::Attention, BlockType::GatedConv],
+        vec![2, 0],
+        4,
+    );
+    let mut hybrid_state = InferenceState::from_config(&hybrid_cfg).unwrap();
+    hybrid_state.append_kv(0, &[1.0f32; 8 * 2], &[2.0f32; 8 * 2]);
+    if let LayerState::Conv { buffer, history } = &mut hybrid_state.layers[1] {
+        history.push(1, buffer);
+    }
+    hybrid_state.seq_len = 2;
+    assert_eq!(hybrid_state.check_rewind_for_config(&hybrid_cfg, 1), Ok(()));
+
+    let wrong_layers = test_rewind_model_config("lfm2", vec![BlockType::Attention], vec![2], 4);
+    assert!(matches!(
+        hybrid_state.check_rewind_for_config(&wrong_layers, 1),
+        Err(KvRewindError::InvalidCacheLayout { .. })
+    ));
+
+    let wrong_block = test_rewind_model_config(
+        "lfm2",
+        vec![BlockType::Attention, BlockType::Attention],
+        vec![2, 2],
+        4,
+    );
+    assert!(matches!(
+        hybrid_state.check_rewind_for_config(&wrong_block, 1),
+        Err(KvRewindError::InvalidCacheLayout { .. })
+    ));
+
+    let wrong_kv_dim = test_rewind_model_config(
+        "lfm2",
+        vec![BlockType::Attention, BlockType::GatedConv],
+        vec![4, 0],
+        4,
+    );
+    assert!(matches!(
+        hybrid_state.check_rewind_for_config(&wrong_kv_dim, 1),
+        Err(KvRewindError::InvalidCacheLayout { .. })
+    ));
+
+    let mut wrong_conv_kernel = hybrid_cfg.clone();
+    wrong_conv_kernel.conv_kernel_size = Some(4);
+    assert!(matches!(
+        hybrid_state.check_rewind_for_config(&wrong_conv_kernel, 1),
+        Err(KvRewindError::InvalidCacheLayout { .. })
+    ));
+
+    let mut ssm_cfg = test_rewind_model_config(
+        "granitehybrid",
+        vec![BlockType::Mamba2, BlockType::DeltaNet],
+        vec![0, 0],
+        4,
+    );
+    ssm_cfg.ssm = Some(SsmConfig {
+        d_conv: 4,
+        d_inner: 8,
+        d_state: 4,
+        dt_rank: 2,
+        n_group: 1,
+    });
+    let mut ssm_state = InferenceState::from_config(&ssm_cfg).unwrap();
+    ssm_state.seq_len = 2;
+    assert_eq!(ssm_state.check_rewind_for_config(&ssm_cfg, 2), Ok(()));
+    assert!(matches!(
+        ssm_state.check_rewind_for_config(&ssm_cfg, 1),
+        Err(KvRewindError::InvalidCacheLayout { layer: 0, .. })
+    ));
+    let mut bad_ssm_cfg = ssm_cfg.clone();
+    bad_ssm_cfg.ssm = Some(SsmConfig {
+        d_conv: 4,
+        d_inner: 12,
+        d_state: 4,
+        dt_rank: 2,
+        n_group: 1,
+    });
+    assert!(matches!(
+        ssm_state.check_rewind_for_config(&bad_ssm_cfg, 2),
+        Err(KvRewindError::InvalidCacheLayout { .. })
+    ));
+
+    // 2. Asymmetric MLA head dims (`key_head_dim != value_head_dim`).
+    let mla_cfg = test_rewind_model_config("deepseek2", vec![BlockType::Attention], vec![2], 6);
+    let mut mla_state = InferenceState::new(1);
+    mla_state.layers[0] = LayerState::Attention {
+        key_cache: vec![0.0f32; 2 * 2 * 6],
+        value_cache: vec![0.0f32; 2 * 2 * 4],
+        key_cache_f16: Vec::new(),
+        value_cache_f16: Vec::new(),
+        compressed_keys: None,
+        compressed_values: None,
+    };
+    mla_state.seq_len = 2;
+    assert_eq!(
+        mla_state.check_rewind_for_config_with_head_dims(&mla_cfg, 6, 4, 1),
+        Ok(())
+    );
+    assert!(matches!(
+        mla_state.check_rewind_for_config_with_head_dims(&mla_cfg, 6, 6, 1),
+        Err(KvRewindError::InvalidCacheLayout { .. })
+    ));
+    assert_eq!(
+        mla_state.try_truncate_for_config_with_head_dims(&mla_cfg, 6, 4, 1),
+        Ok(())
+    );
+    assert_eq!(mla_state.seq_len, 1);
+
+    // 3. Gemma4 shared KV (`kv_heads_per_layer[1] == 0` stays valid at `seq_len > 0`),
+    // while `n_kv > 0` with zero key/value head dim still fails.
+    let gemma4_cfg = test_rewind_model_config(
+        "gemma4",
+        vec![BlockType::Attention, BlockType::Attention],
+        vec![2, 0],
+        4,
+    );
+    let mut gemma4_state = InferenceState::from_config(&gemma4_cfg).unwrap();
+    gemma4_state.append_kv(0, &[1.0f32; 2 * 8], &[2.0f32; 2 * 8]);
+    gemma4_state.seq_len = 2;
+    assert_eq!(gemma4_state.check_rewind_for_config(&gemma4_cfg, 1), Ok(()));
+    let bad_zero_hd = test_rewind_model_config(
+        "gemma4",
+        vec![BlockType::Attention, BlockType::Attention],
+        vec![2, 0],
+        0,
+    );
+    assert!(matches!(
+        gemma4_state.check_rewind_for_config_with_head_dims(&bad_zero_hd, 0, 4, 1),
+        Err(KvRewindError::InvalidCacheLayout { layer: 0, .. })
+    ));
+    // Empty KV slices (`expected == 0`) with `seq_len > 0` and `n_kv > 0` must still reject
+    // zero key or value head dimensions rather than accepting empty caches.
+    let mut empty_gemma4 = InferenceState::from_config(&gemma4_cfg).unwrap();
+    empty_gemma4.seq_len = 2;
+    assert!(matches!(
+        empty_gemma4.check_rewind_for_config_with_head_dims(&bad_zero_hd, 0, 4, 1),
+        Err(KvRewindError::InvalidCacheLayout { layer: 0, .. })
+    ));
+    assert!(matches!(
+        empty_gemma4.check_rewind_for_config_with_head_dims(&bad_zero_hd, 4, 0, 1),
+        Err(KvRewindError::InvalidCacheLayout { layer: 0, .. })
+    ));
+
+    // 4. Device-KV check allows empty CPU KV & ConvHistory while checking layout & compression.
+    let device_only_state = InferenceState::new(2);
+    assert!(matches!(
+        device_only_state.check_rewind_for_config(&hybrid_cfg, 0),
+        Err(KvRewindError::InvalidCacheLayout { .. })
+    ));
+    let mut device_hybrid = InferenceState::from_config(&hybrid_cfg).unwrap();
+    device_hybrid.seq_len = 3;
+    assert_eq!(
+        device_hybrid.check_rewind_for_device_kv_config(&hybrid_cfg, 1),
+        Ok(())
+    );
+    assert!(matches!(
+        device_hybrid.check_rewind_for_config(&hybrid_cfg, 1),
+        Err(KvRewindError::InvalidCacheLayout { .. })
+    ));
+    device_hybrid.append_kv(0, &[1.0f32; 8 * 3], &[2.0f32; 8 * 3]);
+    assert!(matches!(
+        device_hybrid.check_rewind_for_config(&hybrid_cfg, 1),
+        Err(KvRewindError::MissingConvolutionCheckpoint {
+            layer: 1,
+            position: 1
+        })
+    ));
+
+    // 5. `check_forward_state_for_config(_with_head_dims)` enforces compression & `expected_pos`.
+    let tq_cfg = test_rewind_model_config("llama", vec![BlockType::Attention], vec![2], 8);
+    let tq_state =
+        InferenceState::from_config_with_compression(&tq_cfg, &KvCompression::turboquant(5))
+            .unwrap();
+    assert_eq!(
+        tq_state.check_forward_state_for_config(&tq_cfg, Some(0), false),
+        Err(KvRewindError::Compressed)
+    );
+    assert_eq!(
+        tq_state.check_forward_state_for_config(&tq_cfg, Some(0), true),
+        Ok(())
+    );
+    assert!(matches!(
+        tq_state.check_forward_state_for_config_with_head_dims(&tq_cfg, 8, 8, Some(1), true),
+        Err(KvRewindError::InvalidCacheLayout { .. })
+    ));
+
+    // 6. `check_forward_state_for_config_lenient_ssm` allows short DeltaNet buffers while still
+    // rejecting wrong layer kinds and compressed Attention caches.
+    let mut q35_cfg = test_rewind_model_config(
+        "qwen35",
+        vec![BlockType::DeltaNet, BlockType::Attention],
+        vec![0, 2],
+        8,
+    );
+    q35_cfg.ssm = Some(crate::model::SsmConfig {
+        d_conv: 4,
+        d_inner: 16,
+        d_state: 4,
+        dt_rank: 4,
+        n_group: 4,
+    });
+    let mut q35_state = InferenceState::from_config(&q35_cfg).unwrap();
+    if let LayerState::DeltaNet { conv_state, .. } = &mut q35_state.layers[0] {
+        conv_state.truncate(1);
+    }
+    assert!(matches!(
+        q35_state.check_forward_state_for_config(&q35_cfg, Some(0), false),
+        Err(KvRewindError::InvalidCacheLayout { layer: 0, .. })
+    ));
+    assert_eq!(
+        q35_state.check_forward_state_for_config_lenient_ssm(&q35_cfg, Some(0), false),
+        Ok(())
+    );
+    let q35_tq =
+        InferenceState::from_config_with_compression(&q35_cfg, &KvCompression::turboquant(5))
+            .unwrap();
+    assert_eq!(
+        q35_tq.check_forward_state_for_config_lenient_ssm(&q35_cfg, Some(0), false),
+        Err(KvRewindError::Compressed)
+    );
+}

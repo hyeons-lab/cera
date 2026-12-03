@@ -65,6 +65,8 @@ pub mod wgpu_audio_decoder;
 
 #[cfg(feature = "hexagon")]
 pub mod audio_decoder_hexagon;
+#[cfg(feature = "xdna")]
+pub mod audio_decoder_xdna;
 #[cfg(feature = "hexagon")]
 pub mod audio_encoder_hexagon;
 #[cfg(feature = "hexagon")]
@@ -423,13 +425,6 @@ pub(crate) fn run_chunked_prefill(
 /// last one. Shared by the NPU/wgpu/Metal backends (each `eprintln`s
 /// unconditionally so the full failure order stays in logs); pinned by
 /// `sticky_slot_keeps_first_fault` below.
-#[cfg(any(
-    test,
-    feature = "hexagon",
-    feature = "xdna",
-    feature = "gpu",
-    feature = "metal"
-))]
 pub(crate) fn record_first_fault(
     slot: &std::sync::Mutex<Option<crate::CeraError>>,
     err: crate::CeraError,
@@ -444,19 +439,55 @@ pub(crate) fn record_first_fault(
 /// recovering through a poisoned lock (a panicked recorder must not wedge
 /// the drain). Symmetric twin so record/take stay one shape across every backend
 /// decode-fault slot.
-#[cfg(any(
-    test,
-    feature = "hexagon",
-    feature = "xdna",
-    feature = "gpu",
-    feature = "metal"
-))]
 pub(crate) fn take_fault(
     slot: &std::sync::Mutex<Option<crate::CeraError>>,
 ) -> Option<crate::CeraError> {
     slot.lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .take()
+}
+
+/// Fail-closed entry guard for CPU `Model` forward/prefill calls: panics with a
+/// clear model name if `state` disagrees with `config`, `expected_pos`, or
+/// compression support.
+pub(crate) fn assert_valid_forward_state(
+    model_name: &str,
+    state: &InferenceState,
+    config: &ModelConfig,
+    expected_pos: Option<usize>,
+    allow_compressed: bool,
+) {
+    if let Err(err) = state.check_forward_state_for_config(config, expected_pos, allow_compressed) {
+        panic!("{model_name}: invalid inference state ({err})");
+    }
+}
+
+/// Validate that `token_id` is within both `vocab_size` and `embd_rows`.
+#[inline]
+pub(crate) fn assert_valid_token(
+    token_id: u32,
+    vocab_size: usize,
+    embd_rows: usize,
+    caller: &str,
+) -> usize {
+    let id = token_id as usize;
+    assert!(
+        id < vocab_size && id < embd_rows,
+        "{caller}: token_id {id} out of range (vocab_size={vocab_size}, embd_rows={embd_rows})"
+    );
+    id
+}
+
+/// Validate every token in `tokens` before any state-mutating forward loop runs.
+pub(crate) fn assert_valid_tokens(
+    tokens: &[u32],
+    vocab_size: usize,
+    embd_rows: usize,
+    caller: &str,
+) {
+    for &token_id in tokens {
+        assert_valid_token(token_id, vocab_size, embd_rows, caller);
+    }
 }
 
 /// Input rows for a bidirectional encoder pass on an accelerator.
@@ -543,6 +574,15 @@ pub trait Model: Send + Sync {
     /// lease through reset, and releases it on construction failure or drop.
     fn acquire_session(&self) -> Result<Option<ModelSessionLease>, crate::CeraError> {
         Ok(None)
+    }
+
+    /// Whether a session-gated model owns KV state inside the backend rather than
+    /// exclusively inside caller `InferenceState` (blocking CPU `Session::checkpoint`
+    /// and `Session::restore`). Backends that acquire a session lease only to protect
+    /// interior fault slots while storing KV in `InferenceState` (`BailingMoe3Model`)
+    /// override this to `false`.
+    fn model_owned_kv(&self) -> bool {
+        true
     }
 
     /// Run a forward pass for a single token and return logits over the vocabulary.
@@ -726,11 +766,13 @@ pub trait Model: Send + Sync {
     ///   chunk unconditionally and relies on the session's post-loop
     ///   [`Self::take_decode_error`] drain to surface out-of-band faults
     ///   (the wgpu/Metal shape: sticky slot, no short count).
-    /// - `last_logits` holds the logits from the final processed chunk:
-    ///   `Some` whenever any chunk ran. `None` when no chunk produced
-    ///   logits: the empty-input edge case (`tokens.is_empty()`), or (in
-    ///   an override with a fallible chunk runner) a backend failure
-    ///   before the first chunk completed.
+    /// - `last_logits` holds the logits from the final processed chunk when
+    ///   computed: `Some` whenever the completed final chunk ran, and `None`
+    ///   when no chunk produced logits (empty `tokens`, a backend failure
+    ///   before any chunk completed, or an override that skips intermediate
+    ///   LM-head projections when stopped early by `cancel` or a later chunk
+    ///   fault; never `Some(Vec::new())`). Callers such as `Session` discard
+    ///   logits whenever `tokens_processed < tokens.len()`.
     ///
     /// Default impl is correctness-preserving; backend-specific overrides
     /// are free to batch across chunks (none do in v1 — Phase 1.4's
@@ -745,9 +787,14 @@ pub trait Model: Send + Sync {
         ubatch: usize,
         cancel: &AtomicBool,
     ) -> (usize, Option<Vec<f32>>) {
+        let effective_ubatch = if self.config().is_causal && self.is_causal_for(state) {
+            ubatch
+        } else {
+            0
+        };
         // The bare-logits `forward_prefill` cannot fail observably, so adapt
         // it as an always-full forward over the shared loop.
-        run_chunked_prefill(tokens, start_pos, ubatch, cancel, |chunk, pos| {
+        run_chunked_prefill(tokens, start_pos, effective_ubatch, cancel, |chunk, pos| {
             (chunk.len(), Some(self.forward_prefill(chunk, pos, state)))
         })
     }
@@ -902,9 +949,12 @@ pub trait Model: Send + Sync {
             n_tokens > 0,
             "forward_prefill_from_embeddings requires at least one frame"
         );
+        let expected_elems = n_tokens
+            .checked_mul(hidden_size)
+            .expect("forward_prefill_from_embeddings: n_tokens * hidden_size overflow");
         assert_eq!(
             embeddings.len(),
-            n_tokens * hidden_size,
+            expected_elems,
             "embeddings.len() ({}) != n_tokens ({}) * hidden_size ({})",
             embeddings.len(),
             n_tokens,
@@ -1127,6 +1177,20 @@ pub trait Model: Send + Sync {
     /// an adapter is validated against its sandwich norms and attention gate.
     fn supports_lora(&self) -> bool {
         false
+    }
+
+    /// Whether this backend implements bidirectional attention switching for
+    /// classifier LoRA adapters (`LoraAdapterWeights::is_classifier()`).
+    fn supports_classifier_lora(&self) -> bool {
+        self.supports_lora()
+    }
+
+    /// Whether attention runs causally for this state (`config().is_causal`, unless
+    /// a classifier LoRA switches a supporting backend to bidirectional pooling).
+    fn is_causal_for(&self, state: &InferenceState) -> bool {
+        self.config().is_causal
+            && !(self.supports_classifier_lora()
+                && state.lora.as_ref().is_some_and(|l| l.is_classifier()))
     }
 
     /// Whether this model/backend supports TurboQuant KV cache compression.
@@ -1454,6 +1518,13 @@ fn load_model_hexagon_impl(
     // other bidirectional LFM2 would be read by the generation graph, which is causal.
     let encoder_trunk = arch == "lfm2" && is_encoder_trunk(&gguf);
     reject_bidirectional_lfm2(&gguf, &arch, "Hexagon NPU", encoder_trunk)?;
+    if matches!(arch.as_str(), "lfm2" | "lfm2moe" | "lfm3")
+        && gguf.tensors.contains_key("classifier.weight")
+    {
+        bail!(
+            "Hexagon NPU backend does not support token classification models (`classifier.weight`)"
+        );
+    }
     match arch.as_str() {
         "lfm2" | "lfm2moe" | "lfm3" if auto => Ok(Box::new(
             hexagon_lfm2::HexagonLfmModel::from_gguf_auto(gguf, path, context_size)?,
@@ -1503,13 +1574,30 @@ pub fn gpu_refuses_architecture(architecture: &str) -> bool {
 }
 
 /// Check that `architecture` is supported by the shared LFM GPU/Metal loaders.
-#[cfg(any(feature = "gpu", feature = "metal"))]
+#[cfg(any(
+    feature = "gpu",
+    all(feature = "metal", any(target_os = "macos", target_os = "ios"))
+))]
 pub(crate) fn ensure_gpu_supported_arch(architecture: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         !gpu_refuses_architecture(architecture),
         "{architecture} is not supported on the GPU backends (CPU and Hexagon only)"
     );
     Ok(())
+}
+
+/// Construct a saturating [`crate::session::CeraError::ContextOverflow`] error
+/// from usize lengths (`max_seq_len`, `end_pos`).
+pub(crate) fn context_overflow_error(
+    max_seq_len: usize,
+    end_pos: usize,
+) -> crate::session::CeraError {
+    let max_u32 = u32::try_from(max_seq_len).unwrap_or(u32::MAX);
+    let by = u32::try_from(end_pos.saturating_sub(max_seq_len)).unwrap_or(u32::MAX);
+    crate::session::CeraError::ContextOverflow {
+        max_seq_len: max_u32,
+        by,
+    }
 }
 
 // Only models whose live execution cache is entirely in InferenceState may use
@@ -1521,8 +1609,20 @@ pub(crate) fn reset_cpu_kv(
     compression: &crate::kv_cache::KvCompression,
     max_seq_len: usize,
 ) -> Result<(), crate::session::CeraError> {
-    let mut fresh = InferenceState::from_config_capped(model.config(), compression, max_seq_len)?;
+    if compression.flags() != (false, false) && !model.turboquant_supported() {
+        return Err(crate::session::CeraError::Backend(format!(
+            "TurboQuant KV compression is not supported by '{}'",
+            model.config().architecture
+        )));
+    }
+    if compression.is_f16() && !model.f16_kv_supported() {
+        return Err(crate::session::CeraError::Backend(format!(
+            "f16 KV cache is not supported by '{}'",
+            model.config().architecture
+        )));
+    }
     model.configure_kv_compression(compression)?;
+    let mut fresh = InferenceState::from_config_capped(model.config(), compression, max_seq_len)?;
     fresh.lora = state.lora.clone();
     *state = fresh;
     Ok(())
@@ -1530,7 +1630,7 @@ pub(crate) fn reset_cpu_kv(
 
 #[cfg(test)]
 mod tests {
-    use super::{record_first_fault, run_chunked_prefill, take_fault};
+    use super::{ModelConfig, record_first_fault, run_chunked_prefill, take_fault};
     use crate::CeraError;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
@@ -1544,7 +1644,10 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "gpu", feature = "metal"))]
+    #[cfg(any(
+        feature = "gpu",
+        all(feature = "metal", any(target_os = "macos", target_os = "ios"))
+    ))]
     #[test]
     fn gpu_arch_gate_accepts_lfm3() {
         for arch in ["lfm2", "lfm2moe", "lfm3", "llama", "qwen3"] {
@@ -1635,6 +1738,111 @@ mod tests {
         assert_eq!((consumed, logits, ran), (0, None, 1));
     }
 
+    #[test]
+    fn reset_cpu_kv_rejects_unsupported_turboquant_and_f16_before_configure_or_mutation() {
+        struct Probe {
+            cfg: ModelConfig,
+            allow_f16: bool,
+            allow_tq: bool,
+            configure_calls: std::sync::atomic::AtomicUsize,
+        }
+        impl super::Model for Probe {
+            fn config(&self) -> &ModelConfig {
+                &self.cfg
+            }
+            fn forward(&self, _: &[u32], _: usize, _: &mut super::InferenceState) -> Vec<f32> {
+                Vec::new()
+            }
+            fn f16_kv_supported(&self) -> bool {
+                self.allow_f16
+            }
+            fn turboquant_supported(&self) -> bool {
+                self.allow_tq
+            }
+            fn configure_kv_compression(
+                &self,
+                _: &crate::kv_cache::KvCompression,
+            ) -> Result<(), CeraError> {
+                self.configure_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let cfg = ModelConfig {
+            architecture: "llama".to_string(),
+            n_layers: 1,
+            hidden_size: 16,
+            intermediate_size: 32,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 8,
+            vocab_size: 16,
+            max_seq_len: 16,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            block_types: vec![super::BlockType::Attention],
+            conv_kernel_size: None,
+            ssm: None,
+            kv_heads_per_layer: vec![2],
+            scalars: super::ScalarMultipliers::default(),
+            moe: None,
+            is_causal: true,
+            class_labels: Vec::new(),
+        };
+        let mut st = super::InferenceState::from_config(&cfg).unwrap();
+        st.seq_len = 3;
+
+        let no_tq = Probe {
+            cfg: cfg.clone(),
+            allow_f16: true,
+            allow_tq: false,
+            configure_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let Err(tq_err) = super::reset_cpu_kv(
+            &no_tq,
+            &mut st,
+            &crate::kv_cache::KvCompression::turboquant(5),
+            16,
+        ) else {
+            panic!("reset_cpu_kv must reject unsupported TurboQuant compression");
+        };
+        assert!(
+            tq_err.to_string().contains("TurboQuant KV compression"),
+            "unexpected TurboQuant error: {tq_err}"
+        );
+        assert_eq!(
+            no_tq
+                .configure_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(st.seq_len, 3);
+
+        let no_f16 = Probe {
+            cfg,
+            allow_f16: false,
+            allow_tq: true,
+            configure_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let Err(f16_err) =
+            super::reset_cpu_kv(&no_f16, &mut st, &crate::kv_cache::KvCompression::F16, 16)
+        else {
+            panic!("reset_cpu_kv must reject unsupported f16 KV cache");
+        };
+        assert!(
+            f16_err.to_string().contains("f16 KV cache"),
+            "unexpected f16 error: {f16_err}"
+        );
+        assert_eq!(
+            no_f16
+                .configure_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(st.seq_len, 3);
+    }
+
     /// A header-only GGUF with `general.architecture` and an optional `{arch}.is_causal`
     /// flag: enough to drive each loader's bidirectional rejection without hardware.
     #[cfg(any(
@@ -1720,6 +1928,8 @@ mod tests {
     #[cfg(feature = "hexagon")]
     #[test]
     fn hexagon_loader_rejects_bidirectional_lfm2() {
+        use crate::convert::writer::{GGML_TYPE_F32, GgufWriter};
+
         for arch in ["lfm2", "lfm2moe"] {
             // `Box<dyn Model>` has no `Debug`, so `expect_err` is unavailable; match instead
             let err = match super::load_model_hexagon(bidir_test_gguf(arch, Some(false)), None, 256)
@@ -1728,6 +1938,23 @@ mod tests {
                 Err(e) => e,
             };
             assert!(err.to_string().contains("causal attention only"), "{err}");
+
+            let mut writer = GgufWriter::new();
+            writer.add_string("general.architecture", arch);
+            writer.add_bool(format!("{arch}.is_causal"), true);
+            writer.add_tensor("classifier.weight", vec![2], GGML_TYPE_F32, 8);
+            let mut bytes = Vec::new();
+            writer.write_header_and_tensor_info(&mut bytes).unwrap();
+            writer.write_tensor_data(&mut bytes, &[0u8; 8]).unwrap();
+            let cls_gguf = crate::gguf::GgufFile::from_bytes(bytes.into()).unwrap();
+            let cls_err = match super::load_model_hexagon_auto(cls_gguf, None, 256) {
+                Ok(_) => panic!("{arch}: hexagon must reject causal classifier.weight models"),
+                Err(e) => e,
+            };
+            assert!(
+                cls_err.to_string().contains("classifier.weight"),
+                "{cls_err}"
+            );
         }
     }
 

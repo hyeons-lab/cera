@@ -494,6 +494,7 @@ pub struct MetalLfmModel {
     /// the dummy buffer bound for absent Q/K norm weights (rope-only archs).
     rope_freqs_buf: Buffer,
     has_freq_factors: bool,
+    kv_shift_supported: bool,
     /// RoPE pair layout: 0 = NeoX (Qwen2/Qwen3/LFM2), 1 = NORM/interleaved
     /// (LLaMA/Mistral/Granite). Matches `qk_norm_rope.metal`'s `rope_type`.
     rope_type: u32,
@@ -1342,6 +1343,7 @@ impl MetalLfmModel {
         // A 1-element `[1.0]` dummy when the model uses plain RoPE; it also doubles
         // as the dummy bound for absent Q/K norm weights (rope-only archs).
         let has_freq_factors = src.gpu_rope_freqs().is_some();
+        let kv_shift_supported = src.supports_kv_shift();
         let rope_freqs_buf = match src.gpu_rope_freqs() {
             Some(rf) => ctx.upload_f32(rf),
             None => ctx.freq_factors_dummy(),
@@ -1426,6 +1428,7 @@ impl MetalLfmModel {
             output_norm,
             rope_freqs_buf,
             has_freq_factors,
+            kv_shift_supported,
             rope_type,
             scalars,
             logit_scale_recip,
@@ -3948,10 +3951,36 @@ impl MetalLfmModel {
             self.ctx.commit_and_wait(cb, "forward_inner");
         }
 
-        // Update state + read back logits (unified memory zero-copy)
-        self.state.seq_len.fetch_add(1, Ordering::Relaxed);
-        state.seq_len += 1;
+        // Update state only if the command buffer succeeded + read back logits.
+        self.commit_seq_advance_if_healthy(state, pos + 1);
         self.ctx.read_f32(&self.logits_buf, cfg.vocab_size)
+    }
+
+    fn supports_all_logits_for(is_causal: bool, architecture: &str) -> bool {
+        is_causal || architecture == "lfm3"
+    }
+
+    fn commit_seq_advance_if_healthy_slots(
+        has_cmd_error: bool,
+        device_seq_len: &AtomicUsize,
+        state: &mut InferenceState,
+        end_pos: usize,
+    ) -> bool {
+        if has_cmd_error {
+            return false;
+        }
+        device_seq_len.store(end_pos, Ordering::Relaxed);
+        state.seq_len = end_pos;
+        true
+    }
+
+    fn commit_seq_advance_if_healthy(&self, state: &mut InferenceState, end_pos: usize) -> bool {
+        Self::commit_seq_advance_if_healthy_slots(
+            self.ctx.has_cmd_error(),
+            &self.state.seq_len,
+            state,
+            end_pos,
+        )
     }
 }
 
@@ -3968,11 +3997,14 @@ impl Model for MetalLfmModel {
     }
 
     fn acquire_session(&self) -> Result<Option<super::ModelSessionLease>, CeraError> {
-        self.session_gate.try_acquire().map(Some)
+        let lease = self.session_gate.try_acquire()?;
+        let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.ctx.take_cmd_error();
+        Ok(Some(lease))
     }
 
     fn supports_all_logits(&self) -> bool {
-        true
+        Self::supports_all_logits_for(self.config.is_causal, &self.config.architecture)
     }
 
     fn forward_prefill_logits_all(
@@ -4189,8 +4221,7 @@ impl Model for MetalLfmModel {
         enc.end_encoding();
         self.ctx.commit_and_wait(cb, "forward_greedy");
 
-        self.state.seq_len.fetch_add(1, Ordering::Relaxed);
-        state.seq_len += 1;
+        self.commit_seq_advance_if_healthy(state, pos + 1);
 
         // Read only 4 bytes instead of vocab_size × 4.
         unsafe { *(self.argmax_token_buf.contents() as *const u32) }
@@ -4240,19 +4271,13 @@ impl Model for MetalLfmModel {
         let cb = self.ctx.queue.new_command_buffer();
         let enc = cb.new_compute_command_encoder();
         self.encode_layers(enc, pos);
+        self.encode_rmsnorm(enc, &self.hidden_buf, &self.normed_buf, &self.output_norm);
         enc.end_encoding();
         self.ctx.commit_and_wait(cb, "forward_embedding");
 
-        self.state.seq_len.fetch_add(1, Ordering::Relaxed);
-        state.seq_len += 1;
-
-        // Apply output norm.
-        let cb2 = self.ctx.queue.new_command_buffer();
-        let enc2 = cb2.new_compute_command_encoder();
-        self.encode_rmsnorm(enc2, &self.hidden_buf, &self.normed_buf, &self.output_norm);
-        enc2.end_encoding();
-        self.ctx.commit_and_wait(cb2, "forward_embedding(norm)");
-
+        if !self.commit_seq_advance_if_healthy(state, pos + 1) {
+            return vec![0.0f32; hs];
+        }
         self.ctx.read_f32(&self.normed_buf, hs)
     }
 
@@ -4285,8 +4310,7 @@ impl Model for MetalLfmModel {
         self.ctx
             .commit_and_wait(cb, "forward_hidden_from_embedding");
 
-        self.state.seq_len.fetch_add(1, Ordering::Relaxed);
-        state.seq_len += 1;
+        self.commit_seq_advance_if_healthy(state, pos + 1);
         self.ctx.read_f32(&self.normed_buf, hs)
     }
 
@@ -4353,8 +4377,7 @@ impl Model for MetalLfmModel {
         enc.end_encoding();
         self.ctx.commit_and_wait(cb, "forward_from_embedding");
 
-        self.state.seq_len.fetch_add(1, Ordering::Relaxed);
-        state.seq_len += 1;
+        self.commit_seq_advance_if_healthy(state, pos + 1);
         self.ctx.read_f32(&self.logits_buf, cfg.vocab_size)
     }
 
@@ -4367,6 +4390,7 @@ impl Model for MetalLfmModel {
     }
 
     fn configure_cache(&self, config: crate::kv_cache::KvCacheConfig) {
+        let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let id = self.cache_namespace();
         *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) =
             KvPrefixCache::for_model(config, &self.config, &self.model_id, &id);
@@ -4400,10 +4424,15 @@ impl Model for MetalLfmModel {
     }
 
     /// Dense-target hooks via `resolve_lora` (routed-FFN targets excluded, as
-    /// above). LFM3 returns `false` until adapters are validated against its
-    /// sandwich norms and attention gate.
+    /// above). LFM3 and bidirectional LFM2 return `false` until adapters are
+    /// validated against sandwich norms, attention gate, and
+    /// `bidirectional_trunk_into`.
     fn supports_lora(&self) -> bool {
-        self.config.architecture != "lfm3"
+        self.config.architecture != "lfm3" && self.config.is_causal
+    }
+
+    fn supports_classifier_lora(&self) -> bool {
+        false
     }
 
     fn turboquant_supported(&self) -> bool {
@@ -4524,6 +4553,8 @@ impl Model for MetalLfmModel {
 
     fn restore_state(&self, snapshot: &crate::kv_cache::StateSnapshot) {
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.validate_snapshot_for_metal(snapshot)
+            .unwrap_or_else(|e| panic!("invalid StateSnapshot for MetalLfmModel: {e}"));
         self.restore_state_locked(snapshot);
     }
 
@@ -4533,6 +4564,13 @@ impl Model for MetalLfmModel {
         start_pos: usize,
         state: &mut InferenceState,
     ) -> Vec<f32> {
+        Self::assert_valid_prefill_bounds(
+            self.config.is_causal,
+            self.state.max_seq_len,
+            start_pos,
+            tokens.len(),
+        );
+        Self::assert_valid_prefill_tokens(tokens, self.config.vocab_size);
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
         // Stage the caller's adapter for the batched per-layer LoRA hooks in
         // `prefill_layers_and_logits`; the guard clears it on the way out. The
@@ -4582,7 +4620,11 @@ impl Model for MetalLfmModel {
                 // it should be (conv layers don't gate on
                 // seq_len). Skip full hits; fall through to cold
                 // prefill. Same fix wgpu got in PR #120.
-                if prefix_len < tokens.len() && prefix_len > 0 {
+                if prefix_len < tokens.len()
+                    && prefix_len > 0
+                    && snapshot.seq_len == prefix_len
+                    && self.validate_snapshot_for_metal(&snapshot).is_ok()
+                {
                     let use_len = prefix_len;
                     self.restore_state_locked(&snapshot);
                     state.seq_len = use_len;
@@ -4632,25 +4674,34 @@ impl Model for MetalLfmModel {
         start_pos: usize,
         state: &mut InferenceState,
     ) -> Vec<f32> {
+        assert!(
+            n_tokens > 0,
+            "forward_prefill_from_embeddings requires at least one frame"
+        );
+        Self::assert_valid_prefill_bounds(
+            self.config.is_causal,
+            self.state.max_seq_len,
+            start_pos,
+            n_tokens,
+        );
+        let hidden_size = self.config.hidden_size;
+        let expected_elems = n_tokens
+            .checked_mul(hidden_size)
+            .expect("forward_prefill_from_embeddings: n_tokens * hidden_size overflow");
+        assert_eq!(
+            embeddings.len(),
+            expected_elems,
+            "embeddings.len() ({}) != n_tokens ({}) * hidden_size ({})",
+            embeddings.len(),
+            n_tokens,
+            hidden_size
+        );
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
         // Stage the adapter so the batched LoRA hooks in the shared
         // `prefill_layers_and_logits` apply on the embeddings-fed (LFM2-VL /
         // Audio) path too — the token path resolves it, so without this the
         // multimodal prefill would silently run base-model-only.
         let _lora_guard = self.resolve_lora(state);
-        assert!(
-            n_tokens > 0,
-            "forward_prefill_from_embeddings requires at least one frame"
-        );
-        let hidden_size = self.config.hidden_size;
-        assert_eq!(
-            embeddings.len(),
-            n_tokens * hidden_size,
-            "embeddings.len() ({}) != n_tokens ({}) * hidden_size ({})",
-            embeddings.len(),
-            n_tokens,
-            hidden_size
-        );
 
         // Fresh prefill semantics match the token entry: clear the
         // GPU-resident seq_len counter so we're not appending after
@@ -4671,25 +4722,45 @@ impl Model for MetalLfmModel {
     }
 
     fn supports_kv_shift(&self) -> bool {
-        // Mirror of CPU `LfmModel::supports_kv_shift` — Metal now
-        // implements the GPU-side shift via `kv_shift_k_to_scratch`
-        // + `memcpy_f16_offsets`. See `Self::shift_kv`.
-        //
-        // Not implemented for the compressed cache: the shift re-rotates stored
-        // K by a RoPE delta, which needs the raw vectors, and TurboQuant only
-        // keeps 2-bit rotated indices. Report `false` so `Session` warns
-        // accurately instead of promising a shift the overflow path will refuse.
-        // LFM3 also returns `false`: its per-layer RoPE theta and SWA layers are
-        // not plumbed into the GPU shift shader.
-        self.tq.get().is_none() && self.config.architecture != "lfm3"
+        Self::supports_kv_shift_for(
+            &self.config,
+            self.kv_shift_supported,
+            self.tq.get().is_some(),
+            self.has_freq_factors,
+            self.layers.iter().map(|lw| {
+                (
+                    lw.is_non_causal,
+                    lw.sliding_window.is_some(),
+                    lw.rope_theta.to_bits(),
+                    lw.has_freq_factors,
+                )
+            }),
+        )
     }
 
     fn shift_kv(&self, state: &mut InferenceState, n_keep: usize, shift: usize) {
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.supports_kv_shift() {
+            tracing::warn!(
+                arch = %self.config.architecture,
+                is_causal = self.config.is_causal,
+                kv_shift_supported = self.kv_shift_supported,
+                compressed = self.tq.get().is_some(),
+                "shift_kv unsupported for model configuration; skipping unscaled RoPE shift"
+            );
+            eprintln!(
+                "[cera::metal] shift_kv unsupported for model configuration (arch={}, is_causal={}, kv_shift_supported={}, compressed={}); skipping unscaled RoPE shift",
+                self.config.architecture,
+                self.config.is_causal,
+                self.kv_shift_supported,
+                self.tq.get().is_some()
+            );
+            return;
+        }
         assert!(shift > 0, "shift must be > 0");
         let cur_len = self.state.seq_len.load(Ordering::Relaxed);
         assert!(
-            n_keep + shift <= cur_len,
+            n_keep.checked_add(shift).is_some_and(|end| end <= cur_len),
             "shift range out of bounds: n_keep={n_keep} + shift={shift} > seq_len={cur_len}",
         );
         // Shifting a compressed cache is not implemented. `Session::can_shift`
@@ -4736,8 +4807,7 @@ impl Model for MetalLfmModel {
         // is the source of truth used by `forward_prefill_inner`'s
         // bounds check + KV write offsets; the CPU-side
         // `InferenceState.seq_len` is the value the Session reads.
-        self.state.seq_len.store(new_seq_len, Ordering::Relaxed);
-        state.seq_len = new_seq_len;
+        self.commit_seq_advance_if_healthy(state, new_seq_len);
     }
 }
 
@@ -4752,6 +4822,9 @@ impl MetalLfmModel {
     /// it unconditionally costs a blocking readback per layer just to have
     /// `insert` throw it away.
     fn maybe_snapshot_prefix_locked(&self, tokens: &[u32]) {
+        if self.ctx.has_cmd_error() {
+            return;
+        }
         let mut cache = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.stores_entries() {
             let snap = self.snapshot_state_locked();
@@ -4799,6 +4872,81 @@ impl MetalLfmModel {
         }
 
         StateSnapshot::new(layers, seq_len)
+    }
+
+    fn validate_snapshot_for_metal_layout(
+        cfg: &ModelConfig,
+        max_seq_len: usize,
+        has_tq: bool,
+        conv_byte_len: impl Fn(usize) -> usize,
+        snapshot: &crate::kv_cache::StateSnapshot,
+    ) -> Result<(), String> {
+        use crate::kv_cache::LayerSnapshot;
+        if snapshot.layers.len() != cfg.n_layers || snapshot.seq_len > max_seq_len {
+            return Err("snapshot layer count or sequence length exceeds Metal state".into());
+        }
+        for (i, layer_snap) in snapshot.layers.iter().enumerate() {
+            match (cfg.block_types[i], layer_snap) {
+                (BlockType::Attention, LayerSnapshot::Attention { k_data, v_data }) if !has_tq => {
+                    let kv_dim = cfg.kv_heads_per_layer[i].saturating_mul(cfg.head_dim);
+                    let expected = snapshot
+                        .seq_len
+                        .checked_mul(kv_dim)
+                        .and_then(|n| n.checked_mul(2))
+                        .ok_or_else(|| format!("layer {i}: f16 KV byte length overflow"))?;
+                    if k_data.len() != expected || v_data.len() != expected {
+                        return Err(format!("layer {i}: f16 KV byte length mismatch"));
+                    }
+                }
+                (BlockType::Attention, LayerSnapshot::AttentionCompressed { keys, values })
+                    if has_tq =>
+                {
+                    let (k_heads, k_dim, k_seq) =
+                        crate::turboquant::validate_compressed_keys_header(keys)
+                            .ok_or_else(|| format!("layer {i}: invalid compressed keys"))?;
+                    let (v_heads, v_dim, v_seq) =
+                        crate::turboquant::validate_compressed_values_header(values)
+                            .ok_or_else(|| format!("layer {i}: invalid compressed values"))?;
+                    let heads = cfg.kv_heads_per_layer[i];
+                    if k_seq != snapshot.seq_len
+                        || v_seq != snapshot.seq_len
+                        || k_dim != cfg.head_dim
+                        || v_dim != cfg.head_dim
+                        || k_heads != heads
+                        || v_heads != heads
+                    {
+                        return Err(format!("layer {i}: compressed KV dimensions mismatch"));
+                    }
+                }
+                (BlockType::GatedConv, LayerSnapshot::Conv { buffer }) => {
+                    let expected = conv_byte_len(i);
+                    if buffer.len() != expected {
+                        return Err(format!("layer {i}: Metal conv buffer byte length mismatch"));
+                    }
+                }
+                _ => return Err(format!("layer {i}: incompatible snapshot layer for Metal")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate a cached snapshot against this Metal model's layer layout and
+    /// f16/TurboQuant buffer sizes before restoring it.
+    fn validate_snapshot_for_metal(
+        &self,
+        snapshot: &crate::kv_cache::StateSnapshot,
+    ) -> Result<(), String> {
+        Self::validate_snapshot_for_metal_layout(
+            &self.config,
+            self.state.max_seq_len,
+            self.tq_cache().is_some(),
+            |i| {
+                self.state.conv_buffers[i]
+                    .as_ref()
+                    .map_or(0, |b| b.length() as usize)
+            },
+            snapshot,
+        )
     }
 
     /// Lock-free body of `Model::restore_state`. See
@@ -4996,10 +5144,11 @@ impl MetalLfmModel {
             );
 
             // ── V: copy through scratch (no rotation) ───────────────
+            let shift_end = n_keep.checked_add(shift).expect("shift range overflow");
             self.encode_memcpy_f16(
                 cmd_buf,
                 v_cache,
-                ((n_keep + shift) * kv_dim) as u32,
+                (shift_end * kv_dim) as u32,
                 &self.kv_shift_scratch,
                 0,
                 (retained * kv_dim) as u32,
@@ -5048,43 +5197,76 @@ impl MetalLfmModel {
         enc.end_encoding();
     }
 
+    fn assert_valid_prefill_bounds(
+        is_causal: bool,
+        max_seq_len: usize,
+        start_pos: usize,
+        n: usize,
+    ) {
+        assert!(n > 0, "prefill requires at least one token");
+        let end_pos = start_pos
+            .checked_add(n)
+            .expect("prefill start_pos + n overflow");
+        assert!(
+            end_pos <= max_seq_len,
+            "prefill seq_len {start_pos} + {n} exceeds max {max_seq_len}"
+        );
+        if !is_causal {
+            assert_eq!(
+                start_pos, 0,
+                "bidirectional prefill must run in one pass from start_pos == 0"
+            );
+        }
+    }
+
+    fn assert_valid_prefill_tokens(tokens: &[u32], vocab_size: usize) {
+        for &token in tokens {
+            assert!(
+                (token as usize) < vocab_size,
+                "token_id {token} out of range (vocab_size={vocab_size})"
+            );
+        }
+    }
+
+    fn assert_valid_profiled_prefill(
+        is_causal: bool,
+        max_seq_len: usize,
+        vocab_size: usize,
+        tokens: &[u32],
+        start_pos: usize,
+    ) {
+        assert!(
+            is_causal,
+            "forward_prefill_profiled does not support bidirectional models"
+        );
+        Self::assert_valid_prefill_bounds(is_causal, max_seq_len, start_pos, tokens.len());
+        Self::assert_valid_prefill_tokens(tokens, vocab_size);
+    }
+
     fn forward_prefill_inner(
         &self,
         tokens: &[u32],
         start_pos: usize,
         state: &mut InferenceState,
     ) -> Vec<f32> {
-        assert!(!tokens.is_empty());
         let cfg = &self.config;
         let hs = cfg.hidden_size;
         let n = tokens.len();
-
-        assert!(
-            start_pos + n <= self.state.max_seq_len,
-            "prefill seq_len {} + {} exceeds max {}",
-            start_pos,
-            n,
-            self.state.max_seq_len
-        );
-        if cfg.architecture == "lfm3" && !cfg.is_causal {
-            assert_eq!(
-                start_pos, 0,
-                "bidirectional prefill must run in one pass from start_pos == 0"
-            );
-        }
+        Self::assert_valid_prefill_bounds(cfg.is_causal, self.state.max_seq_len, start_pos, n);
 
         // Chunked prefill: process in MAX_PREFILL_TOKENS-sized chunks, each using
         // the GEMM path. This keeps memory constant while avoiding the 14× slower
         // sequential fallback for prompts > MAX_PREFILL_TOKENS. Non-causal models
-        // cannot split bidirectional attention across sequential chunks, so prompts
-        // over MAX_PREFILL_TOKENS route through `bidirectional_trunk`.
+        // cannot split bidirectional attention across sequential chunks, and
+        // non-LFM3 bidirectional models need centered short-conv padding via
+        // `bidirectional_trunk_into`.
         let max_chunk = self.state.max_seq_len.min(MAX_PREFILL_TOKENS);
+        if !cfg.is_causal && start_pos == 0 && (cfg.architecture != "lfm3" || n > max_chunk) {
+            let mut emb = vec![0.0f32; n * hs];
+            self.embed_tokens(tokens, &mut emb);
+            return self.bidirectional_prefill_logits(&emb, n, state);
+        }
         if n > max_chunk {
-            if !cfg.is_causal && start_pos == 0 {
-                let mut emb = vec![0.0f32; n * hs];
-                self.embed_tokens(tokens, &mut emb);
-                return self.bidirectional_prefill_logits(&emb, n, state);
-            }
             let mut logits = Vec::new();
             let mut pos = start_pos;
             let mut remaining = tokens;
@@ -5092,6 +5274,9 @@ impl MetalLfmModel {
                 let chunk_len = remaining.len().min(max_chunk);
                 let chunk = &remaining[..chunk_len];
                 logits = self.forward_prefill_inner(chunk, pos, state);
+                if self.ctx.has_cmd_error() {
+                    break;
+                }
                 pos += chunk_len;
                 remaining = &remaining[chunk_len..];
             }
@@ -5119,39 +5304,28 @@ impl MetalLfmModel {
         start_pos: usize,
         state: &mut InferenceState,
     ) -> Vec<f32> {
-        assert!(n > 0);
         let cfg = &self.config;
         let hs = cfg.hidden_size;
+        Self::assert_valid_prefill_bounds(cfg.is_causal, self.state.max_seq_len, start_pos, n);
+        let expected_elems = n
+            .checked_mul(hs)
+            .expect("forward_prefill_inner_from_embeddings: n * hidden_size overflow");
         assert_eq!(
             embeddings.len(),
-            n * hs,
+            expected_elems,
             "embeddings.len() ({}) != n ({}) * hidden_size ({})",
             embeddings.len(),
             n,
             hs
         );
 
-        assert!(
-            start_pos + n <= self.state.max_seq_len,
-            "prefill seq_len {} + {} exceeds max {}",
-            start_pos,
-            n,
-            self.state.max_seq_len
-        );
-        if cfg.architecture == "lfm3" && !cfg.is_causal {
-            assert_eq!(
-                start_pos, 0,
-                "bidirectional prefill must run in one pass from start_pos == 0"
-            );
-        }
-
         // Chunked prefill: same shape as the token path. Each chunk
         // populates `prefill_batch_buf` then runs the per-layer body.
         let max_chunk = self.state.max_seq_len.min(MAX_PREFILL_TOKENS);
+        if !cfg.is_causal && start_pos == 0 && (cfg.architecture != "lfm3" || n > max_chunk) {
+            return self.bidirectional_prefill_logits(embeddings, n, state);
+        }
         if n > max_chunk {
-            if !cfg.is_causal && start_pos == 0 {
-                return self.bidirectional_prefill_logits(embeddings, n, state);
-            }
             let mut logits = Vec::new();
             let mut pos = start_pos;
             let mut remaining = embeddings;
@@ -5160,6 +5334,9 @@ impl MetalLfmModel {
                 let chunk_n = remaining_n.min(max_chunk);
                 let chunk = &remaining[..chunk_n * hs];
                 logits = self.forward_prefill_inner_from_embeddings(chunk, chunk_n, pos, state);
+                if self.ctx.has_cmd_error() {
+                    break;
+                }
                 pos += chunk_n;
                 remaining = &remaining[chunk_n * hs..];
                 remaining_n -= chunk_n;
@@ -5187,8 +5364,7 @@ impl MetalLfmModel {
     ) -> Vec<f32> {
         let vocab = self.config.vocab_size;
         let _ = self.bidirectional_trunk_into(embeddings, 0, true);
-        self.state.seq_len.store(n, Ordering::Relaxed);
-        state.seq_len = n;
+        self.commit_seq_advance_if_healthy(state, n);
         self.ctx.read_f32(&self.logits_buf, vocab)
     }
 
@@ -5210,13 +5386,26 @@ impl MetalLfmModel {
             max_all_logits
         );
 
+        let end_pos = start_pos
+            .checked_add(n)
+            .expect("prefill start_pos + n overflow");
         assert!(
-            start_pos + n <= self.state.max_seq_len,
+            end_pos <= self.state.max_seq_len,
             "prefill seq_len {} + {} exceeds max {}",
             start_pos,
             n,
             self.state.max_seq_len
         );
+        if !cfg.is_causal {
+            assert_eq!(
+                start_pos, 0,
+                "bidirectional prefill must run in one pass from start_pos == 0"
+            );
+            assert_eq!(
+                cfg.architecture, "lfm3",
+                "forward_prefill_logits_all_inner is unsupported on bidirectional non-lfm3 models"
+            );
+        }
 
         let batch_buf = &self.prefill_batch_buf;
         unsafe {
@@ -6075,8 +6264,7 @@ impl MetalLfmModel {
         self.ctx
             .commit_and_wait(cb, "prefill_layers_and_logits_mode");
 
-        self.state.seq_len.store(start_pos + n, Ordering::Relaxed);
-        state.seq_len = start_pos + n;
+        self.commit_seq_advance_if_healthy(state, start_pos + n);
         if let Some(buf) = &all_logits_buf {
             self.ctx.read_f32(buf, n * vocab)
         } else {
@@ -6090,7 +6278,11 @@ impl MetalLfmModel {
     fn embed_tokens(&self, tokens: &[u32], out: &mut [f32]) {
         let hs = self.config.hidden_size;
         let vocab = self.config.vocab_size;
-        assert_eq!(out.len(), tokens.len() * hs);
+        let expected_elems = tokens
+            .len()
+            .checked_mul(hs)
+            .expect("embed_tokens: tokens.len() * hidden_size overflow");
+        assert_eq!(out.len(), expected_elems);
         for (row, &token) in out.chunks_exact_mut(hs).zip(tokens) {
             assert!(
                 (token as usize) < vocab,
@@ -6524,18 +6716,14 @@ impl MetalLfmModel {
         start_pos: usize,
         state: &mut InferenceState,
     ) -> Vec<(String, f64)> {
-        let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        // Upfront bounds check so failures are atomic — otherwise a call
-        // exceeding the context window could partially advance seq_len /
-        // KV / conv buffers across successful chunks and then panic on a
-        // later chunk. Matches the assertion in `forward_prefill_inner`.
-        assert!(
-            start_pos + tokens.len() <= self.state.max_seq_len,
-            "prefill seq_len {} + {} exceeds max {}",
+        Self::assert_valid_profiled_prefill(
+            self.config.is_causal,
+            self.state.max_seq_len,
+            self.config.vocab_size,
+            tokens,
             start_pos,
-            tokens.len(),
-            self.state.max_seq_len
         );
+        let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
         // The per-phase profiling path mirrors `prefill_layers_and_logits` but has
         // no compressed variant. Fail loudly rather than profile the f16 kernels
         // while reporting them as the configured mode — and, worse, leave the
@@ -6592,6 +6780,9 @@ impl MetalLfmModel {
                     self.forward_prefill_profiled_inner(chunk, pos, state)
                 };
                 all_timings.extend(timings);
+                if self.ctx.has_cmd_error() {
+                    break;
+                }
                 pos += chunk_len;
                 remaining = &remaining[chunk_len..];
             }
@@ -7220,8 +7411,7 @@ impl MetalLfmModel {
             timings.push((name, us));
         });
 
-        self.state.seq_len.store(start_pos + n, Ordering::Relaxed);
-        state.seq_len = start_pos + n;
+        self.commit_seq_advance_if_healthy(state, start_pos + n);
         let _ = self.ctx.read_f32(&self.logits_buf, self.config.vocab_size);
 
         timings
@@ -7288,8 +7478,7 @@ impl MetalLfmModel {
             timings.push((label, us));
         }
 
-        self.state.seq_len.store(start_pos + n, Ordering::Relaxed);
-        state.seq_len = start_pos + n;
+        self.commit_seq_advance_if_healthy(state, start_pos + n);
         let _ = self.ctx.read_f32(&self.logits_buf, self.config.vocab_size);
 
         timings
@@ -7635,6 +7824,31 @@ impl MetalLfmModel {
     /// `LfmModel::namespace_for`.
     fn namespace_for(tag: &str, model_id: &str) -> String {
         format!("metal:{tag}{model_id}")
+    }
+
+    fn supports_kv_shift_for(
+        config: &ModelConfig,
+        kv_shift_supported: bool,
+        compressed: bool,
+        model_has_freq_factors: bool,
+        layers: impl IntoIterator<Item = (bool, bool, u32, bool)>,
+    ) -> bool {
+        // Mirror of CPU `LfmModel::supports_kv_shift`. Global RoPE shift is unsupported for
+        // compressed caches, LFM3, non-causal models, and `from_llama` configurations with YaRN,
+        // sliding-window, partial RoPE, or per-layer RoPE/causal overrides.
+        kv_shift_supported
+            && !compressed
+            && config.architecture != "lfm3"
+            && config.is_causal
+            && layers.into_iter().enumerate().all(
+                |(i, (is_non_causal, has_sliding_window, rope_theta_bits, layer_freqs))| {
+                    !is_non_causal
+                        && !has_sliding_window
+                        && (config.block_types[i] != BlockType::Attention
+                            || (rope_theta_bits == config.rope_theta.to_bits()
+                                && layer_freqs == model_has_freq_factors))
+                },
+            )
     }
 
     /// The attention KV cache for layer `i` — the hidden-states scratch cache
@@ -9137,6 +9351,498 @@ mod marker_row_tests {
         assert!(
             max_abs_diff(&want, &got) < 1e-3,
             "marker rows diverge from the token prefill"
+        );
+    }
+
+    #[test]
+    fn metal_lfm_r17_fault_commit_acquire_reset_and_snapshot_gates() {
+        use crate::CeraError;
+        use crate::kv_cache::{KvCompression, LayerSnapshot};
+        use std::sync::atomic::Ordering;
+
+        let Some((_, metal)) = models() else {
+            return;
+        };
+        let mut state = InferenceState::from_config(metal.config()).unwrap();
+        let _ = metal.forward(&[3], 0, &mut state);
+        assert_eq!(state.seq_len, 1);
+        assert_eq!(metal.state.seq_len.load(Ordering::Relaxed), 1);
+
+        let snap_good = metal.snapshot_state();
+        let panic_msg = |p: Box<dyn std::any::Any + Send>| -> String {
+            p.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_default()
+        };
+
+        let mut wrong_seq_snap = snap_good.clone();
+        wrong_seq_snap.seq_len = 2;
+        let r_seq = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            metal.restore_state(&wrong_seq_snap);
+        }));
+        let msg_seq = panic_msg(r_seq.expect_err("seq_len != kv len must panic"));
+        assert!(
+            msg_seq.contains("invalid StateSnapshot for MetalLfmModel"),
+            "{msg_seq}"
+        );
+        assert_eq!(metal.state.seq_len.load(Ordering::Relaxed), 1);
+
+        let mut bad_len_snap = snap_good.clone();
+        if let Some(layer) = bad_len_snap.layers.iter_mut().find(|l| {
+            matches!(
+                l,
+                LayerSnapshot::Attention { .. } | LayerSnapshot::Conv { .. }
+            )
+        }) {
+            match layer {
+                LayerSnapshot::Attention { k_data, .. } => {
+                    k_data.truncate(k_data.len().saturating_sub(1));
+                }
+                LayerSnapshot::Conv { buffer } => {
+                    buffer.truncate(buffer.len().saturating_sub(1));
+                }
+                _ => {}
+            }
+            let r_len = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                metal.restore_state(&bad_len_snap);
+            }));
+            let msg_len = panic_msg(r_len.expect_err("truncated snapshot buffer must panic"));
+            assert!(
+                msg_len.contains("invalid StateSnapshot for MetalLfmModel"),
+                "{msg_len}"
+            );
+            assert_eq!(metal.state.seq_len.load(Ordering::Relaxed), 1);
+        }
+
+        let over = metal.config().max_seq_len + 1;
+        let over_tokens = vec![1u32; over];
+        let over_embs = vec![0.0f32; over * metal.config().hidden_size];
+        let oob_token = [metal.config().vocab_size as u32];
+        for (r, expected) in [
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = metal.forward_prefill(&[], 0, &mut state);
+                })),
+                "at least one token",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = metal.forward_prefill(&over_tokens, 0, &mut state);
+                })),
+                "exceeds max",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = metal.forward_prefill_from_embeddings(&over_embs, over, 0, &mut state);
+                })),
+                "exceeds max",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = metal.forward_prefill(&oob_token, 0, &mut state);
+                })),
+                "out of range",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = metal.forward_prefill_profiled(&oob_token, 0, &mut state);
+                })),
+                "out of range",
+            ),
+        ] {
+            let msg = panic_msg(r.expect_err("invalid prefill inputs must panic atomically"));
+            assert!(msg.contains(expected), "expected '{expected}', got: {msg}");
+            assert_eq!(state.seq_len, 1);
+            assert_eq!(metal.state.seq_len.load(Ordering::Relaxed), 1);
+        }
+
+        metal.ctx.inject_cmd_error_for_test("commit_gate");
+        assert!(metal.ctx.has_cmd_error());
+        assert!(!metal.commit_seq_advance_if_healthy(&mut state, 2));
+        assert_eq!(state.seq_len, 1);
+        assert_eq!(metal.state.seq_len.load(Ordering::Relaxed), 1);
+        assert!(metal.ctx.has_cmd_error());
+
+        let z_emb = metal.forward_embedding(&[3], 1, &mut state);
+        assert_eq!(z_emb, vec![0.0f32; metal.config().hidden_size]);
+        assert_eq!(state.seq_len, 1);
+        assert_eq!(metal.state.seq_len.load(Ordering::Relaxed), 1);
+        assert!(metal.ctx.has_cmd_error());
+
+        metal
+            .try_reset_kv(&mut state, &KvCompression::None, 256)
+            .unwrap();
+        assert!(!metal.ctx.has_cmd_error());
+        assert!(metal.take_decode_error().is_none());
+        assert_eq!(state.seq_len, 0);
+        assert_eq!(metal.state.seq_len.load(Ordering::Relaxed), 0);
+
+        metal.ctx.inject_cmd_error_for_test("acquire_drain");
+        let lease = metal
+            .acquire_session()
+            .unwrap()
+            .expect("metal session lease");
+        assert!(!metal.ctx.has_cmd_error());
+        assert!(metal.take_decode_error().is_none());
+        assert!(matches!(metal.acquire_session(), Err(CeraError::Busy)));
+        drop(lease);
+        assert!(metal.acquire_session().unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod r5_g6_device_free_tests {
+    use super::MetalLfmModel;
+    use crate::kv_cache::{InferenceState, KvCompression, LayerSnapshot, StateSnapshot};
+    use crate::model::{BlockType, ModelConfig, ScalarMultipliers};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn r5_g6_device_free_shift_overflow_and_namespace_contracts() {
+        let cfg = ModelConfig {
+            architecture: "lfm2".into(),
+            n_layers: 2,
+            hidden_size: 64,
+            intermediate_size: 128,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 32,
+            vocab_size: 32,
+            max_seq_len: 128,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            block_types: vec![BlockType::GatedConv, BlockType::Attention],
+            conv_kernel_size: Some(3),
+            ssm: None,
+            kv_heads_per_layer: vec![0, 2],
+            scalars: ScalarMultipliers::default(),
+            moe: None,
+            is_causal: true,
+            class_labels: Vec::new(),
+        };
+        let theta_bits = cfg.rope_theta.to_bits();
+        let good = [
+            (false, false, theta_bits, false),
+            (false, false, theta_bits, false),
+        ];
+        assert!(MetalLfmModel::supports_kv_shift_for(
+            &cfg, true, false, false, good
+        ));
+        assert!(!MetalLfmModel::supports_kv_shift_for(
+            &cfg, false, false, false, good
+        ));
+        assert!(!MetalLfmModel::supports_kv_shift_for(
+            &cfg, true, true, false, good
+        ));
+        let mut lfm3_cfg = cfg.clone();
+        lfm3_cfg.architecture = "lfm3".into();
+        assert!(!MetalLfmModel::supports_kv_shift_for(
+            &lfm3_cfg, true, false, false, good
+        ));
+        let mut non_causal = cfg.clone();
+        non_causal.is_causal = false;
+        assert!(!MetalLfmModel::supports_kv_shift_for(
+            &non_causal,
+            true,
+            false,
+            false,
+            good
+        ));
+        assert!(!MetalLfmModel::supports_kv_shift_for(
+            &cfg,
+            true,
+            false,
+            false,
+            [
+                (false, false, theta_bits, false),
+                (false, true, theta_bits, false)
+            ],
+        ));
+        assert!(!MetalLfmModel::supports_kv_shift_for(
+            &cfg,
+            true,
+            false,
+            false,
+            [
+                (false, false, theta_bits, false),
+                (false, false, 50_000.0f32.to_bits(), false),
+            ],
+        ));
+        assert!(!MetalLfmModel::supports_kv_shift_for(
+            &cfg, true, false, true, good
+        ));
+        assert!(!MetalLfmModel::supports_kv_shift_for(
+            &cfg,
+            true,
+            false,
+            false,
+            [
+                (false, false, theta_bits, false),
+                (false, false, theta_bits, true),
+            ],
+        ));
+
+        assert!(matches!(
+            crate::model::context_overflow_error(64, usize::MAX),
+            crate::CeraError::ContextOverflow {
+                max_seq_len: 64,
+                by: u32::MAX,
+            }
+        ));
+
+        let ns_plain = MetalLfmModel::namespace_for("", "m1");
+        let ns_tq = MetalLfmModel::namespace_for(
+            &KvCompression::turboquant(5).resolved_for(&cfg).cache_tag(),
+            "m1",
+        );
+        assert_eq!(ns_plain, "metal:m1");
+        assert!(ns_tq.starts_with("metal:") && ns_tq != ns_plain);
+
+        assert!(MetalLfmModel::supports_all_logits_for(true, "lfm2"));
+        assert!(MetalLfmModel::supports_all_logits_for(false, "lfm3"));
+        assert!(!MetalLfmModel::supports_all_logits_for(false, "lfm2"));
+
+        let panic_msg = |p: Box<dyn std::any::Any + Send>| -> String {
+            p.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_default()
+        };
+        MetalLfmModel::assert_valid_prefill_bounds(true, 128, 0, 128);
+        MetalLfmModel::assert_valid_prefill_bounds(false, 128, 0, 16);
+        for (r, expected) in [
+            (
+                std::panic::catch_unwind(|| {
+                    MetalLfmModel::assert_valid_prefill_bounds(true, 128, 0, 0)
+                }),
+                "at least one token",
+            ),
+            (
+                std::panic::catch_unwind(|| {
+                    MetalLfmModel::assert_valid_prefill_bounds(true, 128, usize::MAX, 1)
+                }),
+                "prefill start_pos + n overflow",
+            ),
+            (
+                std::panic::catch_unwind(|| {
+                    MetalLfmModel::assert_valid_prefill_bounds(true, 128, 64, 65)
+                }),
+                "exceeds max",
+            ),
+            (
+                std::panic::catch_unwind(|| {
+                    MetalLfmModel::assert_valid_prefill_bounds(false, 128, 1, 4)
+                }),
+                "start_pos == 0",
+            ),
+            (
+                std::panic::catch_unwind(|| {
+                    MetalLfmModel::assert_valid_profiled_prefill(false, 128, 32, &[0], 0)
+                }),
+                "does not support bidirectional models",
+            ),
+            (
+                std::panic::catch_unwind(|| {
+                    MetalLfmModel::assert_valid_profiled_prefill(true, 128, 32, &[0, 32], 0)
+                }),
+                "token_id 32 out of range (vocab_size=32)",
+            ),
+        ] {
+            let msg = panic_msg(r.expect_err("invalid prefill bounds/tokens must panic"));
+            assert!(msg.contains(expected), "expected '{expected}', got: {msg}");
+        }
+        MetalLfmModel::assert_valid_profiled_prefill(true, 128, 32, &[0, 31], 0);
+
+        let device_seq = AtomicUsize::new(1);
+        let mut state = InferenceState::from_config(&cfg).unwrap();
+        state.seq_len = 1;
+        assert!(!MetalLfmModel::commit_seq_advance_if_healthy_slots(
+            true,
+            &device_seq,
+            &mut state,
+            2,
+        ));
+        assert_eq!(device_seq.load(Ordering::Relaxed), 1);
+        assert_eq!(state.seq_len, 1);
+        assert!(MetalLfmModel::commit_seq_advance_if_healthy_slots(
+            false,
+            &device_seq,
+            &mut state,
+            2,
+        ));
+        assert_eq!(device_seq.load(Ordering::Relaxed), 2);
+        assert_eq!(state.seq_len, 2);
+
+        let conv_bytes = 2 * cfg.hidden_size * 4;
+        let conv_len = |i: usize| if i == 0 { conv_bytes } else { 0 };
+        let kv_bytes_seq2 = 2 * cfg.kv_heads_per_layer[1] * cfg.head_dim * 2;
+        let f16_snap = StateSnapshot::new(
+            vec![
+                LayerSnapshot::Conv {
+                    buffer: vec![0u8; conv_bytes],
+                },
+                LayerSnapshot::Attention {
+                    k_data: vec![0u8; kv_bytes_seq2],
+                    v_data: vec![0u8; kv_bytes_seq2],
+                },
+            ],
+            2,
+        );
+        assert!(
+            MetalLfmModel::validate_snapshot_for_metal_layout(
+                &cfg, 128, false, conv_len, &f16_snap
+            )
+            .is_ok()
+        );
+        assert!(
+            MetalLfmModel::validate_snapshot_for_metal_layout(&cfg, 128, true, conv_len, &f16_snap)
+                .is_err()
+        );
+        assert!(
+            MetalLfmModel::validate_snapshot_for_metal_layout(&cfg, 1, false, conv_len, &f16_snap)
+                .is_err()
+        );
+
+        let mut short_snap = f16_snap.clone();
+        if let LayerSnapshot::Conv { buffer } = &mut short_snap.layers[0] {
+            buffer.pop();
+        }
+        assert!(
+            MetalLfmModel::validate_snapshot_for_metal_layout(
+                &cfg,
+                128,
+                false,
+                conv_len,
+                &short_snap
+            )
+            .is_err()
+        );
+
+        let mut wrong_k_snap = f16_snap.clone();
+        if let LayerSnapshot::Attention { k_data, .. } = &mut wrong_k_snap.layers[1] {
+            k_data.pop();
+        }
+        assert!(
+            MetalLfmModel::validate_snapshot_for_metal_layout(
+                &cfg,
+                128,
+                false,
+                conv_len,
+                &wrong_k_snap
+            )
+            .is_err()
+        );
+
+        let extra_layer_snap = StateSnapshot::new(vec![f16_snap.layers[0].clone()], 2);
+        assert!(
+            MetalLfmModel::validate_snapshot_for_metal_layout(
+                &cfg,
+                128,
+                false,
+                conv_len,
+                &extra_layer_snap
+            )
+            .is_err()
+        );
+
+        let tq_blob = |magic: &[u8; 4], heads: u32, dim: u32, seq: u32, payload_per: usize| {
+            let mut v = Vec::with_capacity(16 + (heads as usize) * (seq as usize) * payload_per);
+            v.extend_from_slice(magic);
+            v.extend_from_slice(&heads.to_le_bytes());
+            v.extend_from_slice(&dim.to_le_bytes());
+            v.extend_from_slice(&seq.to_le_bytes());
+            v.resize(16 + (heads as usize) * (seq as usize) * payload_per, 0u8);
+            v
+        };
+        let tq_snap = StateSnapshot::new(
+            vec![
+                LayerSnapshot::Conv {
+                    buffer: vec![0u8; conv_bytes],
+                },
+                LayerSnapshot::AttentionCompressed {
+                    keys: tq_blob(b"TQK1", 2, 32, 2, 16),
+                    values: tq_blob(b"TQV1", 2, 32, 2, 10),
+                },
+            ],
+            2,
+        );
+        assert!(
+            MetalLfmModel::validate_snapshot_for_metal_layout(&cfg, 128, true, conv_len, &tq_snap)
+                .is_ok()
+        );
+        assert!(
+            MetalLfmModel::validate_snapshot_for_metal_layout(&cfg, 128, false, conv_len, &tq_snap)
+                .is_err()
+        );
+
+        let bad_tq_dim = StateSnapshot::new(
+            vec![
+                LayerSnapshot::Conv {
+                    buffer: vec![0u8; conv_bytes],
+                },
+                LayerSnapshot::AttentionCompressed {
+                    keys: tq_blob(b"TQK1", 2, 64, 2, 28),
+                    values: tq_blob(b"TQV1", 2, 32, 2, 10),
+                },
+            ],
+            2,
+        );
+        assert!(
+            MetalLfmModel::validate_snapshot_for_metal_layout(
+                &cfg,
+                128,
+                true,
+                conv_len,
+                &bad_tq_dim
+            )
+            .is_err()
+        );
+
+        let bad_tq_magic = StateSnapshot::new(
+            vec![
+                LayerSnapshot::Conv {
+                    buffer: vec![0u8; conv_bytes],
+                },
+                LayerSnapshot::AttentionCompressed {
+                    keys: tq_blob(b"BAD1", 2, 32, 2, 16),
+                    values: tq_blob(b"TQV1", 2, 32, 2, 10),
+                },
+            ],
+            2,
+        );
+        assert!(
+            MetalLfmModel::validate_snapshot_for_metal_layout(
+                &cfg,
+                128,
+                true,
+                conv_len,
+                &bad_tq_magic
+            )
+            .is_err()
+        );
+
+        let f16_cpu_snap = StateSnapshot::new(
+            vec![
+                LayerSnapshot::Conv {
+                    buffer: vec![0u8; conv_bytes],
+                },
+                LayerSnapshot::AttentionF16 {
+                    k_data: Vec::new(),
+                    v_data: Vec::new(),
+                },
+            ],
+            2,
+        );
+        assert!(
+            MetalLfmModel::validate_snapshot_for_metal_layout(
+                &cfg,
+                128,
+                false,
+                conv_len,
+                &f16_cpu_snap
+            )
+            .is_err()
         );
     }
 }

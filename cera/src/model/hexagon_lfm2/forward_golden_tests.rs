@@ -294,6 +294,22 @@ thread_local! {
     pub(super) static DISTINCT_FDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Restores `DISTINCT_FDS` on drop so an unwinding test cannot leak fd-isolation state.
+pub(super) struct DistinctFdsGuard(bool);
+
+impl DistinctFdsGuard {
+    pub(super) fn set(on: bool) -> Self {
+        let prev = DISTINCT_FDS.with(|d| d.replace(on));
+        Self(prev)
+    }
+}
+
+impl Drop for DistinctFdsGuard {
+    fn drop(&mut self) {
+        DISTINCT_FDS.with(|d| d.set(self.0));
+    }
+}
+
 pub(super) fn build_with(mut spec: Spec, knobs: &HexagonKnobs) -> HexagonLfmModel {
     let (driver, device) = op_capture::fresh_device();
     fake::with(|s| s.distinct_fds = DISTINCT_FDS.with(|d| d.get()));
@@ -959,7 +975,11 @@ fn mid_forward_failure_tears_recurrent_state_until_reset() {
     assert!(!model.state_torn.load(Ordering::SeqCst));
 
     fail_dsp_writes(true);
-    assert!(decode_once(&model, &mut state).is_err());
+    let write_err = decode_once(&model, &mut state).unwrap_err();
+    assert!(
+        write_err.to_string().contains("dspqueue_write failed"),
+        "{write_err}"
+    );
     fail_dsp_writes(false);
     assert!(model.state_torn.load(Ordering::SeqCst));
     assert_eq!(
@@ -991,7 +1011,11 @@ fn mid_forward_failure_tears_recurrent_state_until_reset() {
     model.decode_ops_cap = Some(4);
     let mut state = fresh_state(&model);
     fail_dsp_writes(true);
-    assert!(decode_once(&model, &mut state).is_err());
+    let write_err2 = decode_once(&model, &mut state).unwrap_err();
+    assert!(
+        write_err2.to_string().contains("dspqueue_write failed"),
+        "{write_err2}"
+    );
     fail_dsp_writes(false);
     assert!(model.state_torn.load(Ordering::SeqCst));
     model
@@ -1039,7 +1063,16 @@ fn panic_in_forward_tears_state_and_reset_recovers() {
 
     op_capture::panic_on_next_record();
     let unwound = catch_unwind(AssertUnwindSafe(|| decode_once(&model, &mut state)));
-    assert!(unwound.is_err(), "the injected panic must unwind");
+    let p_conv = unwound.expect_err("the injected panic must unwind");
+    let p_conv_msg = p_conv
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| p_conv.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        p_conv_msg.contains("op_capture: injected panic"),
+        "{p_conv_msg}"
+    );
     assert!(model.device.is_poisoned(), "unwind poisons the device lock");
     assert!(
         !model.state_torn.load(Ordering::SeqCst),
@@ -1063,7 +1096,16 @@ fn panic_in_forward_tears_state_and_reset_recovers() {
     let mut state = fresh_state(&dense);
     op_capture::panic_on_next_record();
     let unwound = catch_unwind(AssertUnwindSafe(|| decode_once(&dense, &mut state)));
-    assert!(unwound.is_err());
+    let p_dense = unwound.expect_err("the injected panic must unwind");
+    let p_dense_msg = p_dense
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| p_dense.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        p_dense_msg.contains("op_capture: injected panic"),
+        "{p_dense_msg}"
+    );
     decode_once(&dense, &mut state).unwrap();
     assert!(!dense.state_torn.load(Ordering::SeqCst));
 }
@@ -1078,7 +1120,11 @@ fn reset_waits_for_a_timed_out_batch_before_zeroing() {
     let mut state = fresh_state(&model);
     // The read times out (fake: fails) after the batch was written.
     fake::with(|s| s.fail_read = true);
-    assert!(decode_once(&model, &mut state).is_err());
+    let read_err = decode_once(&model, &mut state).unwrap_err();
+    assert!(
+        read_err.to_string().contains("dspqueue_read failed"),
+        "{read_err}"
+    );
     assert!(model.state_torn.load(Ordering::SeqCst));
     unsafe {
         std::ptr::write_bytes(
@@ -1129,7 +1175,11 @@ fn try_truncate_kv_zero_fails_when_the_reset_cannot_quiesce() {
     assert!(has_template(&model), "precondition: template captured");
     model.decode_ops_cap = Some(4);
     fake::with(|s| s.fail_read = true);
-    assert!(decode_once(&model, &mut state).is_err());
+    let read_err2 = decode_once(&model, &mut state).unwrap_err();
+    assert!(
+        read_err2.to_string().contains("dspqueue_read failed"),
+        "{read_err2}"
+    );
     assert!(model.state_torn.load(Ordering::SeqCst));
     unsafe {
         std::ptr::write_bytes(
@@ -1250,7 +1300,11 @@ fn torn_only_when_a_dispatch_was_attempted() {
     model.truncate_kv(&mut state, 0);
     assert!(!model.state_torn.load(Ordering::SeqCst));
     fail_dsp_writes(true);
-    assert!(decode_once(&model, &mut state).is_err());
+    let write_err3 = decode_once(&model, &mut state).unwrap_err();
+    assert!(
+        write_err3.to_string().contains("dspqueue_write failed"),
+        "{write_err3}"
+    );
     fail_dsp_writes(false);
     assert!(model.state_torn.load(Ordering::SeqCst));
 }
@@ -1263,10 +1317,12 @@ fn mid_prefill_failure_tears_recurrent_state() {
     let mut state = fresh_state(&model);
     let tokens: Vec<u32> = (0..8).collect();
     fail_dsp_writes(true);
+    let pf_err = model
+        .try_forward_prefill_chunk(&tokens, 0, &mut state)
+        .unwrap_err();
     assert!(
-        model
-            .try_forward_prefill_chunk(&tokens, 0, &mut state)
-            .is_err()
+        pf_err.to_string().contains("dspqueue_write failed"),
+        "{pf_err}"
     );
     fail_dsp_writes(false);
     assert!(model.state_torn.load(Ordering::SeqCst));
@@ -1289,12 +1345,20 @@ fn attention_only_model_is_never_torn() {
     model.decode_ops_cap = Some(4);
     let mut state = fresh_state(&model);
     fail_dsp_writes(true);
-    assert!(decode_once(&model, &mut state).is_err());
-    let tokens: Vec<u32> = (0..8).collect();
+    let dense_write_err = decode_once(&model, &mut state).unwrap_err();
     assert!(
-        model
-            .try_forward_prefill_chunk(&tokens, 0, &mut state)
-            .is_err()
+        dense_write_err
+            .to_string()
+            .contains("dspqueue_write failed"),
+        "{dense_write_err}"
+    );
+    let tokens: Vec<u32> = (0..8).collect();
+    let dense_pf_err = model
+        .try_forward_prefill_chunk(&tokens, 0, &mut state)
+        .unwrap_err();
+    assert!(
+        dense_pf_err.to_string().contains("dspqueue_write failed"),
+        "{dense_pf_err}"
     );
     fail_dsp_writes(false);
     assert!(!model.state_torn.load(Ordering::SeqCst));
@@ -1302,6 +1366,133 @@ fn attention_only_model_is_never_torn() {
     model
         .try_forward_prefill_chunk(&tokens, 0, &mut state)
         .unwrap();
+}
+
+/// A hung DSP (`fail_read`) leaves an unanswered batch in flight even on an
+/// attention-only model. Until quiesced, the model must tear, reject later
+/// forwards/partial rewinds, and refuse resets rather than racing the DSP.
+#[test]
+fn attention_only_hung_dsp_tears_state_and_blocks_retry_until_quiesced() {
+    use crate::kv_cache::KvRewindError;
+    let mut model = build(dense_spec());
+    model.decode_ops_cap = Some(4);
+    let mut state = fresh_state(&model);
+    decode_once(&model, &mut state).unwrap();
+    assert_eq!(state.seq_len, 1);
+
+    fake::with(|s| s.fail_read = true);
+    let hung_err = model
+        .try_forward_input(DecodeInput::Token(3), DecodeOutput::Logits, 1, &mut state)
+        .unwrap_err();
+    assert!(
+        hung_err.to_string().contains("dspqueue_read failed"),
+        "{hung_err}"
+    );
+    assert!(model.state_torn.load(Ordering::SeqCst));
+
+    let decode_err = model
+        .try_forward_input(DecodeInput::Token(3), DecodeOutput::Logits, 1, &mut state)
+        .unwrap_err();
+    assert!(is_torn_error(&decode_err), "{decode_err}");
+
+    let tokens: Vec<u32> = (0..8).collect();
+    let prefill_err = model
+        .try_forward_prefill_chunk(&tokens, 1, &mut state)
+        .unwrap_err();
+    assert!(is_torn_error(&prefill_err), "{prefill_err}");
+
+    assert!(matches!(
+        model.check_kv_rewind(&state, 1),
+        Err(KvRewindError::BackendUnsupported)
+    ));
+    assert!(matches!(
+        model.try_truncate_kv(&mut state, 1),
+        Err(KvRewindError::BackendUnsupported)
+    ));
+    assert!(matches!(
+        model.try_truncate_kv(&mut state, 0),
+        Err(KvRewindError::BackendUnsupported)
+    ));
+    assert_eq!(state.seq_len, 1);
+    assert_eq!(model.current_seq_len.load(Ordering::SeqCst), 1);
+    let reset_err = model
+        .try_reset_kv(&mut state, &KvCompression::None, MAX_SEQ)
+        .unwrap_err();
+    assert!(reset_err.to_string().contains("outstanding"), "{reset_err}");
+    assert!(model.state_torn.load(Ordering::SeqCst));
+
+    fake::with(|s| s.fail_read = false);
+    model.try_truncate_kv(&mut state, 0).unwrap();
+    assert!(!model.state_torn.load(Ordering::SeqCst));
+    assert_eq!(state.seq_len, 0);
+    decode_once(&model, &mut state).unwrap();
+}
+
+/// `acquire_session` reserves exclusive model ownership, quiesces any hung DSP
+/// batch before resetting recurrent buffers/templates/counters, and drains stale
+/// `decode_error` without leaving the session gate stuck when quiesce fails.
+#[test]
+fn acquire_session_enforces_exclusivity_quiesces_and_resets_state() {
+    let model = build(conv_spec());
+    let mut state = fresh_state(&model);
+
+    let lease1 = model
+        .acquire_session()
+        .unwrap()
+        .expect("first hexagon session lease");
+    assert!(matches!(model.acquire_session(), Err(CeraError::Busy)));
+
+    decode_once(&model, &mut state).unwrap();
+    model
+        .try_forward_input(DecodeInput::Token(3), DecodeOutput::Greedy, 1, &mut state)
+        .unwrap();
+    assert_eq!(state.seq_len, 2);
+    assert_eq!(model.current_seq_len.load(Ordering::SeqCst), 2);
+    assert!(model.decode_template.lock().unwrap().is_some());
+    assert!(model.greedy_decode_template.lock().unwrap().is_some());
+
+    fake::with(|s| s.fail_read = true);
+    let _ = model.forward(&[3], 2, &mut state);
+    assert!(model.state_torn.load(Ordering::SeqCst));
+    assert!(model.decode_error.lock().unwrap().is_some());
+    drop(lease1);
+
+    let err = model.acquire_session().unwrap_err();
+    assert!(err.to_string().contains("outstanding"), "{err}");
+    assert!(model.state_torn.load(Ordering::SeqCst));
+    assert_eq!(model.current_seq_len.load(Ordering::SeqCst), 2);
+    assert!(model.decode_template.lock().unwrap().is_some());
+    assert!(model.greedy_decode_template.lock().unwrap().is_some());
+    assert!(model.decode_error.lock().unwrap().is_some());
+
+    fake::with(|s| s.fail_read = false);
+    unsafe {
+        std::ptr::write_bytes(
+            model.kv_state_buf.as_mut_ptr(),
+            0xAB,
+            model.kv_state_buf.size(),
+        );
+    }
+    let lease2 = model
+        .acquire_session()
+        .unwrap()
+        .expect("second hexagon session lease after quiesce");
+    assert!(!model.state_torn.load(Ordering::SeqCst));
+    assert_eq!(model.current_seq_len.load(Ordering::SeqCst), 0);
+    assert!(model.decode_template.lock().unwrap().is_none());
+    assert!(model.greedy_decode_template.lock().unwrap().is_none());
+    assert!(model.take_decode_error().is_none());
+    let zeroed = unsafe {
+        std::slice::from_raw_parts(model.kv_state_buf.as_ptr(), model.kv_state_buf.size())
+            .iter()
+            .all(|&b| b == 0)
+    };
+    assert!(zeroed);
+    assert!(matches!(model.acquire_session(), Err(CeraError::Busy)));
+
+    drop(lease2);
+    let mut fresh = fresh_state(&model);
+    decode_once(&model, &mut fresh).unwrap();
 }
 
 /// A full reset zeroes the recurrent state buffer; an attention-only model
@@ -1372,9 +1563,10 @@ fn a_batch_tensor_cap_splits_the_batch_without_changing_the_ops() {
             HexagonKnobs::from_lookup(|k| (k == "CERA_HEXAGON_BATCH_TENSORS").then(|| cap.into()));
         // Distinct fds, so a tensor pointing at the wrong buffer shows in the
         // operand text instead of hiding behind one shared registry entry.
-        DISTINCT_FDS.with(|d| d.set(true));
-        let model = build_with(dense_spec(), &knobs);
-        DISTINCT_FDS.with(|d| d.set(false));
+        let model = {
+            let _fds = DistinctFdsGuard::set(true);
+            build_with(dense_spec(), &knobs)
+        };
         let mut state = fresh_state(&model);
         model
             .try_forward_input(DecodeInput::Token(3), DecodeOutput::Logits, 0, &mut state)
@@ -1469,9 +1661,10 @@ fn the_tensor_cap_bypasses_the_template_and_covers_every_prefill_chunk() {
 #[test]
 fn dropping_a_sliding_window_model_releases_its_swa_mask() {
     use crate::backend::hexagon::sys::fake::Event;
-    DISTINCT_FDS.with(|d| d.set(true));
-    let model = build(extras_dsp_spec());
-    DISTINCT_FDS.with(|d| d.set(false));
+    let model = {
+        let _fds = DistinctFdsGuard::set(true);
+        build(extras_dsp_spec())
+    };
     assert!(model.dense.mask_swa.is_some());
     let swa_fd = model.dense.mask_swa.as_ref().unwrap().fd();
     // The device is created first, so the first mapping is its staging buffer
@@ -1646,4 +1839,65 @@ fn a_sequence_starting_at_position_zero_does_not_inherit_recurrent_state() {
         .try_forward_input(DecodeInput::Token(3), DecodeOutput::Logits, 3, &mut state)
         .unwrap();
     assert!(untouched(&model), "a later decode cleared the state");
+}
+
+#[test]
+fn check_kv_rewind_and_try_truncate_enforce_layout_and_compression() {
+    let model = build(conv_spec());
+
+    // Wrong layer count rejected even at target 0.
+    let mut wrong_layers = crate::kv_cache::InferenceState::new(model.config().n_layers + 1);
+    assert!(matches!(
+        model.check_kv_rewind(&wrong_layers, 0),
+        Err(crate::kv_cache::KvRewindError::InvalidCacheLayout { .. })
+    ));
+    assert!(matches!(
+        model.try_truncate_kv(&mut wrong_layers, 0),
+        Err(crate::kv_cache::KvRewindError::InvalidCacheLayout { .. })
+    ));
+
+    // Wrong BlockType / Conv width on layer 0 rejected even when `len == state.seq_len`.
+    let mut wrong_conv = state_at(&model, 2);
+    wrong_conv.layers[0] = crate::kv_cache::LayerState::Attention {
+        key_cache: Vec::new(),
+        value_cache: Vec::new(),
+        key_cache_f16: Vec::new(),
+        value_cache_f16: Vec::new(),
+        compressed_keys: None,
+        compressed_values: None,
+    };
+    assert!(matches!(
+        model.check_kv_rewind(&wrong_conv, 2),
+        Err(crate::kv_cache::KvRewindError::InvalidCacheLayout { .. })
+    ));
+    assert!(matches!(
+        model.try_truncate_kv(&mut wrong_conv, 1),
+        Err(crate::kv_cache::KvRewindError::InvalidCacheLayout { .. })
+    ));
+
+    let mut bad_hist_width = state_at(&model, 2);
+    if let crate::kv_cache::LayerState::Conv { buffer, .. } = &mut bad_hist_width.layers[0] {
+        buffer.truncate(4);
+    }
+    assert!(matches!(
+        model.check_kv_rewind(&bad_hist_width, 1),
+        Err(crate::kv_cache::KvRewindError::InvalidCacheLayout { .. })
+    ));
+
+    // TurboQuant compressed state rejected cleanly (`Err(Compressed)`).
+    let mut tq_cfg = model.config().clone();
+    tq_cfg.head_dim = 64;
+    let mut comp_state = crate::kv_cache::InferenceState::from_config_with_compression(
+        &tq_cfg,
+        &crate::kv_cache::KvCompression::turboquant(5),
+    )
+    .unwrap();
+    assert!(matches!(
+        model.check_kv_rewind(&comp_state, 0),
+        Err(crate::kv_cache::KvRewindError::Compressed)
+    ));
+    assert!(matches!(
+        model.try_truncate_kv(&mut comp_state, 0),
+        Err(crate::kv_cache::KvRewindError::Compressed)
+    ));
 }

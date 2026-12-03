@@ -134,6 +134,7 @@ pub fn verify_draft(
     vocab: usize,
 ) -> VerifyResult {
     verify_draft_inner(model, state, guaranteed, draft, vocab, None)
+        .expect("standalone verify_draft never checks decode errors")
 }
 
 // Observe rewind eligibility after the forward, immediately before the legacy
@@ -145,7 +146,7 @@ pub(crate) fn verify_draft_observed(
     draft: &[u32],
     vocab: usize,
     rewinds_proven: &mut bool,
-) -> VerifyResult {
+) -> Result<VerifyResult, crate::session::CeraError> {
     verify_draft_inner(model, state, guaranteed, draft, vocab, Some(rewinds_proven))
 }
 
@@ -156,14 +157,21 @@ fn verify_draft_inner(
     draft: &[u32],
     vocab: usize,
     mut rewinds_proven: Option<&mut bool>,
-) -> VerifyResult {
+) -> Result<VerifyResult, crate::session::CeraError> {
     use crate::sampler::argmax;
 
+    let check_faults = rewinds_proven.is_some();
     let old = state.seq_len;
     let mut batch = Vec::with_capacity(1 + draft.len());
     batch.push(guaranteed);
     batch.extend_from_slice(draft);
     let all = model.forward_prefill_logits_all(&batch, old, state);
+    // Drain verify forward faults before validating logit shape or rewinding
+    // KV: a failed chunk-0 prefill can return without advancing `state.seq_len`,
+    // so calling `truncate_kv(..., old + 1 + m)` first would panic past `seq_len`.
+    if check_faults && let Some(err) = model.take_decode_error() {
+        return Err(err);
+    }
     // A real assert, not `debug_assert`: everything below slices `all` by
     // `j * vocab`, so a backend returning the wrong row count would otherwise
     // surface in release as an out-of-range slice panic several lines away, or —
@@ -195,15 +203,18 @@ fn verify_draft_inner(
         *proven &= model.check_kv_rewind(state, old + 1 + m).is_ok();
     }
     model.truncate_kv(state, old + 1 + m);
+    if check_faults && let Some(err) = model.take_decode_error() {
+        return Err(err);
+    }
     if let Some(proven) = rewinds_proven {
         *proven &= state.seq_len == old + 1 + m;
     }
     // Row m holds the logits for the position after the last kept token.
     let follow_logits = all[m * vocab..(m + 1) * vocab].to_vec();
-    VerifyResult {
+    Ok(VerifyResult {
         accepted,
         follow_logits,
-    }
+    })
 }
 
 /// Greedy speculative decoding with prompt-lookup drafting. Every emitted token
@@ -246,6 +257,10 @@ pub fn greedy_generate_spec(
     assert!(
         model.supports_all_logits(),
         "greedy_generate_spec requires forward_prefill_logits_all support"
+    );
+    assert!(
+        model.config().is_causal && model.is_causal_for(state),
+        "greedy_generate_spec requires causal attention (non-causal or classifier-LoRA states cannot rewind per-step KV)"
     );
     assert_eq!(
         state.seq_len, 0,
@@ -528,6 +543,24 @@ mod tests {
             assert_eq!(state.seq_len, old + 1 + 2);
         }
 
+        #[test]
+        fn greedy_generate_spec_rejects_non_causal_models_at_entry() {
+            let mut model = CyclingStub::new();
+            model.config.is_causal = false;
+            let mut state = InferenceState::from_config(model.config()).unwrap();
+            let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = greedy_generate_spec(&model, &mut state, &[0, 1], 2, &[], 2, 3);
+            }))
+            .expect_err("non-causal model must panic upfront in greedy_generate_spec");
+            let msg = err
+                .downcast_ref::<String>()
+                .map(|s| s.as_str())
+                .or_else(|| err.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            assert!(msg.contains("causal attention"), "unexpected panic: {msg}");
+            assert_eq!(state.seq_len, 0);
+        }
+
         /// The two tests either side of this one drive a stub that *overrides*
         /// `truncate_kv`, so they pin the call sites without ever running the
         /// default body. Gutting that default to a no-op passes both, and every
@@ -649,6 +682,52 @@ mod tests {
                  Model::truncate_kv"
             );
             assert_eq!(state.seq_len, old + 1 + 2);
+        }
+
+        #[test]
+        fn greedy_generate_spec_rejects_classifier_lora_at_entry() {
+            struct ClassifierStub(ModelConfig);
+            impl Model for ClassifierStub {
+                fn config(&self) -> &ModelConfig {
+                    &self.0
+                }
+                fn supports_lora(&self) -> bool {
+                    true
+                }
+                fn supports_all_logits(&self) -> bool {
+                    true
+                }
+                fn forward(
+                    &self,
+                    _tokens: &[u32],
+                    _pos: usize,
+                    state: &mut InferenceState,
+                ) -> Vec<f32> {
+                    state.seq_len += 1;
+                    vec![0.0; self.0.vocab_size]
+                }
+            }
+            let mut cfg = dense_config();
+            cfg.hidden_size = 2;
+            let model = ClassifierStub(cfg);
+            let mut state = InferenceState::from_config(model.config()).unwrap();
+            state.lora = Some(crate::lora::LoraAdapterWeights::new_classifier_for_testing(
+                vec![0.0; 2],
+                None,
+                vec!["c".into()],
+            ));
+            assert!(!model.is_causal_for(&state));
+            let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = greedy_generate_spec(&model, &mut state, &[0, 1], 2, &[], 2, 3);
+            }))
+            .expect_err("classifier-LoRA model must panic upfront in greedy_generate_spec");
+            let msg = err
+                .downcast_ref::<String>()
+                .map(|s| s.as_str())
+                .or_else(|| err.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            assert!(msg.contains("causal attention"), "unexpected panic: {msg}");
+            assert_eq!(state.seq_len, 0);
         }
     }
 }

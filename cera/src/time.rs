@@ -20,3 +20,21 @@ pub use web_time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use std::time::{Duration, Instant};
+
+/// Duration elapsed since `modified` (`std::fs::Metadata::modified`), avoiding
+/// `std::time::SystemTime::now()` on `wasm32` where it panics at runtime.
+#[cfg_attr(not(feature = "disk-cache"), allow(dead_code))]
+pub(crate) fn elapsed_since_modified(modified: std::time::SystemTime) -> Option<Duration> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .ok()?;
+        let then = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+        now.checked_sub(then)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now().duration_since(modified).ok()
+    }
+}

@@ -612,7 +612,12 @@ pub fn can_shift(
     current_pos: usize,
     shift_needed: usize,
 ) -> bool {
-    supports_kv_shift && n_keep > 0 && !cache_unshiftable && current_pos >= n_keep + shift_needed
+    supports_kv_shift
+        && n_keep > 0
+        && !cache_unshiftable
+        && n_keep
+            .checked_add(shift_needed)
+            .is_some_and(|end| end <= current_pos)
 }
 
 /// Mirror an `n_keep` KV shift in the spec-decode drafting history.
@@ -636,7 +641,9 @@ pub(crate) fn shift_token_history(history: &mut Vec<u32>, n_keep: usize, shift: 
         return;
     }
     let start = n_keep.min(history.len());
-    let end = (n_keep + shift).min(history.len());
+    let end = n_keep
+        .checked_add(shift)
+        .map_or(history.len(), |s| s.min(history.len()));
     history.drain(start..end);
 }
 
@@ -968,6 +975,13 @@ pub(crate) fn ensure_adapter_runs(
                 .to_string(),
         ));
     }
+    if adapter.is_classifier() && !model.supports_classifier_lora() {
+        return Err(CeraError::LoraUnsupportedByBackend(
+            "the adapter carries a token-classifier head that requires bidirectional \
+             attention switching, which this backend does not support"
+                .to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -1039,16 +1053,19 @@ impl Session {
         // and it must precede the first forward pass either way.
         model.configure_kv_compression(&config.kv_compression)?;
 
-        // A request the model cannot serve (lfm3, or an incompatible `head_dim`) runs on the
-        // uncompressed cache; say so, since a phone that asked for compression to fit memory
-        // would otherwise run an f32 cache silently.
-        if config.kv_compression.is_downgraded_for(model_cfg) {
+        // A request the model cannot serve (non-causal, lfm3, incompatible `head_dim`, or a
+        // backend that opts out of TurboQuant) runs on the uncompressed cache; say so, since a
+        // phone that asked for compression to fit memory would otherwise run an f32 cache silently.
+        if config.kv_compression.flags() != (false, false)
+            && (!model.turboquant_supported() || config.kv_compression.is_downgraded_for(model_cfg))
+        {
             tracing::warn!(
                 target: "cera::session",
                 architecture = model_cfg.architecture.as_str(),
                 "TurboQuant KV compression is not supported by this model's attention layout \
                  or head width; using the uncompressed cache"
             );
+            config.kv_compression = KvCompression::None;
         }
 
         // Likewise, `n_keep > 0` + a TurboQuant-compressed KV cache is a
@@ -1562,10 +1579,10 @@ impl Session {
             )));
         }
         if checkpoint.position > self.max_seq_len {
-            return Err(CeraError::ContextOverflow {
-                max_seq_len: self.max_seq_len as u32,
-                by: (checkpoint.position - self.max_seq_len) as u32,
-            });
+            return Err(crate::model::context_overflow_error(
+                self.max_seq_len,
+                checkpoint.position,
+            ));
         }
         if checkpoint.position != checkpoint.kv_state.seq_len {
             return Err(CeraError::Format(format!(
@@ -1592,14 +1609,24 @@ impl Session {
         self.model
             .validate_checkpoint_state(&checkpoint.kv_state)
             .map_err(CeraError::Format)?;
+        let vocab_size = self.model.config().vocab_size;
         if checkpoint
             .last_logits
             .as_ref()
-            .is_some_and(|logits| logits.len() != self.model.config().vocab_size)
+            .is_some_and(|logits| logits.len() != vocab_size)
         {
             return Err(CeraError::Format(
                 "checkpoint logits do not match model vocabulary".into(),
             ));
+        }
+        if let Some(&bad_tok) = checkpoint
+            .token_history
+            .iter()
+            .find(|&&tok| (tok as usize) >= vocab_size)
+        {
+            return Err(CeraError::Format(format!(
+                "checkpoint token_history contains out-of-range token {bad_tok} (vocab_size={vocab_size})"
+            )));
         }
 
         self.usable = false;
@@ -1622,7 +1649,7 @@ impl Session {
     }
 
     fn check_checkpoint_backend(&self) -> Result<(), CeraError> {
-        if self.model_session_lease.is_some() {
+        if self.model_session_lease.is_some() && self.model.model_owned_kv() {
             return Err(CeraError::Format(
                 "Session checkpoints are not supported for model-owned KV state; use a CPU session"
                     .into(),
@@ -1823,10 +1850,10 @@ impl Session {
         // caller error, not something to silently truncate.)
         let max_seq_len = model.config().max_seq_len;
         if tokens.len() > max_seq_len {
-            return Err(CeraError::ContextOverflow {
-                max_seq_len: max_seq_len as u32,
-                by: (tokens.len() - max_seq_len) as u32,
-            });
+            return Err(crate::model::context_overflow_error(
+                max_seq_len,
+                tokens.len(),
+            ));
         }
         let state = self.hs_scratch_for(model.config(), tokens.len())?;
         // Run the extraction under the chosen adapter (the coordination point:
@@ -1913,16 +1940,13 @@ impl Session {
         let total = match prefix_rows.checked_add(tokens.len()) {
             Some(t) if t <= max_seq_len => t,
             Some(t) => {
-                return Err(CeraError::ContextOverflow {
-                    max_seq_len: max_seq_len as u32,
-                    by: (t - max_seq_len) as u32,
-                });
+                return Err(crate::model::context_overflow_error(max_seq_len, t));
             }
             None => {
-                return Err(CeraError::ContextOverflow {
-                    max_seq_len: max_seq_len as u32,
-                    by: u32::MAX,
-                });
+                return Err(crate::model::context_overflow_error(
+                    max_seq_len,
+                    usize::MAX,
+                ));
             }
         };
         let state = self.hs_scratch_for(model.config(), total)?;
@@ -2200,16 +2224,18 @@ impl Session {
         Some(Ok(()))
     }
 
-    /// A non-causal LFM3 model reads its whole prompt in one pass from position 0: every backend
-    /// asserts `start_pos == 0` (the Hexagon one returns an error). Refuse a second append here, as
+    /// A non-causal model reads its whole prompt in one pass from position 0: every backend
+    /// enforces `start_pos == 0` on bidirectional prefill. Refuse a second append here, as
     /// a typed error, instead of letting a backend panic.
     fn ensure_single_pass_prefill(&self) -> Result<(), CeraError> {
-        if second_prefill_unsupported(self.model.config(), self.current_pos) {
-            return Err(CeraError::Backend(
-                "this bidirectional lfm3 model reads its whole prompt in one pass from position 0; \
-                 append the complete prompt in a single call, or reset the session first"
-                    .to_string(),
-            ));
+        if second_prefill_unsupported(self.model.config(), self.current_pos)
+            || (!self.model.is_causal_for(&self.state) && self.current_pos > 0)
+        {
+            return Err(CeraError::Backend(format!(
+                "this bidirectional '{}' model reads its whole prompt in one pass from position 0; \
+                 append the complete prompt in a single call, or reset the session first",
+                self.model.config().architecture
+            )));
         }
         Ok(())
     }
@@ -2315,8 +2341,7 @@ impl Session {
         // CLI `--ubatch-size 0` opt-out.
         let prefill_start = Instant::now();
         self.note_ingest_mutation(false);
-        let ubatch = if self.model.config().architecture == "lfm3" && !self.model.config().is_causal
-        {
+        let ubatch = if !self.model.config().is_causal || !self.model.is_causal_for(&self.state) {
             0
         } else {
             self.config.ubatch_size as usize
@@ -2405,7 +2430,8 @@ impl Session {
 
     /// Drain the sticky slot, clearing `last_logits` on fault so no stale
     /// seed survives for the next `generate()`. Both append paths share
-    /// this (their ordering comments differ and stay at the call sites).
+    /// this; decode loops use [`Self::check_decode_error`] with
+    /// [`Self::sync_frontier_on_err`] since `last_logits` was already taken.
     fn check_decode_error_clearing_logits(&mut self) -> Result<(), CeraError> {
         if let Err(e) = self.check_decode_error() {
             self.last_logits = None;
@@ -2416,9 +2442,10 @@ impl Session {
 
     /// Sync the verified frontier for a generate-loop fault drain so the
     /// early return matches the loop tail: `current_pos`, the cross-thread
-    /// `position_atomic`, and `token_history` (truncated to its length before
-    /// this iteration's push, since the current iteration did not complete).
-    /// All nine drain sites share this (six plain, three spec); the audio
+    /// `position_atomic`, and `token_history` (truncated to the surviving
+    /// history length, typically before the unverified step's push).
+    /// All decode drain sites across `generate_inner` (plain and audio) and
+    /// `generate_greedy_spec` (all four spec sites) share this; the audio
     /// sites need the atomic store because the audio path advances `pos`
     /// without storing. Truncating is uniform even where the pushed token
     /// already verified (a late audio fault past its embedding drain):
@@ -2441,6 +2468,36 @@ impl Session {
         position_atomic.store(pos as u32, Ordering::Relaxed);
         token_history.truncate(history_len);
         err
+    }
+
+    /// Reconcile KV state and session frontier when speculative verification
+    /// faults after `forward_prefill_logits_all` or its rejection rewind.
+    fn recover_verify_fault(
+        &mut self,
+        spec_pos: usize,
+        spec_history_len: usize,
+        err: CeraError,
+    ) -> CeraError {
+        if self.state.seq_len > spec_pos
+            && (self
+                .model
+                .try_truncate_kv(&mut self.state, spec_pos)
+                .is_err()
+                || self.state.seq_len != spec_pos)
+        {
+            let _ = self.model.take_decode_error();
+            self.usable = false;
+        }
+        let target_pos = self.state.seq_len;
+        let history_len = spec_history_len.min(target_pos);
+        Self::sync_frontier_on_err(
+            &mut self.current_pos,
+            &self.position_atomic,
+            &mut self.token_history,
+            target_pos,
+            history_len,
+            err,
+        )
     }
 
     /// Append a sequence of pre-computed hidden-dim embeddings —
@@ -2553,8 +2610,7 @@ impl Session {
         // and avoids leaving the session wedged on an entry-time
         // cancel. `ubatch == 0` means "no chunking" (one call
         // covering all frames), matching CLI `--ubatch-size 0`.
-        let ubatch = if self.model.config().architecture == "lfm3" && !self.model.config().is_causal
-        {
+        let ubatch = if !self.model.config().is_causal || !self.model.is_causal_for(&self.state) {
             0
         } else {
             self.config.ubatch_size as usize
@@ -3035,7 +3091,7 @@ impl Session {
         let gpu = self
             .gpu_vision_encoder
             .as_ref()
-            .filter(|_| grid_tokens <= crate::model::vision_encoder_gpu::MAX_VIT_TOKENS);
+            .filter(|g| grid_tokens <= g.max_tokens());
         let tower_start = Instant::now();
         let img_tokens = if let Some(gpu) = gpu {
             match gpu.encode_image(&pre.pixels, pre.grid_w, pre.grid_h) {
@@ -3094,10 +3150,10 @@ impl Session {
                 self.current_pos,
                 shift_needed,
             ) {
-                return Err(CeraError::ContextOverflow {
-                    max_seq_len: self.max_seq_len as u32,
-                    by: shift_needed as u32,
-                });
+                return Err(crate::model::context_overflow_error(
+                    self.max_seq_len,
+                    new_end,
+                ));
             }
         }
         Ok(())
@@ -3851,6 +3907,8 @@ impl Session {
             && !ban_audio_control
             && self.audio_decoder.is_none()
             && self.model.supports_all_logits()
+            && self.model.config().is_causal
+            && self.model.is_causal_for(&self.state)
             && !self.state.is_compressed()
         {
             return self.generate_greedy_spec(
@@ -4596,14 +4654,7 @@ impl Session {
                     .model
                     .forward_greedy(&[t], self.current_pos, &mut self.state);
                 if let Err(e) = self.check_decode_error() {
-                    return Err(Self::sync_frontier_on_err(
-                        &mut self.current_pos,
-                        &self.position_atomic,
-                        &mut self.token_history,
-                        spec_pos,
-                        spec_history_len,
-                        e,
-                    ));
+                    return Err(self.recover_verify_fault(spec_pos, spec_history_len, e));
                 }
                 self.current_pos += 1;
                 self.position_atomic
@@ -4626,17 +4677,13 @@ impl Session {
             if draft.len() > room {
                 draft.truncate(room);
             }
+            if let Some(bad_idx) = draft.iter().position(|&id| (id as usize) >= vocab) {
+                draft.truncate(bad_idx);
+            }
             if draft.is_empty() {
                 next_logits = self.model.forward(&[t], self.current_pos, &mut self.state);
                 if let Err(e) = self.check_decode_error() {
-                    return Err(Self::sync_frontier_on_err(
-                        &mut self.current_pos,
-                        &self.position_atomic,
-                        &mut self.token_history,
-                        spec_pos,
-                        spec_history_len,
-                        e,
-                    ));
+                    return Err(self.recover_verify_fault(spec_pos, spec_history_len, e));
                 }
                 self.current_pos += 1;
                 self.position_atomic
@@ -4649,28 +4696,24 @@ impl Session {
             let old = self.current_pos;
             stats.rounds += 1;
             stats.drafted += draft.len();
-            let vr = crate::spec::verify_draft_observed(
+            let vr = match crate::spec::verify_draft_observed(
                 self.model.as_ref(),
                 &mut self.state,
                 t,
                 &draft,
                 vocab,
                 &mut rewinds_proven,
-            );
-            // Verify ran target forwards through the shared model handle;
-            // drain any failure it recorded before trusting `vr`: an
-            // accepted draft decided from poisoned logits is a silent
-            // corruption, not a speedup.
-            if let Err(e) = self.check_decode_error() {
-                return Err(Self::sync_frontier_on_err(
-                    &mut self.current_pos,
-                    &self.position_atomic,
-                    &mut self.token_history,
-                    spec_pos,
-                    spec_history_len,
-                    e,
-                ));
-            }
+            ) {
+                Ok(vr) => match self.check_decode_error() {
+                    Ok(()) => vr,
+                    Err(e) => {
+                        return Err(self.recover_verify_fault(spec_pos, spec_history_len, e));
+                    }
+                },
+                Err(e) => {
+                    return Err(self.recover_verify_fault(spec_pos, spec_history_len, e));
+                }
+            };
 
             // Emit accepted drafts under the stop / budget policy. On an early
             // stop, roll the KV back to the tokens actually kept.
@@ -4703,12 +4746,36 @@ impl Session {
                 // `truncate_kv`, not `state.truncate_to`: see the trait method.
                 // Decode observation tests cover both accepted stops and
                 // unproven legacy convolution/counter-only rewinds.
-                rewinds_proven &= self
-                    .model
-                    .check_kv_rewind(&self.state, old + 1 + kept)
-                    .is_ok();
-                self.model.truncate_kv(&mut self.state, old + 1 + kept);
-                rewinds_proven &= self.state.seq_len == old + 1 + kept;
+                let target = old + 1 + kept;
+                rewinds_proven &= self.model.check_kv_rewind(&self.state, target).is_ok();
+                self.model.truncate_kv(&mut self.state, target);
+                rewinds_proven &= self.state.seq_len == target;
+                if let Err(e) = self.check_decode_error() {
+                    let target_pos = self.state.seq_len;
+                    let history_len = if target_pos == target {
+                        if !pending.is_empty() {
+                            sink.on_text_tokens(&pending);
+                            pending.clear();
+                        }
+                        self.token_history.len()
+                    } else if target_pos > target {
+                        self.usable = false;
+                        self.token_history.len()
+                    } else {
+                        self.token_history
+                            .len()
+                            .saturating_sub(target - target_pos)
+                            .min(target_pos)
+                    };
+                    return Err(Self::sync_frontier_on_err(
+                        &mut self.current_pos,
+                        &self.position_atomic,
+                        &mut self.token_history,
+                        target_pos,
+                        history_len,
+                        e,
+                    ));
+                }
             }
             self.current_pos = old + 1 + kept;
             // Publish progress per round (not just once at the end) so external
@@ -4865,9 +4932,9 @@ impl std::fmt::Debug for Session {
 // ---------------------------------------------------------------------------
 
 /// Whether appending to a session already at `current_pos` would be a second prefill pass of a
-/// non-causal LFM3 model, which no backend supports.
+/// non-causal model, which no backend supports.
 fn second_prefill_unsupported(config: &crate::model::ModelConfig, current_pos: usize) -> bool {
-    !config.is_causal && config.architecture == "lfm3" && current_pos > 0
+    !config.is_causal && current_pos > 0
 }
 
 /// The `<|vision_start|>` / `<|vision_end|>` envelope of an LFM3-Omni image: both, or neither.
@@ -4903,16 +4970,17 @@ mod tests {
         }
     }
 
-    /// Only a non-causal LFM3 model past position 0 refuses another append; every other model, and
-    /// the first append of that one, goes through.
+    /// Only a non-causal model past position 0 refuses another append; every causal model, and
+    /// the first append of a non-causal one, goes through.
     #[test]
-    fn a_second_prefill_of_a_non_causal_lfm3_model_is_refused() {
+    fn a_second_prefill_of_a_non_causal_model_is_refused() {
         let mut cfg = mock_config();
         for (arch, causal, pos, refused) in [
             ("lfm3", false, 5, true),
             ("lfm3", false, 0, false),
             ("lfm3", true, 5, false),
-            ("lfm2", false, 5, false),
+            ("lfm2", false, 5, true),
+            ("lfm2", false, 0, false),
         ] {
             cfg.architecture = arch.to_string();
             cfg.is_causal = causal;
@@ -5308,6 +5376,17 @@ mod tests {
             "n_keep=0 disables shift"
         );
         assert!(!can_shift(true, 4, false, 10, 8), "no room to drop");
+        assert!(
+            !can_shift(true, usize::MAX - 2, false, usize::MAX, 10),
+            "n_keep + shift_needed overflow must not pass"
+        );
+        assert!(
+            !can_shift(true, 10, false, usize::MAX, usize::MAX),
+            "n_keep + usize::MAX overflow must not pass"
+        );
+        let mut h_overflow = vec![10, 20, 30, 40];
+        shift_token_history(&mut h_overflow, 2, usize::MAX);
+        assert_eq!(h_overflow, vec![10, 20]);
     }
 
     #[test]
@@ -5685,6 +5764,21 @@ mod tests {
         /// `forward_prefill_logits_all` calls, distinguishing spec accept
         /// rounds (more tokens per batch) from reject rounds.
         batches_seen: std::sync::atomic::AtomicUsize,
+        /// Whether `forward_prefill_logits_all` advances `state.seq_len`
+        /// before an armed fault (`true` mirrors Metal/wgpu, `false` Hexagon).
+        advance_on_verify_all: std::sync::atomic::AtomicBool,
+        /// Failure armed for the next `truncate_kv` call (tail rewind fault).
+        fail_truncate_kv: std::sync::Mutex<Option<CeraError>>,
+        /// Skip mutating `state.seq_len` on an armed `truncate_kv` fault.
+        truncate_leave_stale: std::sync::atomic::AtomicBool,
+        /// Rewind slightly past `target` (`len - 1`) on an armed `truncate_kv` fault.
+        truncate_underflow: std::sync::atomic::AtomicBool,
+        /// Opt into LoRA + classifier-LoRA capability for routing tests.
+        supports_cls_lora: std::sync::atomic::AtomicBool,
+        /// `ubatch` argument passed by `Session::append_tokens` to `forward_prefill_chunked`.
+        recorded_prefill_ubatches: std::sync::Mutex<Vec<usize>>,
+        /// `n_tokens` argument passed by `Session::append_embeddings` per chunk.
+        recorded_emb_chunk_lens: std::sync::Mutex<Vec<usize>>,
     }
 
     impl MockTestModel {
@@ -5695,6 +5789,13 @@ mod tests {
                 fail_after: std::sync::Mutex::new(0),
                 decode_error: std::sync::Mutex::new(None),
                 batches_seen: std::sync::atomic::AtomicUsize::new(0),
+                advance_on_verify_all: std::sync::atomic::AtomicBool::new(true),
+                fail_truncate_kv: std::sync::Mutex::new(None),
+                truncate_leave_stale: std::sync::atomic::AtomicBool::new(false),
+                truncate_underflow: std::sync::atomic::AtomicBool::new(false),
+                supports_cls_lora: std::sync::atomic::AtomicBool::new(false),
+                recorded_prefill_ubatches: std::sync::Mutex::new(Vec::new()),
+                recorded_emb_chunk_lens: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -5757,8 +5858,36 @@ mod tests {
         fn take_decode_error(&self) -> Option<CeraError> {
             crate::model::take_fault(&self.decode_error)
         }
+        fn supports_lora(&self) -> bool {
+            self.supports_cls_lora.load(Ordering::Relaxed)
+        }
         fn supports_all_logits(&self) -> bool {
             true
+        }
+        fn forward_prefill_chunked(
+            &self,
+            tokens: &[u32],
+            start_pos: usize,
+            state: &mut crate::kv_cache::InferenceState,
+            ubatch: usize,
+            cancel: &std::sync::atomic::AtomicBool,
+        ) -> (usize, Option<Vec<f32>>) {
+            self.recorded_prefill_ubatches.lock().unwrap().push(ubatch);
+            let effective_ubatch = if self.config.is_causal && self.is_causal_for(state) {
+                ubatch
+            } else {
+                0
+            };
+            crate::model::run_chunked_prefill(
+                tokens,
+                start_pos,
+                effective_ubatch,
+                cancel,
+                |chunk, pos| (chunk.len(), Some(self.forward_prefill(chunk, pos, state))),
+            )
+        }
+        fn turboquant_supported(&self) -> bool {
+            crate::kv_cache::turboquant_capable(&self.config)
         }
         fn forward_prefill_logits_all(
             &self,
@@ -5772,8 +5901,47 @@ mod tests {
             // advance (it truncates before the session's post-verify check
             // surfaces the recorded fault).
             self.record_armed_failure();
-            state.seq_len += tokens.len();
+            if self.advance_on_verify_all.load(Ordering::Relaxed) {
+                state.seq_len += tokens.len();
+            }
             vec![0.0; tokens.len() * self.config.vocab_size]
+        }
+        fn truncate_kv(&self, state: &mut crate::kv_cache::InferenceState, len: usize) {
+            if len > state.seq_len {
+                // Match real backends (`InferenceState::truncate_to`) so spec paths cannot
+                // pass if they depend on an out-of-bounds rewind being a silent no-op.
+                state.truncate_to(len);
+                return;
+            }
+            if len == state.seq_len {
+                return;
+            }
+            if let Some(err) = self.fail_truncate_kv.lock().unwrap().take() {
+                *self.decode_error.lock().unwrap() = Some(err);
+                if self.truncate_leave_stale.load(Ordering::Relaxed) {
+                    return;
+                }
+                if self.truncate_underflow.load(Ordering::Relaxed) {
+                    state.truncate_to(len.saturating_sub(1));
+                    return;
+                }
+            }
+            state.truncate_to(len);
+        }
+        fn try_truncate_kv(
+            &self,
+            state: &mut crate::kv_cache::InferenceState,
+            len: usize,
+        ) -> Result<(), crate::kv_cache::KvRewindError> {
+            state.check_truncate_to(len)?;
+            self.truncate_kv(state, len);
+            if self.decode_error.lock().unwrap().is_some() {
+                return Err(crate::kv_cache::KvRewindError::InvalidCacheLayout {
+                    layer: 0,
+                    detail: "mock truncate fault",
+                });
+            }
+            Ok(())
         }
         fn supports_embedding_input(&self) -> bool {
             true
@@ -5787,6 +5955,17 @@ mod tests {
             self.record_armed_failure();
             state.seq_len += 1;
             vec![0.0; self.config.vocab_size]
+        }
+        fn forward_prefill_from_embeddings_chunk(
+            &self,
+            embeddings: &[f32],
+            n_tokens: usize,
+            start_pos: usize,
+            state: &mut crate::kv_cache::InferenceState,
+            _need_logits: bool,
+        ) -> Vec<f32> {
+            self.recorded_emb_chunk_lens.lock().unwrap().push(n_tokens);
+            self.forward_prefill_from_embeddings(embeddings, n_tokens, start_pos, state)
         }
         fn supports_hidden_states(&self) -> bool {
             true
@@ -6501,6 +6680,126 @@ mod tests {
         assert_eq!(session.current_pos, 3);
         assert_eq!(session.position(), 3);
         assert_eq!(session.token_history.len(), 3);
+        assert_eq!(session.state.seq_len, 3);
+
+        // Repeat with Hexagon-like prefill behavior where `forward_prefill_logits_all`
+        // leaves `state.seq_len == old` on chunk-0 failure: verify fault must still
+        // restore `session.state.seq_len == session.current_pos == spec_pos`.
+        let (hex_model, mut hex_session) = spec_test_session(vec![vec![0, 0]]);
+        hex_model
+            .advance_on_verify_all
+            .store(false, Ordering::Relaxed);
+        hex_model.fail_next_forward(CeraError::Backend("hexagon verify fault".into()));
+        let mut hex_sink = RecordingSink::default();
+        let hex_err = hex_session
+            .generate(&spec_opts(4, 2), &mut hex_sink)
+            .unwrap_err();
+        assert!(matches!(hex_err, CeraError::Backend(ref s) if s == "hexagon verify fault"));
+        assert_eq!(hex_session.state.seq_len, 3);
+        assert_eq!(hex_session.current_pos, 3);
+        assert_eq!(hex_session.position(), 3);
+        assert_eq!(hex_session.token_history.len(), 3);
+    }
+
+    #[test]
+    fn spec_tail_rewind_fault_surfaces_clears_logits_and_syncs_frontier() {
+        // Case 1: `truncate_kv` rewinds `state.seq_len == target` while reporting a fault
+        // (e.g., pending SWA flush failed during partial-stop rewind).
+        // Pending kept token must flush, `last_logits` must clear, and frontier must match.
+        let (model, mut session) = spec_test_session(vec![vec![0, 0]]);
+        *model.fail_truncate_kv.lock().unwrap() =
+            Some(CeraError::Backend("tail rewind fault".into()));
+        session.last_logits = Some(vec![1.0; 100]);
+        let mut sink = RecordingSink::default();
+        let err = session.generate(&spec_opts(2, 2), &mut sink).unwrap_err();
+        assert!(matches!(err, CeraError::Backend(ref s) if s == "tail rewind fault"));
+        assert!(session.last_logits().is_none());
+        assert_eq!(sink.tokens, vec![0, 0]);
+        assert_eq!(session.state.seq_len, 5);
+        assert_eq!(session.current_pos, 5);
+        assert_eq!(session.position(), 5);
+        assert_eq!(session.token_history.len(), 5);
+        assert!(session.usable);
+
+        // Case 2: `truncate_kv` fails without rewinding (`target_pos > target`), marking unusable.
+        let (stale_model, mut stale_session) = spec_test_session(vec![vec![0, 0]]);
+        stale_model
+            .truncate_leave_stale
+            .store(true, Ordering::Relaxed);
+        *stale_model.fail_truncate_kv.lock().unwrap() =
+            Some(CeraError::Backend("stale rewind fault".into()));
+        let mut stale_sink = RecordingSink::default();
+        let stale_err = stale_session
+            .generate(&spec_opts(2, 2), &mut stale_sink)
+            .unwrap_err();
+        assert!(matches!(stale_err, CeraError::Backend(ref s) if s == "stale rewind fault"));
+        assert!(stale_session.last_logits().is_none());
+        assert!(!stale_session.usable);
+        assert_eq!(stale_session.state.seq_len, 6);
+        assert_eq!(stale_session.current_pos, 6);
+        assert_eq!(stale_session.position(), 6);
+        assert_eq!(stale_session.token_history.len(), 5);
+
+        // Case 3: `truncate_kv` fault undershoots `target` (`target_pos < target`).
+        let (under_model, mut under_session) = spec_test_session(vec![vec![0, 0]]);
+        under_model
+            .truncate_underflow
+            .store(true, Ordering::Relaxed);
+        *under_model.fail_truncate_kv.lock().unwrap() =
+            Some(CeraError::Backend("underflow rewind fault".into()));
+        under_session.last_logits = Some(vec![1.0; 100]);
+        let mut under_sink = RecordingSink::default();
+        let under_err = under_session
+            .generate(&spec_opts(2, 2), &mut under_sink)
+            .unwrap_err();
+        assert!(matches!(under_err, CeraError::Backend(ref s) if s == "underflow rewind fault"));
+        assert!(under_session.last_logits().is_none());
+        assert_eq!(under_session.current_pos, under_session.state.seq_len);
+        assert_eq!(
+            under_session.position() as usize,
+            under_session.state.seq_len
+        );
+        assert_eq!(
+            under_session.token_history.len(),
+            under_session.state.seq_len
+        );
+
+        // Direct `recover_verify_fault` marks unusable if `try_truncate_kv` fails and syncs frontier.
+        let (rec_model, mut rec_session) = spec_test_session(vec![vec![0, 0]]);
+        rec_session.state.seq_len = 5;
+        rec_session.current_pos = 5;
+        rec_session.token_history.resize(5, 1);
+        *rec_model.fail_truncate_kv.lock().unwrap() =
+            Some(CeraError::Backend("verify recovery fault".into()));
+        rec_model
+            .truncate_leave_stale
+            .store(true, Ordering::Relaxed);
+        let rec_err =
+            rec_session.recover_verify_fault(3, 3, CeraError::Backend("verify root cause".into()));
+        assert!(matches!(rec_err, CeraError::Backend(ref s) if s == "verify root cause"));
+        assert!(!rec_session.usable);
+        assert_eq!(rec_session.current_pos, 5);
+        assert_eq!(rec_session.token_history.len(), 3);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn session_restore_and_overflow_saturate_by_to_u32_max() {
+        let (_, mut session) = poison_test_session();
+        let want_max = u32::try_from(session.model.config().max_seq_len).unwrap();
+        let mut ckpt = session.checkpoint().unwrap();
+        ckpt.position = usize::MAX;
+        let err = session.restore(&ckpt).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CeraError::ContextOverflow {
+                    max_seq_len,
+                    by: u32::MAX
+                } if max_seq_len == want_max
+            ),
+            "expected saturated ContextOverflow (max={want_max}), got {err:?}"
+        );
     }
 
     #[test]
@@ -6518,6 +6817,7 @@ mod tests {
         assert_eq!(session.current_pos, 3);
         assert_eq!(session.position(), 3);
         assert_eq!(session.token_history.len(), 3);
+        assert_eq!(session.state.seq_len, 3);
     }
 
     #[test]
@@ -6534,6 +6834,7 @@ mod tests {
         assert_eq!(session.current_pos, 3);
         assert_eq!(session.position(), 3);
         assert_eq!(session.token_history.len(), 3);
+        assert_eq!(session.state.seq_len, 3);
     }
 
     #[test]
@@ -6587,6 +6888,198 @@ mod tests {
         assert_eq!(
             session.default_asr_system_prompt(),
             "Perform ASR in English."
+        );
+    }
+
+    #[test]
+    fn session_restore_rejects_out_of_vocab_token_history() {
+        let (model, mut session) = poison_test_session();
+        let vocab_size = model.config().vocab_size as u32;
+        session.append_tokens(&[1, 2]).unwrap();
+        let orig_history = session.token_history.clone();
+
+        let mut bad_ckpt = session.checkpoint().unwrap();
+        bad_ckpt.token_history.push(vocab_size);
+        let err = session.restore(&bad_ckpt).unwrap_err();
+        assert!(
+            matches!(err, CeraError::Format(ref msg) if msg.contains("token_history") && msg.contains("out-of-range")),
+            "expected Format out-of-range token_history error, got {err:?}"
+        );
+        assert!(session.usable);
+        assert_eq!(session.token_history, orig_history);
+    }
+
+    #[test]
+    fn spec_drafter_oob_tokens_are_truncated_without_panicking() {
+        let (model, mut session) = poison_test_session();
+        let oob = model.config().vocab_size as u32;
+        session.append_tokens(&[1, 2, 3]).unwrap();
+        session.drafter = Some(Box::new(CannedDrafter {
+            script: vec![vec![oob, oob + 5], vec![0, oob]],
+            calls: 0,
+        }));
+        let mut sink = RecordingSink::default();
+        let summary = session.generate(&spec_opts(3, 2), &mut sink).unwrap();
+        assert_eq!(summary.tokens_generated, 3);
+        assert_eq!(sink.tokens, vec![0, 0, 0]);
+        assert_eq!(model.batches_seen.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn spec_generate_declines_for_non_causal_and_classifier_lora_sessions() {
+        use crate::model::Model;
+
+        // 1. Non-causal models must fall back to standard decode without spec verification.
+        let mut bidir_cfg = mock_config();
+        bidir_cfg.is_causal = false;
+        let (bidir_model, mut bidir_session) = poison_test_session_with_config(bidir_cfg);
+        assert!(!bidir_model.is_causal_for(&bidir_session.state));
+        bidir_session.append_tokens(&[1, 2, 3]).unwrap();
+        bidir_session.drafter = Some(Box::new(CannedDrafter {
+            script: vec![vec![0, 0]],
+            calls: 0,
+        }));
+        let mut bidir_sink = RecordingSink::default();
+        let bidir_summary = bidir_session
+            .generate(&spec_opts(3, 2), &mut bidir_sink)
+            .unwrap();
+        assert_eq!(bidir_summary.tokens_generated, 3);
+        assert_eq!(bidir_sink.tokens, vec![0, 0, 0]);
+        assert_eq!(bidir_model.batches_seen.load(Ordering::Relaxed), 0);
+
+        // 2. Causal models switched to bidirectional mode by a classifier LoRA must also
+        // decline speculative verification.
+        let mut cls_cfg = mock_config();
+        cls_cfg.hidden_size = 2;
+        let (cls_model, mut cls_session) = poison_test_session_with_config(cls_cfg);
+        cls_model.supports_cls_lora.store(true, Ordering::Relaxed);
+        let cls_adapter = crate::lora::LoraAdapterWeights::new_classifier_for_testing(
+            vec![0.0; 2],
+            None,
+            vec!["c".into()],
+        );
+        cls_session.attach_lora_adapters(cls_adapter).unwrap();
+        assert!(!cls_model.is_causal_for(&cls_session.state));
+        cls_session.append_tokens(&[1, 2, 3]).unwrap();
+        cls_session.drafter = Some(Box::new(CannedDrafter {
+            script: vec![vec![0, 0]],
+            calls: 0,
+        }));
+        let mut cls_sink = RecordingSink::default();
+        let cls_summary = cls_session
+            .generate(&spec_opts(3, 2), &mut cls_sink)
+            .unwrap();
+        assert_eq!(cls_summary.tokens_generated, 3);
+        assert_eq!(cls_sink.tokens, vec![0, 0, 0]);
+        assert_eq!(cls_model.batches_seen.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn single_pass_prefill_ubatch_and_second_append_gates_for_non_causal_and_classifier_lora() {
+        let mk_session = |is_causal: bool, with_cls_lora: bool| {
+            let mut cfg = mock_config();
+            cfg.is_causal = is_causal;
+            cfg.hidden_size = 2;
+            let model = Arc::new(MockTestModel::new(cfg));
+            if with_cls_lora {
+                model.supports_cls_lora.store(true, Ordering::Relaxed);
+            }
+            let tokenizer = Arc::new(BpeTokenizer::empty_for_test());
+            let mut session = Session::new(
+                model.clone(),
+                tokenizer,
+                ModalityCapabilities::text_only(),
+                SessionConfig {
+                    ubatch_size: 1,
+                    ..SessionConfig::default()
+                },
+            )
+            .unwrap();
+            if with_cls_lora {
+                let adapter = crate::lora::LoraAdapterWeights::new_classifier_for_testing(
+                    vec![0.0; 2],
+                    None,
+                    vec!["c".into()],
+                );
+                session.attach_lora_adapters(adapter).unwrap();
+            }
+            (model, session)
+        };
+
+        // 1. Non-causal (`!config.is_causal`) forces `ubatch = 0` on `append_tokens` and
+        // single-chunk execution on `append_embeddings`.
+        let (nc_tok_model, mut nc_tok_session) = mk_session(false, false);
+        nc_tok_session.append_tokens(&[1, 2, 3]).unwrap();
+        assert_eq!(
+            *nc_tok_model.recorded_prefill_ubatches.lock().unwrap(),
+            vec![0]
+        );
+
+        let (nc_emb_model, mut nc_emb_session) = mk_session(false, false);
+        nc_emb_session.append_embeddings(&[0.0; 3 * 2], 3).unwrap();
+        assert_eq!(
+            *nc_emb_model.recorded_emb_chunk_lens.lock().unwrap(),
+            vec![3]
+        );
+
+        // 2. Causal + classifier LoRA (`!is_causal_for`) forces `ubatch = 0` / single-chunk
+        // and rejects second `append_tokens` / `append_embeddings` at `current_pos > 0`.
+        let (cls_tok_model, mut cls_tok_session) = mk_session(true, true);
+        cls_tok_session.append_tokens(&[1, 2, 3]).unwrap();
+        assert_eq!(
+            *cls_tok_model.recorded_prefill_ubatches.lock().unwrap(),
+            vec![0]
+        );
+        assert!(matches!(
+            cls_tok_session.append_tokens(&[4]),
+            Err(CeraError::Backend(_))
+        ));
+        assert!(matches!(
+            cls_tok_session.append_embeddings(&[0.0; 2], 1),
+            Err(CeraError::Backend(_))
+        ));
+        assert_eq!(cls_tok_session.position(), 3);
+        assert_eq!(
+            *cls_tok_model.recorded_prefill_ubatches.lock().unwrap(),
+            vec![0]
+        );
+        assert!(
+            cls_tok_model
+                .recorded_emb_chunk_lens
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+
+        let (cls_emb_model, mut cls_emb_session) = mk_session(true, true);
+        cls_emb_session.append_embeddings(&[0.0; 3 * 2], 3).unwrap();
+        assert_eq!(
+            *cls_emb_model.recorded_emb_chunk_lens.lock().unwrap(),
+            vec![3]
+        );
+        assert!(matches!(
+            cls_emb_session.append_embeddings(&[0.0; 2], 1),
+            Err(CeraError::Backend(_))
+        ));
+        assert!(matches!(
+            cls_emb_session.append_tokens(&[4]),
+            Err(CeraError::Backend(_))
+        ));
+        assert_eq!(cls_emb_session.position(), 3);
+
+        // 3. Causal control without classifier LoRA still honors `ubatch_size = 1`.
+        let (ctl_tok_model, mut ctl_tok_session) = mk_session(true, false);
+        ctl_tok_session.append_tokens(&[1, 2, 3]).unwrap();
+        assert_eq!(
+            *ctl_tok_model.recorded_prefill_ubatches.lock().unwrap(),
+            vec![1]
+        );
+
+        let (ctl_emb_model, mut ctl_emb_session) = mk_session(true, false);
+        ctl_emb_session.append_embeddings(&[0.0; 3 * 2], 3).unwrap();
+        assert_eq!(
+            *ctl_emb_model.recorded_emb_chunk_lens.lock().unwrap(),
+            vec![1, 1, 1]
         );
     }
 }

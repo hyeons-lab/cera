@@ -983,3 +983,101 @@ fn bailingmoe3_rejects_non_positive_or_non_finite_rms_norm_eps() {
         "should reject NaN rms_norm_eps"
     );
 }
+
+#[test]
+fn bailingmoe3_forward_and_prefill_reject_invalid_kv_layout_and_compression() {
+    let Some(path) = ensure_test_fixture() else {
+        return;
+    };
+
+    let gguf = GgufFile::open(&path).expect("open test_bailingmoe3.gguf");
+    let model = BailingMoe3Model::from_gguf(gguf, 256).expect("load model");
+    let cfg = model.config();
+
+    // 1. Mismatched layer count must fail closed without mutating state.
+    let mut bad_layers = InferenceState::new(cfg.n_layers + 1);
+    assert!(model.forward(&[1], 0, &mut bad_layers).is_empty());
+    assert!(
+        model
+            .forward_prefill(&[1, 2], 0, &mut bad_layers)
+            .is_empty()
+    );
+    assert_eq!(bad_layers.seq_len, 0);
+
+    let attn_idx = cfg
+        .block_types
+        .iter()
+        .position(|bt| *bt == BlockType::Attention)
+        .expect("fixture has Attention layer");
+    let attn_kv_heads = cfg
+        .kv_heads_per_layer
+        .get(attn_idx)
+        .copied()
+        .unwrap_or(cfg.n_kv_heads)
+        .max(1);
+
+    // 2. TurboQuant compressed state & mixed-precision (`F32` rows under `kv_f16`) rejected cleanly.
+    let mut comp_state = InferenceState::from_config(cfg).unwrap();
+    comp_state.layers[attn_idx] = LayerState::Attention {
+        key_cache: Vec::new(),
+        value_cache: Vec::new(),
+        key_cache_f16: Vec::new(),
+        value_cache_f16: Vec::new(),
+        compressed_keys: Some(cera::turboquant::CompressedKeyCache::new(
+            attn_kv_heads,
+            64,
+            16,
+        )),
+        compressed_values: Some(cera::turboquant::CompressedValueCache::new(
+            attn_kv_heads,
+            64,
+            16,
+        )),
+    };
+    assert!(comp_state.is_compressed());
+    assert!(model.forward(&[1], 0, &mut comp_state).is_empty());
+    assert!(
+        model
+            .forward_prefill(&[1, 2], 0, &mut comp_state)
+            .is_empty()
+    );
+    assert_eq!(comp_state.seq_len, 0);
+
+    let mut mixed_prec =
+        InferenceState::from_config_with_compression(cfg, &KvCompression::F16).unwrap();
+    if let LayerState::Attention { key_cache, .. } = &mut mixed_prec.layers[attn_idx] {
+        key_cache.push(1.0);
+    }
+    assert!(model.forward(&[1], 0, &mut mixed_prec).is_empty());
+    assert!(
+        model
+            .forward_prefill(&[1, 2], 0, &mut mixed_prec)
+            .is_empty()
+    );
+    assert_eq!(mixed_prec.seq_len, 0);
+
+    // 3. Corrupt LayerState variant on first Attention layer rejected cleanly.
+    let mut bad_variant = InferenceState::from_config(cfg).unwrap();
+    bad_variant.layers[attn_idx] = LayerState::Conv {
+        buffer: Vec::new(),
+        history: cera::kv_cache::ConvHistory::new(0),
+    };
+    assert!(model.forward(&[1], 0, &mut bad_variant).is_empty());
+    assert!(
+        model
+            .forward_prefill(&[1, 2], 0, &mut bad_variant)
+            .is_empty()
+    );
+    assert_eq!(bad_variant.seq_len, 0);
+
+    // 4. Desynchronized key/value lengths after advancing 1 token rejected cleanly.
+    let mut desync = InferenceState::from_config(cfg).unwrap();
+    assert!(!model.forward(&[1], 0, &mut desync).is_empty());
+    assert_eq!(desync.seq_len, 1);
+    if let LayerState::Attention { value_cache, .. } = &mut desync.layers[attn_idx] {
+        value_cache.clear();
+    }
+    assert!(model.forward(&[2], 1, &mut desync).is_empty());
+    assert!(model.forward_prefill(&[2, 3], 1, &mut desync).is_empty());
+    assert_eq!(desync.seq_len, 1);
+}

@@ -1446,6 +1446,7 @@ enum DecodeOutput {
     Greedy,
 }
 
+#[derive(Debug)]
 enum DecodeResult {
     Logits(Vec<f32>),
     Hidden(Vec<f32>),
@@ -1532,7 +1533,11 @@ impl HexagonLfmModel {
     /// counter differs from its value before the block's first op (an earlier
     /// step-mode or op-cap group flush, or that explicit flush, advanced it).
     fn mark_state_torn_if_dispatched(&self, session: &HexagonQueueSession, dispatches_before: u64) {
-        if session.dispatch_attempts() != dispatches_before {
+        // Any timed-out batch still in flight on the DSP leaves device buffers
+        // potentially mutated regardless of whether this model has recurrent layers.
+        if session.outstanding_batches() > 0 {
+            self.state_torn.store(true, Ordering::SeqCst);
+        } else if session.dispatch_attempts() != dispatches_before {
             self.mark_state_torn();
         }
     }
@@ -1566,11 +1571,10 @@ impl HexagonLfmModel {
     /// this check and the forward only if the check runs under it. A check
     /// made before locking could pass, wait while another forward fails and
     /// tears the state, and then run over it.
-    fn ensure_state_intact(
-        &self,
-        _device: &MutexGuard<'_, HexagonDevice>,
-    ) -> Result<(), CeraError> {
-        if self.state_torn.load(Ordering::SeqCst) {
+    fn ensure_state_intact(&self, device: &MutexGuard<'_, HexagonDevice>) -> Result<(), CeraError> {
+        if self.state_torn.load(Ordering::SeqCst)
+            || device.queue_session().outstanding_batches() > 0
+        {
             return Err(CeraError::Backend(
                 "NPU recurrent state torn after a device fault; reset the session".to_string(),
             ));
@@ -1709,6 +1713,12 @@ impl HexagonLfmModel {
         let gguf = Arc::new(gguf);
         let config = crate::model::lfm2::LfmModel::parse_config(&gguf, context_size)
             .map_err(|e| CeraError::Backend(e.to_string()))?;
+        if gguf.tensors.contains_key("classifier.weight") {
+            return Err(CeraError::Backend(
+                "Hexagon NPU backend does not support token classification models (`classifier.weight`)"
+                    .to_string(),
+            ));
+        }
         let hidden_size = config.hidden_size;
         let intermediate_size = config.intermediate_size;
         let n_heads = config.n_heads;
@@ -2726,13 +2736,16 @@ impl HexagonLfmModel {
         }
 
         let max_seq_len = self.config.max_seq_len;
-        let kv_len = start_pos + m;
+        let Some(kv_len) = start_pos.checked_add(m) else {
+            return Err(crate::model::context_overflow_error(
+                max_seq_len,
+                usize::MAX,
+            ));
+        };
         if kv_len > max_seq_len {
-            return Err(CeraError::ContextOverflow {
-                max_seq_len: max_seq_len as u32,
-                by: (kv_len - max_seq_len) as u32,
-            });
+            return Err(crate::model::context_overflow_error(max_seq_len, kv_len));
         }
+        let _ = self.lm_head_weight()?;
 
         let mut device = self.lock_device();
         self.ensure_state_intact(&device)?;
@@ -2803,26 +2816,18 @@ impl HexagonLfmModel {
         session.drop_pending_batch();
         let dispatches_before = session.dispatch_attempts();
 
-        // Small-M determinism: cap ops per flush (reset after the final
-        // flush below). Unconditional: the session outlives the forward and
-        // a prior failed forward `?`-returned with its cap still set (the
-        // None resets only run on tail paths), so entry state must not
-        // depend on the previous forward's exit path. See
-        // `SMALL_M_FLUSH_CAP_ROWS`.
-        session.set_max_ops_per_flush(if m < SMALL_M_FLUSH_CAP_ROWS {
-            Some(MAX_OPS_PER_FLUSH)
-        } else {
-            None
-        });
-        // The tensor cap covers every prefill chunk as it does decode: a large
-        // chunk (HMX) as one batch left the recurrent state different in about
-        // a third of processes (decode step 1 then differed from a warm run's
-        // while the chunk's own logits matched), a small one reproduced the
-        // logit nondeterminism itself. Set unconditionally, like the ops cap
-        // above, so a prior forward's exit path cannot leak its setting.
-        session.set_max_tensors_per_flush(self.batch_tensor_cap);
+        let mut session = encoder::QueueSessionCapsGuard::new(
+            session,
+            if m < SMALL_M_FLUSH_CAP_ROWS {
+                Some(MAX_OPS_PER_FLUSH)
+            } else {
+                None
+            },
+            self.batch_tensor_cap,
+        );
 
         let run_res = (|| -> Result<(), CeraError> {
+            let session = &mut *session;
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let (cur_act, next_act, cur_normed) = self.layer_buffers(layer_idx);
 
@@ -2922,8 +2927,7 @@ impl HexagonLfmModel {
             Ok(())
         })();
 
-        session.set_max_ops_per_flush(None);
-        session.set_max_tensors_per_flush(None);
+        let session = session.restore();
         if let Err(e) = run_res {
             session.drop_pending_batch();
             self.mark_state_torn_if_dispatched(session, dispatches_before);
@@ -3044,10 +3048,13 @@ impl HexagonLfmModel {
 
         let max_seq = self.config.max_seq_len;
         if pos >= max_seq {
-            return Err(CeraError::ContextOverflow {
-                max_seq_len: max_seq as u32,
-                by: (pos + 1 - max_seq) as u32,
-            });
+            return Err(crate::model::context_overflow_error(
+                max_seq,
+                pos.saturating_add(1),
+            ));
+        }
+        if output == DecodeOutput::Logits || output == DecodeOutput::Greedy {
+            let _ = self.lm_head_weight()?;
         }
 
         let mut device = self.lock_device();
@@ -3210,12 +3217,16 @@ impl HexagonLfmModel {
 
         // Decode determinism: cap ops per flush if configured, and tensors per
         // batch (off by default).
-        session.set_max_ops_per_flush(self.decode_ops_cap);
-        session.set_max_tensors_per_flush(self.batch_tensor_cap);
+        let mut session = encoder::QueueSessionCapsGuard::new(
+            session,
+            self.decode_ops_cap,
+            self.batch_tensor_cap,
+        );
 
         let mut flash_attn_patches = Vec::new();
 
         let run_res = (|| -> Result<(), CeraError> {
+            let session = &mut *session;
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let (cur_act, next_act, cur_normed) = self.layer_buffers(layer_idx);
 
@@ -3327,8 +3338,7 @@ impl HexagonLfmModel {
             Ok(())
         })();
 
-        session.set_max_ops_per_flush(None);
-        session.set_max_tensors_per_flush(None);
+        let session = session.restore();
         if let Err(e) = run_res {
             session.drop_pending_batch();
             self.mark_state_torn_if_dispatched(session, dispatches_before);
@@ -3607,7 +3617,13 @@ impl Model for HexagonLfmModel {
     }
 
     fn acquire_session(&self) -> Result<Option<ModelSessionLease>, CeraError> {
-        self.session_gate.try_acquire().map(Some)
+        let lease = self.session_gate.try_acquire()?;
+        let mut device = self.lock_device();
+        self.reset_recurrent_state(&mut device)?;
+        self.clear_decode_templates();
+        self.current_seq_len.store(0, Ordering::SeqCst);
+        let _ = take_fault(&self.decode_error);
+        Ok(Some(lease))
     }
 
     fn supports_embedding_input(&self) -> bool {
@@ -3692,7 +3708,7 @@ impl Model for HexagonLfmModel {
         // A bad shape is a caller bug, but a panic here would cross the FFI
         // boundary and abort the host: record a fault and return zeros, like
         // the other prefill failures.
-        if n_tokens == 0 || embeddings.len() != n_tokens * hs {
+        if n_tokens == 0 || n_tokens.checked_mul(hs) != Some(embeddings.len()) {
             let e = CeraError::Backend(format!(
                 "forward_prefill_from_embeddings needs n_tokens > 0 and \
                  embeddings.len() ({}) == n_tokens ({n_tokens}) * hidden_size ({hs})",
@@ -3831,7 +3847,7 @@ impl Model for HexagonLfmModel {
     }
 
     fn supports_all_logits(&self) -> bool {
-        true
+        self.lm_head.is_planned()
     }
 
     fn backend_label(&self) -> &'static str {
@@ -3950,10 +3966,17 @@ impl Model for HexagonLfmModel {
     ) -> Result<(), CeraError> {
         // A request the model cannot serve (lfm3) resolves to the plain cache, and
         // `Session::new` has already warned; refusing it here would let a session start
-        // and then never reset.
-        if !matches!(compression.resolved_for(&self.config), KvCompression::None) {
+        // and then never reset. Keep TurboQuant and F16 errors distinct to match
+        // `reset_cpu_kv`.
+        let resolved = compression.resolved_for(&self.config);
+        if resolved.flags() != (false, false) {
             return Err(CeraError::Backend(
                 "TurboQuant KV compression is not supported by the Hexagon backend".into(),
+            ));
+        }
+        if resolved.is_f16() {
+            return Err(CeraError::Backend(
+                "f16 KV cache is not supported by the Hexagon backend".into(),
             ));
         }
         let mut device = self.lock_device();
@@ -3964,6 +3987,7 @@ impl Model for HexagonLfmModel {
         self.reset_recurrent_state(&mut device)?;
         self.clear_decode_templates();
         self.current_seq_len.store(0, Ordering::SeqCst);
+        let _ = take_fault(&self.decode_error);
         *state = fresh;
         Ok(())
     }
@@ -3982,7 +4006,7 @@ impl RopeType {
 impl HexagonLfmModel {
     fn check_kv_rewind_locked(
         &self,
-        _device: &HexagonDevice,
+        device: &HexagonDevice,
         state: &InferenceState,
         len: usize,
     ) -> Result<(), crate::kv_cache::KvRewindError> {
@@ -3995,18 +4019,19 @@ impl HexagonLfmModel {
                 current: state.seq_len,
             });
         }
-        if self.has_deltanet {
-            state.check_truncate_to(len)?;
-        }
+        state.check_rewind_for_device_kv_config(&self.config, len)?;
         // Short-conv state lives on the device and advances in place with no
         // history ring, so a partial rewind would keep the discarded tail.
         // Full rewind (0) is served by `truncate_kv` zeroing the state.
         if len != state.seq_len && len != 0 && self.has_recurrent_layers() {
             return Err(crate::kv_cache::KvRewindError::BackendUnsupported);
         }
-        // Torn recurrent state (see `state_torn`) is only recoverable by a full
-        // reset, so every non-zero target is refused.
-        if len != 0 && self.state_torn.load(Ordering::SeqCst) {
+        // Torn state or an unanswered hung DSP batch is only recoverable by a full
+        // quiesced reset, so every non-zero target is refused.
+        if len != 0
+            && (self.state_torn.load(Ordering::SeqCst)
+                || device.queue_session().outstanding_batches() > 0)
+        {
             return Err(crate::kv_cache::KvRewindError::BackendUnsupported);
         }
         Ok(())
@@ -4023,15 +4048,9 @@ impl HexagonLfmModel {
             .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Zero the unified KV / recurrent-state buffer and clear the torn flag.
-    ///
-    /// A timed-out batch may still be writing the buffer, so this zeroes it
-    /// only once the DSP has answered. Otherwise it marks the state torn,
-    /// leaves the buffer alone and returns the quiesce error (a retry
-    /// re-attempts the quiesce). Shared by `truncate_kv(0)` and `try_reset_kv`.
-    fn reset_recurrent_state(&self, device: &mut HexagonDevice) -> Result<(), CeraError> {
+    fn quiesce_for_recovery(&self, device: &mut HexagonDevice) -> Result<(), CeraError> {
         // A failed quiesce sets `state_torn` even for attention-only models
-        // (unlike `mark_state_torn`); `try_reset_kv` is what heals it.
+        // (unlike `mark_state_torn`); a later reset or zero-rewind retries it.
         if let Err(e) = device.queue_session_mut().quiesce() {
             self.state_torn.store(true, Ordering::SeqCst);
             return Err(e);
@@ -4040,6 +4059,17 @@ impl HexagonLfmModel {
             .encoder_resident
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
+    }
+
+    /// Zero the unified KV / recurrent-state buffer and clear the torn flag.
+    ///
+    /// A timed-out batch may still be writing the buffer, so this zeroes it
+    /// only once the DSP has answered. Otherwise it marks the state torn,
+    /// leaves the buffer alone and returns the quiesce error (a retry
+    /// re-attempts the quiesce). Shared by `truncate_kv(0)` and `try_reset_kv`.
+    fn reset_recurrent_state(&self, device: &mut HexagonDevice) -> Result<(), CeraError> {
+        self.quiesce_for_recovery(device)?;
         unsafe {
             std::ptr::write_bytes(self.kv_state_buf.as_mut_ptr(), 0, self.kv_state_buf.size());
         }
@@ -4093,7 +4123,8 @@ impl HexagonLfmModel {
         }
     }
 
-    /// Move the position to `len`, zeroing recurrent state on a full rewind.
+    /// Move the position to `len`, quiescing any in-flight DSP batch and healing
+    /// `state_torn` on a full rewind (zeroing recurrent state when present).
     /// On error nothing about `state` or the position has changed.
     fn truncate_kv_locked(
         &self,
@@ -4101,8 +4132,15 @@ impl HexagonLfmModel {
         state: &mut InferenceState,
         len: usize,
     ) -> Result<(), CeraError> {
-        if len == 0 && self.has_recurrent_layers() {
-            self.reset_recurrent_state(device)?;
+        if len == 0 {
+            if self.has_recurrent_layers() {
+                self.reset_recurrent_state(device)?;
+            } else if self.state_torn.load(Ordering::SeqCst)
+                || device.queue_session().outstanding_batches() > 0
+            {
+                self.quiesce_for_recovery(device)?;
+                self.state_torn.store(false, Ordering::SeqCst);
+            }
         }
         self.clear_decode_templates();
         self.current_seq_len.store(len, Ordering::SeqCst);

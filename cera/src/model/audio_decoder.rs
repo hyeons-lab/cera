@@ -95,6 +95,42 @@ pub trait AudioAccelerator: Send + Sync {
     /// Whether [`Self::sample_audio_frame`] is actually implemented here.
     fn supports_depthformer(&self) -> bool;
 
+    /// Whether [`Self::sample_audio_frame_lfm3a`] accelerates the 12-codebook MaskGIT
+    /// depthformer (`lfm3a_gen`).
+    fn supports_lfm3a_gen_depthformer(&self) -> bool {
+        false
+    }
+
+    /// Sample one variable-length frame of audio codes for `lfm3a_gen` models using the
+    /// accelerated MaskGIT depthformer, returning `None` when not supported.
+    fn sample_audio_frame_lfm3a(
+        &self,
+        _embedding: &[f32],
+        _temperature: f32,
+        _top_k: usize,
+    ) -> Option<Vec<i32>> {
+        None
+    }
+
+    /// Async version of [`Self::sample_audio_frame_lfm3a`] for WebGPU / browser wasm.
+    #[allow(clippy::type_complexity)]
+    fn sample_audio_frame_lfm3a_async<'a>(
+        &'a self,
+        embedding: &'a [f32],
+        temperature: f32,
+        top_k: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Vec<i32>>>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let _ = self.take_audio_error();
+            let out = self.sample_audio_frame_lfm3a(embedding, temperature, top_k);
+            if let Some(e) = self.take_audio_error() {
+                return Err(e.into());
+            }
+            Ok(out)
+        })
+    }
+
     /// Whether [`Self::detokenize_to_spectrum`] supports `lfm3a_gen` 12-codebook FSQ detokenizers.
     fn supports_lfm3a_gen_detokenizer(&self) -> bool {
         false
@@ -192,9 +228,12 @@ pub fn is_lfm3a_gen_gguf(gguf: &GgufFile) -> bool {
 
 /// Try to construct an accelerated audio decoder backend for the given vocoder GGUF file.
 ///
-/// For `lfm3a_gen` models, only the Hexagon NPU detokenizer path (`Hexagon`, `Npu`, or `Auto`)
-/// is probed; `Metal`, `Gpu`, and `Cpu` return `None`. Returns `None` when the chosen backend's
-/// feature is not compiled or when the device/context cannot be created.
+/// For `lfm3a_gen` models, only NPU backends (`Npu` and `Auto` probing AMD XDNA then Qualcomm
+/// Hexagon, and `Hexagon` probing Hexagon) are used; `Metal`, `Gpu`, and `Cpu` return `None`.
+/// For `lfm2a` models, `Auto` probes Metal -> XDNA -> Hexagon -> WGPU, while explicit
+/// preferences probe their corresponding backend (`Npu` probes XDNA -> Hexagon, `Cpu` returns
+/// `None`). Returns `None` when the chosen backend's feature is not compiled or when the
+/// device/context cannot be created.
 pub fn build_audio_accelerator(
     gguf: &Arc<GgufFile>,
     backend: crate::engine::BackendPreference,
@@ -202,21 +241,34 @@ pub fn build_audio_accelerator(
     use crate::engine::BackendPreference as BP;
     if is_lfm3a_gen_gguf(gguf) {
         return match backend {
-            BP::Hexagon | BP::Npu | BP::Auto => try_hexagon_audio_decoder(gguf),
+            BP::Hexagon => try_hexagon_audio_decoder(gguf),
+            BP::Npu | BP::Auto => {
+                try_xdna_audio_decoder(gguf).or_else(|| try_hexagon_audio_decoder(gguf))
+            }
             _ => None,
         };
     }
     match backend {
         BP::Cpu => None,
-        // Hexagon is the only NPU with an audio accelerator today; `Npu` takes
-        // the same path and gains other vendors here as they grow one.
-        BP::Hexagon | BP::Npu => try_hexagon_audio_decoder(gguf),
+        BP::Hexagon => try_hexagon_audio_decoder(gguf),
+        BP::Npu => try_xdna_audio_decoder(gguf).or_else(|| try_hexagon_audio_decoder(gguf)),
         BP::Metal => try_metal_audio_decoder(gguf),
         BP::Gpu => try_wgpu_audio_decoder(gguf),
         BP::Auto => try_metal_audio_decoder(gguf)
+            .or_else(|| try_xdna_audio_decoder(gguf))
             .or_else(|| try_hexagon_audio_decoder(gguf))
             .or_else(|| try_wgpu_audio_decoder(gguf)),
     }
+}
+
+#[cfg(feature = "xdna")]
+fn try_xdna_audio_decoder(gguf: &Arc<GgufFile>) -> Option<Arc<dyn AudioAccelerator>> {
+    crate::model::audio_decoder_xdna::try_xdna_audio_decoder(gguf)
+}
+
+#[cfg(not(feature = "xdna"))]
+fn try_xdna_audio_decoder(_gguf: &Arc<GgufFile>) -> Option<Arc<dyn AudioAccelerator>> {
+    None
 }
 
 #[cfg(feature = "hexagon")]
@@ -360,7 +412,7 @@ impl AudioDecoderWeights {
 
         // Hyperparameters from GGUF metadata.
         let n_layer = gguf
-            .get_u32("depthformer_n_layer")
+            .typed_u32("depthformer_n_layer")?
             .context("missing depthformer_n_layer")? as usize;
         // sizes a `Vec::with_capacity` below: bound it like the lfm3a loaders bound theirs
         anyhow::ensure!(
@@ -368,29 +420,39 @@ impl AudioDecoderWeights {
             "depthformer_n_layer ({n_layer}) must be in 1..=256"
         );
         let n_embd = gguf
-            .get_u32("depthformer_n_embd")
+            .typed_u32("depthformer_n_embd")?
             .context("missing depthformer_n_embd")? as usize;
 
         // Derive head config from qkv_proj shape.
         // qkv_proj.weight is [n_embd, (n_head + 2*n_head_kv) * head_dim]
         let qkv = MmapWeight::from_gguf(gguf, "depthformer.layers.0.operator.qkv_proj.weight")?;
-        let q_norm_w =
-            gguf.get_tensor("depthformer.layers.0.operator.attention.q_layernorm.weight")?;
+        let q_norm_info =
+            gguf.tensor_info("depthformer.layers.0.operator.attention.q_layernorm.weight")?;
+        check_gguf_tensor_decodable_to_f32(
+            q_norm_info,
+            "depthformer.layers.0.operator.attention.q_layernorm.weight",
+        )?;
         // head_dim from q_norm shape
-        let n_embd_head = q_norm_w
-            .shape()
+        let n_embd_head = q_norm_info
+            .shape
             .first()
             .copied()
             .filter(|&d| d > 0)
             .context("depthformer q_layernorm has no usable shape")?;
         let qkv_out = qkv.rows; // (n_head + 2*n_head_kv) * head_dim
-        let n_head = 32; // hardcoded per decoder.cpp config
-        let n_head_kv = 8;
+        let n_head = 32usize; // hardcoded per decoder.cpp config
+        let n_head_kv = 8usize;
+        let expected_qkv_out = (n_head + 2 * n_head_kv)
+            .checked_mul(n_embd_head)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "depthformer qkv_proj expected rows overflows usize for n_embd_head={n_embd_head}"
+                )
+            })?;
         anyhow::ensure!(
-            qkv_out == (n_head + 2 * n_head_kv) * n_embd_head,
-            "depthformer qkv_proj has {qkv_out} rows, expected {} for {n_head} heads and \
-             {n_head_kv} kv heads of width {n_embd_head}",
-            (n_head + 2 * n_head_kv) * n_embd_head
+            qkv_out == expected_qkv_out,
+            "depthformer qkv_proj has {qkv_out} rows, expected {expected_qkv_out} for {n_head} heads and \
+             {n_head_kv} kv heads of width {n_embd_head}"
         );
 
         // FFN dim from w1 shape.
@@ -577,12 +639,13 @@ impl AudioDecoderWeights {
     /// Load `lfm3a_gen` 12-codebook MaskGIT depthformer weights.
     /// Supports both `a.gen.code.*` (upstream `lfm3.py` / `lfm3a-gen.cpp`) and `a.gen.*` tensor schemas.
     fn from_gguf_lfm3a_gen(gguf: &Arc<GgufFile>) -> Result<Self> {
-        let n_layer = gguf
-            .get_u32("clip.gen.audio.block_count")
-            .or_else(|| gguf.get_u32("clip.audio_gen.code.block_count"))
-            .or_else(|| gguf.get_u32("clip.audio_gen.block_count"))
-            .map(|v| v as usize)
-            .unwrap_or_else(|| {
+        let n_layer = match gguf.first_typed_u32(&[
+            "clip.gen.audio.block_count",
+            "clip.audio_gen.code.block_count",
+            "clip.audio_gen.block_count",
+        ])? {
+            Some(v) => v as usize,
+            None => {
                 let counted = (0..256usize)
                     .take_while(|&i| {
                         gguf.tensors
@@ -596,16 +659,19 @@ impl AudioDecoderWeights {
                     })
                     .count();
                 if counted > 0 { counted } else { 4 }
-            });
+            }
+        };
         let tok_embd_shape = gguf
             .tensors
             .get("a.gen.code.embd.weight")
             .or_else(|| gguf.tensors.get("a.gen.code.tok_embd.weight"))
             .map(|ti| ti.shape.as_slice());
         let n_codebook = gguf
-            .get_u32("clip.audio_gen.code.num_codebooks")
-            .or_else(|| gguf.get_u32("clip.audio_gen.n_codebooks"))
-            .or_else(|| gguf.get_u32("clip.gen.audio.num_codebooks"))
+            .first_typed_u32(&[
+                "clip.audio_gen.code.num_codebooks",
+                "clip.audio_gen.n_codebooks",
+                "clip.gen.audio.num_codebooks",
+            ])?
             .map(|v| v as usize)
             .or_else(|| tok_embd_shape.and_then(|s| if s.len() == 3 { Some(s[2]) } else { None }))
             .or_else(|| {
@@ -622,9 +688,11 @@ impl AudioDecoderWeights {
             })
             .unwrap_or(12);
         let n_vocab = gguf
-            .get_u32("clip.audio_gen.code.vocab_size")
-            .or_else(|| gguf.get_u32("clip.audio_gen.vocab_size"))
-            .or_else(|| gguf.get_u32("clip.gen.audio.vocab_size"))
+            .first_typed_u32(&[
+                "clip.audio_gen.code.vocab_size",
+                "clip.audio_gen.vocab_size",
+                "clip.gen.audio.vocab_size",
+            ])?
             .map(|v| v as usize)
             .or_else(|| {
                 tok_embd_shape.and_then(|s| {
@@ -639,14 +707,18 @@ impl AudioDecoderWeights {
             })
             .unwrap_or(257);
         let rms_norm_eps = gguf
-            .get_f32("clip.gen.audio.attention.layer_norm_epsilon")
-            .or_else(|| gguf.get_f32("clip.audio_gen.code.attention.layer_norm_epsilon"))
-            .or_else(|| gguf.get_f32("clip.audio_gen.layer_norm_epsilon"))
+            .first_typed_f32(&[
+                "clip.gen.audio.attention.layer_norm_epsilon",
+                "clip.audio_gen.code.attention.layer_norm_epsilon",
+                "clip.audio_gen.layer_norm_epsilon",
+            ])?
             .unwrap_or(1e-5);
         let rope_freq_base = gguf
-            .get_f32("clip.gen.audio.rope.freq_base")
-            .or_else(|| gguf.get_f32("clip.audio_gen.code.rope.freq_base"))
-            .or_else(|| gguf.get_f32("clip.audio_gen.rope.freq_base"))
+            .first_typed_f32(&[
+                "clip.gen.audio.rope.freq_base",
+                "clip.audio_gen.code.rope.freq_base",
+                "clip.audio_gen.rope.freq_base",
+            ])?
             .unwrap_or(1_000_000.0);
 
         anyhow::ensure!(
@@ -670,10 +742,15 @@ impl AudioDecoderWeights {
             "lfm3a_gen rope_freq_base ({rope_freq_base}) must be positive and finite"
         );
 
-        let depth_linear_w = MmapWeight::from_gguf(gguf, "a.gen.code.proj_in.weight")
-            .or_else(|_| MmapWeight::from_gguf(gguf, "a.gen.code.in_proj.weight"))
-            .or_else(|_| MmapWeight::from_gguf(gguf, "a.gen.depth_linear.weight"))
-            .context("loading lfm3a_gen depth_linear weight")?;
+        let depth_linear_w = MmapWeight::resolve_first(
+            gguf,
+            &[
+                "a.gen.code.proj_in.weight",
+                "a.gen.code.in_proj.weight",
+                "a.gen.depth_linear.weight",
+            ],
+        )
+        .context("loading lfm3a_gen depth_linear weight")?;
         // absent means zeros; present but unreadable is an error, not a zero bias
         let depth_linear_b = crate::model::audio_encoder::load_optional_vec_f32(
             gguf,
@@ -690,9 +767,11 @@ impl AudioDecoderWeights {
         };
 
         let n_embd = gguf
-            .get_u32("clip.gen.audio.embedding_length")
-            .or_else(|| gguf.get_u32("clip.audio_gen.code.embedding_length"))
-            .or_else(|| gguf.get_u32("clip.audio_gen.embedding_length"))
+            .first_typed_u32(&[
+                "clip.gen.audio.embedding_length",
+                "clip.audio_gen.code.embedding_length",
+                "clip.audio_gen.embedding_length",
+            ])?
             .map(|v| v as usize)
             .unwrap_or_else(|| {
                 if depth_linear_w.rows.is_multiple_of(n_codebook) && depth_linear_w.rows > 1024 {
@@ -703,28 +782,28 @@ impl AudioDecoderWeights {
             });
 
         let mut n_head = gguf
-            .get_u32("clip.gen.audio.attention.head_count")
-            .or_else(|| gguf.get_u32("clip.audio_gen.code.attention.head_count"))
-            .or_else(|| gguf.get_u32("clip.audio_gen.head_count"))
+            .first_typed_u32(&[
+                "clip.gen.audio.attention.head_count",
+                "clip.audio_gen.code.attention.head_count",
+                "clip.audio_gen.head_count",
+            ])?
             .unwrap_or(8) as usize;
-        let mut n_head_kv = [
-            "clip.gen.audio.attention.head_count_kv",
-            "clip.audio_gen.code.attention.head_count_kv",
-            "clip.audio_gen.head_count_kv",
-        ]
-        .into_iter()
-        .find_map(|k| {
-            gguf.get_u32(k).map(|v| v as usize).or_else(|| {
-                gguf.get_i32_array(k)
-                    .and_then(|arr| arr.into_iter().find(|&v| v > 0))
-                    .map(|v| v as usize)
-            })
-        })
-        .unwrap_or(2);
+        let mut n_head_kv = gguf
+            .first_typed_u32_or_pos_i32_array(&[
+                "clip.gen.audio.attention.head_count_kv",
+                "clip.audio_gen.code.attention.head_count_kv",
+                "clip.audio_gen.head_count_kv",
+            ])?
+            .unwrap_or(2) as usize;
         anyhow::ensure!(n_embd > 0, "lfm3a_gen n_embd ({n_embd}) must be > 0");
+        let multi_codebook_rows = n_codebook.checked_mul(n_embd).ok_or_else(|| {
+            anyhow::anyhow!(
+                "lfm3a_gen depth_linear_w expected rows overflows usize (n_codebook={n_codebook}, n_embd={n_embd})"
+            )
+        })?;
         anyhow::ensure!(
             depth_linear_w.cols > 0
-                && (depth_linear_w.rows == n_embd || depth_linear_w.rows == n_codebook * n_embd),
+                && (depth_linear_w.rows == n_embd || depth_linear_w.rows == multi_codebook_rows),
             "lfm3a_gen depth_linear_w shape ({}, {}) invalid for n_embd={n_embd}, n_codebook={n_codebook}",
             depth_linear_w.rows,
             depth_linear_w.cols
@@ -738,9 +817,11 @@ impl AudioDecoderWeights {
 
         let mut n_embd_head = 0usize;
         let mut ffn_dim = gguf
-            .get_u32("clip.gen.audio.feed_forward_length")
-            .or_else(|| gguf.get_u32("clip.audio_gen.code.feed_forward_length"))
-            .or_else(|| gguf.get_u32("clip.audio_gen.feed_forward_length"))
+            .first_typed_u32(&[
+                "clip.gen.audio.feed_forward_length",
+                "clip.audio_gen.code.feed_forward_length",
+                "clip.audio_gen.feed_forward_length",
+            ])?
             .unwrap_or(1792) as usize;
 
         let mut depthformer_layers = Vec::new();
@@ -750,40 +831,57 @@ impl AudioDecoderWeights {
             let pfx_gen = format!("a.gen.blk.{i}");
 
             let operator_norm = gguf
-                .get_tensor(&format!("{pfx_code}.ln1.weight"))
-                .or_else(|_| gguf.get_tensor(&format!("{pfx_gen}.operator_norm.weight")))
-                .or_else(|_| gguf.get_tensor(&format!("{pfx_gen}.ln1.weight")))
-                .with_context(|| format!("loading lfm3a_gen block {i} operator_norm"))?
-                .try_to_f32_vec()?;
+                .load_first_f32_vec(&[
+                    format!("{pfx_code}.ln1.weight"),
+                    format!("{pfx_gen}.operator_norm.weight"),
+                    format!("{pfx_gen}.ln1.weight"),
+                ])
+                .with_context(|| format!("loading lfm3a_gen block {i} operator_norm"))?;
             anyhow::ensure!(
                 operator_norm.len() == n_embd,
                 "lfm3a_gen block {i} operator_norm len ({}) != n_embd ({n_embd})",
                 operator_norm.len()
             );
             let ffn_norm = gguf
-                .get_tensor(&format!("{pfx_code}.ln2.weight"))
-                .or_else(|_| gguf.get_tensor(&format!("{pfx_gen}.ffn_norm.weight")))
-                .or_else(|_| gguf.get_tensor(&format!("{pfx_gen}.ln2.weight")))
-                .with_context(|| format!("loading lfm3a_gen block {i} ffn_norm"))?
-                .try_to_f32_vec()?;
+                .load_first_f32_vec(&[
+                    format!("{pfx_code}.ln2.weight"),
+                    format!("{pfx_gen}.ffn_norm.weight"),
+                    format!("{pfx_gen}.ln2.weight"),
+                ])
+                .with_context(|| format!("loading lfm3a_gen block {i} ffn_norm"))?;
             anyhow::ensure!(
                 ffn_norm.len() == n_embd,
                 "lfm3a_gen block {i} ffn_norm len ({}) != n_embd ({n_embd})",
                 ffn_norm.len()
             );
 
-            let w1 = MmapWeight::from_gguf(gguf, &format!("{pfx_code}.ffn_gate.weight"))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_gen}.w1.weight")))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_gen}.ffn_gate.weight")))
-                .with_context(|| format!("loading lfm3a_gen block {i} w1"))?;
-            let w2 = MmapWeight::from_gguf(gguf, &format!("{pfx_code}.ffn_down.weight"))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_gen}.w2.weight")))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_gen}.ffn_down.weight")))
-                .with_context(|| format!("loading lfm3a_gen block {i} w2"))?;
-            let w3 = MmapWeight::from_gguf(gguf, &format!("{pfx_code}.ffn_up.weight"))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_gen}.w3.weight")))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_gen}.ffn_up.weight")))
-                .with_context(|| format!("loading lfm3a_gen block {i} w3"))?;
+            let w1 = MmapWeight::resolve_first(
+                gguf,
+                &[
+                    format!("{pfx_code}.ffn_gate.weight"),
+                    format!("{pfx_gen}.w1.weight"),
+                    format!("{pfx_gen}.ffn_gate.weight"),
+                ],
+            )
+            .with_context(|| format!("loading lfm3a_gen block {i} w1"))?;
+            let w2 = MmapWeight::resolve_first(
+                gguf,
+                &[
+                    format!("{pfx_code}.ffn_down.weight"),
+                    format!("{pfx_gen}.w2.weight"),
+                    format!("{pfx_gen}.ffn_down.weight"),
+                ],
+            )
+            .with_context(|| format!("loading lfm3a_gen block {i} w2"))?;
+            let w3 = MmapWeight::resolve_first(
+                gguf,
+                &[
+                    format!("{pfx_code}.ffn_up.weight"),
+                    format!("{pfx_gen}.w3.weight"),
+                    format!("{pfx_gen}.ffn_up.weight"),
+                ],
+            )
+            .with_context(|| format!("loading lfm3a_gen block {i} w3"))?;
             if i == 0 {
                 ffn_dim = w1.rows;
             }
@@ -815,29 +913,36 @@ impl AudioDecoderWeights {
                     .contains_key(&format!("{pfx_gen}.conv_dw.weight"));
 
             if is_shortconv {
-                let dw_t = gguf
-                    .get_tensor(&format!("{pfx_code}.conv_dw.weight"))
-                    .or_else(|_| gguf.get_tensor(&format!("{pfx_gen}.shortconv.conv.weight")))
-                    .or_else(|_| gguf.get_tensor(&format!("{pfx_gen}.conv_dw.weight")))
+                let dw_vec = gguf
+                    .load_first_f32_vec(&[
+                        format!("{pfx_code}.conv_dw.weight"),
+                        format!("{pfx_gen}.shortconv.conv.weight"),
+                        format!("{pfx_gen}.conv_dw.weight"),
+                    ])
                     .with_context(|| format!("loading lfm3a_gen block {i} conv_dw"))?;
-                let dw_vec = dw_t.try_to_f32_vec()?;
                 anyhow::ensure!(
                     !dw_vec.is_empty() && dw_vec.len().is_multiple_of(n_embd),
                     "lfm3a_gen block {i} conv_dw len ({}) must be a positive multiple of n_embd ({n_embd})",
                     dw_vec.len()
                 );
-                let wqkv = MmapWeight::from_gguf(gguf, &format!("{pfx_code}.conv_pw1.weight"))
-                    .or_else(|_| {
-                        MmapWeight::from_gguf(gguf, &format!("{pfx_gen}.shortconv.in_proj.weight"))
-                    })
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_gen}.conv_pw1.weight")))
-                    .with_context(|| format!("loading lfm3a_gen block {i} conv_pw1"))?;
-                let wo = MmapWeight::from_gguf(gguf, &format!("{pfx_code}.conv_pw2.weight"))
-                    .or_else(|_| {
-                        MmapWeight::from_gguf(gguf, &format!("{pfx_gen}.shortconv.out_proj.weight"))
-                    })
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_gen}.conv_pw2.weight")))
-                    .with_context(|| format!("loading lfm3a_gen block {i} conv_pw2"))?;
+                let wqkv = MmapWeight::resolve_first(
+                    gguf,
+                    &[
+                        format!("{pfx_code}.conv_pw1.weight"),
+                        format!("{pfx_gen}.shortconv.in_proj.weight"),
+                        format!("{pfx_gen}.conv_pw1.weight"),
+                    ],
+                )
+                .with_context(|| format!("loading lfm3a_gen block {i} conv_pw1"))?;
+                let wo = MmapWeight::resolve_first(
+                    gguf,
+                    &[
+                        format!("{pfx_code}.conv_pw2.weight"),
+                        format!("{pfx_gen}.shortconv.out_proj.weight"),
+                        format!("{pfx_gen}.conv_pw2.weight"),
+                    ],
+                )
+                .with_context(|| format!("loading lfm3a_gen block {i} conv_pw2"))?;
                 anyhow::ensure!(
                     wqkv.rows == 3 * n_embd
                         && wqkv.cols == n_embd
@@ -862,17 +967,19 @@ impl AudioDecoderWeights {
                 });
             } else {
                 let q_norm = gguf
-                    .get_tensor(&format!("{pfx_code}.attn_q_norm.weight"))
-                    .or_else(|_| gguf.get_tensor(&format!("{pfx_gen}.q_norm.weight")))
-                    .or_else(|_| gguf.get_tensor(&format!("{pfx_gen}.attn_q_norm.weight")))
-                    .with_context(|| format!("loading lfm3a_gen block {i} q_norm"))?
-                    .try_to_f32_vec()?;
+                    .load_first_f32_vec(&[
+                        format!("{pfx_code}.attn_q_norm.weight"),
+                        format!("{pfx_gen}.q_norm.weight"),
+                        format!("{pfx_gen}.attn_q_norm.weight"),
+                    ])
+                    .with_context(|| format!("loading lfm3a_gen block {i} q_norm"))?;
                 let k_norm = gguf
-                    .get_tensor(&format!("{pfx_code}.attn_k_norm.weight"))
-                    .or_else(|_| gguf.get_tensor(&format!("{pfx_gen}.k_norm.weight")))
-                    .or_else(|_| gguf.get_tensor(&format!("{pfx_gen}.attn_k_norm.weight")))
-                    .with_context(|| format!("loading lfm3a_gen block {i} k_norm"))?
-                    .try_to_f32_vec()?;
+                    .load_first_f32_vec(&[
+                        format!("{pfx_code}.attn_k_norm.weight"),
+                        format!("{pfx_gen}.k_norm.weight"),
+                        format!("{pfx_gen}.attn_k_norm.weight"),
+                    ])
+                    .with_context(|| format!("loading lfm3a_gen block {i} k_norm"))?;
                 anyhow::ensure!(
                     !q_norm.is_empty()
                         && q_norm.len() == k_norm.len()
@@ -908,23 +1015,29 @@ impl AudioDecoderWeights {
                     );
                     (fused, h, h_kv)
                 } else {
-                    let wq = gguf
-                        .get_tensor(&format!("{pfx_code}.attn_q.weight"))
-                        .or_else(|_| gguf.get_tensor(&format!("{pfx_gen}.attn_q.weight")))
+                    let q_f32 = gguf
+                        .load_first_f32_vec(&[
+                            format!("{pfx_code}.attn_q.weight"),
+                            format!("{pfx_gen}.attn_q.weight"),
+                        ])
                         .with_context(|| format!("loading lfm3a_gen block {i} attn_q"))?;
-                    let wk = gguf
-                        .get_tensor(&format!("{pfx_code}.attn_k.weight"))
-                        .or_else(|_| gguf.get_tensor(&format!("{pfx_gen}.attn_k.weight")))
+                    let k_f32 = gguf
+                        .load_first_f32_vec(&[
+                            format!("{pfx_code}.attn_k.weight"),
+                            format!("{pfx_gen}.attn_k.weight"),
+                        ])
                         .with_context(|| format!("loading lfm3a_gen block {i} attn_k"))?;
-                    let wv = gguf
-                        .get_tensor(&format!("{pfx_code}.attn_v.weight"))
-                        .or_else(|_| gguf.get_tensor(&format!("{pfx_gen}.attn_v.weight")))
+                    let v_f32 = gguf
+                        .load_first_f32_vec(&[
+                            format!("{pfx_code}.attn_v.weight"),
+                            format!("{pfx_gen}.attn_v.weight"),
+                        ])
                         .with_context(|| format!("loading lfm3a_gen block {i} attn_v"))?;
-                    let q_f32 = wq.try_to_f32_vec()?;
-                    let k_f32 = wk.try_to_f32_vec()?;
-                    let v_f32 = wv.try_to_f32_vec()?;
+                    let expected_q_len = n_embd.checked_mul(n_embd).ok_or_else(|| {
+                        anyhow::anyhow!("q_proj weight size overflows usize for n_embd={n_embd}")
+                    })?;
                     anyhow::ensure!(
-                        q_f32.len() == n_embd * n_embd
+                        q_f32.len() == expected_q_len
                             && k_f32.len().is_multiple_of(n_embd)
                             && v_f32.len() == k_f32.len(),
                         "lfm3a_gen block {i} Q/K/V element counts ({}, {}, {}) invalid for n_embd={n_embd}",
@@ -946,22 +1059,19 @@ impl AudioDecoderWeights {
                     );
                     let gate_code = format!("{pfx_code}.attn_gate.weight");
                     let gate_gen = format!("{pfx_gen}.attn_gate.weight");
-                    let gate_f32 = if gguf.tensors.contains_key(&gate_code)
-                        || gguf.tensors.contains_key(&gate_gen)
+                    let gate_f32 = match gguf
+                        .load_first_optional_f32_vec(&[gate_code, gate_gen])
+                        .with_context(|| format!("loading lfm3a_gen block {i} attn_gate"))?
                     {
-                        let gw = gguf
-                            .get_tensor(&gate_code)
-                            .or_else(|_| gguf.get_tensor(&gate_gen))
-                            .with_context(|| format!("loading lfm3a_gen block {i} attn_gate"))?
-                            .try_to_f32_vec()?;
-                        anyhow::ensure!(
-                            gw.len() == h * n_embd || gw.len() == q_f32.len(),
-                            "lfm3a_gen block {i} attn_gate len ({}) invalid for n_head={h}, n_embd={n_embd}",
-                            gw.len()
-                        );
-                        gw
-                    } else {
-                        Vec::new()
+                        Some(gw) => {
+                            anyhow::ensure!(
+                                gw.len() == h * n_embd || gw.len() == q_f32.len(),
+                                "lfm3a_gen block {i} attn_gate len ({}) invalid for n_head={h}, n_embd={n_embd}",
+                                gw.len()
+                            );
+                            gw
+                        }
+                        None => Vec::new(),
                     };
                     let mut cat = Vec::with_capacity(
                         q_f32.len() + k_f32.len() + v_f32.len() + gate_f32.len(),
@@ -987,10 +1097,15 @@ impl AudioDecoderWeights {
                     );
                 }
 
-                let wo = MmapWeight::from_gguf(gguf, &format!("{pfx_code}.attn_out.weight"))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_gen}.wo.weight")))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_gen}.attn_out.weight")))
-                    .with_context(|| format!("loading lfm3a_gen block {i} wo"))?;
+                let wo = MmapWeight::resolve_first(
+                    gguf,
+                    &[
+                        format!("{pfx_code}.attn_out.weight"),
+                        format!("{pfx_gen}.wo.weight"),
+                        format!("{pfx_gen}.attn_out.weight"),
+                    ],
+                )
+                .with_context(|| format!("loading lfm3a_gen block {i} wo"))?;
                 anyhow::ensure!(
                     wo.rows == n_embd && wo.cols == n_embd,
                     "lfm3a_gen block {i} wo shape ({}, {}) != ({n_embd}, {n_embd})",
@@ -1030,73 +1145,66 @@ impl AudioDecoderWeights {
                 && n_head.is_multiple_of(n_head_kv),
             "lfm3a_gen invalid attention dimensions: n_embd={n_embd}, n_head={n_head}, n_head_kv={n_head_kv}, head_dim={n_embd_head}"
         );
+        check_head_dim_bounds(n_embd_head, HeadDimBounds::CPU, "lfm3a_gen")?;
 
         let mut depth_embeddings = Vec::with_capacity(n_codebook);
         let mut shared_output_norm = Vec::new();
-        if gguf.tensors.contains_key("a.gen.code.tok_embd.weight")
-            || gguf.tensors.contains_key("a.gen.code.embd.weight")
+        if let Some(tok_all) = gguf
+            .load_first_optional_f32_vec(&["a.gen.code.tok_embd.weight", "a.gen.code.embd.weight"])
+            .context("loading a.gen.code.tok_embd.weight / a.gen.code.embd.weight")?
         {
-            let tok_embd_t = gguf
-                .get_tensor("a.gen.code.tok_embd.weight")
-                .or_else(|_| gguf.get_tensor("a.gen.code.embd.weight"))
-                .context("loading a.gen.code.tok_embd.weight / a.gen.code.embd.weight")?;
-            let tok_all = tok_embd_t.try_to_f32_vec()?;
-            let out_all = if gguf.tensors.contains_key("a.gen.code.out_proj.weight") {
-                gguf.get_tensor("a.gen.code.out_proj.weight")
-                    .context("loading a.gen.code.out_proj.weight")?
-                    .try_to_f32_vec()?
-            } else {
-                tok_all.clone()
-            };
+            let out_all = gguf
+                .load_optional_f32_vec("a.gen.code.out_proj.weight")
+                .context("loading a.gen.code.out_proj.weight")?
+                .unwrap_or_else(|| tok_all.clone());
             let out_norm_v = gguf
-                .get_tensor("a.gen.code.output_norm.weight")
-                .context("loading a.gen.code.output_norm.weight")?
-                .try_to_f32_vec()?;
+                .load_f32_vec("a.gen.code.output_norm.weight")
+                .context("loading a.gen.code.output_norm.weight")?;
             anyhow::ensure!(
                 out_norm_v.len() == n_embd,
                 "a.gen.code.output_norm.weight len ({}) != n_embd ({n_embd})",
                 out_norm_v.len()
             );
-            let head_norms_opt = if gguf.tensors.contains_key("a.gen.code.in_norm.weight")
-                || gguf.tensors.contains_key("a.gen.code.head_norm.weight")
-            {
-                let hn = gguf
-                    .get_tensor("a.gen.code.in_norm.weight")
-                    .or_else(|_| gguf.get_tensor("a.gen.code.head_norm.weight"))?
-                    .try_to_f32_vec()?;
+            let head_norms_opt = if let Some(hn) = gguf.load_first_optional_f32_vec(&[
+                "a.gen.code.in_norm.weight",
+                "a.gen.code.head_norm.weight",
+            ])? {
+                let expected_hn_len = n_codebook
+                    .checked_mul(n_embd)
+                    .context("lfm3a_gen head_norm size overflow")?;
                 anyhow::ensure!(
-                    hn.len() == n_codebook * n_embd,
-                    "a.gen.code.in_norm.weight len ({}) != n_codebook * n_embd ({})",
-                    hn.len(),
-                    n_codebook * n_embd
+                    hn.len() == expected_hn_len,
+                    "a.gen.code.in_norm.weight len ({}) != n_codebook * n_embd ({expected_hn_len})",
+                    hn.len()
                 );
                 shared_output_norm = out_norm_v.clone();
                 Some(hn)
             } else {
                 None
             };
-            let mask_embd_opt = if gguf.tensors.contains_key("a.gen.code.mask_embd") {
-                let me = gguf.get_tensor("a.gen.code.mask_embd")?.try_to_f32_vec()?;
+            let mask_embd_opt = gguf.load_optional_f32_vec("a.gen.code.mask_embd")?;
+            if let Some(ref me) = mask_embd_opt {
                 anyhow::ensure!(
                     me.len() == n_embd,
                     "a.gen.code.mask_embd len ({}) != n_embd ({n_embd})",
                     me.len()
                 );
-                Some(me)
-            } else {
-                None
-            };
-            let cb_elems = n_vocab * n_embd;
+            }
+            let cb_elems = n_vocab
+                .checked_mul(n_embd)
+                .context("lfm3a_gen codebook slice size overflow")?;
+            let expected_table_elems = n_codebook
+                .checked_mul(cb_elems)
+                .context("lfm3a_gen codebook table size overflow")?;
             // exactly the table, not at least: a vocab or width that disagrees with the tensor
             // (the published file stores `[n_embd, n_vocab, n_codebook]`) would otherwise shift
             // every codebook's slice and the mask row without an error
             anyhow::ensure!(
-                tok_all.len() == n_codebook * cb_elems && out_all.len() == n_codebook * cb_elems,
+                tok_all.len() == expected_table_elems && out_all.len() == expected_table_elems,
                 "a.gen.code.tok_embd / out_proj hold {} / {} values, expected {n_codebook} * \
-                 {n_vocab} * {n_embd} = {}",
+                 {n_vocab} * {n_embd} = {expected_table_elems}",
                 tok_all.len(),
-                out_all.len(),
-                n_codebook * cb_elems
+                out_all.len()
             );
             for j in 0..n_codebook {
                 let mut slice_tok = tok_all[j * cb_elems..(j + 1) * cb_elems].to_vec();
@@ -1119,17 +1227,28 @@ impl AudioDecoderWeights {
         } else {
             for j in 0..n_codebook {
                 let pfx = format!("a.gen.emb.{j}");
-                let embedding = MmapWeight::from_gguf(gguf, &format!("{pfx}.embd.weight"))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx}.embedding.weight")))
-                    .with_context(|| format!("loading {pfx}.embd.weight"))?;
+                let embedding = MmapWeight::resolve_first(
+                    gguf,
+                    &[
+                        format!("{pfx}.embd.weight"),
+                        format!("{pfx}.embedding.weight"),
+                    ],
+                )
+                .with_context(|| format!("loading {pfx}.embd.weight"))?;
                 let norm = gguf
-                    .get_tensor(&format!("{pfx}.norm.weight"))
-                    .or_else(|_| gguf.get_tensor(&format!("{pfx}.embedding_norm.weight")))
-                    .with_context(|| format!("loading {pfx}.norm.weight"))?
-                    .try_to_f32_vec()?;
-                let to_logits = MmapWeight::from_gguf(gguf, &format!("{pfx}.out.weight"))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx}.to_logits.weight")))
-                    .with_context(|| format!("loading {pfx}.out.weight"))?;
+                    .load_first_f32_vec(&[
+                        format!("{pfx}.norm.weight"),
+                        format!("{pfx}.embedding_norm.weight"),
+                    ])
+                    .with_context(|| format!("loading {pfx}.norm.weight"))?;
+                let to_logits = MmapWeight::resolve_first(
+                    gguf,
+                    &[
+                        format!("{pfx}.out.weight"),
+                        format!("{pfx}.to_logits.weight"),
+                    ],
+                )
+                .with_context(|| format!("loading {pfx}.out.weight"))?;
                 anyhow::ensure!(
                     embedding.rows == n_vocab
                         && embedding.cols == n_embd
@@ -1151,9 +1270,11 @@ impl AudioDecoderWeights {
             }
         }
 
-        let audio_emb_w = MmapWeight::from_gguf(gguf, "a.gen.code.out_embd.weight")
-            .or_else(|_| MmapWeight::from_gguf(gguf, "a.gen.audio_embd.weight"))
-            .context("loading a.gen.code.out_embd.weight / a.gen.audio_embd.weight")?;
+        let audio_emb_w = MmapWeight::resolve_first(
+            gguf,
+            &["a.gen.code.out_embd.weight", "a.gen.audio_embd.weight"],
+        )
+        .context("loading a.gen.code.out_embd.weight / a.gen.audio_embd.weight")?;
         anyhow::ensure!(
             audio_emb_w.cols == depth_linear_w.cols && audio_emb_w.rows >= n_codebook * n_vocab,
             "lfm3a_gen audio_embedding shape ({}, {}) invalid for n_codebook*n_vocab={}, llm_dim={}",
@@ -1296,6 +1417,7 @@ pub(crate) fn next_xorshift64_f32_01(rng_state: &mut u64) -> f32 {
     test,
     feature = "gpu",
     feature = "hexagon",
+    feature = "xdna",
     all(feature = "metal", any(target_os = "macos", target_os = "ios"))
 ))]
 #[inline]
@@ -1387,7 +1509,7 @@ impl DepthformerState {
 
 /// Apply RoPE (interleaved / LLAMA_ROPE_TYPE_NORM) to a single head.
 /// Uses iterative theta multiplication to match ggml's `ggml_rope_cache_init`.
-fn apply_rope_interleaved(x: &mut [f32], pos: usize, head_dim: usize, freq_base: f32) {
+pub(crate) fn apply_rope_interleaved(x: &mut [f32], pos: usize, head_dim: usize, freq_base: f32) {
     let theta_scale = freq_base.powf(-2.0 / head_dim as f32);
     let mut theta = pos as f32;
     for i in 0..head_dim / 2 {
@@ -1402,7 +1524,7 @@ fn apply_rope_interleaved(x: &mut [f32], pos: usize, head_dim: usize, freq_base:
 
 /// Apply RoPE (NeoX style / LLAMA_ROPE_TYPE_NEOX) to a single head.
 /// Uses iterative theta multiplication to match ggml's `ggml_rope_cache_init`.
-fn apply_rope_neox(x: &mut [f32], pos: usize, head_dim: usize, freq_base: f32) {
+pub(crate) fn apply_rope_neox(x: &mut [f32], pos: usize, head_dim: usize, freq_base: f32) {
     let theta_scale = freq_base.powf(-2.0 / head_dim as f32);
     let mut theta = pos as f32;
     for i in 0..head_dim / 2 {
@@ -2250,28 +2372,34 @@ pub struct DetokenizerWeights {
     pub lfm3_fsq: Option<Lfm3FsqWeights>,
 }
 
-fn get_detok_tensor(gguf: &GgufFile, name1: &str, name2: &str) -> Result<crate::tensor::Tensor> {
-    if gguf.tensors.contains_key(name1) {
-        gguf.get_tensor(name1)
-            .with_context(|| format!("failed to load tensor `{name1}`"))
-    } else if gguf.tensors.contains_key(name2) {
-        gguf.get_tensor(name2)
-            .with_context(|| format!("failed to load tensor `{name2}`"))
-    } else {
-        anyhow::bail!("tensor not found: neither `{name1}` nor `{name2}`")
+fn get_detok_tensor_info<'a>(
+    gguf: &'a GgufFile,
+    name1: &str,
+    name2: &str,
+) -> Result<&'a crate::gguf::TensorInfo> {
+    if let Some(info) = gguf
+        .try_tensor_info(name1)
+        .with_context(|| format!("failed to inspect tensor `{name1}`"))?
+    {
+        return Ok(info);
     }
+    if let Some(info) = gguf
+        .try_tensor_info(name2)
+        .with_context(|| format!("failed to inspect tensor `{name2}`"))?
+    {
+        return Ok(info);
+    }
+    anyhow::bail!("tensor not found: neither `{name1}` nor `{name2}`")
+}
+
+fn get_detok_tensor(gguf: &GgufFile, name1: &str, name2: &str) -> Result<crate::tensor::Tensor> {
+    gguf.load_first_tensor(&[name1, name2])
+        .with_context(|| format!("failed to load tensor `{name1}` / `{name2}`"))
 }
 
 fn get_detok_mmap_weight(gguf: &Arc<GgufFile>, name1: &str, name2: &str) -> Result<MmapWeight> {
-    if gguf.tensors.contains_key(name1) {
-        MmapWeight::from_gguf(gguf, name1)
-            .with_context(|| format!("failed to load tensor weight `{name1}`"))
-    } else if gguf.tensors.contains_key(name2) {
-        MmapWeight::from_gguf(gguf, name2)
-            .with_context(|| format!("failed to load tensor weight `{name2}`"))
-    } else {
-        anyhow::bail!("tensor weight not found: neither `{name1}` nor `{name2}`")
-    }
+    MmapWeight::resolve_first(gguf, &[name1, name2])
+        .with_context(|| format!("failed to load tensor weight `{name1}` / `{name2}`"))
 }
 
 /// Build the canonical 256-entry 4D 4-level FSQ codebook in `[-1.0, -1/3, +1/3, +1.0]^4`
@@ -2380,13 +2508,6 @@ pub(crate) fn tensor_2d_cols_rows(shape: &[usize], label: &str) -> Result<(usize
     Ok((cols, rows))
 }
 
-#[cfg_attr(
-    not(any(
-        feature = "gpu",
-        all(feature = "metal", any(target_os = "macos", target_os = "ios"))
-    )),
-    allow(dead_code)
-)]
 pub(crate) fn check_gguf_tensor_decodable_to_f32(
     info: &crate::gguf::TensorInfo,
     label: &str,
@@ -2554,6 +2675,28 @@ fn lookup_tensor_info<'a>(
     }
 }
 
+fn checked_detokenizer_state_buf_sizes(
+    swa_window_size: usize,
+    n_head_kv: usize,
+    n_embd_head: usize,
+    d_conv: usize,
+    n_embd: usize,
+    label: &str,
+) -> Result<(usize, usize)> {
+    let kv_size = swa_window_size
+        .checked_mul(n_head_kv)
+        .and_then(|v| v.checked_mul(n_embd_head))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{label} kv_size overflows usize (swa_window_size={swa_window_size}, n_head_kv={n_head_kv}, n_embd_head={n_embd_head})"
+            )
+        })?;
+    let conv_buf_size = d_conv.checked_mul(n_embd).ok_or_else(|| {
+        anyhow::anyhow!("{label} conv_buf_size overflows usize (d_conv={d_conv}, n_embd={n_embd})")
+    })?;
+    Ok((kv_size, conv_buf_size))
+}
+
 /// Validate all detokenizer per-layer and output-head tensor metadata shapes upfront before
 /// building GPU pipelines or uploading weights.
 #[cfg_attr(
@@ -2573,10 +2716,26 @@ pub(crate) fn validate_detokenizer_gguf_tensors(
     };
     let n_embd = cfg.n_embd;
     let hd = cfg.n_embd_head;
-    let q_dim = cfg.n_head * hd;
-    let kv_dim = cfg.n_head_kv * hd;
+    let q_dim = cfg
+        .n_head
+        .checked_mul(hd)
+        .context("detokenizer q_dim overflow")?;
+    let kv_dim = cfg
+        .n_head_kv
+        .checked_mul(hd)
+        .context("detokenizer kv_dim overflow")?;
     let ffn = cfg.ffn_dim;
-    let spec_bins = (cfg.n_fft / 2 + 1) * 2;
+    let (_kv_size, _conv_buf_size) = checked_detokenizer_state_buf_sizes(
+        cfg.swa_window_size,
+        cfg.n_head_kv,
+        hd,
+        cfg.d_conv,
+        n_embd,
+        "detokenizer",
+    )?;
+    let spec_bins = (cfg.n_fft / 2 + 1)
+        .checked_mul(2)
+        .context("detokenizer spec_bins overflow")?;
     anyhow::ensure!(
         cfg.layer_is_conv.len() == cfg.n_layer,
         "detokenizer layer_is_conv len {} != n_layer {}",
@@ -2587,145 +2746,88 @@ pub(crate) fn validate_detokenizer_gguf_tensors(
     for (i, &is_conv) in cfg.layer_is_conv.iter().enumerate() {
         let pfx_lfm = format!("lfm.layers.{i}");
         let pfx_blk = format!("blk.{i}");
-        check_gguf_vec_numel(
-            pick(
-                &format!("{pfx_lfm}.operator_norm.weight"),
-                &format!("{pfx_blk}.attn_norm.weight"),
-            )?,
-            n_embd,
+        let op_norm = pick(
             &format!("{pfx_lfm}.operator_norm.weight"),
+            &format!("{pfx_blk}.attn_norm.weight"),
         )?;
-        check_gguf_vec_numel(
-            pick(
-                &format!("{pfx_lfm}.ffn_norm.weight"),
-                &format!("{pfx_blk}.ffn_norm.weight"),
-            )?,
-            n_embd,
+        check_gguf_vec_numel(op_norm, n_embd, &op_norm.name)?;
+        let ffn_norm = pick(
             &format!("{pfx_lfm}.ffn_norm.weight"),
+            &format!("{pfx_blk}.ffn_norm.weight"),
         )?;
-        check_gguf_mat_dims(
-            pick(
-                &format!("{pfx_lfm}.feed_forward.w1.weight"),
-                &format!("{pfx_blk}.ffn_gate.weight"),
-            )?,
-            n_embd,
-            ffn,
+        check_gguf_vec_numel(ffn_norm, n_embd, &ffn_norm.name)?;
+        let w1 = pick(
             &format!("{pfx_lfm}.feed_forward.w1.weight"),
+            &format!("{pfx_blk}.ffn_gate.weight"),
         )?;
-        check_gguf_mat_dims(
-            pick(
-                &format!("{pfx_lfm}.feed_forward.w2.weight"),
-                &format!("{pfx_blk}.ffn_down.weight"),
-            )?,
-            ffn,
-            n_embd,
+        check_gguf_mat_dims(w1, n_embd, ffn, &w1.name)?;
+        let w2 = pick(
             &format!("{pfx_lfm}.feed_forward.w2.weight"),
+            &format!("{pfx_blk}.ffn_down.weight"),
         )?;
-        check_gguf_mat_dims(
-            pick(
-                &format!("{pfx_lfm}.feed_forward.w3.weight"),
-                &format!("{pfx_blk}.ffn_up.weight"),
-            )?,
-            n_embd,
-            ffn,
+        check_gguf_mat_dims(w2, ffn, n_embd, &w2.name)?;
+        let w3 = pick(
             &format!("{pfx_lfm}.feed_forward.w3.weight"),
+            &format!("{pfx_blk}.ffn_up.weight"),
         )?;
+        check_gguf_mat_dims(w3, n_embd, ffn, &w3.name)?;
 
         if is_conv {
-            check_gguf_mat_dims(
-                pick(
-                    &format!("{pfx_lfm}.conv.in_proj.weight"),
-                    &format!("{pfx_blk}.shortconv.in_proj.weight"),
-                )?,
-                n_embd,
-                3 * n_embd,
+            let conv_in = pick(
                 &format!("{pfx_lfm}.conv.in_proj.weight"),
+                &format!("{pfx_blk}.shortconv.in_proj.weight"),
             )?;
-            check_gguf_mat_dims(
-                pick(
-                    &format!("{pfx_lfm}.conv.out_proj.weight"),
-                    &format!("{pfx_blk}.shortconv.out_proj.weight"),
-                )?,
-                n_embd,
-                n_embd,
+            check_gguf_mat_dims(conv_in, n_embd, 3 * n_embd, &conv_in.name)?;
+            let conv_out = pick(
                 &format!("{pfx_lfm}.conv.out_proj.weight"),
+                &format!("{pfx_blk}.shortconv.out_proj.weight"),
             )?;
-            check_gguf_vec_numel(
-                pick(
-                    &format!("{pfx_lfm}.conv.conv.weight"),
-                    &format!("{pfx_blk}.shortconv.conv.weight"),
-                )?,
-                (cfg.d_conv + 1) * n_embd,
+            check_gguf_mat_dims(conv_out, n_embd, n_embd, &conv_out.name)?;
+            let conv_w = pick(
                 &format!("{pfx_lfm}.conv.conv.weight"),
+                &format!("{pfx_blk}.shortconv.conv.weight"),
             )?;
+            check_gguf_vec_numel(conv_w, (cfg.d_conv + 1) * n_embd, &conv_w.name)?;
         } else {
-            check_gguf_mat_dims(
-                pick(
-                    &format!("{pfx_lfm}.self_attn.q_proj.weight"),
-                    &format!("{pfx_blk}.attn_q.weight"),
-                )?,
-                n_embd,
-                q_dim,
+            let wq = pick(
                 &format!("{pfx_lfm}.self_attn.q_proj.weight"),
+                &format!("{pfx_blk}.attn_q.weight"),
             )?;
-            check_gguf_mat_dims(
-                pick(
-                    &format!("{pfx_lfm}.self_attn.k_proj.weight"),
-                    &format!("{pfx_blk}.attn_k.weight"),
-                )?,
-                n_embd,
-                kv_dim,
+            check_gguf_mat_dims(wq, n_embd, q_dim, &wq.name)?;
+            let wk = pick(
                 &format!("{pfx_lfm}.self_attn.k_proj.weight"),
+                &format!("{pfx_blk}.attn_k.weight"),
             )?;
-            check_gguf_mat_dims(
-                pick(
-                    &format!("{pfx_lfm}.self_attn.v_proj.weight"),
-                    &format!("{pfx_blk}.attn_v.weight"),
-                )?,
-                n_embd,
-                kv_dim,
+            check_gguf_mat_dims(wk, n_embd, kv_dim, &wk.name)?;
+            let wv = pick(
                 &format!("{pfx_lfm}.self_attn.v_proj.weight"),
+                &format!("{pfx_blk}.attn_v.weight"),
             )?;
-            check_gguf_mat_dims(
-                pick(
-                    &format!("{pfx_lfm}.self_attn.out_proj.weight"),
-                    &format!("{pfx_blk}.attn_output.weight"),
-                )?,
-                q_dim,
-                n_embd,
+            check_gguf_mat_dims(wv, n_embd, kv_dim, &wv.name)?;
+            let wo = pick(
                 &format!("{pfx_lfm}.self_attn.out_proj.weight"),
+                &format!("{pfx_blk}.attn_output.weight"),
             )?;
-            check_gguf_vec_numel(
-                pick(
-                    &format!("{pfx_lfm}.self_attn.q_layernorm.weight"),
-                    &format!("{pfx_blk}.attn_q_norm.weight"),
-                )?,
-                hd,
+            check_gguf_mat_dims(wo, q_dim, n_embd, &wo.name)?;
+            let q_norm = pick(
                 &format!("{pfx_lfm}.self_attn.q_layernorm.weight"),
+                &format!("{pfx_blk}.attn_q_norm.weight"),
             )?;
-            check_gguf_vec_numel(
-                pick(
-                    &format!("{pfx_lfm}.self_attn.k_layernorm.weight"),
-                    &format!("{pfx_blk}.attn_k_norm.weight"),
-                )?,
-                hd,
+            check_gguf_vec_numel(q_norm, hd, &q_norm.name)?;
+            let k_norm = pick(
                 &format!("{pfx_lfm}.self_attn.k_layernorm.weight"),
+                &format!("{pfx_blk}.attn_k_norm.weight"),
             )?;
+            check_gguf_vec_numel(k_norm, hd, &k_norm.name)?;
         }
     }
 
-    check_gguf_vec_numel(
-        pick("lfm.embedding_norm.weight", "token_embd_norm.weight")?,
-        n_embd,
-        "lfm.embedding_norm.weight",
-    )?;
-    check_gguf_mat_dims(
-        pick("lin.weight", "dense_2.weight")?,
-        n_embd,
-        spec_bins,
-        "lin.weight",
-    )?;
-    check_gguf_vec_numel(pick("lin.bias", "dense_2.bias")?, spec_bins, "lin.bias")?;
+    let emb_norm = pick("lfm.embedding_norm.weight", "token_embd_norm.weight")?;
+    check_gguf_vec_numel(emb_norm, n_embd, &emb_norm.name)?;
+    let lin_w = pick("lin.weight", "dense_2.weight")?;
+    check_gguf_mat_dims(lin_w, n_embd, spec_bins, &lin_w.name)?;
+    let lin_b = pick("lin.bias", "dense_2.bias")?;
+    check_gguf_vec_numel(lin_b, spec_bins, &lin_b.name)?;
     Ok(())
 }
 
@@ -2873,13 +2975,14 @@ impl DetokenizerWeights {
             "blk.0.shortconv.in_proj.weight",
         )?;
         let n_embd = conv_in.cols;
-        let q_norm_w = get_detok_tensor(
+        let q_norm_info = get_detok_tensor_info(
             gguf,
             "lfm.layers.2.self_attn.q_layernorm.weight",
             "blk.2.attn_q_norm.weight",
         )?;
+        check_gguf_tensor_decodable_to_f32(q_norm_info, &q_norm_info.name)?;
         // an empty shape is the corrupt case the guard below names; indexing it would panic first
-        let n_embd_head = q_norm_w.shape().first().copied().unwrap_or(0);
+        let n_embd_head = q_norm_info.shape.first().copied().unwrap_or(0);
         let q_w = get_detok_mmap_weight(
             gguf,
             "lfm.layers.2.self_attn.q_proj.weight",
@@ -3204,10 +3307,15 @@ impl DetokenizerWeights {
     /// Load `lfm3a_gen` FSQ + LFM3/LFM2 + ISTFT detokenizer weights.
     /// Supports `a.gen.wav.tfm.*` / `a.gen.wav.*` (upstream `lfm3.py` / `lfm3a-gen.cpp`) and `a.detok.*` tensor schemas.
     fn from_gguf_lfm3a_gen(gguf: &Arc<GgufFile>) -> Result<Self> {
-        let tfm_in_w = MmapWeight::from_gguf(gguf, "a.gen.wav.tfm.in_proj.weight")
-            .or_else(|_| MmapWeight::from_gguf(gguf, "a.gen.wav.tfm_in_proj.weight"))
-            .or_else(|_| MmapWeight::from_gguf(gguf, "a.detok.tfm_in_proj.weight"))
-            .context("loading lfm3a_gen tfm_in_proj.weight")?;
+        let tfm_in_w = MmapWeight::resolve_first(
+            gguf,
+            &[
+                "a.gen.wav.tfm.in_proj.weight",
+                "a.gen.wav.tfm_in_proj.weight",
+                "a.detok.tfm_in_proj.weight",
+            ],
+        )
+        .context("loading lfm3a_gen tfm_in_proj.weight")?;
         let n_embd = tfm_in_w.rows;
         let fsq_proj_dim = tfm_in_w.cols; // 512 or 256
         anyhow::ensure!(
@@ -3215,17 +3323,13 @@ impl DetokenizerWeights {
             "lfm3a_gen detok tfm_in_proj shape [{n_embd}, {fsq_proj_dim}] must be non-empty"
         );
 
-        let tfm_in_b = if gguf.tensors.contains_key("a.gen.wav.tfm.in_proj.bias")
-            || gguf.tensors.contains_key("a.gen.wav.tfm_in_proj.bias")
-            || gguf.tensors.contains_key("a.detok.tfm_in_proj.bias")
-        {
-            gguf.get_tensor("a.gen.wav.tfm.in_proj.bias")
-                .or_else(|_| gguf.get_tensor("a.gen.wav.tfm_in_proj.bias"))
-                .or_else(|_| gguf.get_tensor("a.detok.tfm_in_proj.bias"))?
-                .try_to_f32_vec()?
-        } else {
-            vec![0.0; n_embd]
-        };
+        let tfm_in_b = gguf
+            .load_first_optional_f32_vec(&[
+                "a.gen.wav.tfm.in_proj.bias",
+                "a.gen.wav.tfm_in_proj.bias",
+                "a.detok.tfm_in_proj.bias",
+            ])?
+            .unwrap_or_else(|| vec![0.0; n_embd]);
         anyhow::ensure!(
             tfm_in_b.len() == n_embd,
             "lfm3a_gen detok tfm_in_proj.bias len ({}) mismatch n_embd ({n_embd})",
@@ -3233,11 +3337,15 @@ impl DetokenizerWeights {
         );
 
         let q_first_w = gguf
-            .get_tensor("a.gen.wav.quant.first.out_proj.weight")
-            .or_else(|_| gguf.get_tensor("a.gen.wav.quant_first_out.weight"))
-            .or_else(|_| gguf.get_tensor("a.detok.quant_first_out.weight"))
-            .context("loading lfm3a_gen quant_first_out.weight")?
-            .try_to_f32_vec()?;
+            .load_first_f32_vec(&[
+                "a.gen.wav.quant.first.out_proj.weight",
+                "a.gen.wav.quant_first_out.weight",
+                "a.detok.quant_first_out.weight",
+            ])
+            .context("loading lfm3a_gen quant_first_out.weight")?;
+        let _ = fsq_proj_dim.checked_mul(48).ok_or_else(|| {
+            anyhow::anyhow!("lfm3a_gen detok fsq_proj_dim ({fsq_proj_dim}) * 48 overflows usize")
+        })?;
         let single_fsq_proj = q_first_w.len() == fsq_proj_dim * 48;
         anyhow::ensure!(
             q_first_w.len() == fsq_proj_dim * 16 || single_fsq_proj,
@@ -3246,19 +3354,13 @@ impl DetokenizerWeights {
             fsq_proj_dim * 16,
             fsq_proj_dim * 48
         );
-        let q_first_b = if gguf
-            .tensors
-            .contains_key("a.gen.wav.quant.first.out_proj.bias")
-            || gguf.tensors.contains_key("a.gen.wav.quant_first_out.bias")
-            || gguf.tensors.contains_key("a.detok.quant_first_out.bias")
-        {
-            gguf.get_tensor("a.gen.wav.quant.first.out_proj.bias")
-                .or_else(|_| gguf.get_tensor("a.gen.wav.quant_first_out.bias"))
-                .or_else(|_| gguf.get_tensor("a.detok.quant_first_out.bias"))?
-                .try_to_f32_vec()?
-        } else {
-            vec![0.0; fsq_proj_dim]
-        };
+        let q_first_b = gguf
+            .load_first_optional_f32_vec(&[
+                "a.gen.wav.quant.first.out_proj.bias",
+                "a.gen.wav.quant_first_out.bias",
+                "a.detok.quant_first_out.bias",
+            ])?
+            .unwrap_or_else(|| vec![0.0; fsq_proj_dim]);
         anyhow::ensure!(
             q_first_b.len() == fsq_proj_dim,
             "lfm3a_gen detok quant_first_out.bias len ({}) mismatch fsq_proj_dim ({fsq_proj_dim})",
@@ -3268,38 +3370,26 @@ impl DetokenizerWeights {
         let (q_rest_w, q_rest_b) = if single_fsq_proj {
             (Vec::new(), Vec::new())
         } else {
-            let rw = if gguf
-                .tensors
-                .contains_key("a.gen.wav.quant.rest.out_proj.weight")
-                || gguf.tensors.contains_key("a.gen.wav.quant_rest_out.weight")
-                || gguf.tensors.contains_key("a.detok.quant_rest_out.weight")
-            {
-                gguf.get_tensor("a.gen.wav.quant.rest.out_proj.weight")
-                    .or_else(|_| gguf.get_tensor("a.gen.wav.quant_rest_out.weight"))
-                    .or_else(|_| gguf.get_tensor("a.detok.quant_rest_out.weight"))?
-                    .try_to_f32_vec()?
-            } else {
-                q_first_w.clone()
-            };
+            let rw = gguf
+                .load_first_optional_f32_vec(&[
+                    "a.gen.wav.quant.rest.out_proj.weight",
+                    "a.gen.wav.quant_rest_out.weight",
+                    "a.detok.quant_rest_out.weight",
+                ])?
+                .unwrap_or_else(|| q_first_w.clone());
             anyhow::ensure!(
                 rw.len() == fsq_proj_dim * 16,
                 "lfm3a_gen detok quant_rest_out.weight len ({}) mismatch expected {} ({fsq_proj_dim} * 16)",
                 rw.len(),
                 fsq_proj_dim * 16
             );
-            let rb = if gguf
-                .tensors
-                .contains_key("a.gen.wav.quant.rest.out_proj.bias")
-                || gguf.tensors.contains_key("a.gen.wav.quant_rest_out.bias")
-                || gguf.tensors.contains_key("a.detok.quant_rest_out.bias")
-            {
-                gguf.get_tensor("a.gen.wav.quant.rest.out_proj.bias")
-                    .or_else(|_| gguf.get_tensor("a.gen.wav.quant_rest_out.bias"))
-                    .or_else(|_| gguf.get_tensor("a.detok.quant_rest_out.bias"))?
-                    .try_to_f32_vec()?
-            } else {
-                q_first_b.clone()
-            };
+            let rb = gguf
+                .load_first_optional_f32_vec(&[
+                    "a.gen.wav.quant.rest.out_proj.bias",
+                    "a.gen.wav.quant_rest_out.bias",
+                    "a.detok.quant_rest_out.bias",
+                ])?
+                .unwrap_or_else(|| q_first_b.clone());
             anyhow::ensure!(
                 rb.len() == fsq_proj_dim,
                 "lfm3a_gen detok quant_rest_out.bias len ({}) mismatch fsq_proj_dim ({fsq_proj_dim})",
@@ -3308,19 +3398,13 @@ impl DetokenizerWeights {
             (rw, rb)
         };
 
-        let fsq_table = if gguf
-            .tensors
-            .contains_key("a.gen.wav.quant.first.codebook.weight")
-            || gguf.tensors.contains_key("a.detok.fsq_codebook")
-            || gguf.tensors.contains_key("a.gen.wav.fsq_codebook")
-        {
-            gguf.get_tensor("a.gen.wav.quant.first.codebook.weight")
-                .or_else(|_| gguf.get_tensor("a.detok.fsq_codebook"))
-                .or_else(|_| gguf.get_tensor("a.gen.wav.fsq_codebook"))?
-                .try_to_f32_vec()?
-        } else {
-            build_default_fsq_codebook()
-        };
+        let fsq_table = gguf
+            .load_first_optional_f32_vec(&[
+                "a.gen.wav.quant.first.codebook.weight",
+                "a.detok.fsq_codebook",
+                "a.gen.wav.fsq_codebook",
+            ])?
+            .unwrap_or_else(build_default_fsq_codebook);
         anyhow::ensure!(
             fsq_table.len() >= 256 * 4 && fsq_table.len().is_multiple_of(4),
             "lfm3a_gen detok fsq_codebook len ({}) must be a multiple of 4 and >= 1024",
@@ -3339,12 +3423,13 @@ impl DetokenizerWeights {
         };
         let emb_weight = MmapWeight::from_owned_f32(Vec::new(), 0, n_embd);
 
-        let n_layer = gguf
-            .get_u32("clip.audio_gen.wav.block_count")
-            .or_else(|| gguf.get_u32("clip.detok.block_count"))
-            .or_else(|| gguf.get_u32("clip.audio.detokenizer.block_count"))
-            .map(|v| v as usize)
-            .unwrap_or_else(|| {
+        let n_layer = match gguf.first_typed_u32(&[
+            "clip.audio_gen.wav.block_count",
+            "clip.detok.block_count",
+            "clip.audio.detokenizer.block_count",
+        ])? {
+            Some(v) => v as usize,
+            None => {
                 let counted = (0..256usize)
                     .take_while(|&i| {
                         gguf.tensors
@@ -3361,7 +3446,8 @@ impl DetokenizerWeights {
                     })
                     .count();
                 if counted > 0 { counted } else { 8 }
-            });
+            }
+        };
         anyhow::ensure!(
             (1..=256).contains(&n_layer),
             "lfm3a_gen detok n_layer ({n_layer}) must be in 1..=256"
@@ -3370,30 +3456,28 @@ impl DetokenizerWeights {
         let mut layers = Vec::with_capacity(n_layer);
 
         let mut n_head = gguf
-            .get_u32("clip.audio_gen.wav.attention.head_count")
-            .or_else(|| gguf.get_u32("clip.detok.head_count"))
-            .or_else(|| gguf.get_u32("clip.audio.detokenizer.attention.head_count"))
+            .first_typed_u32(&[
+                "clip.audio_gen.wav.attention.head_count",
+                "clip.detok.head_count",
+                "clip.audio.detokenizer.attention.head_count",
+            ])?
             .unwrap_or(16) as usize;
         anyhow::ensure!(n_head > 0, "lfm3a_gen detok n_head must be > 0");
         let mut n_head_kv = gguf
-            .get_u32("clip.audio_gen.wav.attention.head_count_kv")
-            .or_else(|| gguf.get_u32("clip.detok.head_count_kv"))
-            .or_else(|| gguf.get_u32("clip.audio.detokenizer.attention.head_count_kv"))
-            .or_else(|| {
-                gguf.get_i32_array("clip.audio_gen.wav.attention.head_count_kv")
-                    .or_else(|| gguf.get_i32_array("clip.detok.head_count_kv"))
-                    .or_else(|| {
-                        gguf.get_i32_array("clip.audio.detokenizer.attention.head_count_kv")
-                    })
-                    .and_then(|arr| arr.iter().copied().find(|&v| v > 0).map(|v| v as u32))
-            })
+            .first_typed_u32_or_pos_i32_array(&[
+                "clip.audio_gen.wav.attention.head_count_kv",
+                "clip.detok.head_count_kv",
+                "clip.audio.detokenizer.attention.head_count_kv",
+            ])?
             .unwrap_or(8) as usize;
         anyhow::ensure!(n_head_kv > 0, "lfm3a_gen detok n_head_kv must be > 0");
         let mut n_embd_head = n_embd / n_head;
         let mut ffn_dim = gguf
-            .get_u32("clip.audio_gen.wav.feed_forward_length")
-            .or_else(|| gguf.get_u32("clip.detok.feed_forward_length"))
-            .or_else(|| gguf.get_u32("clip.audio.detokenizer.feed_forward_length"))
+            .first_typed_u32(&[
+                "clip.audio_gen.wav.feed_forward_length",
+                "clip.detok.feed_forward_length",
+                "clip.audio.detokenizer.feed_forward_length",
+            ])?
             .unwrap_or(1792) as usize;
         let mut d_conv = 2usize;
         let mut seen_conv_block = false;
@@ -3405,12 +3489,13 @@ impl DetokenizerWeights {
             let pfx_det = format!("a.detok.blk.{i}");
 
             let operator_norm = gguf
-                .get_tensor(&format!("{pfx_tfm}.ln1.weight"))
-                .or_else(|_| gguf.get_tensor(&format!("{pfx_wav}.ln1.weight")))
-                .or_else(|_| gguf.get_tensor(&format!("{pfx_det}.operator_norm.weight")))
-                .or_else(|_| gguf.get_tensor(&format!("{pfx_det}.ln1.weight")))
-                .with_context(|| format!("loading lfm3a_gen detok block {i} operator_norm"))?
-                .try_to_f32_vec()?;
+                .load_first_f32_vec(&[
+                    format!("{pfx_tfm}.ln1.weight"),
+                    format!("{pfx_wav}.ln1.weight"),
+                    format!("{pfx_det}.operator_norm.weight"),
+                    format!("{pfx_det}.ln1.weight"),
+                ])
+                .with_context(|| format!("loading lfm3a_gen detok block {i} operator_norm"))?;
             anyhow::ensure!(
                 operator_norm.len() == n_embd,
                 "lfm3a_gen detok block {i} operator_norm len ({}) mismatch n_embd ({n_embd})",
@@ -3420,32 +3505,30 @@ impl DetokenizerWeights {
             let post_attn_tfm = format!("{pfx_tfm}.attn_post_norm.weight");
             let post_attn_wav = format!("{pfx_wav}.attn_post_norm.weight");
             let post_attn_det = format!("{pfx_det}.attn_post_norm.weight");
-            let attn_post_norm = if gguf.tensors.contains_key(&post_attn_tfm)
-                || gguf.tensors.contains_key(&post_attn_wav)
-                || gguf.tensors.contains_key(&post_attn_det)
-            {
-                let v = gguf
-                    .get_tensor(&post_attn_tfm)
-                    .or_else(|_| gguf.get_tensor(&post_attn_wav))
-                    .or_else(|_| gguf.get_tensor(&post_attn_det))?
-                    .try_to_f32_vec()?;
-                anyhow::ensure!(
-                    v.len() == n_embd,
-                    "lfm3a_gen detok block {i} attn_post_norm len ({}) mismatch n_embd ({n_embd})",
-                    v.len()
-                );
-                Some(v)
-            } else {
-                None
+            let attn_post_norm = match gguf.load_first_optional_f32_vec(&[
+                post_attn_tfm,
+                post_attn_wav,
+                post_attn_det,
+            ])? {
+                Some(v) => {
+                    anyhow::ensure!(
+                        v.len() == n_embd,
+                        "lfm3a_gen detok block {i} attn_post_norm len ({}) mismatch n_embd ({n_embd})",
+                        v.len()
+                    );
+                    Some(v)
+                }
+                None => None,
             };
 
             let ffn_norm = gguf
-                .get_tensor(&format!("{pfx_tfm}.ln2.weight"))
-                .or_else(|_| gguf.get_tensor(&format!("{pfx_wav}.ln2.weight")))
-                .or_else(|_| gguf.get_tensor(&format!("{pfx_det}.ffn_norm.weight")))
-                .or_else(|_| gguf.get_tensor(&format!("{pfx_det}.ln2.weight")))
-                .with_context(|| format!("loading lfm3a_gen detok block {i} ffn_norm"))?
-                .try_to_f32_vec()?;
+                .load_first_f32_vec(&[
+                    format!("{pfx_tfm}.ln2.weight"),
+                    format!("{pfx_wav}.ln2.weight"),
+                    format!("{pfx_det}.ffn_norm.weight"),
+                    format!("{pfx_det}.ln2.weight"),
+                ])
+                .with_context(|| format!("loading lfm3a_gen detok block {i} ffn_norm"))?;
             anyhow::ensure!(
                 ffn_norm.len() == n_embd,
                 "lfm3a_gen detok block {i} ffn_norm len ({}) mismatch n_embd ({n_embd})",
@@ -3455,40 +3538,52 @@ impl DetokenizerWeights {
             let post_ffn_tfm = format!("{pfx_tfm}.ffn_post_norm.weight");
             let post_ffn_wav = format!("{pfx_wav}.ffn_post_norm.weight");
             let post_ffn_det = format!("{pfx_det}.ffn_post_norm.weight");
-            let ffn_post_norm = if gguf.tensors.contains_key(&post_ffn_tfm)
-                || gguf.tensors.contains_key(&post_ffn_wav)
-                || gguf.tensors.contains_key(&post_ffn_det)
-            {
-                let v = gguf
-                    .get_tensor(&post_ffn_tfm)
-                    .or_else(|_| gguf.get_tensor(&post_ffn_wav))
-                    .or_else(|_| gguf.get_tensor(&post_ffn_det))?
-                    .try_to_f32_vec()?;
-                anyhow::ensure!(
-                    v.len() == n_embd,
-                    "lfm3a_gen detok block {i} ffn_post_norm len ({}) mismatch n_embd ({n_embd})",
-                    v.len()
-                );
-                Some(v)
-            } else {
-                None
+            let ffn_post_norm = match gguf.load_first_optional_f32_vec(&[
+                post_ffn_tfm,
+                post_ffn_wav,
+                post_ffn_det,
+            ])? {
+                Some(v) => {
+                    anyhow::ensure!(
+                        v.len() == n_embd,
+                        "lfm3a_gen detok block {i} ffn_post_norm len ({}) mismatch n_embd ({n_embd})",
+                        v.len()
+                    );
+                    Some(v)
+                }
+                None => None,
             };
 
-            let ffn_w1 = MmapWeight::from_gguf(gguf, &format!("{pfx_tfm}.ffn_gate.weight"))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_wav}.ffn_gate.weight")))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.w1.weight")))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.ffn_gate.weight")))
-                .with_context(|| format!("loading lfm3a_gen detok block {i} ffn_w1"))?;
-            let ffn_w2 = MmapWeight::from_gguf(gguf, &format!("{pfx_tfm}.ffn_down.weight"))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_wav}.ffn_down.weight")))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.w2.weight")))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.ffn_down.weight")))
-                .with_context(|| format!("loading lfm3a_gen detok block {i} ffn_w2"))?;
-            let ffn_w3 = MmapWeight::from_gguf(gguf, &format!("{pfx_tfm}.ffn_up.weight"))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_wav}.ffn_up.weight")))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.w3.weight")))
-                .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.ffn_up.weight")))
-                .with_context(|| format!("loading lfm3a_gen detok block {i} ffn_w3"))?;
+            let ffn_w1 = MmapWeight::resolve_first(
+                gguf,
+                &[
+                    format!("{pfx_tfm}.ffn_gate.weight"),
+                    format!("{pfx_wav}.ffn_gate.weight"),
+                    format!("{pfx_det}.w1.weight"),
+                    format!("{pfx_det}.ffn_gate.weight"),
+                ],
+            )
+            .with_context(|| format!("loading lfm3a_gen detok block {i} ffn_w1"))?;
+            let ffn_w2 = MmapWeight::resolve_first(
+                gguf,
+                &[
+                    format!("{pfx_tfm}.ffn_down.weight"),
+                    format!("{pfx_wav}.ffn_down.weight"),
+                    format!("{pfx_det}.w2.weight"),
+                    format!("{pfx_det}.ffn_down.weight"),
+                ],
+            )
+            .with_context(|| format!("loading lfm3a_gen detok block {i} ffn_w2"))?;
+            let ffn_w3 = MmapWeight::resolve_first(
+                gguf,
+                &[
+                    format!("{pfx_tfm}.ffn_up.weight"),
+                    format!("{pfx_wav}.ffn_up.weight"),
+                    format!("{pfx_det}.w3.weight"),
+                    format!("{pfx_det}.ffn_up.weight"),
+                ],
+            )
+            .with_context(|| format!("loading lfm3a_gen detok block {i} ffn_w3"))?;
             if i == 0 {
                 ffn_dim = ffn_w1.rows;
             }
@@ -3514,13 +3609,9 @@ impl DetokenizerWeights {
 
             if is_conv_block {
                 layer_is_conv.push(true);
-                let dw_t = gguf
-                    .get_tensor(&conv_dw_tfm)
-                    .or_else(|_| gguf.get_tensor(&conv_dw_wav))
-                    .or_else(|_| gguf.get_tensor(&conv_dw_det1))
-                    .or_else(|_| gguf.get_tensor(&conv_dw_det2))
+                let conv_w = gguf
+                    .load_first_f32_vec(&[&conv_dw_tfm, &conv_dw_wav, &conv_dw_det1, &conv_dw_det2])
                     .with_context(|| format!("loading lfm3a_gen detok block {i} conv_dw"))?;
-                let conv_w = dw_t.try_to_f32_vec()?;
                 anyhow::ensure!(
                     conv_w.len() >= n_embd && conv_w.len().is_multiple_of(n_embd),
                     "lfm3a_gen detok block {i} conv_dw len ({}) must be a positive multiple of n_embd ({n_embd})",
@@ -3537,13 +3628,16 @@ impl DetokenizerWeights {
                         "lfm3a_gen detok block {i} ShortConv d_conv ({blk_d_conv}) mismatch earlier ShortConv block ({d_conv})"
                     );
                 }
-                let in_proj = MmapWeight::from_gguf(gguf, &format!("{pfx_tfm}.conv_pw1.weight"))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_wav}.conv_pw1.weight")))
-                    .or_else(|_| {
-                        MmapWeight::from_gguf(gguf, &format!("{pfx_det}.shortconv.in_proj.weight"))
-                    })
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.conv_pw1.weight")))
-                    .with_context(|| format!("loading lfm3a_gen detok block {i} conv_in_proj"))?;
+                let in_proj = MmapWeight::resolve_first(
+                    gguf,
+                    &[
+                        format!("{pfx_tfm}.conv_pw1.weight"),
+                        format!("{pfx_wav}.conv_pw1.weight"),
+                        format!("{pfx_det}.shortconv.in_proj.weight"),
+                        format!("{pfx_det}.conv_pw1.weight"),
+                    ],
+                )
+                .with_context(|| format!("loading lfm3a_gen detok block {i} conv_in_proj"))?;
                 anyhow::ensure!(
                     in_proj.rows == 3 * n_embd && in_proj.cols == n_embd,
                     "lfm3a_gen detok block {i} conv_in_proj shape [{}, {}] mismatch expected [{}, {n_embd}]",
@@ -3551,13 +3645,16 @@ impl DetokenizerWeights {
                     in_proj.cols,
                     3 * n_embd
                 );
-                let out_proj = MmapWeight::from_gguf(gguf, &format!("{pfx_tfm}.conv_pw2.weight"))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_wav}.conv_pw2.weight")))
-                    .or_else(|_| {
-                        MmapWeight::from_gguf(gguf, &format!("{pfx_det}.shortconv.out_proj.weight"))
-                    })
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.conv_pw2.weight")))
-                    .with_context(|| format!("loading lfm3a_gen detok block {i} conv_out_proj"))?;
+                let out_proj = MmapWeight::resolve_first(
+                    gguf,
+                    &[
+                        format!("{pfx_tfm}.conv_pw2.weight"),
+                        format!("{pfx_wav}.conv_pw2.weight"),
+                        format!("{pfx_det}.shortconv.out_proj.weight"),
+                        format!("{pfx_det}.conv_pw2.weight"),
+                    ],
+                )
+                .with_context(|| format!("loading lfm3a_gen detok block {i} conv_out_proj"))?;
                 anyhow::ensure!(
                     out_proj.rows == n_embd && out_proj.cols == n_embd,
                     "lfm3a_gen detok block {i} conv_out_proj shape [{}, {}] mismatch expected [{n_embd}, {n_embd}]",
@@ -3587,19 +3684,21 @@ impl DetokenizerWeights {
             } else {
                 layer_is_conv.push(false);
                 let q_norm = gguf
-                    .get_tensor(&format!("{pfx_tfm}.attn_q_norm.weight"))
-                    .or_else(|_| gguf.get_tensor(&format!("{pfx_wav}.attn_q_norm.weight")))
-                    .or_else(|_| gguf.get_tensor(&format!("{pfx_det}.q_norm.weight")))
-                    .or_else(|_| gguf.get_tensor(&format!("{pfx_det}.attn_q_norm.weight")))
-                    .with_context(|| format!("loading lfm3a_gen detok block {i} q_norm"))?
-                    .try_to_f32_vec()?;
+                    .load_first_f32_vec(&[
+                        format!("{pfx_tfm}.attn_q_norm.weight"),
+                        format!("{pfx_wav}.attn_q_norm.weight"),
+                        format!("{pfx_det}.q_norm.weight"),
+                        format!("{pfx_det}.attn_q_norm.weight"),
+                    ])
+                    .with_context(|| format!("loading lfm3a_gen detok block {i} q_norm"))?;
                 let k_norm = gguf
-                    .get_tensor(&format!("{pfx_tfm}.attn_k_norm.weight"))
-                    .or_else(|_| gguf.get_tensor(&format!("{pfx_wav}.attn_k_norm.weight")))
-                    .or_else(|_| gguf.get_tensor(&format!("{pfx_det}.k_norm.weight")))
-                    .or_else(|_| gguf.get_tensor(&format!("{pfx_det}.attn_k_norm.weight")))
-                    .with_context(|| format!("loading lfm3a_gen detok block {i} k_norm"))?
-                    .try_to_f32_vec()?;
+                    .load_first_f32_vec(&[
+                        format!("{pfx_tfm}.attn_k_norm.weight"),
+                        format!("{pfx_wav}.attn_k_norm.weight"),
+                        format!("{pfx_det}.k_norm.weight"),
+                        format!("{pfx_det}.attn_k_norm.weight"),
+                    ])
+                    .with_context(|| format!("loading lfm3a_gen detok block {i} k_norm"))?;
                 anyhow::ensure!(
                     !q_norm.is_empty() && q_norm.len() == k_norm.len(),
                     "lfm3a_gen detok block {i} q_norm/k_norm len ({}, {}) must be non-empty and equal",
@@ -3608,26 +3707,46 @@ impl DetokenizerWeights {
                 );
                 let blk_head_dim = q_norm.len();
 
-                let wq = MmapWeight::from_gguf(gguf, &format!("{pfx_tfm}.attn_q.weight"))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_wav}.attn_q.weight")))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.wq.weight")))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.attn_q.weight")))
-                    .with_context(|| format!("loading lfm3a_gen detok block {i} wq"))?;
-                let wk = MmapWeight::from_gguf(gguf, &format!("{pfx_tfm}.attn_k.weight"))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_wav}.attn_k.weight")))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.wk.weight")))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.attn_k.weight")))
-                    .with_context(|| format!("loading lfm3a_gen detok block {i} wk"))?;
-                let wv = MmapWeight::from_gguf(gguf, &format!("{pfx_tfm}.attn_v.weight"))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_wav}.attn_v.weight")))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.wv.weight")))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.attn_v.weight")))
-                    .with_context(|| format!("loading lfm3a_gen detok block {i} wv"))?;
-                let wo = MmapWeight::from_gguf(gguf, &format!("{pfx_tfm}.attn_out.weight"))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_wav}.attn_out.weight")))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.wo.weight")))
-                    .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx_det}.attn_out.weight")))
-                    .with_context(|| format!("loading lfm3a_gen detok block {i} wo"))?;
+                let wq = MmapWeight::resolve_first(
+                    gguf,
+                    &[
+                        format!("{pfx_tfm}.attn_q.weight"),
+                        format!("{pfx_wav}.attn_q.weight"),
+                        format!("{pfx_det}.wq.weight"),
+                        format!("{pfx_det}.attn_q.weight"),
+                    ],
+                )
+                .with_context(|| format!("loading lfm3a_gen detok block {i} wq"))?;
+                let wk = MmapWeight::resolve_first(
+                    gguf,
+                    &[
+                        format!("{pfx_tfm}.attn_k.weight"),
+                        format!("{pfx_wav}.attn_k.weight"),
+                        format!("{pfx_det}.wk.weight"),
+                        format!("{pfx_det}.attn_k.weight"),
+                    ],
+                )
+                .with_context(|| format!("loading lfm3a_gen detok block {i} wk"))?;
+                let wv = MmapWeight::resolve_first(
+                    gguf,
+                    &[
+                        format!("{pfx_tfm}.attn_v.weight"),
+                        format!("{pfx_wav}.attn_v.weight"),
+                        format!("{pfx_det}.wv.weight"),
+                        format!("{pfx_det}.attn_v.weight"),
+                    ],
+                )
+                .with_context(|| format!("loading lfm3a_gen detok block {i} wv"))?;
+                let wo = MmapWeight::resolve_first(
+                    gguf,
+                    &[
+                        format!("{pfx_tfm}.attn_out.weight"),
+                        format!("{pfx_wav}.attn_out.weight"),
+                        format!("{pfx_det}.wo.weight"),
+                        format!("{pfx_det}.attn_out.weight"),
+                    ],
+                )
+                .with_context(|| format!("loading lfm3a_gen detok block {i} wo"))?;
                 anyhow::ensure!(
                     wq.cols == n_embd
                         && wq.rows >= blk_head_dim
@@ -3678,23 +3797,22 @@ impl DetokenizerWeights {
                 let gate_tfm = format!("{pfx_tfm}.attn_gate.weight");
                 let gate_wav = format!("{pfx_wav}.attn_gate.weight");
                 let gate_det = format!("{pfx_det}.attn_gate.weight");
-                let attn_gate = if gguf.tensors.contains_key(&gate_tfm)
-                    || gguf.tensors.contains_key(&gate_wav)
-                    || gguf.tensors.contains_key(&gate_det)
-                {
-                    let gw = MmapWeight::from_gguf(gguf, &gate_tfm)
-                        .or_else(|_| MmapWeight::from_gguf(gguf, &gate_wav))
-                        .or_else(|_| MmapWeight::from_gguf(gguf, &gate_det))?;
-                    anyhow::ensure!(
-                        gw.cols == n_embd && (gw.rows == n_head || gw.rows == n_head * n_embd_head),
-                        "lfm3a_gen detok block {i} attn_gate shape [{}, {}] invalid (expected [{n_head}, {n_embd}] or [{}, {n_embd}])",
-                        gw.rows,
-                        gw.cols,
-                        n_head * n_embd_head
-                    );
-                    Some(gw)
-                } else {
-                    None
+                let attn_gate = match MmapWeight::resolve_first_optional(
+                    gguf,
+                    &[gate_tfm, gate_wav, gate_det],
+                )? {
+                    Some(gw) => {
+                        anyhow::ensure!(
+                            gw.cols == n_embd
+                                && (gw.rows == n_head || gw.rows == n_head * n_embd_head),
+                            "lfm3a_gen detok block {i} attn_gate shape [{}, {}] invalid (expected [{n_head}, {n_embd}] or [{}, {n_embd}])",
+                            gw.rows,
+                            gw.cols,
+                            n_head * n_embd_head
+                        );
+                        Some(gw)
+                    }
+                    None => None,
                 };
 
                 layers.push(DetokLayerWeights {
@@ -3719,83 +3837,123 @@ impl DetokenizerWeights {
             }
         }
 
+        if !seen_attn_block {
+            anyhow::ensure!(
+                n_head > 0 && n_embd.is_multiple_of(n_head),
+                "lfm3a_gen detok n_embd ({n_embd}) must be divisible by n_head ({n_head})"
+            );
+            n_embd_head = n_embd / n_head;
+        }
         anyhow::ensure!(
             n_head > 0 && n_head_kv > 0 && n_embd_head > 0 && n_head.is_multiple_of(n_head_kv),
             "lfm3a_gen detok head geometry invalid: n_head={n_head}, n_head_kv={n_head_kv}, n_embd_head={n_embd_head}"
         );
+        check_head_dim_bounds(n_embd_head, HeadDimBounds::CPU, "lfm3a_gen detok")?;
 
         let output_norm = gguf
-            .get_tensor("a.gen.wav.tfm.output_norm.weight")
-            .or_else(|_| gguf.get_tensor("a.gen.wav.tfm_output_norm.weight"))
-            .or_else(|_| gguf.get_tensor("a.detok.output_norm.weight"))
-            .or_else(|_| gguf.get_tensor("a.detok.tfm_output_norm.weight"))
-            .context("loading lfm3a_gen detok output_norm.weight")?
-            .try_to_f32_vec()?;
+            .load_first_f32_vec(&[
+                "a.gen.wav.tfm.output_norm.weight",
+                "a.gen.wav.tfm_output_norm.weight",
+                "a.detok.output_norm.weight",
+                "a.detok.tfm_output_norm.weight",
+            ])
+            .context("loading lfm3a_gen detok output_norm.weight")?;
         anyhow::ensure!(
             output_norm.len() == n_embd,
             "lfm3a_gen detok output_norm len ({}) mismatch n_embd ({n_embd})",
             output_norm.len()
         );
-        let lin_w = MmapWeight::from_gguf(gguf, "a.gen.wav.tfm.out_proj.weight")
-            .or_else(|_| MmapWeight::from_gguf(gguf, "a.gen.wav.tfm_out_proj.weight"))
-            .or_else(|_| MmapWeight::from_gguf(gguf, "a.detok.lin.weight"))
-            .or_else(|_| MmapWeight::from_gguf(gguf, "a.detok.tfm_out_proj.weight"))
-            .context("loading lfm3a_gen detok lin.weight")?;
+        let lin_w = MmapWeight::resolve_first(
+            gguf,
+            &[
+                "a.gen.wav.tfm.out_proj.weight",
+                "a.gen.wav.tfm_out_proj.weight",
+                "a.detok.lin.weight",
+                "a.detok.tfm_out_proj.weight",
+            ],
+        )
+        .context("loading lfm3a_gen detok lin.weight")?;
         let lin_b = gguf
-            .get_tensor("a.gen.wav.tfm.out_proj.bias")
-            .or_else(|_| gguf.get_tensor("a.gen.wav.tfm_out_proj.bias"))
-            .or_else(|_| gguf.get_tensor("a.detok.lin.bias"))
-            .or_else(|_| gguf.get_tensor("a.detok.tfm_out_proj.bias"))
-            .context("loading lfm3a_gen detok lin.bias")?
-            .try_to_f32_vec()?;
+            .load_first_f32_vec(&[
+                "a.gen.wav.tfm.out_proj.bias",
+                "a.gen.wav.tfm_out_proj.bias",
+                "a.detok.lin.bias",
+                "a.detok.tfm_out_proj.bias",
+            ])
+            .context("loading lfm3a_gen detok lin.bias")?;
 
         let n_fft = gguf
-            .get_u32("clip.audio_gen.wav.n_fft")
-            .or_else(|| gguf.get_u32("clip.detok.n_fft"))
-            .or_else(|| gguf.get_u32("clip.audio.detokenizer.n_fft"))
+            .first_typed_u32(&[
+                "clip.audio_gen.wav.n_fft",
+                "clip.detok.n_fft",
+                "clip.audio.detokenizer.n_fft",
+            ])?
             .unwrap_or(1280) as usize;
         let hop_length = gguf
-            .get_u32("clip.audio_gen.wav.hop_length")
-            .or_else(|| gguf.get_u32("clip.detok.hop_length"))
-            .or_else(|| gguf.get_u32("clip.audio.detokenizer.hop_length"))
+            .first_typed_u32(&[
+                "clip.audio_gen.wav.hop_length",
+                "clip.detok.hop_length",
+                "clip.audio.detokenizer.hop_length",
+            ])?
             .unwrap_or(320) as usize;
         let swa_window_size = gguf
-            .get_u32("clip.audio_gen.wav.window_size")
-            .or_else(|| gguf.get_u32("clip.detok.sliding_window"))
-            .or_else(|| gguf.get_u32("clip.audio.detokenizer.sliding_window"))
+            .first_typed_u32(&[
+                "clip.audio_gen.wav.window_size",
+                "clip.detok.sliding_window",
+                "clip.audio.detokenizer.sliding_window",
+            ])?
             .unwrap_or(30) as usize;
         anyhow::ensure!(
-            n_fft >= 2 && n_fft.is_multiple_of(2) && hop_length > 0 && hop_length <= n_fft,
-            "lfm3a_gen detok STFT params invalid: n_fft={n_fft}, hop_length={hop_length}"
+            (2..=65536).contains(&n_fft)
+                && n_fft.is_multiple_of(2)
+                && hop_length > 0
+                && hop_length <= n_fft,
+            "lfm3a_gen detok STFT params invalid: n_fft={n_fft} (expected even 2..=65536), hop_length={hop_length}"
         );
         anyhow::ensure!(
             (1..=4096).contains(&swa_window_size),
             "lfm3a_gen detok swa_window_size ({swa_window_size}) must be in 1..=4096"
         );
-        let single_frame_bins = (n_fft / 2 + 1) * 2;
+        let single_frame_bins = (n_fft / 2 + 1).checked_mul(2).ok_or_else(|| {
+            anyhow::anyhow!("lfm3a_gen detok single_frame_bins overflows usize for n_fft={n_fft}")
+        })?;
+        let six_frame_bins = single_frame_bins.checked_mul(6).ok_or_else(|| {
+            anyhow::anyhow!("lfm3a_gen detok multi-frame bins overflows usize for n_fft={n_fft}")
+        })?;
         anyhow::ensure!(
             lin_w.cols == n_embd
                 && lin_b.len() == lin_w.rows
-                && (lin_w.rows == single_frame_bins || lin_w.rows == 6 * single_frame_bins),
-            "lfm3a_gen detok lin_w [{}, {}] / lin_b ({}) mismatch expected [{single_frame_bins} or {}, {n_embd}]",
+                && (lin_w.rows == single_frame_bins || lin_w.rows == six_frame_bins),
+            "lfm3a_gen detok lin_w [{}, {}] / lin_b ({}) mismatch expected [{single_frame_bins} or {six_frame_bins}, {n_embd}]",
             lin_w.rows,
             lin_w.cols,
-            lin_b.len(),
-            6 * single_frame_bins
+            lin_b.len()
         );
+        let (_kv_size, _conv_buf_size) = checked_detokenizer_state_buf_sizes(
+            swa_window_size,
+            n_head_kv,
+            n_embd_head,
+            d_conv,
+            n_embd,
+            "lfm3a_gen detok",
+        )?;
         let rms_norm_eps = gguf
-            .get_f32("clip.audio_gen.wav.attention.layer_norm_epsilon")
-            .or_else(|| gguf.get_f32("clip.detok.layer_norm_epsilon"))
-            .or_else(|| gguf.get_f32("clip.audio.detokenizer.attention.layer_norm_rms_epsilon"))
+            .first_typed_f32(&[
+                "clip.audio_gen.wav.attention.layer_norm_epsilon",
+                "clip.detok.layer_norm_epsilon",
+                "clip.audio.detokenizer.attention.layer_norm_rms_epsilon",
+            ])?
             .unwrap_or(1e-5);
         anyhow::ensure!(
             rms_norm_eps.is_finite() && rms_norm_eps > 0.0,
             "lfm3a_gen detok rms_norm_eps ({rms_norm_eps}) must be finite and > 0"
         );
         let rope_freq_base = gguf
-            .get_f32("clip.audio_gen.wav.rope.freq_base")
-            .or_else(|| gguf.get_f32("clip.detok.rope.freq_base"))
-            .or_else(|| gguf.get_f32("clip.audio.detokenizer.rope.freq_base"))
+            .first_typed_f32(&[
+                "clip.audio_gen.wav.rope.freq_base",
+                "clip.detok.rope.freq_base",
+                "clip.audio.detokenizer.rope.freq_base",
+            ])?
             .unwrap_or(1_000_000.0);
         anyhow::ensure!(
             rope_freq_base.is_finite() && rope_freq_base > 0.0,
@@ -3849,10 +4007,18 @@ impl DetokenizerState {
     pub fn new(cfg: &DetokenizerConfig) -> Self {
         let mut conv_bufs = Vec::new();
         let mut attn_kv = Vec::new();
-        let kv_size = cfg.swa_window_size * cfg.n_head_kv * cfg.n_embd_head;
+        let (kv_size, conv_buf_size) = checked_detokenizer_state_buf_sizes(
+            cfg.swa_window_size,
+            cfg.n_head_kv,
+            cfg.n_embd_head,
+            cfg.d_conv,
+            cfg.n_embd,
+            "DetokenizerState",
+        )
+        .expect("DetokenizerState buffer size overflow");
         for &is_conv in &cfg.layer_is_conv {
             if is_conv {
-                conv_bufs.push(vec![0.0; cfg.d_conv * cfg.n_embd]);
+                conv_bufs.push(vec![0.0; conv_buf_size]);
                 attn_kv.push(None);
             } else {
                 conv_bufs.push(vec![]); // placeholder
@@ -5792,6 +5958,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn detokenizer_state_new_panics_on_size_overflow() {
+        let base_cfg = DetokenizerConfig {
+            n_layer: 1,
+            n_embd: 8,
+            n_head: 2,
+            n_head_kv: 2,
+            n_embd_head: 4,
+            ffn_dim: 16,
+            d_conv: 2,
+            rms_norm_eps: 1e-5,
+            rope_freq_base: 10_000.0,
+            swa_window_size: 4,
+            n_codes: 8,
+            n_fft: 64,
+            hop_length: 16,
+            sample_rate: 16_000,
+            layer_is_conv: vec![false],
+        };
+
+        let mut kv_overflow = base_cfg.clone();
+        kv_overflow.swa_window_size = usize::MAX;
+        let kv_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = DetokenizerState::new(&kv_overflow);
+        }));
+        let Err(kv_err) = kv_res else {
+            panic!("overflowing kv_size must panic");
+        };
+        let kv_msg = kv_err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| kv_err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(kv_msg.contains("kv_size overflows usize"), "{kv_msg}");
+
+        let mut conv_overflow = base_cfg;
+        conv_overflow.layer_is_conv = vec![true];
+        conv_overflow.d_conv = usize::MAX;
+        let conv_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = DetokenizerState::new(&conv_overflow);
+        }));
+        let Err(conv_err) = conv_res else {
+            panic!("overflowing conv_buf_size must panic");
+        };
+        let conv_msg = conv_err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| conv_err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            conv_msg.contains("conv_buf_size overflows usize"),
+            "{conv_msg}"
+        );
+    }
+
+    #[test]
     fn validate_detokenizer_dims_rejects_zero_and_misaligned_dims() {
         assert_eq!(
             validate_detokenizer_dims(512, 64, 512, 256, 1024, HeadDimBounds::WGPU).unwrap(),
@@ -6405,21 +6626,50 @@ pub(crate) mod tests {
         assert!(validate_detokenizer_gguf_tensors(&valid_blk, &detok_cfg, false).is_err());
         assert!(validate_detokenizer_gguf_tensors(&valid_blk, &detok_cfg, true).is_ok());
 
-        // Mismatched conv projection matrix shape fails upfront.
+        // Mismatched conv projection matrix shape fails upfront naming the tensor.
         let bad_conv = build_minimal_detokenizer_gguf(8, 4, 2, 1, 16, false, |name, dims, _| {
             if name == "lfm.layers.0.conv.in_proj.weight" {
                 *dims = vec![8, 8];
             }
         });
-        assert!(validate_detokenizer_gguf_tensors(&bad_conv, &detok_cfg, false).is_err());
+        let bad_conv_err = format!(
+            "{:#}",
+            validate_detokenizer_gguf_tensors(&bad_conv, &detok_cfg, false)
+                .expect_err("mismatched conv shape must fail")
+        );
+        assert!(
+            bad_conv_err.contains("lfm.layers.0.conv.in_proj.weight"),
+            "{bad_conv_err}"
+        );
 
-        // Mismatched lin.bias length fails upfront.
+        // blk.* alias error reports the actual GGUF tensor name rather than lfm.layers.* template.
+        let bad_blk_conv = build_minimal_detokenizer_gguf(8, 4, 2, 1, 16, true, |name, dims, _| {
+            if name == "blk.0.shortconv.in_proj.weight" {
+                *dims = vec![8, 8];
+            }
+        });
+        let bad_blk_err = format!(
+            "{:#}",
+            validate_detokenizer_gguf_tensors(&bad_blk_conv, &detok_cfg, true)
+                .expect_err("mismatched blk alias conv shape must fail")
+        );
+        assert!(
+            bad_blk_err.contains("blk.0.shortconv.in_proj.weight"),
+            "{bad_blk_err}"
+        );
+
+        // Mismatched lin.bias length fails upfront naming `lin.bias`.
         let bad_bias = build_minimal_detokenizer_gguf(8, 4, 2, 1, 16, false, |name, dims, _| {
             if name == "lin.bias" {
                 *dims = vec![4];
             }
         });
-        assert!(validate_detokenizer_gguf_tensors(&bad_bias, &detok_cfg, false).is_err());
+        let bad_bias_err = format!(
+            "{:#}",
+            validate_detokenizer_gguf_tensors(&bad_bias, &detok_cfg, false)
+                .expect_err("mismatched lin.bias must fail")
+        );
+        assert!(bad_bias_err.contains("lin.bias"), "{bad_bias_err}");
 
         // Unsupported GGML placeholder type Q2_K (10 -> size_bytes=0) and I32 (26) rejected upfront
         // on detokenizer layer weights as well.
@@ -6459,5 +6709,250 @@ pub(crate) mod tests {
             validate_depthformer_gguf_tensors(&q2k_df, &df_cfg, &dec_cfg, true).unwrap_err()
         );
         assert!(q2k_err.contains("unsupported GGML type 10"), "{q2k_err}");
+
+        // Corrupt primary candidate in lfm3a_gen must error on `a.gen.code.proj_in.weight` (I32)
+        // instead of falling back to alias.
+        let corrupt_primary = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "clip")
+                .kv_bool("clip.has_audio_encoder", true)
+                .kv_bool("clip.has_gen_audio_encoder", true)
+                .kv_str("clip.gen.audio.projector_type", "lfm3a_gen")
+                .kv_u32("clip.gen.audio.block_count", 1)
+                .kv_u32("clip.gen.audio.embedding_length", 4)
+                .kv_f32("clip.gen.audio.attention.layer_norm_epsilon", 1e-5)
+                .tensor("a.gen.code.proj_in.weight", &[4, 4], 26, vec![0u8; 64])
+                .tensor_f32("a.gen.code.in_proj.weight", &[4, 4], &[0.01; 16])
+                .build(),
+        );
+        let corrupt_err = format!(
+            "{:#}",
+            AudioDecoderWeights::from_gguf(&corrupt_primary)
+                .err()
+                .expect("I32 proj_in.weight must error")
+        );
+        assert!(
+            corrupt_err.contains("a.gen.code.proj_in.weight") && corrupt_err.contains("I32"),
+            "{corrupt_err}"
+        );
+
+        // R8-G3b/c: Mistyped metadata and odd `head_dim` (`!seen_attn_block`) in `lfm3a_gen` fail cleanly.
+        let bad_meta = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "clip")
+                .kv_bool("clip.has_audio_encoder", true)
+                .kv_bool("clip.has_gen_audio_encoder", true)
+                .kv_str("clip.gen.audio.projector_type", "lfm3a_gen")
+                .kv_str("clip.gen.audio.block_count", "not_a_u32")
+                .build(),
+        );
+        let bad_meta_err = format!(
+            "{:#}",
+            AudioDecoderWeights::from_gguf(&bad_meta)
+                .err()
+                .expect("mistyped block_count must error")
+        );
+        assert!(
+            bad_meta_err.contains("must be stored as a u32"),
+            "{bad_meta_err}"
+        );
+
+        let odd_hd = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "clip")
+                .kv_bool("clip.has_audio_encoder", true)
+                .kv_bool("clip.has_gen_audio_encoder", true)
+                .kv_str("clip.gen.audio.projector_type", "lfm3a_gen")
+                .kv_u32("clip.gen.audio.block_count", 1)
+                .kv_u32("clip.gen.audio.embedding_length", 6)
+                .kv_u32("clip.gen.audio.attention.head_count", 2)
+                .kv_u32("clip.gen.audio.attention.head_count_kv", 1)
+                .kv_u32("clip.audio_gen.code.num_codebooks", 1)
+                .kv_u32("clip.audio_gen.code.vocab_size", 4)
+                .kv_f32("clip.gen.audio.attention.layer_norm_epsilon", 1e-5)
+                .tensor_f32("a.gen.code.proj_in.weight", &[6, 6], &[0.01; 36])
+                .tensor_f32("a.gen.code.blk.0.ln1.weight", &[6], &[1.0; 6])
+                .tensor_f32("a.gen.code.blk.0.ln2.weight", &[6], &[1.0; 6])
+                .tensor_f32("a.gen.code.blk.0.ffn_gate.weight", &[6, 8], &[0.01; 48])
+                .tensor_f32("a.gen.code.blk.0.ffn_down.weight", &[8, 6], &[0.01; 48])
+                .tensor_f32("a.gen.code.blk.0.ffn_up.weight", &[6, 8], &[0.01; 48])
+                .tensor_f32(
+                    "a.gen.blk.0.shortconv.in_proj.weight",
+                    &[6, 18],
+                    &[0.01; 108],
+                )
+                .tensor_f32(
+                    "a.gen.blk.0.shortconv.out_proj.weight",
+                    &[6, 6],
+                    &[0.01; 36],
+                )
+                .tensor_f32("a.gen.blk.0.shortconv.conv.weight", &[3, 6], &[0.01; 18])
+                .build(),
+        );
+        let odd_hd_err = format!(
+            "{:#}",
+            AudioDecoderWeights::from_gguf(&odd_hd)
+                .err()
+                .expect("odd head_dim=3 must fail")
+        );
+        assert!(odd_hd_err.contains("multiple of 2"), "{odd_hd_err}");
+
+        // R10-G7a: DetokenizerWeights::from_gguf n_fft upper bound + wrapping u32 cases,
+        // odd detok head_dim, conv/fsq shape bounds, and AudioDecoderWeights qkv_proj bounds.
+        let build_tiny_detok = |n_embd: usize,
+                                n_head: usize,
+                                n_head_kv: usize,
+                                n_fft: u32,
+                                hop_length: u32,
+                                bad_conv_in_rows: Option<usize>,
+                                bad_fsq_out_len: Option<usize>| {
+            let conv_in_rows = bad_conv_in_rows.unwrap_or(3 * n_embd);
+            let fsq_out_len = bad_fsq_out_len.unwrap_or(16 * 4);
+            Arc::new(
+                crate::gguf::GgufBuilder::new()
+                    .kv_str("general.architecture", "clip")
+                    .kv_bool("clip.has_audio_encoder", true)
+                    .kv_bool("clip.has_gen_audio_encoder", true)
+                    .kv_str("clip.gen.audio.projector_type", "lfm3a_gen")
+                    .kv_u32("clip.audio_gen.wav.block_count", 1)
+                    .kv_u32("clip.audio_gen.wav.attention.head_count", n_head as u32)
+                    .kv_u32(
+                        "clip.audio_gen.wav.attention.head_count_kv",
+                        n_head_kv as u32,
+                    )
+                    .kv_u32("clip.audio_gen.wav.n_fft", n_fft)
+                    .kv_u32("clip.audio_gen.wav.hop_length", hop_length)
+                    .tensor_f32(
+                        "a.gen.wav.tfm.in_proj.weight",
+                        &[4, n_embd],
+                        &vec![0.01; 4 * n_embd],
+                    )
+                    .tensor_f32(
+                        "a.gen.wav.quant.first.out_proj.weight",
+                        &[fsq_out_len / 4, 4],
+                        &vec![0.01; fsq_out_len],
+                    )
+                    .tensor_f32(
+                        "a.gen.wav.quant.first.codebook.weight",
+                        &[4, 256],
+                        &vec![0.01; 256 * 4],
+                    )
+                    .tensor_f32(
+                        "a.gen.wav.tfm.blk.0.ln1.weight",
+                        &[n_embd],
+                        &vec![1.0; n_embd],
+                    )
+                    .tensor_f32(
+                        "a.gen.wav.tfm.blk.0.ln2.weight",
+                        &[n_embd],
+                        &vec![1.0; n_embd],
+                    )
+                    .tensor_f32(
+                        "a.gen.wav.tfm.blk.0.ffn_gate.weight",
+                        &[n_embd, 8],
+                        &vec![0.01; 8 * n_embd],
+                    )
+                    .tensor_f32(
+                        "a.gen.wav.tfm.blk.0.ffn_down.weight",
+                        &[8, n_embd],
+                        &vec![0.01; n_embd * 8],
+                    )
+                    .tensor_f32(
+                        "a.gen.wav.tfm.blk.0.ffn_up.weight",
+                        &[n_embd, 8],
+                        &vec![0.01; 8 * n_embd],
+                    )
+                    .tensor_f32(
+                        "a.gen.wav.tfm.blk.0.conv_dw.weight",
+                        &[3, n_embd],
+                        &vec![0.01; 3 * n_embd],
+                    )
+                    .tensor_f32(
+                        "a.gen.wav.tfm.blk.0.conv_pw1.weight",
+                        &[n_embd, conv_in_rows],
+                        &vec![0.01; conv_in_rows * n_embd],
+                    )
+                    .tensor_f32(
+                        "a.gen.wav.tfm.blk.0.conv_pw2.weight",
+                        &[n_embd, n_embd],
+                        &vec![0.01; n_embd * n_embd],
+                    )
+                    .tensor_f32(
+                        "a.gen.wav.tfm.output_norm.weight",
+                        &[n_embd],
+                        &vec![1.0; n_embd],
+                    )
+                    .tensor_f32(
+                        "a.gen.wav.tfm.out_proj.weight",
+                        &[n_embd, 6],
+                        &vec![0.01; 6 * n_embd],
+                    )
+                    .tensor_f32("a.gen.wav.tfm.out_proj.bias", &[6], &[0.0; 6])
+                    .build(),
+            )
+        };
+
+        for bad_n_fft in [65538u32, u32::MAX - 1, 0x5555_5556] {
+            let bad_fft_gguf = build_tiny_detok(4, 2, 1, bad_n_fft, 2, None, None);
+            let Err(err) = DetokenizerWeights::from_gguf(&bad_fft_gguf) else {
+                panic!("n_fft={bad_n_fft:#x} must be rejected");
+            };
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("expected even 2..=65536"),
+                "n_fft={bad_n_fft:#x}: {msg}"
+            );
+        }
+
+        let odd_detok_gguf = build_tiny_detok(6, 2, 1, 4, 2, None, None);
+        let Err(odd_detok_err) = DetokenizerWeights::from_gguf(&odd_detok_gguf) else {
+            panic!("odd detok head_dim=3 must be rejected");
+        };
+        assert!(
+            format!("{odd_detok_err:#}").contains("multiple of 2"),
+            "{odd_detok_err:#}"
+        );
+
+        let bad_conv_gguf = build_tiny_detok(4, 2, 1, 4, 2, Some(8), None);
+        let Err(conv_shape_err) = DetokenizerWeights::from_gguf(&bad_conv_gguf) else {
+            panic!("bad conv_in_proj rows must be rejected");
+        };
+        assert!(
+            format!("{conv_shape_err:#}").contains("conv_in_proj shape"),
+            "{conv_shape_err:#}"
+        );
+
+        let bad_fsq_gguf = build_tiny_detok(4, 2, 1, 4, 2, None, Some(24));
+        let Err(fsq_err) = DetokenizerWeights::from_gguf(&bad_fsq_gguf) else {
+            panic!("bad quant_first_out len must be rejected");
+        };
+        assert!(
+            format!("{fsq_err:#}").contains("quant_first_out.weight len"),
+            "{fsq_err:#}"
+        );
+
+        let bad_qkv_dec = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .kv_u32("depthformer_n_layer", 1)
+                .kv_u32("depthformer_n_embd", 8)
+                .tensor_f32(
+                    "depthformer.layers.0.operator.qkv_proj.weight",
+                    &[8, 8],
+                    &[0.01; 64],
+                )
+                .tensor_f32(
+                    "depthformer.layers.0.operator.attention.q_layernorm.weight",
+                    &[2],
+                    &[1.0; 2],
+                )
+                .build(),
+        );
+        let Err(qkv_err) = AudioDecoderWeights::from_gguf(&bad_qkv_dec) else {
+            panic!("mismatched depthformer qkv_proj rows must be rejected");
+        };
+        assert!(
+            format!("{qkv_err:#}").contains("depthformer qkv_proj has 8 rows, expected 96"),
+            "{qkv_err:#}"
+        );
     }
 }

@@ -961,3 +961,27 @@ fn take_labeled_event_ignores_unknown_ids() {
     assert!(take_labeled_event(&mut pending, labeled(id, Some(speaker_label()))).is_some());
     assert!(take_labeled_event(&mut pending, labeled(id, Some(speaker_label()))).is_none());
 }
+
+#[test]
+fn finish_utterance_reserves_full_buffer_when_swapped_capacity_is_nonzero_below_32k() {
+    let mut pipeline = AudioPipelineBuilder::new()
+        .with_auto_transcribe(false)
+        .build()
+        .expect("builder succeeds");
+    // Ensure the buffer that swaps into `utterance_buffer` has 0 < capacity < 32_000,
+    // so after `.clear()` (`len == 0`), `reserve` must grow to at least 32_000.
+    pipeline.last_utterance = Vec::with_capacity(1024);
+    assert!(pipeline.last_utterance.capacity() < 32_000);
+    pipeline.utterance_buffer = vec![0.25f32; 64];
+    let mut events = Vec::new();
+    pipeline
+        .finish_utterance(&mut events, 64, false)
+        .expect("finish_utterance succeeds");
+    assert_eq!(pipeline.last_utterance.len(), 64);
+    assert_eq!(pipeline.utterance_buffer.len(), 0);
+    assert!(
+        pipeline.utterance_buffer.capacity() >= 32_000,
+        "utterance_buffer capacity {} must be >= 32_000",
+        pipeline.utterance_buffer.capacity()
+    );
+}

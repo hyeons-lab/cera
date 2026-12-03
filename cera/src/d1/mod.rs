@@ -89,7 +89,8 @@ pub(crate) fn load_f32(
     let values = gguf
         .get_tensor(name)
         .with_context(|| format!("the {owner} needs the tensor `{name}`"))?
-        .to_f32_vec();
+        .try_to_f32_vec()
+        .with_context(|| format!("the {owner} failed to decode `{name}` as f32"))?;
     ensure!(
         values.len() == elements,
         "`{name}` has {} values, expected {elements}",

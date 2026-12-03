@@ -265,6 +265,8 @@ pub struct GpuContext {
     /// so a test pinning the lost-device submit guard needs its own.
     #[cfg(test)]
     submit_count: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    simulate_readback_map_fail: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Clone for GpuContext {
@@ -296,6 +298,8 @@ impl Clone for GpuContext {
             readback_fault: Arc::clone(&self.readback_fault),
             #[cfg(test)]
             submit_count: Arc::clone(&self.submit_count),
+            #[cfg(test)]
+            simulate_readback_map_fail: Arc::clone(&self.simulate_readback_map_fail),
         }
     }
 }
@@ -360,6 +364,8 @@ pub(crate) struct PendingReadback {
     /// The context's device-lost slot, re-checked around the await so a loss
     /// that lands mid-flight cannot hand back stale or zeroed bytes as `Ok`.
     device_lost: Arc<std::sync::Mutex<Option<String>>>,
+    #[cfg(test)]
+    simulated_map_fail: bool,
 }
 
 /// Fail with the recorded loss detail when the device is lost. `outcome`
@@ -397,6 +403,11 @@ impl PendingReadback {
         // A device lost while the copy was in flight completes the map with
         // undefined contents on some drivers; treat it as a failed readback.
         check_not_lost(&self.device_lost, "discarded")?;
+        #[cfg(test)]
+        if self.simulated_map_fail {
+            self.staging.unmap();
+            anyhow::bail!("GPU readback map failed (simulated)");
+        }
 
         let slice = self.staging.slice(0..self.size);
         let data = slice
@@ -1237,6 +1248,8 @@ impl GpuContext {
             readback_fault: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             submit_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(test)]
+            simulate_readback_map_fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -1540,8 +1553,16 @@ impl GpuContext {
     /// The caller is responsible for having submitted that copy first; this
     /// reads whatever the buffer currently holds.
     pub fn read_mapped_u32(&self, staging: &wgpu::Buffer, count: usize) -> Vec<u32> {
+        self.read_mapped_u32_checked(staging, count).0
+    }
+
+    pub(crate) fn read_mapped_u32_checked(
+        &self,
+        staging: &wgpu::Buffer,
+        count: usize,
+    ) -> (Vec<u32>, bool) {
         if self.device_is_lost() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let size = (count * std::mem::size_of::<u32>()) as u64;
         assert!(
@@ -1556,25 +1577,29 @@ impl GpuContext {
             tx.send(r).ok();
         });
         self.device.poll_wait();
-        let map_res = rx.recv().ok();
-        if map_res.and_then(|r| r.ok()).is_none() {
-            // Mirror `download_f32`: an empty vec here used to travel all
-            // the way to an index-OOB panic in the decode path. Say so now,
-            // and record first-wins: the sole caller (`forward_greedy_inner`)
-            // returns a dummy the session never samples — its post-greedy
-            // drain surfaces this record instead of a panic unwinding out
-            // of the core library.
-            eprintln!("[cera::wgpu] read_mapped_u32: readback map failed; returning empty");
-            self.record_readback_fault(
-                "read_mapped_u32: GPU readback map failed; returned empty".to_string(),
-            );
-            return Vec::new();
+        let real_map_ok = rx.recv().ok().and_then(|r| r.ok()).is_some();
+        let sim_fail = self.take_simulated_map_failure();
+        if self.device_is_lost() || sim_fail || !real_map_ok {
+            if real_map_ok {
+                staging.unmap();
+            }
+            if !self.device_is_lost() {
+                // Mirror `download_f32`: an empty vec here used to travel all
+                // the way to an index-OOB panic in the decode path. Say so now,
+                // and record first-wins: the caller's post-greedy drain
+                // surfaces this record instead of unwinding out of core.
+                eprintln!("[cera::wgpu] read_mapped_u32: readback map failed; returning empty");
+                self.record_readback_fault(
+                    "read_mapped_u32: GPU readback map failed; returned empty".to_string(),
+                );
+            }
+            return (Vec::new(), false);
         }
 
-        let result = if let Ok(data) = slice.get_mapped_range() {
+        let (result, ok) = if let Ok(data) = slice.get_mapped_range() {
             let res: Vec<u32> = bytemuck::cast_slice(&data).to_vec();
             drop(data);
-            res
+            (res, true)
         } else {
             eprintln!(
                 "[cera::wgpu] read_mapped_u32: get_mapped_range failed after successful map; returning empty"
@@ -1583,18 +1608,26 @@ impl GpuContext {
                 "read_mapped_u32: get_mapped_range failed after successful map; returned empty"
                     .to_string(),
             );
-            Vec::new()
+            (Vec::new(), false)
         };
         staging.unmap();
-        result
+        (result, ok)
     }
 
     /// Read f32 data from a pre-staged `MAP_READ` buffer without creating an
     /// encoder or issuing a second GPU submission. The caller must have already
     /// submitted the `copy_buffer_to_buffer` into `staging`.
     pub fn read_mapped_f32(&self, staging: &wgpu::Buffer, count: usize) -> Vec<f32> {
+        self.read_mapped_f32_checked(staging, count).0
+    }
+
+    pub(crate) fn read_mapped_f32_checked(
+        &self,
+        staging: &wgpu::Buffer,
+        count: usize,
+    ) -> (Vec<f32>, bool) {
         if self.device_is_lost() {
-            return vec![0.0f32; count];
+            return (vec![0.0f32; count], false);
         }
         let size = (count * std::mem::size_of::<f32>()) as u64;
         assert!(
@@ -1609,34 +1642,53 @@ impl GpuContext {
             tx.send(r).ok();
         });
         self.device.poll_wait();
-        let map_res = rx.recv().ok();
-        if map_res.and_then(|r| r.ok()).is_none() {
-            self.warn_readback_zeros("read_mapped_f32", count);
-            return vec![0.0f32; count];
+        let real_map_ok = rx.recv().ok().and_then(|r| r.ok()).is_some();
+        let sim_fail = self.take_simulated_map_failure();
+        if self.device_is_lost() || sim_fail || !real_map_ok {
+            if real_map_ok {
+                staging.unmap();
+            }
+            if !self.device_is_lost() {
+                self.warn_readback_zeros("read_mapped_f32", count);
+            }
+            return (vec![0.0f32; count], false);
         }
 
         let mut result = vec![0.0f32; count];
-        if let Ok(data) = slice.get_mapped_range() {
+        let ok = if let Ok(data) = slice.get_mapped_range() {
             bytemuck::cast_slice_mut(&mut result).copy_from_slice(&data[0..size as usize]);
             drop(data);
+            true
         } else {
             self.warn_mapped_range_zeros("read_mapped_f32", count);
-        }
+            false
+        };
         staging.unmap();
-        result
+        (result, ok)
     }
 
     /// Complete a `u32` readback whose `map_buffer_on_submit` callback was armed
     /// onto the command buffer or encoder before submission. Falls back to
     /// [`Self::read_mapped_u32`] when `rx` is `None`.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn finish_mapped_u32(
         &self,
         staging: &wgpu::Buffer,
         count: usize,
         rx: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
     ) -> Vec<u32> {
+        self.finish_mapped_u32_checked(staging, count, rx).0
+    }
+
+    pub(crate) fn finish_mapped_u32_checked(
+        &self,
+        staging: &wgpu::Buffer,
+        count: usize,
+        rx: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
+    ) -> (Vec<u32>, bool) {
         let Some(rx) = rx else {
-            return self.read_mapped_u32(staging, count);
+            return self.read_mapped_u32_checked(staging, count);
         };
         let size = (count * std::mem::size_of::<u32>()) as u64;
         assert!(
@@ -1645,26 +1697,30 @@ impl GpuContext {
             staging.size(),
         );
         self.device.poll_wait();
-        let map_ok = rx.recv().ok().and_then(|r| r.ok()).is_some();
+        let real_map_ok = rx.recv().ok().and_then(|r| r.ok()).is_some();
+        let sim_fail = self.take_simulated_map_failure();
         if self.device_is_lost() {
-            if map_ok {
+            if real_map_ok {
                 staging.unmap();
             }
-            return Vec::new();
+            return (Vec::new(), false);
         }
         io_stats::record_readback(size);
-        if !map_ok {
+        if sim_fail || !real_map_ok {
+            if real_map_ok {
+                staging.unmap();
+            }
             eprintln!("[cera::wgpu] read_mapped_u32: readback map failed; returning empty");
             self.record_readback_fault(
                 "read_mapped_u32: GPU readback map failed; returned empty".to_string(),
             );
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let slice = staging.slice(0..size);
-        let result = if let Ok(data) = slice.get_mapped_range() {
+        let (result, ok) = if let Ok(data) = slice.get_mapped_range() {
             let res: Vec<u32> = bytemuck::cast_slice(&data).to_vec();
             drop(data);
-            res
+            (res, true)
         } else {
             eprintln!(
                 "[cera::wgpu] read_mapped_u32: get_mapped_range failed after successful map; returning empty"
@@ -1673,23 +1729,34 @@ impl GpuContext {
                 "read_mapped_u32: get_mapped_range failed after successful map; returned empty"
                     .to_string(),
             );
-            Vec::new()
+            (Vec::new(), false)
         };
         staging.unmap();
-        result
+        (result, ok)
     }
 
     /// Complete an `f32` readback whose `map_buffer_on_submit` callback was armed
     /// onto the command buffer or encoder before submission. Falls back to
     /// [`Self::read_mapped_f32`] when `rx` is `None`.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn finish_mapped_f32(
         &self,
         staging: &wgpu::Buffer,
         count: usize,
         rx: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
     ) -> Vec<f32> {
+        self.finish_mapped_f32_checked(staging, count, rx).0
+    }
+
+    pub(crate) fn finish_mapped_f32_checked(
+        &self,
+        staging: &wgpu::Buffer,
+        count: usize,
+        rx: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
+    ) -> (Vec<f32>, bool) {
         let Some(rx) = rx else {
-            return self.read_mapped_f32(staging, count);
+            return self.read_mapped_f32_checked(staging, count);
         };
         let size = (count * std::mem::size_of::<f32>()) as u64;
         assert!(
@@ -1698,28 +1765,34 @@ impl GpuContext {
             staging.size(),
         );
         self.device.poll_wait();
-        let map_ok = rx.recv().ok().and_then(|r| r.ok()).is_some();
+        let real_map_ok = rx.recv().ok().and_then(|r| r.ok()).is_some();
+        let sim_fail = self.take_simulated_map_failure();
         if self.device_is_lost() {
-            if map_ok {
+            if real_map_ok {
                 staging.unmap();
             }
-            return vec![0.0f32; count];
+            return (vec![0.0f32; count], false);
         }
         io_stats::record_readback(size);
-        if !map_ok {
+        if sim_fail || !real_map_ok {
+            if real_map_ok {
+                staging.unmap();
+            }
             self.warn_readback_zeros("read_mapped_f32", count);
-            return vec![0.0f32; count];
+            return (vec![0.0f32; count], false);
         }
         let slice = staging.slice(0..size);
         let mut result = vec![0.0f32; count];
-        if let Ok(data) = slice.get_mapped_range() {
+        let ok = if let Ok(data) = slice.get_mapped_range() {
             bytemuck::cast_slice_mut(&mut result).copy_from_slice(&data[0..size as usize]);
             drop(data);
+            true
         } else {
             self.warn_mapped_range_zeros("read_mapped_f32", count);
-        }
+            false
+        };
         staging.unmap();
-        result
+        (result, ok)
     }
 
     /// Loud-zeros note shared by every blocking readback that zero-fills on
@@ -1783,6 +1856,27 @@ impl GpuContext {
         *self.device_lost.lock().unwrap_or_else(|e| e.into_inner()) = Some(detail.to_string());
     }
 
+    /// Test hook: force the next blocking readback map completion to fail without
+    /// marking the entire device permanently lost.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn simulate_next_readback_map_failure(&self) {
+        self.simulate_readback_map_fail
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn take_simulated_map_failure(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.simulate_readback_map_fail
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     /// Non-consuming peek: true when the device is lost or a readback
     /// fault is recorded and not yet taken. Lost-device downloads return
     /// zeros, so anything that would persist a readback (the prefix-cache
@@ -1801,9 +1895,17 @@ impl GpuContext {
     /// Read f32 data back from a GPU buffer (blocking). Reuses a cached
     /// staging buffer to avoid per-token allocation.
     pub fn download_f32(&self, buffer: &wgpu::Buffer, count: usize) -> Vec<f32> {
+        self.download_f32_checked(buffer, count).0
+    }
+
+    pub(crate) fn download_f32_checked(
+        &self,
+        buffer: &wgpu::Buffer,
+        count: usize,
+    ) -> (Vec<f32>, bool) {
         use std::sync::atomic::Ordering;
         if self.device_is_lost() {
-            return vec![0.0f32; count];
+            return (vec![0.0f32; count], false);
         }
         let size = (count * std::mem::size_of::<f32>()) as u64;
         // Grow staging buffer if needed (typically allocated once for
@@ -1843,26 +1945,34 @@ impl GpuContext {
             tx.send(result).ok();
         });
         if !self.try_submit_encoder(encoder) {
-            return vec![0.0f32; count];
+            return (vec![0.0f32; count], false);
         }
         io_stats::record_readback(size);
         let slice = staging.slice(0..size);
         self.device.poll_wait();
-        let map_res = rx.recv().ok();
-        if map_res.and_then(|r| r.ok()).is_none() {
-            self.warn_readback_zeros("download_f32", count);
-            return vec![0.0f32; count];
+        let real_map_ok = rx.recv().ok().and_then(|r| r.ok()).is_some();
+        let sim_fail = self.take_simulated_map_failure();
+        if self.device_is_lost() || sim_fail || !real_map_ok {
+            if real_map_ok {
+                staging.unmap();
+            }
+            if !self.device_is_lost() {
+                self.warn_readback_zeros("download_f32", count);
+            }
+            return (vec![0.0f32; count], false);
         }
 
         let mut result = vec![0.0f32; count];
-        if let Ok(data) = slice.get_mapped_range() {
+        let ok = if let Ok(data) = slice.get_mapped_range() {
             bytemuck::cast_slice_mut(&mut result).copy_from_slice(&data[0..size as usize]);
             drop(data);
+            true
         } else {
             self.warn_mapped_range_zeros("download_f32", count);
-        }
+            false
+        };
         staging.unmap();
-        result
+        (result, ok)
     }
 
     /// Submit a GPU→CPU readback of `size` bytes and return a
@@ -1927,6 +2037,8 @@ impl GpuContext {
             size,
             rx,
             device_lost: Arc::clone(&self.device_lost),
+            #[cfg(test)]
+            simulated_map_fail: self.take_simulated_map_failure(),
         }
     }
 
@@ -4300,6 +4412,7 @@ mod tests {
             size: 16,
             rx: Some(rx),
             device_lost: Arc::clone(&ctx.device_lost),
+            simulated_map_fail: false,
         };
         let mut fut = Box::pin(pending.recv());
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

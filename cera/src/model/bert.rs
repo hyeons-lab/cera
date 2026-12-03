@@ -112,7 +112,10 @@ impl BertModel {
             gguf.get_u32(&format!("{prefix}.block_count"))
                 .or_else(|| gguf.get_u32("bert.block_count"))
                 .with_context(|| format!("missing {prefix}.block_count"))? as usize;
-        ensure!(n_layers > 0, "n_layers must be > 0");
+        ensure!(
+            n_layers > 0 && n_layers <= 512,
+            "n_layers {n_layers} out of supported range 1..=512"
+        );
 
         let hidden_size = gguf
             .get_u32(&format!("{prefix}.embedding_length"))
@@ -139,6 +142,12 @@ impl BertModel {
         );
         let head_dim = hidden_size / n_heads;
         ensure!(head_dim > 0, "head_dim must be > 0");
+        if is_modernbert {
+            ensure!(
+                head_dim.is_multiple_of(2),
+                "ModernBERT head_dim ({head_dim}) must be even for RoPE"
+            );
+        }
 
         let vocab_size = match gguf.get_u32(&format!("{prefix}.vocab_size")) {
             Some(v) => v as usize,
@@ -155,6 +164,7 @@ impl BertModel {
                 })?
             }
         };
+        ensure!(vocab_size > 0, "vocab_size must be > 0");
 
         let sliding_window_size = gguf
             .get_u32(&format!("{prefix}.sliding_window"))
@@ -166,15 +176,24 @@ impl BertModel {
             .get_u32(&format!("{prefix}.context_length"))
             .unwrap_or(8192) as usize;
         let mut max_seq_len = context_size.min(gguf_max_seq_len);
+        ensure!(max_seq_len > 0, "max_seq_len must be > 0");
 
         let rope_theta = gguf
             .get_f32(&format!("{prefix}.rope.freq_base"))
             .unwrap_or(10_000.0);
+        ensure!(
+            rope_theta.is_finite() && rope_theta > 0.0,
+            "rope_theta must be positive and finite: {rope_theta}"
+        );
 
         let global_rope_theta = gguf
             .get_f32(&format!("{prefix}.rope.global_freq_base"))
             .or_else(|| gguf.get_f32("modernbert.global_rope_theta"))
             .unwrap_or(160_000.0);
+        ensure!(
+            global_rope_theta.is_finite() && global_rope_theta > 0.0,
+            "global_rope_theta must be positive and finite: {global_rope_theta}"
+        );
 
         let rms_norm_eps = gguf
             .get_f32(&format!("{prefix}.attention.layer_norm_epsilon"))
@@ -202,15 +221,13 @@ impl BertModel {
                 hidden_size
             );
             max_seq_len = max_seq_len.min(pos.m);
+            ensure!(max_seq_len > 0, "max_seq_len must be > 0");
             Some(pos)
         } else {
             None
         };
 
-        let embd_norm_weight = gguf
-            .get_tensor("token_embd_norm.weight")
-            .map(|t| t.to_f32_vec())
-            .ok();
+        let embd_norm_weight = gguf.load_optional_f32_vec("token_embd_norm.weight")?;
         if let Some(ref w) = embd_norm_weight {
             ensure!(
                 w.len() == hidden_size,
@@ -219,10 +236,7 @@ impl BertModel {
                 hidden_size
             );
         }
-        let embd_norm_bias = gguf
-            .get_tensor("token_embd_norm.bias")
-            .map(|t| t.to_f32_vec())
-            .ok();
+        let embd_norm_bias = gguf.load_optional_f32_vec("token_embd_norm.bias")?;
         if let Some(ref b) = embd_norm_bias {
             ensure!(
                 b.len() == hidden_size,
@@ -233,21 +247,16 @@ impl BertModel {
         }
 
         let (output_norm_weight, output_norm_bias) = if is_modernbert {
-            let w = if let Ok(t) = gguf.get_tensor("output_norm.weight") {
-                t.to_f32_vec()
-            } else {
-                vec![1.0; hidden_size]
-            };
+            let w = gguf
+                .load_optional_f32_vec("output_norm.weight")?
+                .unwrap_or_else(|| vec![1.0; hidden_size]);
             ensure!(
                 w.len() == hidden_size,
                 "output_norm.weight len ({}) != hidden_size ({})",
                 w.len(),
                 hidden_size
             );
-            let b = gguf
-                .get_tensor("output_norm.bias")
-                .map(|t| t.to_f32_vec())
-                .ok();
+            let b = gguf.load_optional_f32_vec("output_norm.bias")?;
             if let Some(ref b) = b {
                 ensure!(
                     b.len() == hidden_size,
@@ -257,18 +266,14 @@ impl BertModel {
                 );
             }
             (Some(w), b)
-        } else if let Ok(t) = gguf.get_tensor("output_norm.weight") {
-            let w = t.to_f32_vec();
+        } else if let Some(w) = gguf.load_optional_f32_vec("output_norm.weight")? {
             ensure!(
                 w.len() == hidden_size,
                 "output_norm.weight len ({}) != hidden_size ({})",
                 w.len(),
                 hidden_size
             );
-            let b = gguf
-                .get_tensor("output_norm.bias")
-                .map(|t| t.to_f32_vec())
-                .ok();
+            let b = gguf.load_optional_f32_vec("output_norm.bias")?;
             if let Some(ref b) = b {
                 ensure!(
                     b.len() == hidden_size,
@@ -326,10 +331,7 @@ impl BertModel {
                 hidden_size
             );
 
-            let attn_q_bias = gguf
-                .get_tensor(&format!("blk.{i}.attn_q.bias"))
-                .map(|t| t.to_f32_vec())
-                .ok();
+            let attn_q_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.attn_q.bias"))?;
             if let Some(ref b) = attn_q_bias {
                 ensure!(
                     b.len() == hidden_size,
@@ -338,10 +340,7 @@ impl BertModel {
                     hidden_size
                 );
             }
-            let attn_k_bias = gguf
-                .get_tensor(&format!("blk.{i}.attn_k.bias"))
-                .map(|t| t.to_f32_vec())
-                .ok();
+            let attn_k_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.attn_k.bias"))?;
             if let Some(ref b) = attn_k_bias {
                 ensure!(
                     b.len() == hidden_size,
@@ -350,10 +349,7 @@ impl BertModel {
                     hidden_size
                 );
             }
-            let attn_v_bias = gguf
-                .get_tensor(&format!("blk.{i}.attn_v.bias"))
-                .map(|t| t.to_f32_vec())
-                .ok();
+            let attn_v_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.attn_v.bias"))?;
             if let Some(ref b) = attn_v_bias {
                 ensure!(
                     b.len() == hidden_size,
@@ -362,10 +358,8 @@ impl BertModel {
                     hidden_size
                 );
             }
-            let attn_output_bias = gguf
-                .get_tensor(&format!("blk.{i}.attn_output.bias"))
-                .map(|t| t.to_f32_vec())
-                .ok();
+            let attn_output_bias =
+                gguf.load_optional_f32_vec(&format!("blk.{i}.attn_output.bias"))?;
             if let Some(ref b) = attn_output_bias {
                 ensure!(
                     b.len() == hidden_size,
@@ -375,22 +369,16 @@ impl BertModel {
                 );
             }
 
-            let attn_norm_weight =
-                if let Ok(t) = gguf.get_tensor(&format!("blk.{i}.attn_norm.weight")) {
-                    t.to_f32_vec()
-                } else {
-                    vec![1.0; hidden_size]
-                };
+            let attn_norm_weight = gguf
+                .load_optional_f32_vec(&format!("blk.{i}.attn_norm.weight"))?
+                .unwrap_or_else(|| vec![1.0; hidden_size]);
             ensure!(
                 attn_norm_weight.len() == hidden_size,
                 "layer {i} attn_norm_weight len ({}) != hidden_size ({})",
                 attn_norm_weight.len(),
                 hidden_size
             );
-            let attn_norm_bias = gguf
-                .get_tensor(&format!("blk.{i}.attn_norm.bias"))
-                .map(|t| t.to_f32_vec())
-                .ok();
+            let attn_norm_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.attn_norm.bias"))?;
             if let Some(ref b) = attn_norm_bias {
                 ensure!(
                     b.len() == hidden_size,
@@ -410,10 +398,7 @@ impl BertModel {
                 intermediate_size,
                 hidden_size
             );
-            let ffn_up_bias = gguf
-                .get_tensor(&format!("blk.{i}.ffn_up.bias"))
-                .map(|t| t.to_f32_vec())
-                .ok();
+            let ffn_up_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.ffn_up.bias"))?;
             if let Some(ref b) = ffn_up_bias {
                 ensure!(
                     b.len() == intermediate_size,
@@ -433,10 +418,7 @@ impl BertModel {
                 hidden_size,
                 intermediate_size
             );
-            let ffn_down_bias = gguf
-                .get_tensor(&format!("blk.{i}.ffn_down.bias"))
-                .map(|t| t.to_f32_vec())
-                .ok();
+            let ffn_down_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.ffn_down.bias"))?;
             if let Some(ref b) = ffn_down_bias {
                 ensure!(
                     b.len() == hidden_size,
@@ -464,10 +446,7 @@ impl BertModel {
             } else {
                 None
             };
-            let ffn_gate_bias = gguf
-                .get_tensor(&format!("blk.{i}.ffn_gate.bias"))
-                .map(|t| t.to_f32_vec())
-                .ok();
+            let ffn_gate_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.ffn_gate.bias"))?;
             if let Some(ref b) = ffn_gate_bias {
                 ensure!(
                     b.len() == intermediate_size,
@@ -477,22 +456,16 @@ impl BertModel {
                 );
             }
 
-            let ffn_norm_weight =
-                if let Ok(t) = gguf.get_tensor(&format!("blk.{i}.ffn_norm.weight")) {
-                    t.to_f32_vec()
-                } else {
-                    vec![1.0; hidden_size]
-                };
+            let ffn_norm_weight = gguf
+                .load_optional_f32_vec(&format!("blk.{i}.ffn_norm.weight"))?
+                .unwrap_or_else(|| vec![1.0; hidden_size]);
             ensure!(
                 ffn_norm_weight.len() == hidden_size,
                 "layer {i} ffn_norm_weight len ({}) != hidden_size ({})",
                 ffn_norm_weight.len(),
                 hidden_size
             );
-            let ffn_norm_bias = gguf
-                .get_tensor(&format!("blk.{i}.ffn_norm.bias"))
-                .map(|t| t.to_f32_vec())
-                .ok();
+            let ffn_norm_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.ffn_norm.bias"))?;
             if let Some(ref b) = ffn_norm_bias {
                 ensure!(
                     b.len() == hidden_size,
@@ -1083,5 +1056,131 @@ mod tests {
         let pos_m = 512usize; // 512 position rows in classic BERT
         max_seq_len = max_seq_len.min(pos_m);
         assert_eq!(max_seq_len, 512);
+    }
+
+    fn bert_builder(
+        vocab: usize,
+        ctx: u32,
+        rope_theta: f32,
+        global_rope: f32,
+    ) -> crate::gguf::GgufBuilder {
+        let hs = 32usize;
+        let inter = 64usize;
+        crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "bert")
+            .kv_u32("bert.block_count", 1)
+            .kv_u32("bert.embedding_length", hs as u32)
+            .kv_u32("bert.feed_forward_length", inter as u32)
+            .kv_u32("bert.attention.head_count", 4)
+            .kv_u32("bert.vocab_size", vocab as u32)
+            .kv_u32("bert.context_length", ctx)
+            .kv_f32("bert.rope.freq_base", rope_theta)
+            .kv_f32("bert.rope.global_freq_base", global_rope)
+            .tensor_f32(
+                "token_embd.weight",
+                &[hs, vocab.max(1)],
+                &vec![0.02; hs * vocab.max(1)],
+            )
+            .tensor_f32("blk.0.attn_q.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.0.attn_k.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.0.attn_v.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.0.attn_output.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.0.ffn_up.weight", &[hs, inter], &vec![0.01; hs * inter])
+            .tensor_f32(
+                "blk.0.ffn_down.weight",
+                &[inter, hs],
+                &vec![0.01; inter * hs],
+            )
+    }
+
+    #[test]
+    fn bert_rejects_bad_metadata_and_corrupt_optional_tensors() {
+        let load_err = |gguf, ctx: &str| match BertModel::from_gguf(gguf, 16) {
+            Err(err) => format!("{err:#}"),
+            Ok(_) => panic!("{ctx}"),
+        };
+        assert!(BertModel::from_gguf(bert_builder(8, 16, 10_000.0, 160_000.0).build(), 16).is_ok());
+
+        for (ctx, vocab, rope_theta, global_rope, expected) in [
+            (0, 8, 10_000.0, 160_000.0, "max_seq_len must be > 0"),
+            (16, 0, 10_000.0, 160_000.0, "vocab_size must be > 0"),
+            (
+                16,
+                8,
+                0.0,
+                160_000.0,
+                "rope_theta must be positive and finite",
+            ),
+            (
+                16,
+                8,
+                f32::NAN,
+                160_000.0,
+                "rope_theta must be positive and finite",
+            ),
+            (
+                16,
+                8,
+                10_000.0,
+                -1.0,
+                "global_rope_theta must be positive and finite",
+            ),
+        ] {
+            let msg = load_err(
+                bert_builder(vocab, ctx, rope_theta, global_rope).build(),
+                "invalid BERT metadata must error",
+            );
+            assert!(
+                msg.contains(expected),
+                "unexpected error: {msg} (want {expected:?})"
+            );
+        }
+
+        // Present corrupt optional bias/norm must error rather than masquerading as None.
+        let bad_norm = bert_builder(8, 16, 10_000.0, 160_000.0)
+            .tensor("token_embd_norm.weight", &[32], 26, vec![0u8; 128])
+            .build();
+        let err_norm = load_err(bad_norm, "corrupt norm must error");
+        assert!(
+            err_norm.contains("token_embd_norm.weight"),
+            "unexpected error: {err_norm}"
+        );
+
+        let bad_bias = bert_builder(8, 16, 10_000.0, 160_000.0)
+            .tensor("blk.0.attn_q.bias", &[32], 6, vec![0u8; 22])
+            .build();
+        let err_bias = load_err(bad_bias, "corrupt bias must error");
+        assert!(
+            err_bias.contains("blk.0.attn_q.bias"),
+            "unexpected error: {err_bias}"
+        );
+
+        let odd_modernbert = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "modernbert")
+            .kv_u32("modernbert.block_count", 1)
+            .kv_u32("modernbert.embedding_length", 6)
+            .kv_u32("modernbert.attention.head_count", 2)
+            .build();
+        let err_odd_modernbert = load_err(odd_modernbert, "odd ModernBERT head_dim must fail");
+        assert!(
+            err_odd_modernbert.contains("must be even for RoPE"),
+            "unexpected error: {err_odd_modernbert}"
+        );
+
+        let odd_modernbert_ffn_gate = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "bert")
+            .kv_u32("bert.block_count", 1)
+            .kv_u32("bert.embedding_length", 6)
+            .kv_u32("bert.attention.head_count", 2)
+            .tensor_f32("blk.0.ffn_gate.weight", &[6, 24], &vec![0.0; 144])
+            .build();
+        let err_odd_gate = load_err(
+            odd_modernbert_ffn_gate,
+            "odd ModernBERT heuristic head_dim must fail",
+        );
+        assert!(
+            err_odd_gate.contains("must be even for RoPE"),
+            "unexpected error: {err_odd_gate}"
+        );
     }
 }

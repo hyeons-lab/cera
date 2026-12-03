@@ -94,6 +94,8 @@ jobs:
       - name: Python unit tests
         run: |
           python3 tests/test_format_review_comment.py
+          python3 -m unittest tests/test_xdna_compile_params.py
+          python3 -m unittest tests/test_gsm8k_eval.py
           python3 tests/api_contracts/check.py
           python3 -m unittest discover -s tests/api_contracts
       - name: Shell and IRON generator syntax check
@@ -102,12 +104,25 @@ jobs:
         run: |
           bash -n scripts/bench_android.sh
           bash -n cera/src/backend/xdna/kernels/build_kernels.sh
+          bash -n cera/src/backend/xdna/kernels/build_lfm2_kernels.sh
           bash -n tools/xdna-spike/fix_and_build.sh
           bash -n tools/xdna-spike/build_spec.sh
           bash -n tools/xdna-spike/iron/build.sh
           python3 -m py_compile \
+            cera/src/backend/xdna/kernels/iron/compile_params.py \
+            cera/src/backend/xdna/kernels/iron/gemm_bf16/gemm_bf16.py \
             cera/src/backend/xdna/kernels/iron/q4gemv/q4gemv.py \
             cera/src/backend/xdna/kernels/iron/q4layer/q4layer.py \
+            cera/src/backend/xdna/kernels/iron/q4layer_lfm2/q4layer_lfm2.py \
+            cera/src/backend/xdna/kernels/iron/q4layer_lfm3/q4layer_lfm3.py \
+            cera/src/backend/xdna/kernels/iron/q4prefill_layer/q4prefill_layer.py \
+            cera/src/backend/xdna/kernels/iron/q4prefill_lfm2/q4prefill_lfm2.py \
+            cera/src/backend/xdna/kernels/iron/q4prefill_lfm2_ext/q4prefill_lfm2_ext.py \
+            cera/src/backend/xdna/kernels/iron/q4prefill_lfm2_attn/q4prefill_lfm2_attn.py \
+            cera/src/backend/xdna/kernels/iron/q4prefill_lfm2_conv/q4prefill_lfm2_conv.py \
+            cera/src/backend/xdna/kernels/iron/q4prefill_lfm3/q4prefill_lfm3.py \
+            cera/src/backend/xdna/kernels/iron/q4prefill_lfm3_attn/q4prefill_lfm3_attn.py \
+            cera/src/backend/xdna/kernels/iron/q4prefill_lfm3_conv/q4prefill_lfm3_conv.py \
             tools/xdna-spike/iron/q4gemv/q4gemv.py \
             tools/xdna-spike/iron/q4layer/q4layer.py
       - name: Hexagon skel list pin
@@ -288,6 +303,27 @@ jobs:
           # macOS (the aarch64 gate is shape-only and always runs).
           CERA_REQUIRE_CPU_REPACK: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
         run: cargo test --workspace --no-fail-fast
+      - name: CPU/Quant/TurboQuant release bounds checks
+        run: |
+          set -euo pipefail
+          FILTERS="release_enforced_bounds_and_overflow_checks_reject_bad_inputs dequantize_matrix_and_row_helpers_enforce_bounds_even_in_release validate_tq1_header_and_gqa_bounds_enforced_in_release"
+          # shellcheck disable=SC2086
+          COUNT=$(cargo test -p cera --release --lib -- --list $FILTERS | grep -c ': test$' || true)
+          if [ "$COUNT" -ne 3 ]; then
+            echo "::error::expected 3 release bounds tests, found $COUNT" >&2
+            exit 1
+          fi
+          # shellcheck disable=SC2086
+          if ! OUT=$(cargo test -p cera --release --lib --no-fail-fast -- $FILTERS 2>&1); then
+            echo "$OUT"
+            exit 1
+          fi
+          echo "$OUT"
+          if ! grep -q 'test result: ok. 3 passed; 0 failed; 0 ignored' <<< "$OUT"; then
+            echo "::error::release bounds checks did not execute all 3 tests cleanly" >&2
+            exit 1
+          fi
+          cargo test -p cera --release --lib --no-fail-fast -- backend::cpu:: quant:: turboquant::
       # The `hexagon` backend is a non-default feature with host-runnable unit
       # tests (param goldens, repack layout, ADPF degrade, ABI sizes): without
       # this leg they pass locally and rot, since the default-feature run
@@ -303,12 +339,12 @@ jobs:
       - name: XDNA host-side unit tests
         run: |
           set -euo pipefail
-          FILTERS="xdna npu_preference_errors_name_every_vendor_that_failed"
+          FILTERS="xdna npu_preference_errors_name_every_vendor_that_failed engine::tests::resolve_vocoder_and_accelerator_respects_aux_backend_and_dim_filter engine::tests::from_parts_skips_audio_accelerator_on_vocoder_dim_mismatch_and_builds_on_match engine::tests::r5_g8_lfm2_cpu_vs_npu_errors_preserve_context_cause_chains"
           # shellcheck disable=SC2086
           COUNT=$(cargo test -p cera --features xdna --lib -- --list $FILTERS \
                   | grep -c ': test$' || true)
-          if [ "$COUNT" -lt 15 ]; then
-            echo "::error::expected at least 15 xdna-gated lib tests, found $COUNT" >&2
+          if [ "$COUNT" -ne 196 ]; then
+            echo "::error::expected 196 xdna-gated lib tests, found $COUNT" >&2
             exit 1
           fi
           # shellcheck disable=SC2086
@@ -341,12 +377,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          FILTERS="xdna npu_preference_errors_name_every_vendor_that_failed"
+          FILTERS="xdna npu_preference_errors_name_every_vendor_that_failed engine::tests::resolve_vocoder_and_accelerator_respects_aux_backend_and_dim_filter engine::tests::from_parts_skips_audio_accelerator_on_vocoder_dim_mismatch_and_builds_on_match engine::tests::r5_g8_lfm2_cpu_vs_npu_errors_preserve_context_cause_chains"
           # shellcheck disable=SC2086
           COUNT=$(cargo test -p cera --features xdna --lib -- --list $FILTERS \
                   | grep -c ': test$' || true)
-          if [ "$COUNT" -lt 25 ]; then
-            echo "::error::expected at least 25 xdna-gated lib tests on Windows, found $COUNT" >&2
+          if [ "$COUNT" -ne 196 ]; then
+            echo "::error::expected 196 xdna-gated lib tests on Windows, found $COUNT" >&2
             exit 1
           fi
           # shellcheck disable=SC2086
@@ -647,15 +683,15 @@ jobs:
           # that module; the module's CPU tests already run in the default legs.
           # `d1::vision::tests::the_gpu_blocks` likewise covers the dual-backend vision stack
           # on Metal (the wgpu leg only exercises its wgpu half).
-          FILTERS="metal::tests:: prefill_qpt_tests:: bidirectional_tests:: d1::head::tests::the_gpu_layers d1::vision::tests::the_gpu_blocks model::metal_audio_decoder::tests:: model::metal_turboquant::tests::"
+          FILTERS="metal::tests:: prefill_qpt_tests:: bidirectional_tests:: marker_row_tests:: r5_g6_device_free_tests:: model::tests::metal_loader_passes_dense_bidirectional_lfm2_to_construction d1::head::tests::the_gpu_layers d1::vision::tests::the_gpu_blocks model::metal_audio_decoder::tests:: model::metal_turboquant::tests:: model::vision_encoder_gpu::tests::test_metal_encode_image_parity model::vision_encoder_gpu::tests::test_metal_encode_wrapper_happy_path model::vision_encoder_gpu::tests::test_metal_encode_image_parity_q8_0 model::vision_encoder_gpu::tests::metal_streams_kv_matches_the_mma_window engine::loading_prototype::tests::ownership::named::shared_metal_mapping_keeps_the_parsed_inode_after_replacement"
           # shellcheck disable=SC2086
           # `|| true`: grep -c exits 1 on zero matches, which under `set -e`
           # would abort here — precisely in the case this check exists to
           # report, and before the annotation below could explain why.
           COUNT=$(cargo test -p cera --features metal --lib -- --list $FILTERS \
                   | grep -c ': test$' || true)
-          if [ "$COUNT" -ne 11 ]; then
-            echo "::error::expected 11 metal-gated lib tests, found $COUNT: did a module get renamed? Update the filters in this job." >&2
+          if [ "$COUNT" -ne 22 ]; then
+            echo "::error::expected 22 metal-gated lib tests, found $COUNT: did a module get renamed? Update the filters in this job." >&2
             exit 1
           fi
           # `--nocapture` so `test_metal_context_init`'s device name reaches the
@@ -1115,7 +1151,7 @@ jobs:
           PKG=cera-wasm/pkg-${{ matrix.target }}
           WASM=$PKG/cera_wasm_bg.wasm
           SIZE_BYTES=$(wc -c < "$WASM")
-          BUDGET_KB=4352  # 4.25 MB; PR #534 LFM3 text, MoE, VL, Audio, Omni, and XML tool support (4290 KB measured)
+          BUDGET_KB=4480  # 4.375 MB; PR #549 release bounds, loader preflight, and WebGPU hardening (4386 KB measured)
           BUDGET_BYTES=$((BUDGET_KB * 1024))
           # Display rounds UP to KB, so a 2,621,441-byte file reads as
           # "2561 KB" rather than "2560 KB". That keeps the human-readable
@@ -1283,7 +1319,7 @@ jobs:
           PKG=cera-wasm/pkg-${{ matrix.target }}-mt
           WASM=$PKG/cera_wasm_bg.wasm
           SIZE_BYTES=$(wc -c < "$WASM")
-          BUDGET_KB=4608  # 4.50 MB; PR #534 LFM3 text, MoE, VL, Audio, Omni, and XML tool support (4517 KB measured)
+          BUDGET_KB=4736  # 4.625 MB; PR #549 release bounds, loader preflight, and WebGPU hardening (4635 KB measured)
           BUDGET_BYTES=$((BUDGET_KB * 1024))
           SIZE_KB=$(( (SIZE_BYTES + 1023) / 1024 ))
           SUMMARY=${GITHUB_STEP_SUMMARY:-/dev/null}

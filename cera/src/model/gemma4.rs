@@ -98,7 +98,10 @@ impl Gemma4Model {
             .get_u32(&format!("{prefix}.block_count"))
             .or_else(|| gguf.get_u32("gemma4-assistant.block_count"))
             .context("missing block_count")? as usize;
-        ensure!(n_layers > 0, "block_count must be > 0");
+        ensure!(
+            n_layers > 0 && n_layers <= 512,
+            "block_count {n_layers} out of supported range 1..=512"
+        );
         let hidden_size = gguf
             .get_u32(&format!("{prefix}.embedding_length"))
             .or_else(|| gguf.get_u32("gemma4-assistant.embedding_length"))
@@ -224,6 +227,7 @@ impl Gemma4Model {
             .or_else(|| gguf.get_u32("gemma4-assistant.context_length"))
             .unwrap_or(2048) as usize;
         let max_seq_len = max_seq_len.min(context_size);
+        ensure!(max_seq_len > 0, "max_seq_len must be > 0");
 
         let rope_theta = gguf
             .get_f32(&format!("{prefix}.rope.freq_base"))
@@ -275,6 +279,7 @@ impl Gemma4Model {
                 info.shape[1]
             }
         };
+        ensure!(vocab_size > 0, "vocab_size must be > 0");
 
         // Pre-allocate kv heads per layer: shared layers get 0 so their cache allocation is empty.
         let mut kv_heads_per_layer = Vec::with_capacity(n_layers);
@@ -314,9 +319,8 @@ impl Gemma4Model {
         };
 
         let output_norm_weight = gguf
-            .get_tensor("output_norm.weight")
-            .context("missing output_norm.weight")?
-            .to_f32_vec();
+            .load_f32_vec("output_norm.weight")
+            .context("missing or invalid output_norm.weight")?;
         ensure!(
             output_norm_weight.len() == hidden_size,
             "invalid output_norm.weight length {}, expected {hidden_size}",
@@ -346,9 +350,11 @@ impl Gemma4Model {
         let (per_layer_token_embd, per_layer_model_proj, per_layer_proj_norm) = if n_embd_per_layer
             > 0
         {
-            let tok_embd = transformer::resolve_weight(&gguf, "per_layer_token_embd.weight")
-                .or_else(|_| transformer::resolve_weight(&gguf, "per_layer_tok_embd.weight"))
-                .context("missing per_layer_token_embd.weight")?;
+            let tok_embd = transformer::resolve_first_weight(
+                &gguf,
+                &["per_layer_token_embd.weight", "per_layer_tok_embd.weight"],
+            )
+            .context("missing per_layer_token_embd.weight")?;
             let total_pl = n_layers * n_embd_per_layer;
             ensure!(
                 tok_embd.k == total_pl,
@@ -370,9 +376,8 @@ impl Gemma4Model {
                 model_proj.k
             );
             let proj_norm = gguf
-                .get_tensor("per_layer_proj_norm.weight")
-                .context("missing per_layer_proj_norm.weight")?
-                .to_f32_vec();
+                .load_f32_vec("per_layer_proj_norm.weight")
+                .context("missing or invalid per_layer_proj_norm.weight")?;
             ensure!(
                 proj_norm.len() == n_embd_per_layer,
                 "invalid per_layer_proj_norm length {}, expected {n_embd_per_layer}",
@@ -387,9 +392,8 @@ impl Gemma4Model {
         for i in 0..n_layers {
             let has_kv = i < n_layer_kv_from_start;
             let attn_norm = gguf
-                .get_tensor(&format!("blk.{i}.attn_norm.weight"))
-                .with_context(|| format!("missing blk.{i}.attn_norm.weight"))?
-                .to_f32_vec();
+                .load_f32_vec(&format!("blk.{i}.attn_norm.weight"))
+                .with_context(|| format!("missing or invalid blk.{i}.attn_norm.weight"))?;
             ensure!(
                 attn_norm.len() == hidden_size,
                 "invalid attn_norm length {} for layer {i}, expected {hidden_size}",
@@ -404,9 +408,8 @@ impl Gemma4Model {
                 attn_q.k
             );
             let attn_q_norm = gguf
-                .get_tensor(&format!("blk.{i}.attn_q_norm.weight"))
-                .with_context(|| format!("missing blk.{i}.attn_q_norm.weight"))?
-                .to_f32_vec();
+                .load_f32_vec(&format!("blk.{i}.attn_q_norm.weight"))
+                .with_context(|| format!("missing or invalid blk.{i}.attn_q_norm.weight"))?;
             ensure!(
                 attn_q_norm.len() == head_dim,
                 "invalid attn_q_norm length {} for layer {i}, expected {head_dim}",
@@ -423,16 +426,14 @@ impl Gemma4Model {
                     k.k
                 );
                 let k_norm = gguf
-                    .get_tensor(&format!("blk.{i}.attn_k_norm.weight"))
-                    .with_context(|| format!("missing blk.{i}.attn_k_norm.weight"))?
-                    .to_f32_vec();
+                    .load_f32_vec(&format!("blk.{i}.attn_k_norm.weight"))
+                    .with_context(|| format!("missing or invalid blk.{i}.attn_k_norm.weight"))?;
                 ensure!(
                     k_norm.len() == head_dim,
                     "invalid attn_k_norm length {} for layer {i}, expected {head_dim}",
                     k_norm.len()
                 );
-                let v = transformer::resolve_weight(&gguf, &format!("blk.{i}.attn_v.weight"))
-                    .ok()
+                let v = transformer::try_resolve_weight(&gguf, &format!("blk.{i}.attn_v.weight"))?
                     .map(|w| w.with_repack(&gguf));
                 if let Some(ref v_weight) = v {
                     ensure!(
@@ -457,10 +458,11 @@ impl Gemma4Model {
                 attn_output.k
             );
             let attn_post_norm = gguf
-                .get_tensor(&format!("blk.{i}.post_attention_norm.weight"))
-                .or_else(|_| gguf.get_tensor(&format!("blk.{i}.attn_post_norm.weight")))
-                .with_context(|| format!("missing post_attention_norm for layer {i}"))?
-                .to_f32_vec();
+                .load_first_f32_vec(&[
+                    format!("blk.{i}.post_attention_norm.weight"),
+                    format!("blk.{i}.attn_post_norm.weight"),
+                ])
+                .with_context(|| format!("missing or invalid post_attention_norm for layer {i}"))?;
             ensure!(
                 attn_post_norm.len() == hidden_size,
                 "invalid post_attention_norm length {} for layer {i}, expected {hidden_size}",
@@ -468,9 +470,8 @@ impl Gemma4Model {
             );
 
             let ffn_norm = gguf
-                .get_tensor(&format!("blk.{i}.ffn_norm.weight"))
-                .with_context(|| format!("missing blk.{i}.ffn_norm.weight"))?
-                .to_f32_vec();
+                .load_f32_vec(&format!("blk.{i}.ffn_norm.weight"))
+                .with_context(|| format!("missing or invalid blk.{i}.ffn_norm.weight"))?;
             ensure!(
                 ffn_norm.len() == hidden_size,
                 "invalid ffn_norm length {} for layer {i}, expected {hidden_size}",
@@ -501,10 +502,11 @@ impl Gemma4Model {
                 ffn_down.k
             );
             let ffn_post_norm = gguf
-                .get_tensor(&format!("blk.{i}.post_ffw_norm.weight"))
-                .or_else(|_| gguf.get_tensor(&format!("blk.{i}.ffn_post_norm.weight")))
-                .with_context(|| format!("missing post_ffw_norm for layer {i}"))?
-                .to_f32_vec();
+                .load_first_f32_vec(&[
+                    format!("blk.{i}.post_ffw_norm.weight"),
+                    format!("blk.{i}.ffn_post_norm.weight"),
+                ])
+                .with_context(|| format!("missing or invalid post_ffw_norm for layer {i}"))?;
             ensure!(
                 ffn_post_norm.len() == hidden_size,
                 "invalid post_ffw_norm length {} for layer {i}, expected {hidden_size}",
@@ -513,30 +515,30 @@ impl Gemma4Model {
 
             let (per_layer_inp_gate, per_layer_proj, per_layer_post_norm) = if n_embd_per_layer > 0
             {
-                let gate = transformer::resolve_weight(&gguf, &format!("blk.{i}.inp_gate.weight"))
-                    .or_else(|_| {
-                        transformer::resolve_weight(
-                            &gguf,
-                            &format!("blk.{i}.per_layer_inp_gate.weight"),
-                        )
-                    })
-                    .with_context(|| format!("missing inp_gate for layer {i}"))?
-                    .with_repack(&gguf);
+                let gate = transformer::resolve_first_weight(
+                    &gguf,
+                    &[
+                        &format!("blk.{i}.inp_gate.weight"),
+                        &format!("blk.{i}.per_layer_inp_gate.weight"),
+                    ],
+                )
+                .with_context(|| format!("missing inp_gate for layer {i}"))?
+                .with_repack(&gguf);
                 ensure!(
                     gate.m == n_embd_per_layer && gate.k == hidden_size,
                     "invalid per_layer_inp_gate shape [{}, {}] for layer {i}, expected [{n_embd_per_layer}, {hidden_size}]",
                     gate.m,
                     gate.k
                 );
-                let proj = transformer::resolve_weight(&gguf, &format!("blk.{i}.proj.weight"))
-                    .or_else(|_| {
-                        transformer::resolve_weight(
-                            &gguf,
-                            &format!("blk.{i}.per_layer_proj.weight"),
-                        )
-                    })
-                    .with_context(|| format!("missing proj for layer {i}"))?
-                    .with_repack(&gguf);
+                let proj = transformer::resolve_first_weight(
+                    &gguf,
+                    &[
+                        &format!("blk.{i}.proj.weight"),
+                        &format!("blk.{i}.per_layer_proj.weight"),
+                    ],
+                )
+                .with_context(|| format!("missing proj for layer {i}"))?
+                .with_repack(&gguf);
                 ensure!(
                     proj.m == hidden_size && proj.k == n_embd_per_layer,
                     "invalid per_layer_proj shape [{}, {}] for layer {i}, expected [{hidden_size}, {n_embd_per_layer}]",
@@ -544,10 +546,11 @@ impl Gemma4Model {
                     proj.k
                 );
                 let post_norm = gguf
-                    .get_tensor(&format!("blk.{i}.post_norm.weight"))
-                    .or_else(|_| gguf.get_tensor(&format!("blk.{i}.per_layer_post_norm.weight")))
-                    .with_context(|| format!("missing post_norm for layer {i}"))?
-                    .to_f32_vec();
+                    .load_first_f32_vec(&[
+                        format!("blk.{i}.post_norm.weight"),
+                        format!("blk.{i}.per_layer_post_norm.weight"),
+                    ])
+                    .with_context(|| format!("missing or invalid post_norm for layer {i}"))?;
                 ensure!(
                     post_norm.len() == hidden_size,
                     "invalid post_norm length {} for layer {i}, expected {hidden_size}",
@@ -558,23 +561,23 @@ impl Gemma4Model {
                 (None, None, None)
             };
 
-            let layer_out_scale = if let Ok(t) = gguf
-                .get_tensor(&format!("blk.{i}.layer_out_scale.weight"))
-                .or_else(|_| gguf.get_tensor(&format!("blk.{i}.layer_scalar.weight")))
-            {
-                let val = t
-                    .to_f32_vec()
-                    .first()
-                    .copied()
-                    .with_context(|| format!("empty layer_out_scale tensor for layer {i}"))?;
-                ensure!(
-                    val.is_finite(),
-                    "layer {i} layer_out_scale must be finite: {val}"
-                );
-                Some(val)
-            } else {
-                None
-            };
+            let layer_out_scale = gguf
+                .load_first_optional_f32_vec(&[
+                    format!("blk.{i}.layer_out_scale.weight"),
+                    format!("blk.{i}.layer_scalar.weight"),
+                ])?
+                .map(|v| {
+                    let val = v
+                        .first()
+                        .copied()
+                        .with_context(|| format!("empty layer_out_scale tensor for layer {i}"))?;
+                    ensure!(
+                        val.is_finite(),
+                        "layer {i} layer_out_scale must be finite: {val}"
+                    );
+                    Ok(val)
+                })
+                .transpose()?;
 
             layers.push(Gemma4LayerWeights {
                 attn_norm,
@@ -1182,7 +1185,9 @@ impl Gemma4Model {
 
         // Logits projection.
         let out_ref = self.output_ref.as_ref().unwrap_or(&self.embd_ref);
-        let mut logits = vec![0.0f32; self.config.vocab_size];
+        let vocab_size = self.config.vocab_size;
+        let rows = out_ref.m.max(vocab_size);
+        let mut logits = vec![0.0f32; rows];
         #[cfg(target_arch = "aarch64")]
         {
             quantize_to_scratch_bufs(
@@ -1203,6 +1208,7 @@ impl Gemma4Model {
         {
             gemv(&self.gguf, out_ref, &hidden, &mut logits);
         }
+        logits.truncate(vocab_size);
 
         if let Some(cap) = self.final_logit_softcapping {
             cpu::softcap_inplace(&mut logits, cap);
@@ -1813,13 +1819,14 @@ impl Gemma4Model {
         // Final output processing.
         let vocab_size = self.config.vocab_size;
         let out_ref = self.output_ref.as_ref().unwrap_or(&self.embd_ref);
+        let rows = out_ref.m.max(vocab_size);
 
         if all_logits {
             let mut all_out = vec![0.0f32; n * vocab_size];
+            let mut row_logits = vec![0.0f32; rows];
             for j in 0..n {
                 let tok_hidden = &mut hidden[j * hs..(j + 1) * hs];
                 cpu::rmsnorm(tok_hidden, &self.output_norm_weight, eps);
-                let logits_slice = &mut all_out[j * vocab_size..(j + 1) * vocab_size];
                 #[cfg(target_arch = "aarch64")]
                 {
                     quantize_to_scratch_bufs(
@@ -1833,13 +1840,15 @@ impl Gemma4Model {
                         tok_hidden,
                         &state.scratch.q8_scales,
                         &state.scratch.q8_quants,
-                        logits_slice,
+                        &mut row_logits,
                     );
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 {
-                    gemv(&self.gguf, out_ref, tok_hidden, logits_slice);
+                    gemv(&self.gguf, out_ref, tok_hidden, &mut row_logits);
                 }
+                let logits_slice = &mut all_out[j * vocab_size..(j + 1) * vocab_size];
+                logits_slice.copy_from_slice(&row_logits[..vocab_size]);
                 if let Some(cap) = self.final_logit_softcapping {
                     cpu::softcap_inplace(logits_slice, cap);
                 }
@@ -1851,7 +1860,7 @@ impl Gemma4Model {
             if transformer::oracle_dump::is_active() {
                 transformer::oracle_dump::record("result_norm", last_hidden);
             }
-            let mut logits = vec![0.0f32; vocab_size];
+            let mut logits = vec![0.0f32; rows];
             #[cfg(target_arch = "aarch64")]
             {
                 quantize_to_scratch_bufs(
@@ -1872,6 +1881,7 @@ impl Gemma4Model {
             {
                 gemv(&self.gguf, out_ref, last_hidden, &mut logits);
             }
+            logits.truncate(vocab_size);
             if let Some(cap) = self.final_logit_softcapping {
                 cpu::softcap_inplace(&mut logits, cap);
             }
@@ -1893,10 +1903,12 @@ impl Model for Gemma4Model {
             1,
             "Gemma4Model forward expects exactly 1 token; use forward_prefill for multiple tokens"
         );
-        assert_eq!(
-            pos, state.seq_len,
-            "Gemma4Model forward: pos ({pos}) must equal state.seq_len ({})",
-            state.seq_len
+        super::assert_valid_forward_state("Gemma4Model", state, &self.config, Some(pos), false);
+        super::assert_valid_token(
+            tokens[0],
+            self.config.vocab_size,
+            self.embd_ref.m,
+            "Gemma4Model::forward",
         );
         self.forward_single_token(tokens[0], pos, state)
     }
@@ -1910,10 +1922,18 @@ impl Model for Gemma4Model {
         if tokens.is_empty() {
             return Vec::new();
         }
-        assert_eq!(
-            start_pos, state.seq_len,
-            "forward_prefill: start_pos ({start_pos}) must equal state.seq_len ({})",
-            state.seq_len
+        super::assert_valid_forward_state(
+            "Gemma4Model",
+            state,
+            &self.config,
+            Some(start_pos),
+            false,
+        );
+        super::assert_valid_tokens(
+            tokens,
+            self.config.vocab_size,
+            self.embd_ref.m,
+            "Gemma4Model::forward_prefill",
         );
 
         self.forward_prefill_inner(tokens, start_pos, state, false)
@@ -1943,10 +1963,18 @@ impl Model for Gemma4Model {
         if tokens.is_empty() {
             return Vec::new();
         }
-        assert_eq!(
-            start_pos, state.seq_len,
-            "forward_prefill_logits_all: start_pos ({start_pos}) must equal state.seq_len ({})",
-            state.seq_len
+        super::assert_valid_forward_state(
+            "Gemma4Model",
+            state,
+            &self.config,
+            Some(start_pos),
+            false,
+        );
+        super::assert_valid_tokens(
+            tokens,
+            self.config.vocab_size,
+            self.embd_ref.m,
+            "Gemma4Model::forward_prefill_logits_all",
         );
 
         self.forward_prefill_inner(tokens, start_pos, state, true)
@@ -1970,7 +1998,7 @@ impl Model for Gemma4Model {
         state: &InferenceState,
         len: usize,
     ) -> Result<(), crate::kv_cache::KvRewindError> {
-        state.check_truncate_to(len)
+        state.check_rewind_for_config(&self.config, len)
     }
 
     fn try_truncate_kv(
@@ -1978,10 +2006,248 @@ impl Model for Gemma4Model {
         state: &mut InferenceState,
         len: usize,
     ) -> Result<(), crate::kv_cache::KvRewindError> {
-        state.try_truncate_to(len)
+        state.try_truncate_for_config(&self.config, len)
     }
 
     fn truncate_kv(&self, state: &mut InferenceState, len: usize) {
         state.truncate_to(len);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::GgufBuilder;
+    use crate::kv_cache::{ConvHistory, KvCompression, LayerState};
+
+    fn gemma4_builder(vocab: usize, padded_rows: usize, ctx: u32, rope_theta: f32) -> GgufBuilder {
+        let hs = 32usize;
+        let inter = 32usize;
+        GgufBuilder::new()
+            .kv_str("general.architecture", "gemma4")
+            .kv_u32("gemma4.block_count", 1)
+            .kv_u32("gemma4.embedding_length", hs as u32)
+            .kv_u32("gemma4.feed_forward_length", inter as u32)
+            .kv_u32("gemma4.attention.head_count", 2)
+            .kv_u32("gemma4.attention.head_count_kv", 2)
+            .kv_u32("gemma4.attention.key_length", 16)
+            .kv_u32("gemma4.vocab_size", vocab as u32)
+            .kv_u32("gemma4.context_length", ctx)
+            .kv_f32("gemma4.rope.freq_base", rope_theta)
+            .kv_f32("gemma4.attention.layer_norm_rms_epsilon", 1e-5)
+            .tensor_f32(
+                "token_embd.weight",
+                &[hs, padded_rows],
+                &vec![0.02; hs * padded_rows],
+            )
+            .tensor_f32(
+                "output.weight",
+                &[hs, padded_rows],
+                &vec![0.03; hs * padded_rows],
+            )
+            .tensor_f32("output_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.0.attn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.0.attn_q.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.0.attn_q_norm.weight", &[16], &[1.0; 16])
+            .tensor_f32("blk.0.attn_k.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.0.attn_k_norm.weight", &[16], &[1.0; 16])
+            .tensor_f32("blk.0.attn_output.weight", &[hs, hs], &vec![0.01; hs * hs])
+            .tensor_f32("blk.0.post_attention_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("blk.0.ffn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32(
+                "blk.0.ffn_gate.weight",
+                &[hs, inter],
+                &vec![0.01; hs * inter],
+            )
+            .tensor_f32("blk.0.ffn_up.weight", &[hs, inter], &vec![0.01; hs * inter])
+            .tensor_f32(
+                "blk.0.ffn_down.weight",
+                &[inter, hs],
+                &vec![0.01; inter * hs],
+            )
+            .tensor_f32("blk.0.post_ffw_norm.weight", &[hs], &vec![1.0; hs])
+    }
+
+    #[test]
+    fn gemma4_rejects_bad_metadata_and_corrupt_optional_attn_v() {
+        let e_ctx = Gemma4Model::from_gguf(
+            gemma4_builder(6, 10, 16, 10_000.0)
+                .tensor_f32("blk.0.attn_v.weight", &[32, 32], &vec![0.01; 1024])
+                .build(),
+            0,
+        )
+        .err()
+        .expect("context=0 must error")
+        .to_string();
+        assert!(e_ctx.contains("max_seq_len"), "{e_ctx}");
+
+        let e_vocab = Gemma4Model::from_gguf(gemma4_builder(6, 10, 0, 10_000.0).build(), 16)
+            .err()
+            .expect("gguf context=0 must error")
+            .to_string();
+        assert!(e_vocab.contains("max_seq_len"), "{e_vocab}");
+
+        let e_zero_v = Gemma4Model::from_gguf(gemma4_builder(0, 10, 16, 10_000.0).build(), 16)
+            .err()
+            .expect("vocab=0 must error")
+            .to_string();
+        assert!(e_zero_v.contains("vocab"), "{e_zero_v}");
+
+        let e_rope0 = Gemma4Model::from_gguf(gemma4_builder(6, 10, 16, 0.0).build(), 16)
+            .err()
+            .expect("rope_theta=0 must error")
+            .to_string();
+        assert!(e_rope0.contains("rope"), "{e_rope0}");
+
+        let e_rope_nan = Gemma4Model::from_gguf(gemma4_builder(6, 10, 16, f32::NAN).build(), 16)
+            .err()
+            .expect("rope_theta=NaN must error")
+            .to_string();
+        assert!(e_rope_nan.contains("rope"), "{e_rope_nan}");
+
+        // Exceeding layer cap (1 << 30) must fail before allocating layer vectors.
+        let huge_layers = gemma4_builder(6, 10, 16, 10_000.0)
+            .kv_u32("gemma4.block_count", 1 << 30)
+            .build();
+        let e_layers = format!(
+            "{:#}",
+            Gemma4Model::from_gguf(huge_layers, 16)
+                .err()
+                .expect("huge block_count must error")
+        );
+        assert!(e_layers.contains("block_count"), "{e_layers}");
+
+        // Present corrupt/unsupported `blk.0.attn_v.weight` must error instead of being treated as None.
+        let bad_v = gemma4_builder(6, 10, 16, 10_000.0)
+            .tensor("blk.0.attn_v.weight", &[32, 32], 6, vec![0u8; 22])
+            .build();
+        let e_v = format!(
+            "{:#}",
+            Gemma4Model::from_gguf(bad_v, 16)
+                .err()
+                .expect("corrupt attn_v must error")
+        );
+        assert!(e_v.contains("attn_v"), "{e_v}");
+
+        // Present corrupt `per_layer_token_embd.weight` must not fall back to `per_layer_tok_embd.weight`.
+        let bad_pli = gemma4_builder(6, 10, 16, 10_000.0)
+            .kv_u32("gemma4.embedding_length_per_layer_input", 8)
+            .tensor("per_layer_token_embd.weight", &[8, 6], 26, vec![0u8; 192])
+            .tensor_f32("per_layer_tok_embd.weight", &[8, 6], &[0.01; 48])
+            .build();
+        let e_pli = format!(
+            "{:#}",
+            Gemma4Model::from_gguf(bad_pli, 16)
+                .err()
+                .expect("I32 per_layer_token_embd must error instead of falling back")
+        );
+        assert!(
+            e_pli.contains("per_layer_token_embd.weight") || e_pli.contains("I32"),
+            "{e_pli}"
+        );
+    }
+
+    #[test]
+    fn gemma4_padded_vocab_and_atomic_validation_hold() {
+        let model = Gemma4Model::from_gguf(
+            gemma4_builder(6, 10, 16, 10_000.0)
+                .tensor_f32("blk.0.attn_v.weight", &[32, 32], &vec![0.01; 1024])
+                .build(),
+            16,
+        )
+        .unwrap();
+        let cfg = model.config();
+
+        let mut st = InferenceState::from_config(cfg).unwrap();
+        assert_eq!(model.forward(&[1], 0, &mut st).len(), 6);
+        assert_eq!(st.seq_len, 1);
+
+        let tok = model.forward_greedy(&[2], 1, &mut st);
+        assert!((tok as usize) < 6);
+        assert_eq!(st.seq_len, 2);
+
+        let mut st_prefill = InferenceState::from_config(cfg).unwrap();
+        assert_eq!(model.forward_prefill(&[1, 2], 0, &mut st_prefill).len(), 6);
+        assert_eq!(st_prefill.seq_len, 2);
+
+        let mut st_all = InferenceState::from_config(cfg).unwrap();
+        assert_eq!(
+            model
+                .forward_prefill_logits_all(&[1, 2], 0, &mut st_all)
+                .len(),
+            12
+        );
+        assert_eq!(st_all.seq_len, 2);
+
+        fn assert_panics_with<T: std::fmt::Debug>(
+            res: std::thread::Result<T>,
+            needle: &str,
+            ctx: &str,
+        ) {
+            let payload = res.expect_err(ctx);
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            assert!(
+                msg.contains(needle),
+                "{ctx}: unexpected panic {msg:?} (want {needle:?})"
+            );
+        }
+
+        // Reject invalid states & token >= vocab_size (< padded_rows!) atomically without mutating seq_len.
+        let mut wrong_layers = InferenceState::new(cfg.n_layers + 1);
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward(&[0], 0, &mut wrong_layers)
+            })),
+            "Gemma4Model: invalid inference state",
+            "wrong_layers forward",
+        );
+        assert_eq!(wrong_layers.seq_len, 0);
+
+        let mut wrong_variant = InferenceState::from_config(cfg).unwrap();
+        wrong_variant.layers[0] = LayerState::Conv {
+            buffer: Vec::new(),
+            history: ConvHistory::new(0),
+        };
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_prefill_logits_all(&[0, 1], 0, &mut wrong_variant)
+            })),
+            "Gemma4Model: invalid inference state",
+            "wrong_variant prefill_logits_all",
+        );
+        assert_eq!(wrong_variant.seq_len, 0);
+
+        let mut compressed =
+            InferenceState::from_config_with_compression(cfg, &KvCompression::turboquant(5))
+                .unwrap();
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_greedy(&[0], 0, &mut compressed)
+            })),
+            "Gemma4Model: invalid inference state",
+            "compressed forward_greedy",
+        );
+        assert_eq!(compressed.seq_len, 0);
+
+        let saved_pos = st.seq_len;
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward(&[6], saved_pos, &mut st)
+            })),
+            "out of range",
+            "oob forward",
+        );
+        assert_panics_with(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.forward_prefill(&[1, 6], saved_pos, &mut st)
+            })),
+            "out of range",
+            "oob prefill",
+        );
+        assert_eq!(st.seq_len, saved_pos);
     }
 }

@@ -65,7 +65,7 @@ const MAX_IMAGE_PIXELS: usize = 64 << 20;
 
 /// Where in the LFM3 projector the optional `mm.input_norm` applies, by its width.
 #[derive(Debug, PartialEq, Eq)]
-enum MmNormStage {
+pub(crate) enum MmNormStage {
     /// Over the encoder width, on the tokens before the spatial merge.
     PreMerge,
     /// Over the merged width (`n_embd * scale_factor^2`), after the merge.
@@ -74,7 +74,7 @@ enum MmNormStage {
 
 /// The one stage a norm of `len` entries applies at. With `scale_factor == 1` the merged width
 /// equals `n_embd`, and both stages would match: the norm must still run once.
-fn mm_norm_stage(len: usize, n_embd: usize, merged_dim: usize) -> Option<MmNormStage> {
+pub(crate) fn mm_norm_stage(len: usize, n_embd: usize, merged_dim: usize) -> Option<MmNormStage> {
     if len == n_embd {
         Some(MmNormStage::PreMerge)
     } else if len == merged_dim {
@@ -85,7 +85,7 @@ fn mm_norm_stage(len: usize, n_embd: usize, merged_dim: usize) -> Option<MmNormS
 }
 
 /// LayerNorm epsilon used by `mm.input_norm` in the LFM3 vision projector.
-const LFM3_MM_INPUT_NORM_EPS: f32 = 1e-6;
+pub(crate) const LFM3_MM_INPUT_NORM_EPS: f32 = 1e-6;
 
 /// Vision start boundary token emitted before projected image tokens for `lfm3o`.
 pub const VISION_START_TOKEN: &str = "<|vision_start|>";
@@ -278,6 +278,10 @@ impl VisionEncoderConfig {
         let n_layer = gguf
             .get_u32(KEY_N_LAYER)
             .with_context(|| format!("missing `{KEY_N_LAYER}`"))? as usize;
+        anyhow::ensure!(
+            (1..=256).contains(&n_layer),
+            "`{KEY_N_LAYER}` ({n_layer}) must be in 1..=256"
+        );
         let n_embd = gguf
             .get_u32(KEY_N_EMBD)
             .with_context(|| format!("missing `{KEY_N_EMBD}`"))? as usize;
@@ -331,7 +335,10 @@ impl VisionEncoderConfig {
             image_size > 0 && patch_size > 0 && image_size.is_multiple_of(patch_size),
             "image_size ({image_size}) must be a positive multiple of patch_size ({patch_size})"
         );
-        let n_trained_patches = (image_size / patch_size).pow(2);
+        let grid_patches = image_size / patch_size;
+        let n_trained_patches = grid_patches
+            .checked_mul(grid_patches)
+            .ok_or_else(|| anyhow::anyhow!("clip.vision n_trained_patches overflows usize"))?;
 
         let projection_dim =
             gguf.get_u32(KEY_PROJECTION_DIM)
@@ -354,13 +361,22 @@ impl VisionEncoderConfig {
 
         let n_tokens_min: usize = 64;
         let n_tokens_max: usize = 256;
-        let pixels_per_token = (patch_size * scale_factor).pow(2);
-        let image_min_pixels = get_opt_u32(gguf, "clip.vision.image_min_pixels")?
-            .map(|v| v as usize)
-            .unwrap_or(n_tokens_min * pixels_per_token);
-        let image_max_pixels = get_opt_u32(gguf, "clip.vision.image_max_pixels")?
-            .map(|v| v as usize)
-            .unwrap_or(n_tokens_max * pixels_per_token);
+        let pixels_per_token = patch_size
+            .checked_mul(scale_factor)
+            .and_then(|v| v.checked_mul(v))
+            .ok_or_else(|| anyhow::anyhow!("clip.vision pixels_per_token overflows usize"))?;
+        let image_min_pixels = match get_opt_u32(gguf, "clip.vision.image_min_pixels")? {
+            Some(v) => v as usize,
+            None => n_tokens_min
+                .checked_mul(pixels_per_token)
+                .ok_or_else(|| anyhow::anyhow!("clip.vision image_min_pixels overflows usize"))?,
+        };
+        let image_max_pixels = match get_opt_u32(gguf, "clip.vision.image_max_pixels")? {
+            Some(v) => v as usize,
+            None => n_tokens_max
+                .checked_mul(pixels_per_token)
+                .ok_or_else(|| anyhow::anyhow!("clip.vision image_max_pixels overflows usize"))?,
+        };
         // they steer the resize target (and so an allocation): a range that is empty, inverted
         // or larger than any real image is a corrupt file
         anyhow::ensure!(
@@ -680,10 +696,25 @@ impl VisionEncoderWeights {
             .resolve_boundary_token_ids(lookup)
     }
 
+    fn checked_mm1_in_dim(config: &VisionEncoderConfig) -> Result<usize> {
+        config
+            .scale_factor
+            .checked_mul(config.scale_factor)
+            .and_then(|sq| config.n_embd.checked_mul(sq))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "vision mm1_in_dim overflows usize for n_embd={}, scale_factor={}",
+                    config.n_embd,
+                    config.scale_factor
+                )
+            })
+    }
+
     /// Load every vision-encoder tensor from a multimodal_projector
     /// GGUF without eagerly building CPU `smmla` repacks.
     pub(crate) fn from_gguf_unprepared(gguf: &Arc<GgufFile>) -> Result<Self> {
         let config = VisionEncoderConfig::from_gguf(gguf)?;
+        let _ = Self::checked_mm1_in_dim(&config)?;
         if config.is_lfm3() {
             return Self::from_gguf_lfm3_unprepared(gguf, config);
         }
@@ -732,7 +763,7 @@ impl VisionEncoderWeights {
         let mm1_b = load_vec_f32(gguf, "mm.1.bias")?;
         let mm2_w = wt_f32(gguf, "mm.2.weight")?;
         let mm2_b = load_vec_f32(gguf, "mm.2.bias")?;
-        let mm1_in_dim = config.n_embd * config.scale_factor.pow(2);
+        let mm1_in_dim = Self::checked_mm1_in_dim(&config)?;
         let intermediate_dim = mm1_w.rows;
         anyhow::ensure!(
             mm1_w.cols == mm1_in_dim,
@@ -870,7 +901,7 @@ impl VisionEncoderWeights {
             Vec::new()
         };
 
-        let mm1_in_dim = config.n_embd * config.scale_factor.pow(2);
+        let mm1_in_dim = Self::checked_mm1_in_dim(&config)?;
         let mm_input_norm = if gguf.tensors.contains_key("mm.input_norm.weight") {
             let w = load_vec_f32(gguf, "mm.input_norm.weight")?;
             anyhow::ensure!(
@@ -1735,31 +1766,15 @@ impl VisionEncoderWeights {
             cfg.rope_theta,
         );
 
-        // Expand KV heads in-place if GQA (n_head_kv < n_head) so vit_attention can run directly.
-        if n_head_kv < n_head {
-            let n_rep = n_head / n_head_kv;
-            for t in (0..n_tokens).rev() {
-                for h in (0..n_head).rev() {
-                    let kv_h = h / n_rep;
-                    let src_off = t * kv_dim + kv_h * head_dim;
-                    let dst_off = t * d + h * head_dim;
-                    if src_off != dst_off {
-                        scratch.k.copy_within(src_off..src_off + head_dim, dst_off);
-                        scratch.v.copy_within(src_off..src_off + head_dim, dst_off);
-                    }
-                }
-            }
-        }
-
-        vit_attention(
+        vit_attention_gqa(
             &scratch.q[..n_tokens * d],
-            &scratch.k[..n_tokens * d],
-            &scratch.v[..n_tokens * d],
+            &scratch.k[..n_tokens * kv_dim],
+            &scratch.v[..n_tokens * kv_dim],
             &mut scratch.attn_out[..n_tokens * d],
             &mut scratch.attn_heads,
-            &mut scratch.attn_kt,
             n_tokens,
             n_head,
+            n_head_kv,
             head_dim,
             scale,
         );
@@ -2156,7 +2171,7 @@ fn attn_kt_len(n_tokens: usize, n_head: usize, head_dim: usize) -> usize {
 }
 
 /// `[heads][padded tokens][head_dim]` scratch length for [`vit_attention`].
-fn attn_heads_len(n_tokens: usize, n_head: usize, head_dim: usize) -> usize {
+pub(crate) fn attn_heads_len(n_tokens: usize, n_head: usize, head_dim: usize) -> usize {
     n_head * n_tokens.next_multiple_of(attn_q_chunk(n_head * head_dim)) * head_dim
 }
 
@@ -2169,6 +2184,90 @@ fn attn_heads_len(n_tokens: usize, n_head: usize, head_dim: usize) -> usize {
 /// head's whole K and V (about 400 KB) from L2 for every query, which made attention memory-bound at
 /// about 90 GFLOP/s. `heads` receives each head's output in the kernel's `[head][token][head_dim]`
 /// layout before it is scattered into `out`.
+/// Bidirectional grouped-query self-attention (`n_head` query heads, `n_head_kv` KV heads).
+/// `q` is `[n_tokens, n_head * head_dim]`, `k`/`v` are `[n_tokens, n_head_kv * head_dim]`,
+/// and `out` is `[n_tokens, n_head * head_dim]`. Reuses the vectorized flash-attention kernel
+/// directly without expanding KV heads in memory.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn vit_attention_gqa(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    heads: &mut [f32],
+    n_tokens: usize,
+    n_head: usize,
+    n_head_kv: usize,
+    head_dim: usize,
+    scale: f32,
+) {
+    let n_embd = n_head * head_dim;
+    let out_len = n_tokens * n_embd;
+    if n_tokens == 0 || n_head == 0 || n_head_kv == 0 || head_dim == 0 {
+        let n = out.len().min(out_len);
+        out[..n].fill(0.0);
+        return;
+    }
+    let kv_dim = n_head_kv * head_dim;
+    let n_rep = (n_head / n_head_kv).max(1);
+    let chunk_q = attn_q_chunk(n_embd);
+    let padded = n_tokens.next_multiple_of(chunk_q);
+    let n_chunks = padded / chunk_q;
+    let heads = &mut heads[..attn_heads_len(n_tokens, n_head, head_dim)];
+
+    par_rows_n(heads, chunk_q * head_dim, |r, chunk| {
+        let (h, c) = (r / n_chunks, r % n_chunks);
+        let h_kv = h / n_rep;
+        let t0 = c * chunk_q;
+        let nq = (n_tokens - t0).min(chunk_q);
+        #[cfg(target_arch = "aarch64")]
+        crate::backend::cpu::flash_attention_gqa_cpu_opt(
+            &q[t0 * n_embd..],
+            k,
+            v,
+            &mut chunk[..nq * head_dim],
+            h,
+            1,
+            nq,
+            n_embd,
+            kv_dim,
+            h_kv * head_dim,
+            head_dim,
+            scale,
+            n_tokens - nq,
+            false,
+        );
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut q_t = vec![0.0f32; head_dim * nq];
+            for j in 0..nq {
+                let src = &q[(t0 + j) * n_embd + h * head_dim..][..head_dim];
+                for (d, &x) in src.iter().enumerate() {
+                    q_t[d * nq + j] = x;
+                }
+            }
+            crate::backend::cpu::flash_attention_gqa_cpu_opt(
+                &q_t,
+                k,
+                v,
+                &mut chunk[..nq * head_dim],
+                0,
+                1,
+                nq,
+                nq,
+                kv_dim,
+                h_kv * head_dim,
+                head_dim,
+                scale,
+                n_tokens - nq,
+                false,
+            );
+        }
+    });
+
+    scatter_heads(heads, out, padded, n_tokens, n_head, head_dim);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn vit_attention(
     q: &[f32],
@@ -4213,5 +4312,121 @@ mod tests {
         assert!(parse(base_builder().kv_str(KEY_IMAGE_SIZE, "bad")).is_err());
         assert!(parse(base_builder().kv_u32(KEY_VISION_PROJ_TYPE, 123)).is_err());
         assert!(parse(base_builder().kv_i32_array(KEY_N_HEAD_KV, vec![0, 0])).is_err());
+    }
+
+    #[test]
+    fn vit_attention_gqa_guards_zero_dims_without_panicking() {
+        let mut out = vec![99.0f32; 8];
+        let mut heads = vec![0.0f32; 8];
+        vit_attention_gqa(&[], &[], &[], &mut out, &mut heads, 2, 2, 0, 2, 1.0);
+        assert_eq!(out, vec![0.0f32; 8]);
+
+        let mut out_zero_tok = vec![7.0f32; 4];
+        vit_attention_gqa(
+            &[],
+            &[],
+            &[],
+            &mut out_zero_tok,
+            &mut heads,
+            0,
+            2,
+            1,
+            2,
+            1.0,
+        );
+        assert_eq!(out_zero_tok, vec![7.0f32; 4]);
+    }
+
+    #[test]
+    fn from_gguf_rejects_overflowing_pixels_per_token() {
+        let overflow_gguf = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "clip")
+                .kv_bool(KEY_HAS_VISION, true)
+                .kv_str(KEY_VISION_PROJ_TYPE, "lfm3o")
+                .kv_u32(KEY_N_LAYER, 1)
+                .kv_u32(KEY_N_EMBD, 16)
+                .kv_u32(KEY_N_FF, 32)
+                .kv_u32(KEY_N_HEAD, 4)
+                .kv_i32_array(KEY_N_HEAD_KV, vec![2])
+                .kv_f32(KEY_LN_EPS, 1e-6)
+                .kv_u32(KEY_PATCH_SIZE, 1 << 20)
+                .kv_u32(KEY_IMAGE_SIZE, 1 << 20)
+                .kv_u32(KEY_PROJECTION_DIM, 12)
+                .kv_u32(KEY_SCALE_FACTOR, 1 << 20)
+                .kv_f32_array(KEY_IMAGE_MEAN, vec![0.5, 0.5, 0.5])
+                .kv_f32_array(KEY_IMAGE_STD, vec![0.5, 0.5, 0.5])
+                .build(),
+        );
+        let Err(err) = VisionEncoderConfig::from_gguf(&overflow_gguf) else {
+            panic!("overflowing patch_size * scale_factor squared must fail");
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("pixels_per_token overflows"), "{msg}");
+    }
+
+    #[test]
+    fn from_gguf_rejects_overflowing_mm1_in_dim() {
+        let shift = if usize::BITS >= 64 { 22 } else { 12 };
+        let scale_factor = 1u32 << shift;
+        let n_embd = 1u32 << shift;
+        for proj_type in ["lfm2", "lfm3o"] {
+            let overflow_gguf = Arc::new(
+                crate::gguf::GgufBuilder::new()
+                    .kv_str("general.architecture", "clip")
+                    .kv_bool(KEY_HAS_VISION, true)
+                    .kv_str(KEY_VISION_PROJ_TYPE, proj_type)
+                    .kv_u32(KEY_N_LAYER, 1)
+                    .kv_u32(KEY_N_EMBD, n_embd)
+                    .kv_u32(KEY_N_FF, 32)
+                    .kv_u32(KEY_N_HEAD, 1)
+                    .kv_f32(KEY_LN_EPS, 1e-6)
+                    .kv_u32(KEY_PATCH_SIZE, 1)
+                    .kv_u32(KEY_IMAGE_SIZE, 1)
+                    .kv_u32(KEY_PROJECTION_DIM, 12)
+                    .kv_u32(KEY_SCALE_FACTOR, scale_factor)
+                    .kv_u32("clip.vision.image_min_pixels", 64)
+                    .kv_u32("clip.vision.image_max_pixels", 256)
+                    .kv_f32_array(KEY_IMAGE_MEAN, vec![0.5, 0.5, 0.5])
+                    .kv_f32_array(KEY_IMAGE_STD, vec![0.5, 0.5, 0.5])
+                    .build(),
+            );
+            let Err(err) = VisionEncoderWeights::from_gguf(&overflow_gguf) else {
+                panic!("{proj_type}: overflowing mm1_in_dim must fail");
+            };
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("vision mm1_in_dim overflows usize"),
+                "{proj_type}: {msg}"
+            );
+        }
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn from_gguf_rejects_overflowing_n_trained_patches_on_32bit() {
+        let overflow_gguf = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "clip")
+                .kv_bool(KEY_HAS_VISION, true)
+                .kv_str(KEY_VISION_PROJ_TYPE, "lfm3o")
+                .kv_u32(KEY_N_LAYER, 1)
+                .kv_u32(KEY_N_EMBD, 16)
+                .kv_u32(KEY_N_FF, 32)
+                .kv_u32(KEY_N_HEAD, 4)
+                .kv_f32(KEY_LN_EPS, 1e-6)
+                .kv_u32(KEY_PATCH_SIZE, 1)
+                .kv_u32(KEY_IMAGE_SIZE, 1 << 17)
+                .kv_u32(KEY_PROJECTION_DIM, 12)
+                .kv_u32(KEY_SCALE_FACTOR, 2)
+                .kv_f32_array(KEY_IMAGE_MEAN, vec![0.5, 0.5, 0.5])
+                .kv_f32_array(KEY_IMAGE_STD, vec![0.5, 0.5, 0.5])
+                .build(),
+        );
+        let Err(err) = VisionEncoderConfig::from_gguf(&overflow_gguf) else {
+            panic!("overflowing n_trained_patches must fail on 32-bit");
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("n_trained_patches overflows"), "{msg}");
     }
 }

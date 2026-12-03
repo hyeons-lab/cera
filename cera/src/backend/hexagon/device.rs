@@ -332,6 +332,13 @@ impl HexagonDevice {
         self.arch
     }
 
+    /// Immutable reference to the command queue session.
+    pub fn queue_session(&self) -> &HexagonQueueSession {
+        self.queue_session
+            .as_ref()
+            .expect("HexagonDevice: queue_session is active")
+    }
+
     /// Mutable reference to the command queue session.
     pub fn queue_session_mut(&mut self) -> &mut HexagonQueueSession {
         self.queue_session

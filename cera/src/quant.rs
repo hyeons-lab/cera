@@ -171,7 +171,7 @@ pub(crate) fn f32_to_f16(v: f32) -> u16 {
 
 /// Convert one bf16 (raw bits) directly to IEEE-754 half (raw bits), matching
 /// `f32_to_f16(bf16_to_f32(bits))` across all 65536 patterns without float branching.
-#[cfg_attr(not(any(feature = "xdna", test)), allow(dead_code))]
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn bf16_to_f16(bits: u16) -> u16 {
     let sign = bits & 0x8000;
@@ -400,22 +400,18 @@ const _: () = assert!(size_of::<BlockQ5K>() == 176);
 ///
 /// Six of these existed verbatim, differing only in those three things and in
 /// the function name repeated inside their own assertion messages, a block of
-/// `debug_assert`s per quant kept in agreement by hand.
+/// bounds checks per quant kept in agreement by hand.
 ///
-/// Those asserts are a debug-build check on the caller, not a release guard:
-/// they compile out, and `par_chunks(row_bytes)` on a `k` that is not a whole
-/// number of blocks then splits the rows at the wrong offsets and dequantizes
-/// garbage without failing. What actually upholds the invariant in release is
-/// the caller. Every one of these runs behind `batched_gemm_supports`, which
-/// requires `k.is_multiple_of(256)` for the K-quants, and the 32-wide formats
-/// get it from GGUF itself, which cannot store a quantized row that is not a
-/// whole number of blocks. A new caller outside that gate would need its own
-/// check.
+/// Every generated entry point enforces its alignment, overflow, and buffer
+/// length checks with release `assert_eq!` and checked arithmetic so a bad `k`
+/// or short slice fails closed instead of letting `par_chunks(row_bytes)` split
+/// rows at the wrong offsets. Callers such as `batched_gemm_supports` and the
+/// GGUF loaders also uphold those invariants upfront.
 ///
 /// What this does *not* do is make a wrong pairing impossible. `$elems`,
 /// `$block` and `$row` are three independent arguments, and nothing ties them
 /// to each other: a `$block` from one quant with a `$row` from another still
-/// compiles, and shows up as a tripped `debug_assert` rather than an error.
+/// compiles, and shows up as a tripped assertion rather than a compile error.
 /// What it removes is the hand-copied byte arithmetic and the six chances to
 /// mistype a name inside an assertion message.
 ///
@@ -430,7 +426,7 @@ macro_rules! dequantize_matrix {
         /// split-on-demand runs tiny inputs on a single worker, so there is no
         /// manual cutoff.
         pub fn $name(src: &[u8], m: usize, k: usize, out: &mut [f32]) {
-            debug_assert_eq!(
+            assert_eq!(
                 k % $elems,
                 0,
                 concat!(
@@ -439,17 +435,28 @@ macro_rules! dequantize_matrix {
                     stringify!($elems)
                 )
             );
-            let row_bytes = (k / $elems) * size_of::<$block>();
-            debug_assert_eq!(
+            let row_bytes = (k / $elems)
+                .checked_mul(size_of::<$block>())
+                .expect(concat!(stringify!($name), ": row_bytes overflow"));
+            let need_src = m
+                .checked_mul(row_bytes)
+                .expect(concat!(stringify!($name), ": src size overflow"));
+            let need_out = m
+                .checked_mul(k)
+                .expect(concat!(stringify!($name), ": out size overflow"));
+            assert_eq!(
                 src.len(),
-                m * row_bytes,
+                need_src,
                 concat!(stringify!($name), ": src length mismatch")
             );
-            debug_assert_eq!(
+            assert_eq!(
                 out.len(),
-                m * k,
+                need_out,
                 concat!(stringify!($name), ": out length mismatch")
             );
+            if m == 0 || k == 0 {
+                return;
+            }
 
             let num_threads = crate::par::current_num_threads().max(1);
             let rows_per_chunk = (m / num_threads).max(1);
@@ -491,9 +498,12 @@ pub fn dequantize_q4_0_block(block: &BlockQ4_0) -> [f32; 32] {
 #[inline]
 pub fn dequantize_q4_0_row(src: &[u8], dst: &mut [f32]) {
     let block_size = size_of::<BlockQ4_0>();
+    assert!(src.len().is_multiple_of(block_size));
     let n_blocks = src.len() / block_size;
-    debug_assert_eq!(src.len() % block_size, 0);
-    debug_assert_eq!(dst.len(), n_blocks * 32);
+    let need_dst = n_blocks
+        .checked_mul(32)
+        .expect("dequantize_q4_0_row: dst size overflow");
+    assert_eq!(dst.len(), need_dst);
 
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -591,12 +601,29 @@ pub fn dequantize_q4_1_block(block: &BlockQ4_1) -> [f32; 32] {
     out
 }
 
+/// Release-enforced bounds check for row dequantization helpers.
+#[inline]
+fn check_row_dequant_bounds(
+    src_len: usize,
+    dst_len: usize,
+    block_size: usize,
+    block_elems: usize,
+) -> usize {
+    assert_eq!(src_len % block_size, 0);
+    let n_blocks = src_len / block_size;
+    assert_eq!(
+        dst_len,
+        n_blocks
+            .checked_mul(block_elems)
+            .expect("dequantize row length overflow")
+    );
+    n_blocks
+}
+
 /// Dequantize a row of Q4_1 blocks. `src` is raw bytes, `dst` is f32 output.
 pub fn dequantize_q4_1_row(src: &[u8], dst: &mut [f32]) {
     let block_size = size_of::<BlockQ4_1>();
-    let n_blocks = src.len() / block_size;
-    debug_assert_eq!(src.len() % block_size, 0);
-    debug_assert_eq!(dst.len(), n_blocks * 32);
+    let n_blocks = check_row_dequant_bounds(src.len(), dst.len(), block_size, 32);
 
     for i in 0..n_blocks {
         let block_bytes = &src[i * block_size..(i + 1) * block_size];
@@ -661,9 +688,12 @@ pub fn dequantize_q8_0_block(block: &BlockQ8_0) -> [f32; 32] {
 #[inline]
 pub fn dequantize_q8_0_row(src: &[u8], dst: &mut [f32]) {
     let block_size = size_of::<BlockQ8_0>();
+    assert!(src.len().is_multiple_of(block_size));
     let n_blocks = src.len() / block_size;
-    debug_assert_eq!(src.len() % block_size, 0);
-    debug_assert_eq!(dst.len(), n_blocks * 32);
+    let need_dst = n_blocks
+        .checked_mul(32)
+        .expect("dequantize_q8_0_row: dst size overflow");
+    assert_eq!(dst.len(), need_dst);
 
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -868,9 +898,7 @@ pub fn dequantize_q4_k_m_block(block: &BlockQ4KM) -> [f32; 256] {
 /// Dequantize a row of Q4_K_M blocks. `src` is raw bytes, `dst` is f32 output.
 pub fn dequantize_q4_k_m_row(src: &[u8], dst: &mut [f32]) {
     let block_size = size_of::<BlockQ4KM>();
-    let n_blocks = src.len() / block_size;
-    debug_assert_eq!(src.len() % block_size, 0);
-    debug_assert_eq!(dst.len(), n_blocks * 256);
+    let n_blocks = check_row_dequant_bounds(src.len(), dst.len(), block_size, 256);
 
     for i in 0..n_blocks {
         let block_bytes = &src[i * block_size..(i + 1) * block_size];
@@ -965,9 +993,7 @@ pub fn dequantize_q6_k_block(block: &BlockQ6K) -> [f32; 256] {
 /// Dequantize a row of Q6_K blocks. `src` is raw bytes, `dst` is f32 output.
 pub fn dequantize_q6_k_row(src: &[u8], dst: &mut [f32]) {
     let block_size = size_of::<BlockQ6K>();
-    let n_blocks = src.len() / block_size;
-    debug_assert_eq!(src.len() % block_size, 0);
-    debug_assert_eq!(dst.len(), n_blocks * 256);
+    let n_blocks = check_row_dequant_bounds(src.len(), dst.len(), block_size, 256);
 
     for i in 0..n_blocks {
         let block_bytes = &src[i * block_size..(i + 1) * block_size];
@@ -1068,9 +1094,7 @@ pub fn dequantize_q5_k_block(block: &BlockQ5K) -> [f32; 256] {
 /// Dequantize a row of Q5_K blocks. `src` is raw bytes, `dst` is f32 output.
 pub fn dequantize_q5_k_row(src: &[u8], dst: &mut [f32]) {
     let block_size = size_of::<BlockQ5K>();
-    let n_blocks = src.len() / block_size;
-    debug_assert_eq!(src.len() % block_size, 0);
-    debug_assert_eq!(dst.len(), n_blocks * 256);
+    let n_blocks = check_row_dequant_bounds(src.len(), dst.len(), block_size, 256);
 
     for i in 0..n_blocks {
         let block_bytes = &src[i * block_size..(i + 1) * block_size];
@@ -2083,5 +2107,141 @@ mod tests {
         assert_eq!(mn[1], 2);
         assert_eq!(mn[2], 3);
         assert_eq!(mn[3], 4);
+    }
+
+    #[test]
+    fn dequantize_matrix_and_row_helpers_enforce_bounds_even_in_release() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let panic_msg = |res: Result<(), Box<dyn std::any::Any + Send>>| -> String {
+            let p = res.expect_err("expected panic");
+            p.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_default()
+        };
+
+        fn assert_row_panics(
+            name: &str,
+            block_bytes: usize,
+            elems_per_block: usize,
+            f: impl Fn(&[u8], &mut [f32]) + std::panic::RefUnwindSafe,
+            panic_msg: &impl Fn(Result<(), Box<dyn std::any::Any + Send>>) -> String,
+        ) {
+            let bad_src = vec![0u8; block_bytes + 1];
+            let mut ok_dst = vec![0.0f32; elems_per_block];
+            let m_src = panic_msg(catch_unwind(AssertUnwindSafe(|| f(&bad_src, &mut ok_dst))));
+            assert!(
+                !m_src.is_empty(),
+                "{name} must panic on unaligned src: {m_src}"
+            );
+
+            let ok_src = vec![0u8; block_bytes];
+            let mut short_dst = vec![0.0f32; elems_per_block - 1];
+            let m_short = panic_msg(catch_unwind(AssertUnwindSafe(|| {
+                f(&ok_src, &mut short_dst)
+            })));
+            assert!(
+                !m_short.is_empty(),
+                "{name} must panic on short dst: {m_short}"
+            );
+
+            let mut long_dst = vec![0.0f32; elems_per_block + 1];
+            let m_long = panic_msg(catch_unwind(AssertUnwindSafe(|| f(&ok_src, &mut long_dst))));
+            assert!(
+                !m_long.is_empty(),
+                "{name} must panic on dst length mismatch: {m_long}"
+            );
+        }
+
+        assert_row_panics(
+            "dequantize_q4_0_row",
+            size_of::<BlockQ4_0>(),
+            32,
+            dequantize_q4_0_row,
+            &panic_msg,
+        );
+        assert_row_panics(
+            "dequantize_q8_0_row",
+            size_of::<BlockQ8_0>(),
+            32,
+            dequantize_q8_0_row,
+            &panic_msg,
+        );
+        assert_row_panics(
+            "dequantize_q4_1_row",
+            size_of::<BlockQ4_1>(),
+            32,
+            dequantize_q4_1_row,
+            &panic_msg,
+        );
+        assert_row_panics(
+            "dequantize_q4_k_m_row",
+            size_of::<BlockQ4KM>(),
+            256,
+            dequantize_q4_k_m_row,
+            &panic_msg,
+        );
+        assert_row_panics(
+            "dequantize_q5_k_row",
+            size_of::<BlockQ5K>(),
+            256,
+            dequantize_q5_k_row,
+            &panic_msg,
+        );
+        assert_row_panics(
+            "dequantize_q6_k_row",
+            size_of::<BlockQ6K>(),
+            256,
+            dequantize_q6_k_row,
+            &panic_msg,
+        );
+
+        fn assert_matrix_panics(
+            name: &str,
+            block_bytes: usize,
+            elems_per_block: usize,
+            f: impl Fn(&[u8], usize, usize, &mut [f32]) + std::panic::RefUnwindSafe,
+            panic_msg: &impl Fn(Result<(), Box<dyn std::any::Any + Send>>) -> String,
+        ) {
+            let short_src = vec![0u8; block_bytes - 1];
+            let mut ok_out = vec![0.0f32; elems_per_block];
+            let m_src = panic_msg(catch_unwind(AssertUnwindSafe(|| {
+                f(&short_src, 1, elems_per_block, &mut ok_out)
+            })));
+            assert!(m_src.contains("src length mismatch"), "{name}: {m_src}");
+
+            let ok_src = vec![0u8; block_bytes];
+            let mut short_out = vec![0.0f32; elems_per_block - 1];
+            let m_out = panic_msg(catch_unwind(AssertUnwindSafe(|| {
+                f(&ok_src, 1, elems_per_block, &mut short_out)
+            })));
+            assert!(m_out.contains("out length mismatch"), "{name}: {m_out}");
+
+            let m_k = panic_msg(catch_unwind(AssertUnwindSafe(|| {
+                f(&[], 1, elems_per_block - 1, &mut [])
+            })));
+            assert!(m_k.contains("multiple of"), "{name}: {m_k}");
+
+            let m_ovf = panic_msg(catch_unwind(AssertUnwindSafe(|| {
+                f(&[], usize::MAX, elems_per_block, &mut [])
+            })));
+            assert!(m_ovf.contains("size overflow"), "{name}: {m_ovf}");
+        }
+
+        assert_matrix_panics(
+            "dequantize_q4_0_matrix",
+            size_of::<BlockQ4_0>(),
+            32,
+            dequantize_q4_0_matrix,
+            &panic_msg,
+        );
+        assert_matrix_panics(
+            "dequantize_q4_1_matrix",
+            size_of::<BlockQ4_1>(),
+            32,
+            dequantize_q4_1_matrix,
+            &panic_msg,
+        );
     }
 }

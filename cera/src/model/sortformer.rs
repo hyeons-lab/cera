@@ -458,11 +458,19 @@ impl SortformerWeights {
         let n_head = req_u32(g, "clip.audio.attention.head_count")?;
         let n_mel_bins = req_u32(g, "clip.audio.num_mel_bins")?;
         let eps = req_f32(g, "clip.audio.attention.layer_norm_epsilon")?;
+        ensure!(
+            eps.is_finite() && eps > 0.0,
+            "clip.audio.attention.layer_norm_epsilon ({eps}) must be finite and > 0"
+        );
         let tf_layers = req_u32(g, "sortformer.tf_layer_count")?;
         let tf_d = req_u32(g, "sortformer.tf_d_model")?;
         let tf_heads = req_u32(g, "sortformer.tf_head_count")?;
         let tf_inner = req_u32(g, "sortformer.tf_inner_size")?;
         let tf_eps = req_f32(g, "sortformer.tf_layer_norm_epsilon")?;
+        ensure!(
+            tf_eps.is_finite() && tf_eps > 0.0,
+            "sortformer.tf_layer_norm_epsilon ({tf_eps}) must be finite and > 0"
+        );
         let n_spk = req_u32(g, "sortformer.max_speakers")?;
         expect_eq("max_speakers", n_spk, MAX_SPEAKERS)?;
         expect_eq("fc_d_model", req_u32(g, "sortformer.fc_d_model")?, n_embd)?;
@@ -605,9 +613,8 @@ impl SortformerWeights {
 
         // Mel tables, exactly as the checkpoint ships them.
         let win = g
-            .get_tensor("sf.mel.window")
-            .context("loading sf.mel.window")?
-            .to_f32_vec();
+            .load_f32_vec("sf.mel.window")
+            .context("loading sf.mel.window")?;
         ensure!(
             win.len() == WINDOW_LEN,
             "sf.mel.window has {} taps",
@@ -616,10 +623,7 @@ impl SortformerWeights {
         let lo = (N_FFT - WINDOW_LEN) / 2;
         let mut window = vec![0.0f32; N_FFT];
         window[lo..lo + WINDOW_LEN].copy_from_slice(&win);
-        let mel_fb = g
-            .get_tensor("sf.mel.fb")
-            .context("loading sf.mel.fb")?
-            .to_f32_vec();
+        let mel_fb = g.load_f32_vec("sf.mel.fb").context("loading sf.mel.fb")?;
         ensure!(
             mel_fb.len() == n_mel_bins * N_FFT_BINS,
             "sf.mel.fb has {} values, expected {n_mel_bins} x {N_FFT_BINS}",
@@ -3071,5 +3075,275 @@ mod tests {
                     && l.contains("returned 3 values, want 4")),
             "stderr must carry the length fault: {err:?}"
         );
+    }
+
+    #[test]
+    fn sortformer_from_gguf_rejects_non_finite_or_non_positive_epsilons() {
+        let base_builder = |eps: f32, tf_eps: f32| {
+            crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "sortformer")
+                .kv_str("sortformer.mel.normalize", "NA")
+                .kv_u32("sortformer.mel.n_fft", N_FFT as u32)
+                .kv_u32("sortformer.mel.win_length", WINDOW_LEN as u32)
+                .kv_u32("sortformer.mel.hop_length", HOP_LEN as u32)
+                .kv_u32("sortformer.sample_rate", SAMPLE_RATE)
+                .kv_f32("sortformer.mel.preemph", PREEMPH)
+                .kv_f32("sortformer.mel.mag_power", 2.0)
+                .kv_f32("sortformer.mel.log_zero_guard", LOG_MEL_EPS)
+                .kv_str("sortformer.tf_activation", "relu")
+                .kv_u32("sortformer.mel.pad_to", 16)
+                .kv_u32("clip.audio.block_count", 1)
+                .kv_u32("clip.audio.embedding_length", POS_EMB_DIM as u32)
+                .kv_u32("clip.audio.attention.head_count", 8)
+                .kv_u32("clip.audio.num_mel_bins", 80)
+                .kv_f32("clip.audio.attention.layer_norm_epsilon", eps)
+                .kv_u32("sortformer.tf_layer_count", 1)
+                .kv_u32("sortformer.tf_d_model", 64)
+                .kv_u32("sortformer.tf_head_count", 2)
+                .kv_u32("sortformer.tf_inner_size", 128)
+                .kv_f32("sortformer.tf_layer_norm_epsilon", tf_eps)
+                .kv_u32("sortformer.max_speakers", MAX_SPEAKERS as u32)
+                .kv_u32("sortformer.fc_d_model", POS_EMB_DIM as u32)
+                .build()
+        };
+        for bad in [0.0, -1e-5, f32::NAN, f32::INFINITY] {
+            let err1 = SortformerWeights::from_gguf(&Arc::new(base_builder(bad, 1e-5)))
+                .err()
+                .expect("invalid eps must error")
+                .to_string();
+            assert!(
+                err1.contains("layer_norm_epsilon") && err1.contains("finite and > 0"),
+                "{err1}"
+            );
+            let err2 = SortformerWeights::from_gguf(&Arc::new(base_builder(1e-5, bad)))
+                .err()
+                .expect("invalid tf_eps must error")
+                .to_string();
+            assert!(
+                err2.contains("tf_layer_norm_epsilon") && err2.contains("finite and > 0"),
+                "{err2}"
+            );
+        }
+    }
+
+    #[test]
+    fn sortformer_from_gguf_rejects_i32_q2k_weights_and_truncated_mel_tables() {
+        fn valid_sortformer_builder(patch: &str) -> crate::gguf::GgufBuilder {
+            const C: usize = 4;
+            const MEL: usize = 4;
+            const KERNEL: usize = 3;
+            const N_EMB: usize = POS_EMB_DIM;
+            const N_FF: usize = 32;
+            const TF_D: usize = 32;
+            const TF_INNER: usize = 64;
+            let z = |n: usize| vec![0.0f32; n];
+            let ones = |n: usize| vec![1.0f32; n];
+
+            let mut b = crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "sortformer")
+                .kv_str("sortformer.mel.normalize", "NA")
+                .kv_u32("sortformer.mel.n_fft", N_FFT as u32)
+                .kv_u32("sortformer.mel.win_length", WINDOW_LEN as u32)
+                .kv_u32("sortformer.mel.hop_length", HOP_LEN as u32)
+                .kv_u32("sortformer.sample_rate", SAMPLE_RATE)
+                .kv_f32("sortformer.mel.preemph", PREEMPH)
+                .kv_f32("sortformer.mel.mag_power", 2.0)
+                .kv_f32("sortformer.mel.log_zero_guard", LOG_MEL_EPS)
+                .kv_str("sortformer.tf_activation", "relu")
+                .kv_u32("sortformer.mel.pad_to", 16)
+                .kv_u32("clip.audio.block_count", 1)
+                .kv_u32("clip.audio.embedding_length", N_EMB as u32)
+                .kv_u32("clip.audio.attention.head_count", 4)
+                .kv_u32("clip.audio.num_mel_bins", MEL as u32)
+                .kv_f32("clip.audio.attention.layer_norm_epsilon", 1e-5)
+                .kv_u32("sortformer.tf_layer_count", 1)
+                .kv_u32("sortformer.tf_d_model", TF_D as u32)
+                .kv_u32("sortformer.tf_head_count", 2)
+                .kv_u32("sortformer.tf_inner_size", TF_INNER as u32)
+                .kv_f32("sortformer.tf_layer_norm_epsilon", 1e-5)
+                .kv_u32("sortformer.max_speakers", MAX_SPEAKERS as u32)
+                .kv_u32("sortformer.fc_d_model", N_EMB as u32)
+                .kv_u32("sortformer.subsampling_factor", 8)
+                .kv_bool("sortformer.xscaling", false)
+                .kv_u32("sortformer.conv_kernel_size", KERNEL as u32)
+                .kv_u32("sortformer.stream.chunk_len", 6)
+                .kv_u32("sortformer.stream.chunk_left_context", 1)
+                .kv_u32("sortformer.stream.chunk_right_context", 1)
+                .kv_u32("sortformer.stream.fifo_len", 1)
+                .kv_u32("sortformer.stream.spkcache_len", 24)
+                .kv_u32("sortformer.stream.spkcache_update_period", 1)
+                .kv_u32("sortformer.stream.spkcache_sil_frames_per_spk", 1)
+                .kv_f32("sortformer.stream.pred_score_threshold", 0.25)
+                .kv_f32("sortformer.stream.scores_boost_latest", 0.05)
+                .kv_f32("sortformer.stream.sil_threshold", 0.2)
+                .kv_f32("sortformer.stream.strong_boost_rate", 0.75)
+                .kv_f32("sortformer.stream.weak_boost_rate", 1.5)
+                .kv_f32("sortformer.stream.min_pos_scores_rate", 0.5)
+                .kv_u32("sortformer.stream.max_index", 99_999);
+
+            let stem_specs: [(u32, [usize; 4]); 5] = [
+                (0, [3, 3, 1, C]),
+                (2, [3, 3, 1, C]),
+                (3, [1, 1, C, C]),
+                (5, [3, 3, 1, C]),
+                (6, [1, 1, C, C]),
+            ];
+            for (idx, dims) in stem_specs {
+                let n: usize = dims.iter().product();
+                b = b
+                    .tensor_f32(format!("a.conv1d.{idx}.weight"), &dims, &z(n))
+                    .tensor_f32(format!("a.conv1d.{idx}.bias"), &[C], &z(C));
+            }
+            b = b
+                .tensor_f32("a.pre_encode.out.weight", &[C, N_EMB], &z(C * N_EMB))
+                .tensor_f32("a.pre_encode.out.bias", &[N_EMB], &z(N_EMB))
+                .tensor_f32(
+                    "a.blk.0.conv_dw.weight",
+                    &[KERNEL, N_EMB],
+                    &z(KERNEL * N_EMB),
+                )
+                .tensor_f32("a.blk.0.conv_dw.bias", &[N_EMB], &z(N_EMB))
+                .tensor_f32("a.blk.0.ffn_norm.weight", &[N_EMB], &ones(N_EMB))
+                .tensor_f32("a.blk.0.ffn_norm.bias", &[N_EMB], &z(N_EMB))
+                .tensor_f32("a.blk.0.ffn_up.weight", &[N_EMB, N_FF], &z(N_EMB * N_FF))
+                .tensor_f32("a.blk.0.ffn_up.bias", &[N_FF], &z(N_FF))
+                .tensor_f32("a.blk.0.ffn_down.weight", &[N_FF, N_EMB], &z(N_FF * N_EMB))
+                .tensor_f32("a.blk.0.ffn_down.bias", &[N_EMB], &z(N_EMB))
+                .tensor_f32("a.blk.0.ln1.weight", &[N_EMB], &ones(N_EMB))
+                .tensor_f32("a.blk.0.ln1.bias", &[N_EMB], &z(N_EMB))
+                .tensor_f32("a.blk.0.attn_q.weight", &[N_EMB, N_EMB], &z(N_EMB * N_EMB))
+                .tensor_f32("a.blk.0.attn_q.bias", &[N_EMB], &z(N_EMB))
+                .tensor_f32("a.blk.0.attn_k.weight", &[N_EMB, N_EMB], &z(N_EMB * N_EMB))
+                .tensor_f32("a.blk.0.attn_k.bias", &[N_EMB], &z(N_EMB))
+                .tensor_f32("a.blk.0.attn_v.weight", &[N_EMB, N_EMB], &z(N_EMB * N_EMB))
+                .tensor_f32("a.blk.0.attn_v.bias", &[N_EMB], &z(N_EMB))
+                .tensor_f32(
+                    "a.blk.0.attn_out.weight",
+                    &[N_EMB, N_EMB],
+                    &z(N_EMB * N_EMB),
+                )
+                .tensor_f32("a.blk.0.attn_out.bias", &[N_EMB], &z(N_EMB))
+                .tensor_f32("a.blk.0.pos_bias_u", &[N_EMB], &z(N_EMB))
+                .tensor_f32("a.blk.0.pos_bias_v", &[N_EMB], &z(N_EMB))
+                .tensor_f32(
+                    "a.blk.0.linear_pos.weight",
+                    &[N_EMB, N_EMB],
+                    &z(N_EMB * N_EMB),
+                )
+                .tensor_f32("a.blk.0.norm_conv.weight", &[N_EMB], &ones(N_EMB))
+                .tensor_f32("a.blk.0.norm_conv.bias", &[N_EMB], &z(N_EMB))
+                .tensor_f32(
+                    "a.blk.0.conv_pw1.weight",
+                    &[N_EMB, 2 * N_EMB],
+                    &z(2 * N_EMB * N_EMB),
+                )
+                .tensor_f32("a.blk.0.conv_pw1.bias", &[2 * N_EMB], &z(2 * N_EMB))
+                .tensor_f32("a.blk.0.conv_norm.weight", &[N_EMB], &ones(N_EMB))
+                .tensor_f32("a.blk.0.conv_norm.bias", &[N_EMB], &z(N_EMB))
+                .tensor_f32(
+                    "a.blk.0.conv_pw2.weight",
+                    &[N_EMB, N_EMB],
+                    &z(N_EMB * N_EMB),
+                )
+                .tensor_f32("a.blk.0.conv_pw2.bias", &[N_EMB], &z(N_EMB))
+                .tensor_f32("a.blk.0.ffn_norm_1.weight", &[N_EMB], &ones(N_EMB))
+                .tensor_f32("a.blk.0.ffn_norm_1.bias", &[N_EMB], &z(N_EMB))
+                .tensor_f32("a.blk.0.ffn_up_1.weight", &[N_EMB, N_FF], &z(N_EMB * N_FF))
+                .tensor_f32("a.blk.0.ffn_up_1.bias", &[N_FF], &z(N_FF))
+                .tensor_f32(
+                    "a.blk.0.ffn_down_1.weight",
+                    &[N_FF, N_EMB],
+                    &z(N_FF * N_EMB),
+                )
+                .tensor_f32("a.blk.0.ffn_down_1.bias", &[N_EMB], &z(N_EMB))
+                .tensor_f32("a.blk.0.ln2.weight", &[N_EMB], &ones(N_EMB))
+                .tensor_f32("a.blk.0.ln2.bias", &[N_EMB], &z(N_EMB));
+
+            if patch == "i32_proj" {
+                b = b.tensor(
+                    "sf.enc_proj.weight",
+                    &[N_EMB, TF_D],
+                    26,
+                    vec![0u8; N_EMB * TF_D * 4],
+                );
+            } else if patch == "q2k_proj" {
+                b = b.tensor("sf.enc_proj.weight", &[N_EMB, TF_D], 10, Vec::new());
+            } else {
+                b = b.tensor_f32("sf.enc_proj.weight", &[N_EMB, TF_D], &z(N_EMB * TF_D));
+            }
+
+            b = b
+                .tensor_f32("sf.blk.0.ln1.weight", &[TF_D], &ones(TF_D))
+                .tensor_f32("sf.blk.0.ln1.bias", &[TF_D], &z(TF_D))
+                .tensor_f32("sf.blk.0.attn_q.weight", &[TF_D, TF_D], &z(TF_D * TF_D))
+                .tensor_f32("sf.blk.0.attn_q.bias", &[TF_D], &z(TF_D))
+                .tensor_f32("sf.blk.0.attn_k.weight", &[TF_D, TF_D], &z(TF_D * TF_D))
+                .tensor_f32("sf.blk.0.attn_k.bias", &[TF_D], &z(TF_D))
+                .tensor_f32("sf.blk.0.attn_v.weight", &[TF_D, TF_D], &z(TF_D * TF_D))
+                .tensor_f32("sf.blk.0.attn_v.bias", &[TF_D], &z(TF_D))
+                .tensor_f32("sf.blk.0.attn_out.weight", &[TF_D, TF_D], &z(TF_D * TF_D))
+                .tensor_f32("sf.blk.0.attn_out.bias", &[TF_D], &z(TF_D))
+                .tensor_f32("sf.blk.0.ln2.weight", &[TF_D], &ones(TF_D))
+                .tensor_f32("sf.blk.0.ln2.bias", &[TF_D], &z(TF_D))
+                .tensor_f32(
+                    "sf.blk.0.ffn_up.weight",
+                    &[TF_D, TF_INNER],
+                    &z(TF_D * TF_INNER),
+                )
+                .tensor_f32("sf.blk.0.ffn_up.bias", &[TF_INNER], &z(TF_INNER))
+                .tensor_f32(
+                    "sf.blk.0.ffn_down.weight",
+                    &[TF_INNER, TF_D],
+                    &z(TF_INNER * TF_D),
+                )
+                .tensor_f32("sf.blk.0.ffn_down.bias", &[TF_D], &z(TF_D))
+                .tensor_f32("sf.head.hidden.weight", &[TF_D, TF_D], &z(TF_D * TF_D))
+                .tensor_f32(
+                    "sf.head.out.weight",
+                    &[TF_D, MAX_SPEAKERS],
+                    &z(TF_D * MAX_SPEAKERS),
+                )
+                .tensor_f32("sf.enc_proj.bias", &[TF_D], &z(TF_D))
+                .tensor_f32("sf.head.hidden.bias", &[TF_D], &z(TF_D))
+                .tensor_f32("sf.head.out.bias", &[MAX_SPEAKERS], &z(MAX_SPEAKERS));
+
+            if patch == "trunc_win" {
+                b = b.tensor_f32("sf.mel.window", &[WINDOW_LEN - 1], &z(WINDOW_LEN - 1));
+            } else {
+                b = b.tensor_f32("sf.mel.window", &[WINDOW_LEN], &z(WINDOW_LEN));
+            }
+            if patch == "trunc_fb" {
+                b = b.tensor_f32(
+                    "sf.mel.fb",
+                    &[MEL * N_FFT_BINS - 1],
+                    &z(MEL * N_FFT_BINS - 1),
+                );
+            } else {
+                b = b.tensor_f32("sf.mel.fb", &[MEL, N_FFT_BINS], &z(MEL * N_FFT_BINS));
+            }
+            b
+        }
+
+        assert!(
+            SortformerWeights::from_gguf(&Arc::new(valid_sortformer_builder("").build())).is_ok()
+        );
+
+        for (tag, want1, want2) in [
+            ("i32_proj", "sf.enc_proj.weight", "I32"),
+            ("q2k_proj", "sf.enc_proj.weight", "unsupported GGML type 10"),
+            ("trunc_win", "sf.mel.window", "taps"),
+            ("trunc_fb", "sf.mel.fb", "expected 4"),
+        ] {
+            let err = format!(
+                "{:#}",
+                SortformerWeights::from_gguf(&Arc::new(valid_sortformer_builder(tag).build()))
+                    .err()
+                    .unwrap_or_else(|| panic!("{tag} must fail"))
+            );
+            assert!(
+                err.contains(want1) && err.contains(want2),
+                "{tag}: expected `{want1}` and `{want2}` in `{err}`"
+            );
+        }
     }
 }

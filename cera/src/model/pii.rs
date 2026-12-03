@@ -442,6 +442,11 @@ pub struct HybridPiiModel {
     pub projected_labels: Vec<f32>,
 }
 
+/// Returns `true` when `threshold` is finite and lies in `[0.0, 1.0]`.
+fn validate_pii_threshold(threshold: f32) -> bool {
+    threshold.is_finite() && (0.0..=1.0).contains(&threshold)
+}
+
 impl HybridPiiModel {
     /// Load Hybrid PII model directly from a file path using memory mapping.
     #[cfg(all(not(target_arch = "wasm32"), feature = "mmap"))]
@@ -474,21 +479,17 @@ impl HybridPiiModel {
 
         // Parse sensitivity head weights
         let sens_dense_w = gguf
-            .get_tensor("sensitivity_head.dense.weight")
-            .context("missing sensitivity_head.dense.weight")?
-            .to_f32_vec();
+            .load_f32_vec("sensitivity_head.dense.weight")
+            .context("missing or invalid sensitivity_head.dense.weight")?;
         let sens_dense_b = gguf
-            .get_tensor("sensitivity_head.dense.bias")
-            .context("missing sensitivity_head.dense.bias")?
-            .to_f32_vec();
+            .load_f32_vec("sensitivity_head.dense.bias")
+            .context("missing or invalid sensitivity_head.dense.bias")?;
         let sens_cls_w = gguf
-            .get_tensor("sensitivity_head.classifier.weight")
-            .context("missing sensitivity_head.classifier.weight")?
-            .to_f32_vec();
+            .load_f32_vec("sensitivity_head.classifier.weight")
+            .context("missing or invalid sensitivity_head.classifier.weight")?;
         let sens_cls_b = gguf
-            .get_tensor("sensitivity_head.classifier.bias")
-            .context("missing sensitivity_head.classifier.bias")?
-            .to_f32_vec()
+            .load_f32_vec("sensitivity_head.classifier.bias")
+            .context("missing or invalid sensitivity_head.classifier.bias")?
             .first()
             .copied()
             .context("empty sensitivity_head.classifier.bias")?;
@@ -513,7 +514,7 @@ impl HybridPiiModel {
         );
         let gate_threshold = gguf.get_f32("hybrid_pii.gate_threshold").unwrap_or(0.05);
         ensure!(
-            gate_threshold.is_finite() && (0.0..=1.0).contains(&gate_threshold),
+            validate_pii_threshold(gate_threshold),
             "hybrid_pii.gate_threshold must be a finite float in [0.0, 1.0], got {gate_threshold}"
         );
 
@@ -530,65 +531,70 @@ impl HybridPiiModel {
         // Parse span head weights
         let max_span_length = gguf.get_u32("hybrid_pii.max_span_length").unwrap_or(24) as usize;
         ensure!(
-            max_span_length > 0,
-            "hybrid_pii.max_span_length must be > 0"
+            (1..=4096).contains(&max_span_length),
+            "hybrid_pii.max_span_length ({max_span_length}) out of supported range 1..=4096"
         );
         let span_threshold = gguf.get_f32("hybrid_pii.span_threshold").unwrap_or(0.45);
         ensure!(
-            span_threshold.is_finite() && (0.0..=1.0).contains(&span_threshold),
+            validate_pii_threshold(span_threshold),
             "hybrid_pii.span_threshold must be a finite float in [0.0, 1.0], got {span_threshold}"
         );
 
         let span_size_emb = gguf
-            .get_tensor("span_head.span_size_embedding.weight")
-            .context("missing span_head.span_size_embedding.weight")?
-            .to_f32_vec();
+            .load_f32_vec("span_head.span_size_embedding.weight")
+            .context("missing or invalid span_head.span_size_embedding.weight")?;
+        let span_entries = max_span_length
+            .checked_add(1)
+            .context("hybrid_pii.max_span_length overflow")?;
         ensure!(
-            span_size_emb.len().is_multiple_of(max_span_length + 1),
+            span_size_emb.len().is_multiple_of(span_entries),
             "span_size_embedding shape mismatch"
         );
-        let size_dim = span_size_emb.len() / (max_span_length + 1);
+        let size_dim = span_size_emb.len() / span_entries;
         ensure!(size_dim > 0, "span_size_embedding size_dim must be > 0");
-        let span_in_dim = 3 * hidden_dim + size_dim;
+        let span_in_dim = 3usize
+            .checked_mul(hidden_dim)
+            .and_then(|v| v.checked_add(size_dim))
+            .context("span_in_dim overflow")?;
 
         let proj1_w = gguf
-            .get_tensor("span_head.span_projector.0.weight")
-            .context("missing span_head.span_projector.0.weight")?
-            .to_f32_vec();
+            .load_f32_vec("span_head.span_projector.0.weight")
+            .context("missing or invalid span_head.span_projector.0.weight")?;
         let proj1_b = gguf
-            .get_tensor("span_head.span_projector.0.bias")
-            .context("missing span_head.span_projector.0.bias")?
-            .to_f32_vec();
+            .load_f32_vec("span_head.span_projector.0.bias")
+            .context("missing or invalid span_head.span_projector.0.bias")?;
         let proj2_w = gguf
-            .get_tensor("span_head.span_projector.2.weight")
-            .context("missing span_head.span_projector.2.weight")?
-            .to_f32_vec();
+            .load_f32_vec("span_head.span_projector.2.weight")
+            .context("missing or invalid span_head.span_projector.2.weight")?;
         let proj2_b = gguf
-            .get_tensor("span_head.span_projector.2.bias")
-            .context("missing span_head.span_projector.2.bias")?
-            .to_f32_vec();
+            .load_f32_vec("span_head.span_projector.2.bias")
+            .context("missing or invalid span_head.span_projector.2.bias")?;
 
         let label_proj_w = gguf
-            .get_tensor("span_head.label_projector.weight")
-            .context("missing span_head.label_projector.weight")?
-            .to_f32_vec();
+            .load_f32_vec("span_head.label_projector.weight")
+            .context("missing or invalid span_head.label_projector.weight")?;
         let label_proj_b = gguf
-            .get_tensor("span_head.label_projector.bias")
-            .context("missing span_head.label_projector.bias")?
-            .to_f32_vec();
+            .load_f32_vec("span_head.label_projector.bias")
+            .context("missing or invalid span_head.label_projector.bias")?;
 
+        let expected_proj1_w = hidden_dim
+            .checked_mul(span_in_dim)
+            .context("proj1_w size overflow")?;
+        let expected_proj2_w = hidden_dim
+            .checked_mul(hidden_dim)
+            .context("proj2_w size overflow")?;
         ensure!(
-            proj1_w.len() == hidden_dim * span_in_dim,
+            proj1_w.len() == expected_proj1_w,
             "proj1_w dimension mismatch"
         );
         ensure!(proj1_b.len() == hidden_dim, "proj1_b dimension mismatch");
         ensure!(
-            proj2_w.len() == hidden_dim * hidden_dim,
+            proj2_w.len() == expected_proj2_w,
             "proj2_w dimension mismatch"
         );
         ensure!(proj2_b.len() == hidden_dim, "proj2_b dimension mismatch");
         ensure!(
-            label_proj_w.len() == hidden_dim * hidden_dim,
+            label_proj_w.len() == expected_proj2_w,
             "label_proj_w dimension mismatch"
         );
         ensure!(
@@ -622,14 +628,16 @@ impl HybridPiiModel {
         );
 
         // Project label queries from GGUF
-        let label_tensor = gguf
-            .get_tensor("hybrid_pii.label_embeddings")
-            .context("missing required tensor hybrid_pii.label_embeddings")?;
-        let embs = label_tensor.to_f32_vec();
+        let embs = gguf
+            .load_f32_vec("hybrid_pii.label_embeddings")
+            .context("missing or invalid required tensor hybrid_pii.label_embeddings")?;
+        let expected_embs = labels
+            .len()
+            .checked_mul(hidden_dim)
+            .context("hybrid_pii.label_embeddings size overflow")?;
         ensure!(
-            embs.len() == labels.len() * hidden_dim,
-            "hybrid_pii.label_embeddings dimension mismatch: expected {}, got {}",
-            labels.len() * hidden_dim,
+            embs.len() == expected_embs,
+            "hybrid_pii.label_embeddings dimension mismatch: expected {expected_embs}, got {}",
             embs.len()
         );
         let projected_labels = span_head.project_labels(&embs, labels.len());
@@ -653,16 +661,81 @@ pub struct SlidingWindowScanner {
 }
 
 impl SlidingWindowScanner {
-    /// Initialize scanner with default window bounded by model's max_seq_len (up to 1024)
-    /// and 75% stride (25% token overlap).
-    pub fn new(model: HybridPiiModel, tokenizer: BpeTokenizer) -> Self {
-        let max_seq_len = model.backbone.config().max_seq_len;
+    /// Compute the default sliding window size and 75% stride for `max_seq_len`.
+    fn default_window_and_stride(max_seq_len: usize) -> (usize, usize) {
         let window_size = if max_seq_len > 0 {
             1024.min(max_seq_len)
         } else {
             1024
         };
         let stride = (window_size * 3 / 4).max(1);
+        (window_size, stride)
+    }
+
+    /// Resolve effective `(window_size, stride)` clamped against `max_seq_len`.
+    fn resolve_window_and_stride(&self) -> (usize, usize) {
+        let max_seq_len = self.model.backbone.config().max_seq_len;
+        let window_size = if max_seq_len > 0 {
+            self.window_size.min(max_seq_len).max(1)
+        } else {
+            self.window_size.max(1)
+        };
+        let stride = self.stride.min(window_size).max(1);
+        (window_size, stride)
+    }
+
+    /// Abort with `CeraError::Cancelled` when the caller-provided cancellation flag is raised.
+    fn check_cancel(cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<()> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(CeraError::Cancelled.into());
+        }
+        Ok(())
+    }
+
+    /// Suppress overlapping span detections greedily by confidence, then sort ascending by byte offset.
+    fn apply_nms(mut raw_candidates: Vec<DetectedEntity>) -> Vec<DetectedEntity> {
+        raw_candidates.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| (b.byte_end - b.byte_start).cmp(&(a.byte_end - a.byte_start)))
+                .then_with(|| a.byte_start.cmp(&b.byte_start))
+        });
+
+        let mut accepted: Vec<DetectedEntity> = Vec::new();
+        for cand in raw_candidates {
+            let overlaps = accepted
+                .iter()
+                .any(|acc| !(cand.byte_end <= acc.byte_start || cand.byte_start >= acc.byte_end));
+            if !overlaps {
+                accepted.push(cand);
+            }
+        }
+        accepted.sort_by_key(|e| e.byte_start);
+        accepted
+    }
+
+    /// Redact accepted non-overlapping detections in reverse byte order.
+    fn redact_entities(text: &str, entities: Vec<DetectedEntity>) -> String {
+        let mut redacted = text.to_string();
+        for ent in entities.into_iter().rev() {
+            if ent.byte_start <= ent.byte_end
+                && ent.byte_end <= text.len()
+                && text.is_char_boundary(ent.byte_start)
+                && text.is_char_boundary(ent.byte_end)
+            {
+                let tag = format!("[REDACTED_{}]", ent.label.to_uppercase().replace('.', "_"));
+                redacted.replace_range(ent.byte_start..ent.byte_end, &tag);
+            }
+        }
+        redacted
+    }
+
+    /// Initialize scanner with default window bounded by model's max_seq_len (up to 1024)
+    /// and 75% stride (25% token overlap).
+    pub fn new(model: HybridPiiModel, tokenizer: BpeTokenizer) -> Self {
+        let (window_size, stride) =
+            Self::default_window_and_stride(model.backbone.config().max_seq_len);
         Self {
             model,
             tokenizer,
@@ -682,19 +755,11 @@ impl SlidingWindowScanner {
         text: &str,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<DetectedEntity>> {
-        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Err(CeraError::Cancelled.into());
-        }
+        Self::check_cancel(cancel)?;
         if text.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let max_seq_len = self.model.backbone.config().max_seq_len;
-        let window_size = if max_seq_len > 0 {
-            self.window_size.min(max_seq_len).max(1)
-        } else {
-            self.window_size.max(1)
-        };
-        let stride = self.stride.min(window_size).max(1);
+        let (window_size, stride) = self.resolve_window_and_stride();
 
         let (tokens, offsets) = if self.tokenizer.add_bos_token() || self.tokenizer.add_eos_token()
         {
@@ -714,9 +779,7 @@ impl SlidingWindowScanner {
         // Process overlapping sliding windows
         let mut win_start = 0;
         while win_start < n_tokens {
-            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                return Err(CeraError::Cancelled.into());
-            }
+            Self::check_cancel(cancel)?;
             let win_end = (win_start + window_size).min(n_tokens);
             let win_tokens = &tokens[win_start..win_end];
             let win_len = win_tokens.len();
@@ -794,28 +857,7 @@ impl SlidingWindowScanner {
         }
 
         // 4. Greedy Non-Maximum Suppression (NMS)
-        // Sort descending by confidence score with deterministic tie-breaking (longer span first, then earlier start)
-        raw_candidates.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| (b.byte_end - b.byte_start).cmp(&(a.byte_end - a.byte_start)))
-                .then_with(|| a.byte_start.cmp(&b.byte_start))
-        });
-
-        let mut accepted: Vec<DetectedEntity> = Vec::new();
-        for cand in raw_candidates {
-            let overlaps = accepted
-                .iter()
-                .any(|acc| !(cand.byte_end <= acc.byte_start || cand.byte_start >= acc.byte_end));
-            if !overlaps {
-                accepted.push(cand);
-            }
-        }
-
-        // Sort by position ascending for deterministic consumers
-        accepted.sort_by_key(|e| e.byte_start);
-        Ok(accepted)
+        Ok(Self::apply_nms(raw_candidates))
     }
 
     /// Redact detected entities right-to-left with placeholder tags.
@@ -834,19 +876,7 @@ impl SlidingWindowScanner {
             return Ok(text.to_string());
         }
 
-        let mut redacted = text.to_string();
-        // Redact in reverse byte order to keep prior offsets valid
-        for ent in entities.into_iter().rev() {
-            if ent.byte_start <= ent.byte_end
-                && ent.byte_end <= text.len()
-                && text.is_char_boundary(ent.byte_start)
-                && text.is_char_boundary(ent.byte_end)
-            {
-                let tag = format!("[REDACTED_{}]", ent.label.to_uppercase().replace('.', "_"));
-                redacted.replace_range(ent.byte_start..ent.byte_end, &tag);
-            }
-        }
-        Ok(redacted)
+        Ok(Self::redact_entities(text, entities))
     }
 }
 
@@ -965,35 +995,14 @@ mod tests {
             },
         ];
 
-        // Greedy NMS
-        let mut sorted = raw_candidates;
-        sorted.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        let mut accepted: Vec<DetectedEntity> = Vec::new();
-        for cand in sorted {
-            let overlaps = accepted
-                .iter()
-                .any(|acc| !(cand.byte_end <= acc.byte_start || cand.byte_start >= acc.byte_end));
-            if !overlaps {
-                accepted.push(cand);
-            }
-        }
-        accepted.sort_by_key(|e| e.byte_start);
+        // Production Greedy NMS + reverse-order redaction
+        let accepted = SlidingWindowScanner::apply_nms(raw_candidates);
 
         assert_eq!(accepted.len(), 2);
         assert_eq!(accepted[0].text, "Alice Smith");
         assert_eq!(accepted[1].text, "alice@example.com");
 
-        // Reverse-order redaction
-        let mut redacted = text.to_string();
-        for ent in accepted.into_iter().rev() {
-            let tag = format!("[REDACTED_{}]", ent.label.to_uppercase().replace('.', "_"));
-            redacted.replace_range(ent.byte_start..ent.byte_end, &tag);
-        }
+        let redacted = SlidingWindowScanner::redact_entities(text, accepted);
         assert_eq!(
             redacted,
             "Contact [REDACTED_IDENTITY_PERSON_NAME] at [REDACTED_CONTACT_EMAIL] for details."
@@ -1190,63 +1199,34 @@ mod tests {
 
     #[test]
     fn test_sliding_window_bounds_clamping_logic() {
-        // Classic BERT backbones with max_seq_len = 512
-        let max_seq_len = 512usize;
-        let window_size = if max_seq_len > 0 {
-            1024.min(max_seq_len)
-        } else {
-            1024
-        };
-        let stride = (window_size * 3 / 4).max(1);
-        assert_eq!(window_size, 512);
-        assert_eq!(stride, 384);
-
-        // ModernBERT backbones with max_seq_len = 8192
-        let modern_max = 8192usize;
-        let modern_window = if modern_max > 0 {
-            1024.min(modern_max)
-        } else {
-            1024
-        };
-        let modern_stride = (modern_window * 3 / 4).max(1);
-        assert_eq!(modern_window, 1024);
-        assert_eq!(modern_stride, 768);
-
-        // Edge case: tiny max_seq_len = 2
-        let tiny_max = 2usize;
-        let tiny_window = if tiny_max > 0 {
-            1024.min(tiny_max)
-        } else {
-            1024
-        };
-        let tiny_stride = (tiny_window * 3 / 4).max(1);
-        assert_eq!(tiny_window, 2);
-        assert_eq!(tiny_stride, 1);
+        assert_eq!(
+            SlidingWindowScanner::default_window_and_stride(512),
+            (512, 384)
+        );
+        assert_eq!(
+            SlidingWindowScanner::default_window_and_stride(8192),
+            (1024, 768)
+        );
+        assert_eq!(SlidingWindowScanner::default_window_and_stride(2), (2, 1));
+        assert_eq!(
+            SlidingWindowScanner::default_window_and_stride(0),
+            (1024, 768)
+        );
     }
 
     #[test]
     fn test_scan_with_cancel_atomic_flag_logic() {
         let cancel = std::sync::atomic::AtomicBool::new(true);
-        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
-
-        // When cancel is true, scan_with_cancel returns Err(CeraError::Cancelled)
-        let check_cancel = |c: Option<&std::sync::atomic::AtomicBool>| -> Result<()> {
-            if c.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-                return Err(CeraError::Cancelled.into());
-            }
-            Ok(())
-        };
         assert!(matches!(
-            check_cancel(Some(&cancel))
+            SlidingWindowScanner::check_cancel(Some(&cancel))
                 .unwrap_err()
                 .downcast_ref::<CeraError>(),
             Some(CeraError::Cancelled)
         ));
 
-        // Reset semantics: after clearing, cancellation guard passes
         cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-        assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(check_cancel(Some(&cancel)).is_ok());
+        assert!(SlidingWindowScanner::check_cancel(Some(&cancel)).is_ok());
+        assert!(SlidingWindowScanner::check_cancel(None).is_ok());
     }
 
     #[test]
@@ -1423,17 +1403,15 @@ mod tests {
 
     #[test]
     fn test_threshold_bounds_validation_logic() {
-        let is_valid = |t: f32| t.is_finite() && (0.0..=1.0).contains(&t);
+        assert!(validate_pii_threshold(0.0));
+        assert!(validate_pii_threshold(0.5));
+        assert!(validate_pii_threshold(1.0));
 
-        assert!(is_valid(0.0));
-        assert!(is_valid(0.5));
-        assert!(is_valid(1.0));
-
-        assert!(!is_valid(-0.01));
-        assert!(!is_valid(1.01));
-        assert!(!is_valid(f32::NAN));
-        assert!(!is_valid(f32::INFINITY));
-        assert!(!is_valid(f32::NEG_INFINITY));
+        assert!(!validate_pii_threshold(-0.01));
+        assert!(!validate_pii_threshold(1.01));
+        assert!(!validate_pii_threshold(f32::NAN));
+        assert!(!validate_pii_threshold(f32::INFINITY));
+        assert!(!validate_pii_threshold(f32::NEG_INFINITY));
     }
 
     #[test]
@@ -1490,7 +1468,7 @@ mod tests {
         // In window 0, a partial fragment is detected at byte 1500..1520 with score 0.65.
         // In window 1, the complete entity is detected at byte 1500..1545 with score 0.92.
         // An adjacent non-overlapping entity is detected at byte 1600..1615 with score 0.88.
-        let mut raw_candidates = vec![
+        let raw_candidates = vec![
             DetectedEntity {
                 label: "identity.person_name".to_string(),
                 score: 0.65,
@@ -1526,24 +1504,8 @@ mod tests {
             },
         ];
 
-        // Apply greedy Non-Maximum Suppression (identical to scan_with_cancel)
-        raw_candidates.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| (b.byte_end - b.byte_start).cmp(&(a.byte_end - a.byte_start)))
-                .then_with(|| a.byte_start.cmp(&b.byte_start))
-        });
-
-        let mut accepted: Vec<DetectedEntity> = Vec::new();
-        for cand in raw_candidates {
-            let overlaps = accepted
-                .iter()
-                .any(|acc| !(cand.byte_end <= acc.byte_start || cand.byte_start >= acc.byte_end));
-            if !overlaps {
-                accepted.push(cand);
-            }
-        }
+        // Production greedy Non-Maximum Suppression
+        let accepted = SlidingWindowScanner::apply_nms(raw_candidates);
 
         // Higher-scoring complete span (0.92) suppresses partial fragment (0.65).
         // Disjoint entity (0.88) is preserved.
@@ -1557,7 +1519,366 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn test_hybrid_pii_from_file_missing_path_returns_error() {
-        let res = HybridPiiModel::from_file(std::path::Path::new("nonexistent_pii_model.gguf"));
-        assert!(res.is_err());
+        let Err(err) =
+            HybridPiiModel::from_file(std::path::Path::new("nonexistent_pii_model.gguf"))
+        else {
+            panic!("missing PII GGUF file must error");
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("nonexistent_pii_model.gguf"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    fn tiny_pii_gguf_without(skip_tensor: &str) -> crate::gguf::GgufBuilder {
+        let hs = 32usize;
+        let inter = 64usize;
+        let vocab = 8usize;
+        let sens_inter = 8usize;
+        let max_span_len = 4usize;
+        let size_dim = 4usize;
+        let span_in_dim = 3 * hs + size_dim;
+        let mut b = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "bert")
+            .kv_u32("bert.block_count", 1)
+            .kv_u32("bert.embedding_length", hs as u32)
+            .kv_u32("bert.feed_forward_length", inter as u32)
+            .kv_u32("bert.attention.head_count", 4)
+            .kv_u32("bert.vocab_size", vocab as u32)
+            .kv_u32("bert.context_length", 16)
+            .kv_f32("bert.rope.freq_base", 10_000.0)
+            .kv_f32("bert.rope.global_freq_base", 160_000.0)
+            .kv_f32("hybrid_pii.gate_threshold", 0.05)
+            .kv_u32("hybrid_pii.max_span_length", max_span_len as u32)
+            .kv_f32("hybrid_pii.span_threshold", 0.45)
+            .kv_string_array(
+                "hybrid_pii.labels",
+                vec!["person".to_string(), "email".to_string()],
+            );
+        let tensors: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
+            ("token_embd.weight", vec![hs, vocab], vec![0.02; hs * vocab]),
+            ("blk.0.attn_q.weight", vec![hs, hs], vec![0.01; hs * hs]),
+            ("blk.0.attn_k.weight", vec![hs, hs], vec![0.01; hs * hs]),
+            ("blk.0.attn_v.weight", vec![hs, hs], vec![0.01; hs * hs]),
+            (
+                "blk.0.attn_output.weight",
+                vec![hs, hs],
+                vec![0.01; hs * hs],
+            ),
+            (
+                "blk.0.ffn_up.weight",
+                vec![hs, inter],
+                vec![0.01; hs * inter],
+            ),
+            (
+                "blk.0.ffn_down.weight",
+                vec![inter, hs],
+                vec![0.01; inter * hs],
+            ),
+            (
+                "sensitivity_head.dense.weight",
+                vec![hs, sens_inter],
+                vec![0.01; hs * sens_inter],
+            ),
+            (
+                "sensitivity_head.dense.bias",
+                vec![sens_inter],
+                vec![0.0; sens_inter],
+            ),
+            (
+                "sensitivity_head.classifier.weight",
+                vec![sens_inter],
+                vec![0.01; sens_inter],
+            ),
+            ("sensitivity_head.classifier.bias", vec![1], vec![0.0]),
+            (
+                "span_head.span_size_embedding.weight",
+                vec![size_dim, max_span_len + 1],
+                vec![0.01; size_dim * (max_span_len + 1)],
+            ),
+            (
+                "span_head.span_projector.0.weight",
+                vec![span_in_dim, hs],
+                vec![0.01; hs * span_in_dim],
+            ),
+            ("span_head.span_projector.0.bias", vec![hs], vec![0.0; hs]),
+            (
+                "span_head.span_projector.2.weight",
+                vec![hs, hs],
+                vec![0.01; hs * hs],
+            ),
+            ("span_head.span_projector.2.bias", vec![hs], vec![0.0; hs]),
+            (
+                "span_head.label_projector.weight",
+                vec![hs, hs],
+                vec![0.01; hs * hs],
+            ),
+            ("span_head.label_projector.bias", vec![hs], vec![0.0; hs]),
+            (
+                "hybrid_pii.label_embeddings",
+                vec![hs, 2],
+                vec![0.02; 2 * hs],
+            ),
+        ];
+        for (name, dims, data) in tensors {
+            if name != skip_tensor {
+                b = b.tensor_f32(name, &dims, &data);
+            }
+        }
+        b
+    }
+
+    fn tiny_pii_gguf_builder() -> crate::gguf::GgufBuilder {
+        tiny_pii_gguf_without("")
+    }
+
+    #[test]
+    fn test_hybrid_pii_from_gguf_and_scanner_validation_errors() {
+        let model = HybridPiiModel::from_gguf(tiny_pii_gguf_builder().build())
+            .expect("valid synthetic pii gguf loads");
+        assert_eq!(
+            model.labels,
+            vec!["person".to_string(), "email".to_string()]
+        );
+        assert_eq!(model.projected_labels.len(), 2 * 32);
+
+        let tok = BpeTokenizer::from_vocab(vec![
+            b"<unk>".to_vec(),
+            b"a".to_vec(),
+            b"b".to_vec(),
+            b"c".to_vec(),
+            b"d".to_vec(),
+            b"e".to_vec(),
+            b"f".to_vec(),
+            b"g".to_vec(),
+        ]);
+        let scanner = SlidingWindowScanner::new(model, tok);
+        assert_eq!((scanner.window_size, scanner.stride), (16, 12));
+        assert_eq!(scanner.resolve_window_and_stride(), (16, 12));
+        let cancel_flag = std::sync::atomic::AtomicBool::new(true);
+        assert!(matches!(
+            scanner
+                .scan_with_cancel("abc", Some(&cancel_flag))
+                .unwrap_err()
+                .downcast_ref::<CeraError>(),
+            Some(CeraError::Cancelled)
+        ));
+        assert!(matches!(
+            scanner
+                .redact_with_cancel("abc", Some(&cancel_flag))
+                .unwrap_err()
+                .downcast_ref::<CeraError>(),
+            Some(CeraError::Cancelled)
+        ));
+        cancel_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            scanner
+                .scan_with_cancel("   ", Some(&cancel_flag))
+                .unwrap()
+                .is_empty()
+        );
+        let detected = scanner.scan_with_cancel("abc", Some(&cancel_flag)).unwrap();
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].label, "person");
+        assert_eq!(detected[0].text, "abc");
+        assert_eq!(
+            scanner
+                .redact_with_cancel("abc", Some(&cancel_flag))
+                .unwrap(),
+            "[REDACTED_PERSON]"
+        );
+
+        let bypass_model = HybridPiiModel::from_gguf(
+            tiny_pii_gguf_without("sensitivity_head.classifier.bias")
+                .tensor_f32("sensitivity_head.classifier.bias", &[1], &[-10.0])
+                .build(),
+        )
+        .unwrap();
+        let bypass_scanner = SlidingWindowScanner::new(
+            bypass_model,
+            BpeTokenizer::from_vocab(vec![
+                b"<unk>".to_vec(),
+                b"a".to_vec(),
+                b"b".to_vec(),
+                b"c".to_vec(),
+            ]),
+        );
+        assert!(bypass_scanner.scan("abc").unwrap().is_empty());
+        assert_eq!(bypass_scanner.redact("abc").unwrap(), "abc");
+
+        let load_err = |res: anyhow::Result<HybridPiiModel>, ctx: &str| match res {
+            Err(err) => format!("{err:#}"),
+            Ok(_) => panic!("{ctx}"),
+        };
+
+        let err_bytes = load_err(
+            HybridPiiModel::from_bytes(Vec::<u8>::new()),
+            "empty GGUF must error",
+        );
+        assert!(
+            err_bytes.contains("GGUF buffer too small"),
+            "unexpected error: {err_bytes}"
+        );
+
+        for bad_t in [-0.01f32, 1.01, f32::NAN, f32::INFINITY] {
+            let bad_gate = tiny_pii_gguf_builder()
+                .kv_f32("hybrid_pii.gate_threshold", bad_t)
+                .build();
+            let err_gate = load_err(
+                HybridPiiModel::from_gguf(bad_gate),
+                "invalid gate_threshold must error",
+            );
+            assert!(
+                err_gate.contains("hybrid_pii.gate_threshold must be a finite float"),
+                "unexpected error: {err_gate}"
+            );
+            let bad_span = tiny_pii_gguf_builder()
+                .kv_f32("hybrid_pii.span_threshold", bad_t)
+                .build();
+            let err_span = load_err(
+                HybridPiiModel::from_gguf(bad_span),
+                "invalid span_threshold must error",
+            );
+            assert!(
+                err_span.contains("hybrid_pii.span_threshold must be a finite float"),
+                "unexpected error: {err_span}"
+            );
+        }
+
+        let bad_cases = [
+            (
+                "hybrid_pii.max_span_length",
+                tiny_pii_gguf_builder().kv_u32("hybrid_pii.max_span_length", 0),
+            ),
+            (
+                "hybrid_pii.labels",
+                tiny_pii_gguf_builder().kv_string_array("hybrid_pii.labels", vec![]),
+            ),
+            (
+                "sensitivity_head.dense.weight",
+                tiny_pii_gguf_without("sensitivity_head.dense.weight").tensor(
+                    "sensitivity_head.dense.weight",
+                    &[32, 8],
+                    26,
+                    vec![0; 32 * 8 * 4],
+                ),
+            ),
+            (
+                "sens_dense_w shape mismatch",
+                tiny_pii_gguf_without("sensitivity_head.dense.weight").tensor_f32(
+                    "sensitivity_head.dense.weight",
+                    &[31],
+                    &[0.0; 31],
+                ),
+            ),
+            (
+                "sens_dense_b length mismatch",
+                tiny_pii_gguf_without("sensitivity_head.dense.bias").tensor_f32(
+                    "sensitivity_head.dense.bias",
+                    &[7],
+                    &[0.0; 7],
+                ),
+            ),
+            (
+                "sens_cls_w length mismatch",
+                tiny_pii_gguf_without("sensitivity_head.classifier.weight").tensor_f32(
+                    "sensitivity_head.classifier.weight",
+                    &[7],
+                    &[0.0; 7],
+                ),
+            ),
+            (
+                "sensitivity_head.classifier.bias",
+                tiny_pii_gguf_without("sensitivity_head.classifier.bias").tensor_f32(
+                    "sensitivity_head.classifier.bias",
+                    &[0],
+                    &[],
+                ),
+            ),
+            (
+                "span_size_embedding shape mismatch",
+                tiny_pii_gguf_without("span_head.span_size_embedding.weight").tensor_f32(
+                    "span_head.span_size_embedding.weight",
+                    &[3],
+                    &[0.0; 3],
+                ),
+            ),
+            (
+                "proj1_w dimension mismatch",
+                tiny_pii_gguf_without("span_head.span_projector.0.weight").tensor_f32(
+                    "span_head.span_projector.0.weight",
+                    &[4],
+                    &[0.0; 4],
+                ),
+            ),
+            (
+                "proj1_b dimension mismatch",
+                tiny_pii_gguf_without("span_head.span_projector.0.bias").tensor_f32(
+                    "span_head.span_projector.0.bias",
+                    &[4],
+                    &[0.0; 4],
+                ),
+            ),
+            (
+                "proj2_w dimension mismatch",
+                tiny_pii_gguf_without("span_head.span_projector.2.weight").tensor_f32(
+                    "span_head.span_projector.2.weight",
+                    &[4],
+                    &[0.0; 4],
+                ),
+            ),
+            (
+                "proj2_b dimension mismatch",
+                tiny_pii_gguf_without("span_head.span_projector.2.bias").tensor_f32(
+                    "span_head.span_projector.2.bias",
+                    &[4],
+                    &[0.0; 4],
+                ),
+            ),
+            (
+                "label_proj_w dimension mismatch",
+                tiny_pii_gguf_without("span_head.label_projector.weight").tensor_f32(
+                    "span_head.label_projector.weight",
+                    &[4],
+                    &[0.0; 4],
+                ),
+            ),
+            (
+                "label_proj_b dimension mismatch",
+                tiny_pii_gguf_without("span_head.label_projector.bias").tensor_f32(
+                    "span_head.label_projector.bias",
+                    &[4],
+                    &[0.0; 4],
+                ),
+            ),
+            (
+                "hybrid_pii.label_embeddings dimension mismatch",
+                tiny_pii_gguf_without("hybrid_pii.label_embeddings").tensor_f32(
+                    "hybrid_pii.label_embeddings",
+                    &[32],
+                    &[0.0; 32],
+                ),
+            ),
+            (
+                "hybrid_pii.label_embeddings",
+                tiny_pii_gguf_without("hybrid_pii.label_embeddings").tensor(
+                    "hybrid_pii.label_embeddings",
+                    &[32, 2],
+                    26,
+                    vec![0; 64 * 4],
+                ),
+            ),
+        ];
+        for (expected, b) in bad_cases {
+            let msg = load_err(
+                HybridPiiModel::from_gguf(b.build()),
+                "invalid PII GGUF must error",
+            );
+            assert!(
+                msg.contains(expected),
+                "unexpected error: {msg} (want {expected:?})"
+            );
+        }
     }
 }

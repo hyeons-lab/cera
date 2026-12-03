@@ -3124,6 +3124,7 @@ pub struct GpuLfmModel {
     /// decode rope dispatch; `has_freq_factors` in `rope_params` gates its use.
     rope_freqs_buf: wgpu::Buffer,
     has_freq_factors: bool,
+    kv_shift_supported: bool,
     // GPU scratch buffers (reused across layers)
     hidden_buf: wgpu::Buffer,    // [hidden_size]
     normed_buf: wgpu::Buffer,    // [hidden_size]
@@ -4381,6 +4382,7 @@ impl GpuLfmModel {
         // Llama-3 RoPE frequency factors (binding 3 of the rope dispatch).
         // Always bound; a 1-element dummy when the model uses plain RoPE.
         let has_freq_factors = src.gpu_rope_freqs().is_some();
+        let kv_shift_supported = src.supports_kv_shift();
         let rope_freqs_buf = match src.gpu_rope_freqs() {
             Some(rf) => ctx.upload_f32(rf, "rope_freqs"),
             None => ctx.upload_f32(&[1.0f32], "rope_freqs_dummy"),
@@ -4577,6 +4579,7 @@ impl GpuLfmModel {
             f16_prefill_dispatches: std::sync::atomic::AtomicU32::new(0),
             rope_freqs_buf,
             has_freq_factors,
+            kv_shift_supported,
             hidden_buf,
             normed_buf,
             ffn_input_buf,
@@ -5160,6 +5163,42 @@ impl GpuLfmModel {
             })
     }
 
+    /// Create a `conv1d_fused` bind group bound to `conv_buf` (`active_conv(i)`).
+    fn make_conv_fused_bg(&self, i: usize, conv_buf: &wgpu::Buffer) -> wgpu::BindGroup {
+        self.ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.pipelines.conv1d_fused.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.conv_proj_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: conv_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.layers[i]
+                            .conv_weight
+                            .as_ref()
+                            .unwrap()
+                            .as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.conv_gate_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.conv1d_params.as_entire_binding(),
+                    },
+                ],
+            })
+    }
+
     /// Create a `kv_append` bind group: src scratch row -> cache slab, slot
     /// from the shared per-token `kv_append_params`.
     fn make_kv_append_bg(&self, src: &wgpu::Buffer, cache: &wgpu::Buffer) -> wgpu::BindGroup {
@@ -5622,41 +5661,7 @@ impl GpuLfmModel {
                 });
 
             let (conv_fused_bg, conv_add_bg) = if cfg.block_types[i] == BlockType::GatedConv {
-                let conv_buf = self.active_conv(i);
-                let conv_p = &self.conv1d_params;
-                let bg_fused = self
-                    .ctx
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: None,
-                        layout: &self.pipelines.conv1d_fused.get_bind_group_layout(0),
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: self.conv_proj_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: conv_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: self.layers[i]
-                                    .conv_weight
-                                    .as_ref()
-                                    .unwrap()
-                                    .as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: self.conv_gate_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 4,
-                                resource: conv_p.as_entire_binding(),
-                            },
-                        ],
-                    });
+                let bg_fused = self.make_conv_fused_bg(i, self.active_conv(i));
                 let add_p = &self.elementwise_hs_params;
                 let bg_add = self
                     .ctx
@@ -7383,10 +7388,11 @@ impl GpuLfmModel {
             // (words × 4 = bytes, same arithmetic `encode_copy` applies to
             // its float counts).
             let n_words = (retained * kv_dim / 2) as u64;
+            let shift_end = n_keep.checked_add(shift).expect("shift range overflow");
             Self::encode_copy(
                 &mut enc,
                 v_cache,
-                ((n_keep + shift) * kv_dim / 2) as u64,
+                (shift_end * kv_dim / 2) as u64,
                 &self.kv_shift_scratch,
                 0,
                 n_words,
@@ -7407,11 +7413,13 @@ impl GpuLfmModel {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_seq_readback_with<F, Fut, R>(
     expected_bytes: usize,
     label: &str,
     gpu_seq_len: &AtomicUsize,
     state_seq_len: &mut usize,
+    saved_gpu_seq: usize,
     next_seq_len: usize,
     read: impl FnOnce() -> Fut,
     decode: F,
@@ -7420,6 +7428,25 @@ where
     Fut: std::future::Future<Output = Result<Vec<u8>>>,
     F: FnOnce(&[u8]) -> Result<R>,
 {
+    struct AsyncSeqRollback<'a> {
+        gpu_seq_len: &'a AtomicUsize,
+        saved_gpu_seq: usize,
+        committed: bool,
+    }
+    impl Drop for AsyncSeqRollback<'_> {
+        fn drop(&mut self) {
+            if !self.committed {
+                self.gpu_seq_len
+                    .store(self.saved_gpu_seq, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let mut rollback = AsyncSeqRollback {
+        gpu_seq_len,
+        saved_gpu_seq,
+        committed: false,
+    };
     let bytes = read().await?;
     if bytes.len() < expected_bytes {
         anyhow::bail!(
@@ -7430,6 +7457,7 @@ where
     let out = decode(&bytes[..expected_bytes])?;
     gpu_seq_len.store(next_seq_len, Ordering::Relaxed);
     *state_seq_len = next_seq_len;
+    rollback.committed = true;
     Ok(out)
 }
 
@@ -7501,6 +7529,16 @@ impl GpuLfmModel {
     /// reentrant, so calling `Model::forward` from inside this body
     /// would deadlock.
     fn forward_inner(&self, tokens: &[u32], pos: usize, state: &mut InferenceState) -> Vec<f32> {
+        self.forward_inner_checked(tokens, pos, state).0
+    }
+
+    fn forward_inner_checked(
+        &self,
+        tokens: &[u32],
+        pos: usize,
+        state: &mut InferenceState,
+    ) -> (Vec<f32>, bool) {
+        let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
         self.forward_inner_compute_tail(
             tokens,
             pos,
@@ -7512,8 +7550,21 @@ impl GpuLfmModel {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        self.ctx
-            .finish_mapped_f32(&self.logits_readback_buf, self.config.vocab_size, rx)
+        let (out, ok) = self.ctx.finish_mapped_f32_checked(
+            &self.logits_readback_buf,
+            self.config.vocab_size,
+            rx,
+        );
+        let healthy = ok && !self.ctx.device_is_lost();
+        if healthy {
+            self.gpu_state.seq_len.fetch_add(1, Ordering::Relaxed);
+            state.seq_len += 1;
+        } else {
+            self.gpu_state
+                .seq_len
+                .store(saved_gpu_seq, Ordering::Relaxed);
+        }
+        (out, healthy)
     }
 
     /// Lazily build (once) the hidden-states scratch caches — same shapes as the
@@ -7624,7 +7675,45 @@ impl GpuLfmModel {
         // Not yet configured behaves as f32 (the empty tag) — the mode-setting path
         // rebuilds the cache, so an early `configure_cache` can't leave a stale tag.
         let tag = self.kv_cache_tag.get().map(String::as_str).unwrap_or("");
-        format!("wgpu:{tag}{}", self.model_id)
+        Self::namespace_for(tag, &self.model_id)
+    }
+
+    fn namespace_for(tag: &str, model_id: &str) -> String {
+        format!("wgpu:{tag}{model_id}")
+    }
+
+    fn supports_all_logits_for(
+        is_causal: bool,
+        architecture: &str,
+        batched_prefill: bool,
+        all_matmul_batchable: bool,
+    ) -> bool {
+        (is_causal || architecture == "lfm3") && batched_prefill && all_matmul_batchable
+    }
+
+    fn supports_kv_shift_for(
+        config: &ModelConfig,
+        kv_shift_supported: bool,
+        compressed: bool,
+        model_has_freq_factors: bool,
+        layers: impl IntoIterator<Item = (bool, bool, u32, bool)>,
+    ) -> bool {
+        // Global RoPE shift is unsupported for compressed caches, LFM3,
+        // non-causal models, and `from_llama` configurations with YaRN,
+        // sliding-window, partial RoPE, or per-layer RoPE/causal overrides.
+        kv_shift_supported
+            && !compressed
+            && config.architecture != "lfm3"
+            && config.is_causal
+            && layers.into_iter().enumerate().all(
+                |(i, (is_non_causal, has_sliding_window, rope_theta_bits, layer_freqs))| {
+                    !is_non_causal
+                        && !has_sliding_window
+                        && (config.block_types[i] != BlockType::Attention
+                            || (rope_theta_bits == config.rope_theta.to_bits()
+                                && layer_freqs == model_has_freq_factors))
+                },
+            )
     }
 
     /// The GPU-resident TurboQuant cache, when the session configured one and
@@ -7725,21 +7814,52 @@ impl GpuLfmModel {
     ) -> Vec<f32> {
         let hidden_size = self.config.hidden_size;
         assert!(n_tokens > 0, "seed_embeddings requires at least one frame");
+        let expected_elems = n_tokens
+            .checked_mul(hidden_size)
+            .expect("seed_embeddings: n_tokens * hidden_size overflow");
         assert_eq!(
             embeddings.len(),
-            n_tokens * hidden_size,
+            expected_elems,
             "embeddings.len() ({}) != n_tokens ({}) * hidden_size ({})",
             embeddings.len(),
             n_tokens,
             hidden_size
         );
 
-        if self.config.architecture == "lfm3" && !self.config.is_causal {
+        if !self.config.is_causal {
             assert_eq!(
                 start_pos, 0,
                 "bidirectional prefill must run in one pass from start_pos == 0"
             );
         }
+        let effective_start = if start_pos == 0 { 0 } else { state.seq_len };
+        let effective_end = effective_start
+            .checked_add(n_tokens)
+            .expect("seed_embeddings: start_pos + n_tokens overflow");
+        assert!(
+            effective_end <= self.gpu_state.max_seq_len,
+            "seed_embeddings end_pos {effective_end} exceeds max_seq_len {}",
+            self.gpu_state.max_seq_len
+        );
+        let arg_end = start_pos
+            .checked_add(n_tokens)
+            .expect("seed_embeddings: start_pos + n_tokens overflow");
+        assert!(
+            arg_end <= self.gpu_state.max_seq_len,
+            "seed_embeddings start_pos {start_pos} + n_tokens {n_tokens} exceeds max_seq_len {}",
+            self.gpu_state.max_seq_len
+        );
+
+        if self.ctx.device_is_lost() {
+            return if download_logits {
+                vec![0.0f32; self.config.vocab_size]
+            } else {
+                Vec::new()
+            };
+        }
+
+        let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
+        let saved_state_seq = state.seq_len;
 
         // Same fresh-prefill reset as the token path and the Metal twin: at
         // position zero the GPU-resident counter and the conv rolling buffers
@@ -7751,17 +7871,37 @@ impl GpuLfmModel {
             self.zero_conv_buffers_locked();
         }
 
-        if let Some(logits) = self.prefill_embeddings_batched_locked(
+        if let Some((mut logits, ok)) = self.prefill_embeddings_batched_locked(
             embeddings,
             n_tokens,
             state,
             compute_logits,
             download_logits,
         ) {
+            if !ok || self.ctx.device_is_lost() {
+                self.gpu_state
+                    .seq_len
+                    .store(saved_gpu_seq, Ordering::Relaxed);
+                state.seq_len = saved_state_seq;
+                if download_logits && logits.is_empty() {
+                    logits = vec![0.0f32; self.config.vocab_size];
+                }
+            }
             return logits;
         }
 
         for i in 0..n_tokens {
+            if self.ctx.device_is_lost() {
+                self.gpu_state
+                    .seq_len
+                    .store(saved_gpu_seq, Ordering::Relaxed);
+                state.seq_len = saved_state_seq;
+                return if download_logits {
+                    vec![0.0f32; self.config.vocab_size]
+                } else {
+                    Vec::new()
+                };
+            }
             let frame = &embeddings[i * hidden_size..(i + 1) * hidden_size];
             // `state.seq_len`, not `start_pos + i`: the compute tail advances it
             // per frame, and matching `forward_from_embedding` here is what
@@ -7769,9 +7909,28 @@ impl GpuLfmModel {
             let pos = state.seq_len;
             self.forward_inner_compute_from_embedding(frame, pos, state);
         }
+        if self.ctx.device_is_lost() {
+            self.gpu_state
+                .seq_len
+                .store(saved_gpu_seq, Ordering::Relaxed);
+            state.seq_len = saved_state_seq;
+            return if download_logits {
+                vec![0.0f32; self.config.vocab_size]
+            } else {
+                Vec::new()
+            };
+        }
         if download_logits {
-            self.ctx
-                .download_f32(&self.logits_buf, self.config.vocab_size)
+            let (out, ok) = self
+                .ctx
+                .download_f32_checked(&self.logits_buf, self.config.vocab_size);
+            if !ok || self.ctx.device_is_lost() {
+                self.gpu_state
+                    .seq_len
+                    .store(saved_gpu_seq, Ordering::Relaxed);
+                state.seq_len = saved_state_seq;
+            }
+            out
         } else {
             Vec::new()
         }
@@ -7812,17 +7971,45 @@ impl GpuLfmModel {
     ) -> Option<wgpu::CommandEncoder> {
         let cfg = &self.config;
         let hs = cfg.hidden_size;
+
+        // Validate position bounds and seed dimensions/vocab range BEFORE
+        // resetting profiler counters, mutating `gpu_state.seq_len`, or
+        // staging GPU buffers so an invalid input never corrupts seq_len.
+        assert!(
+            pos < self.gpu_state.max_seq_len,
+            "GPU seq_len {pos} exceeds max_seq_len {}",
+            self.gpu_state.max_seq_len,
+        );
+        match seed {
+            HiddenSeed::Token(token) => {
+                let token_id = token as usize;
+                assert!(
+                    token_id < cfg.vocab_size,
+                    "token_id {token_id} out of range (vocab_size={})",
+                    cfg.vocab_size
+                );
+            }
+            HiddenSeed::Embedding(embedding) => {
+                assert_eq!(
+                    embedding.len(),
+                    hs,
+                    "GPU forward_from_embedding expects one hidden-size vector"
+                );
+            }
+        }
+        if self.ctx.device_is_lost() {
+            *self
+                .pending_decode_readback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            return None;
+        }
+        let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
+        self.gpu_state.seq_len.store(pos, Ordering::Relaxed);
+
         let t_entry = crate::time::Instant::now();
 
         self.ctx.reset_profiler();
-
-        // Bounds check: KV cache capacity
-        assert!(
-            self.gpu_state.seq_len.load(Ordering::Relaxed) < self.gpu_state.max_seq_len,
-            "GPU seq_len {} exceeds max_seq_len {}",
-            self.gpu_state.seq_len.load(Ordering::Relaxed),
-            self.gpu_state.max_seq_len,
-        );
 
         // 1. Seed the hidden state (4KB upload per step). A token reads its
         //    row out of the mmap'd embedding table (dequantized on the fly);
@@ -7830,10 +8017,9 @@ impl GpuLfmModel {
         //    directly.
         match seed {
             HiddenSeed::Token(token) => {
+                let token_id = token as usize;
                 let mut row = vec![0.0f32; hs];
-                self.gpu_state
-                    .embedding
-                    .dequantize_row(token as usize, &mut row);
+                self.gpu_state.embedding.dequantize_row(token_id, &mut row);
                 if self.scalars.embedding != 1.0 {
                     for v in row.iter_mut() {
                         *v *= self.scalars.embedding;
@@ -7844,11 +8030,6 @@ impl GpuLfmModel {
                     .write_buffer(&self.hidden_buf, 0, bytemuck::cast_slice(&row));
             }
             HiddenSeed::Embedding(embedding) => {
-                assert_eq!(
-                    embedding.len(),
-                    hs,
-                    "GPU forward_from_embedding expects one hidden-size vector"
-                );
                 self.ctx
                     .queue
                     .write_buffer(&self.hidden_buf, 0, bytemuck::cast_slice(embedding));
@@ -8069,12 +8250,29 @@ impl GpuLfmModel {
                 .pending_decode_readback
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = if submitted { readback_rx } else { None };
-            self.gpu_state.seq_len.fetch_add(1, Ordering::Relaxed);
-            state.seq_len += 1;
-            let next = self.encode_decode_step(&lora, tail).finish();
-            self.store_prebuilt(key, next);
             if matches!(argmax, TailArgmax::None) {
-                self.ctx.device.poll_wait();
+                if submitted {
+                    self.ctx.device.poll_wait();
+                }
+                if submitted && !self.ctx.device_is_lost() {
+                    self.gpu_state.seq_len.fetch_add(1, Ordering::Relaxed);
+                    state.seq_len += 1;
+                    let next = self.encode_decode_step(&lora, tail).finish();
+                    self.store_prebuilt(key, next);
+                } else {
+                    self.gpu_state
+                        .seq_len
+                        .store(saved_gpu_seq, Ordering::Relaxed);
+                }
+                return None;
+            }
+            if submitted && !self.ctx.device_is_lost() {
+                let next = self.encode_decode_step(&lora, tail).finish();
+                self.store_prebuilt(key, next);
+            } else {
+                self.gpu_state
+                    .seq_len
+                    .store(saved_gpu_seq, Ordering::Relaxed);
             }
             return None;
         }
@@ -8083,21 +8281,20 @@ impl GpuLfmModel {
         match tail {
             DecodeTail::Hidden => {
                 self.submit_and_wait(enc);
-                self.gpu_state.seq_len.fetch_add(1, Ordering::Relaxed);
-                state.seq_len += 1;
+                if !self.ctx.device_is_lost() {
+                    self.gpu_state.seq_len.fetch_add(1, Ordering::Relaxed);
+                    state.seq_len += 1;
+                } else {
+                    self.gpu_state
+                        .seq_len
+                        .store(saved_gpu_seq, Ordering::Relaxed);
+                }
                 self.ctx.finish_profiler();
                 None
             }
-            DecodeTail::HiddenUnsubmitted => {
-                // Async caller commits `gpu_state.seq_len` and `state.seq_len` only after
-                // readback completes and passes length validation.
-                self.ctx.finish_profiler();
-                Some(enc)
-            }
-            DecodeTail::LogitsUnsubmitted(_) => {
-                // Async caller commits `gpu_state.seq_len` and `state.seq_len` only after
-                // readback completes and passes length validation.
-                self.ctx.finish_profiler();
+            DecodeTail::HiddenUnsubmitted | DecodeTail::LogitsUnsubmitted(_) => {
+                // Async callers submit `enc` and then call `self.ctx.finish_profiler()`
+                // via `submit_tail_download` so timestamps resolve strictly post-submit.
                 Some(enc)
             }
             DecodeTail::Logits(argmax) => {
@@ -8153,8 +8350,25 @@ impl GpuLfmModel {
                         );
                     }
                 }
-                self.gpu_state.seq_len.fetch_add(1, Ordering::Relaxed);
-                state.seq_len += 1;
+                if !matches!(
+                    argmax,
+                    TailArgmax::DispatchAndStage
+                        | TailArgmax::DispatchAndStageBanned
+                        | TailArgmax::StageLogits
+                ) {
+                    if submitted && !self.ctx.device_is_lost() {
+                        self.gpu_state.seq_len.fetch_add(1, Ordering::Relaxed);
+                        state.seq_len += 1;
+                    } else {
+                        self.gpu_state
+                            .seq_len
+                            .store(saved_gpu_seq, Ordering::Relaxed);
+                    }
+                } else if !submitted || self.ctx.device_is_lost() {
+                    self.gpu_state
+                        .seq_len
+                        .store(saved_gpu_seq, Ordering::Relaxed);
+                }
                 self.ctx.finish_profiler();
                 None
             }
@@ -8189,7 +8403,13 @@ impl GpuLfmModel {
             )
         });
 
-        let conv_fused_bg = lw.conv_fused_bg.as_ref().unwrap();
+        let conv_fused_tmp;
+        let conv_fused_bg = if self.use_hs_scratch.load(Ordering::Relaxed) {
+            conv_fused_tmp = self.make_conv_fused_bg(i, self.active_conv(i));
+            &conv_fused_tmp
+        } else {
+            lw.conv_fused_bg.as_ref().unwrap()
+        };
         let out_w = lw.conv_out_proj.as_ref().unwrap();
         let out_bg_tmp;
         let out_bg = match out_w.cached_bg.as_ref() {
@@ -8795,6 +9015,7 @@ impl GpuLfmModel {
     ) -> u32 {
         // The argmax rides along in the output projection's encoder, so a decode
         // step is one submit-and-stall, not two.
+        let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
         let host_prof = std::env::var("CERA_GPU_HOST_PROFILE").as_deref() == Ok("1");
         let t_compute = crate::time::Instant::now();
         self.forward_inner_compute_tail(tokens, pos, state, DecodeTail::Logits(tail));
@@ -8804,7 +9025,17 @@ impl GpuLfmModel {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        let argmax = self.ctx.finish_mapped_u32(&self.argmax_readback_buf, 1, rx);
+        let (argmax, ok) = self
+            .ctx
+            .finish_mapped_u32_checked(&self.argmax_readback_buf, 1, rx);
+        if ok && !self.ctx.device_is_lost() {
+            self.gpu_state.seq_len.fetch_add(1, Ordering::Relaxed);
+            state.seq_len += 1;
+        } else {
+            self.gpu_state
+                .seq_len
+                .store(saved_gpu_seq, Ordering::Relaxed);
+        }
         let Some(&tok) = argmax.first() else {
             // The map failure is recorded first-wins in the readback slot
             // (and loud on stderr); return a dummy the session never
@@ -8831,18 +9062,50 @@ impl GpuLfmModel {
     /// `pos`) and the KV-write slot (driven by `gpu_state.seq_len`) cannot
     /// drift (mirrors `forward_prefill`).
     pub fn forward_prefill_step(&self, token: u32, pos: usize, state: &mut InferenceState) {
+        assert!(
+            pos < self.gpu_state.max_seq_len,
+            "GPU seq_len {pos} exceeds max_seq_len {}",
+            self.gpu_state.max_seq_len,
+        );
+        assert!(
+            (token as usize) < self.config.vocab_size,
+            "token_id {token} out of range (vocab_size={})",
+            self.config.vocab_size
+        );
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let _lora_guard = self.resolve_lora(state);
-        self.gpu_state.seq_len.store(pos, Ordering::Relaxed);
+        if self.ctx.device_is_lost() {
+            return;
+        }
+        let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
+        let saved_state_seq = state.seq_len;
         if pos == 0 {
             self.zero_conv_buffers_locked();
         }
         self.forward_inner_compute(&[token], pos, state);
+        if self.ctx.device_is_lost() {
+            self.gpu_state
+                .seq_len
+                .store(saved_gpu_seq, Ordering::Relaxed);
+            state.seq_len = saved_state_seq;
+        }
+    }
+
+    /// Submit `enc`'s tail staging readback and stop the profiler span.
+    fn submit_tail_download(
+        &self,
+        enc: wgpu::CommandEncoder,
+        buf: &wgpu::Buffer,
+        size: u64,
+    ) -> crate::backend::wgpu::PendingReadback {
+        let pending = self.ctx.begin_download_with_encoder(enc, buf, size);
+        self.ctx.finish_profiler();
+        pending
     }
 
     /// Async (wasm/WebGPU) greedy decode step. Runs the full forward + argmax
     /// on the GPU, then reads back the single argmax token id without blocking
-    /// — the wasm-compatible analog of `Self::forward_greedy_inner`.
+    /// — the wasm-compatible analog of `Self::forward_greedy_inner_with_tail`.
     ///
     /// The argmax rides along in the output projection's encoder, as on the
     /// blocking path; that encoder's `submit_and_wait` reduces to a plain submit
@@ -8859,12 +9122,11 @@ impl GpuLfmModel {
         pos: usize,
         state: &mut InferenceState,
     ) -> Result<u32> {
-        let pending = {
+        let (saved_gpu_seq, pending) = {
             let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.ctx.ensure_alive("forward_greedy_async")?;
+            let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
             let _lora_guard = self.resolve_lora(state);
-            // Keep the KV-write slot in lockstep with the RoPE position.
-            self.gpu_state.seq_len.store(pos, Ordering::Relaxed);
             let enc = self
                 .forward_inner_compute_tail(
                     &[token],
@@ -8874,10 +9136,13 @@ impl GpuLfmModel {
                 )
                 .ok_or_else(|| anyhow::anyhow!("LogitsUnsubmitted returned None"))?;
 
-            Ok::<_, anyhow::Error>(self.ctx.begin_download_with_encoder(
-                enc,
-                &self.argmax_out_buf,
-                std::mem::size_of::<u32>() as u64,
+            Ok::<_, anyhow::Error>((
+                saved_gpu_seq,
+                self.submit_tail_download(
+                    enc,
+                    &self.argmax_out_buf,
+                    std::mem::size_of::<u32>() as u64,
+                ),
             ))
         }?;
 
@@ -8886,6 +9151,7 @@ impl GpuLfmModel {
             "GPU argmax",
             &self.gpu_state.seq_len,
             &mut state.seq_len,
+            saved_gpu_seq,
             pos + 1,
             || pending.recv(),
             |slice| Ok(bytemuck::pod_read_unaligned::<u32>(slice)),
@@ -8916,12 +9182,11 @@ impl GpuLfmModel {
     ) -> Result<Vec<f32>> {
         let vocab = self.config.vocab_size;
         let expected_bytes = vocab * std::mem::size_of::<f32>();
-        let pending = {
+        let (saved_gpu_seq, pending) = {
             let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.ctx.ensure_alive("forward_logits_async")?;
+            let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
             let _lora_guard = self.resolve_lora(state);
-            // Keep the KV-write slot in lockstep with the RoPE position.
-            self.gpu_state.seq_len.store(pos, Ordering::Relaxed);
             let enc = self
                 .forward_inner_compute_tail(
                     &[token],
@@ -8931,10 +9196,9 @@ impl GpuLfmModel {
                 )
                 .ok_or_else(|| anyhow::anyhow!("LogitsUnsubmitted returned None"))?;
 
-            Ok::<_, anyhow::Error>(self.ctx.begin_download_with_encoder(
-                enc,
-                &self.logits_buf,
-                expected_bytes as u64,
+            Ok::<_, anyhow::Error>((
+                saved_gpu_seq,
+                self.submit_tail_download(enc, &self.logits_buf, expected_bytes as u64),
             ))
         }?;
 
@@ -8943,6 +9207,7 @@ impl GpuLfmModel {
             "GPU logits",
             &self.gpu_state.seq_len,
             &mut state.seq_len,
+            saved_gpu_seq,
             pos + 1,
             || pending.recv(),
             |slice| {
@@ -8965,18 +9230,17 @@ impl GpuLfmModel {
     ) -> Result<Vec<f32>> {
         let hidden_size = self.config.hidden_size;
         let expected_bytes = hidden_size * std::mem::size_of::<f32>();
-        let pending = {
+        let (saved_gpu_seq, pending) = {
             let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.ctx.ensure_alive("forward_embedding_async")?;
+            let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
             let _lora_guard = self.resolve_lora(state);
-            self.gpu_state.seq_len.store(pos, Ordering::Relaxed);
             let enc = self
                 .forward_inner_compute_tail(&[token], pos, state, DecodeTail::HiddenUnsubmitted)
                 .ok_or_else(|| anyhow::anyhow!("HiddenUnsubmitted returned None"))?;
-            Ok::<_, anyhow::Error>(self.ctx.begin_download_with_encoder(
-                enc,
-                &self.hidden_buf,
-                expected_bytes as u64,
+            Ok::<_, anyhow::Error>((
+                saved_gpu_seq,
+                self.submit_tail_download(enc, &self.hidden_buf, expected_bytes as u64),
             ))
         }?;
         finish_seq_readback_with(
@@ -8984,6 +9248,7 @@ impl GpuLfmModel {
             "GPU hidden",
             &self.gpu_state.seq_len,
             &mut state.seq_len,
+            saved_gpu_seq,
             pos + 1,
             || pending.recv(),
             |slice| {
@@ -9004,12 +9269,12 @@ impl GpuLfmModel {
     ) -> Result<Vec<f32>> {
         let hidden_size = self.config.hidden_size;
         let expected_bytes = hidden_size * std::mem::size_of::<f32>();
-        let pending = {
+        let (saved_gpu_seq, pending) = {
             let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.ctx
                 .ensure_alive("forward_hidden_from_embedding_async")?;
+            let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
             let _lora_guard = self.resolve_lora(state);
-            self.gpu_state.seq_len.store(pos, Ordering::Relaxed);
             let enc = self
                 .forward_inner_compute_tail_seeded(
                     HiddenSeed::Embedding(embedding),
@@ -9018,10 +9283,9 @@ impl GpuLfmModel {
                     DecodeTail::HiddenUnsubmitted,
                 )
                 .ok_or_else(|| anyhow::anyhow!("HiddenUnsubmitted returned None"))?;
-            Ok::<_, anyhow::Error>(self.ctx.begin_download_with_encoder(
-                enc,
-                &self.hidden_buf,
-                expected_bytes as u64,
+            Ok::<_, anyhow::Error>((
+                saved_gpu_seq,
+                self.submit_tail_download(enc, &self.hidden_buf, expected_bytes as u64),
             ))
         }?;
         finish_seq_readback_with(
@@ -9029,6 +9293,7 @@ impl GpuLfmModel {
             "GPU hidden",
             &self.gpu_state.seq_len,
             &mut state.seq_len,
+            saved_gpu_seq,
             pos + 1,
             || pending.recv(),
             |slice| {
@@ -9040,6 +9305,18 @@ impl GpuLfmModel {
         .await
     }
 
+    fn run_hidden_gpu_step_with<'a, T>(
+        ctx: &GpuContext,
+        op: &str,
+        run: impl FnOnce(),
+        buf: &'a T,
+    ) -> Result<&'a T> {
+        ctx.ensure_alive(op)?;
+        run();
+        ctx.ensure_alive(op)?;
+        Ok(buf)
+    }
+
     /// Decode step computing hidden state for a token and keeping it in `hidden_buf` on the GPU with no host readback.
     pub fn forward_hidden_gpu(
         &self,
@@ -9048,11 +9325,15 @@ impl GpuLfmModel {
         state: &mut InferenceState,
     ) -> Result<&wgpu::Buffer> {
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.ctx.ensure_alive("forward_hidden_gpu")?;
-        let _lora_guard = self.resolve_lora(state);
-        self.gpu_state.seq_len.store(pos, Ordering::Relaxed);
-        self.forward_inner_compute_tail(&[token], pos, state, DecodeTail::Hidden);
-        Ok(&self.hidden_buf)
+        Self::run_hidden_gpu_step_with(
+            &self.ctx,
+            "forward_hidden_gpu",
+            || {
+                let _lora_guard = self.resolve_lora(state);
+                self.forward_inner_compute_tail(&[token], pos, state, DecodeTail::Hidden);
+            },
+            &self.hidden_buf,
+        )
     }
 
     /// Decode step computing hidden state and keeping it in `hidden_buf` on the GPU with no host readback.
@@ -9063,16 +9344,20 @@ impl GpuLfmModel {
         state: &mut InferenceState,
     ) -> Result<&wgpu::Buffer> {
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.ctx.ensure_alive("forward_hidden_from_embedding_gpu")?;
-        let _lora_guard = self.resolve_lora(state);
-        self.gpu_state.seq_len.store(pos, Ordering::Relaxed);
-        self.forward_inner_compute_tail_seeded(
-            HiddenSeed::Embedding(embedding),
-            pos,
-            state,
-            DecodeTail::Hidden,
-        );
-        Ok(&self.hidden_buf)
+        Self::run_hidden_gpu_step_with(
+            &self.ctx,
+            "forward_hidden_from_embedding_gpu",
+            || {
+                let _lora_guard = self.resolve_lora(state);
+                self.forward_inner_compute_tail_seeded(
+                    HiddenSeed::Embedding(embedding),
+                    pos,
+                    state,
+                    DecodeTail::Hidden,
+                );
+            },
+            &self.hidden_buf,
+        )
     }
 
     /// Access the GPU hidden state buffer directly for zero-copy downstream pipeline stages.
@@ -9089,12 +9374,12 @@ impl GpuLfmModel {
     ) -> Result<Vec<f32>> {
         let vocab_size = self.config.vocab_size;
         let expected_bytes = vocab_size * std::mem::size_of::<f32>();
-        let pending = {
+        let (saved_gpu_seq, pending) = {
             let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.ctx
                 .ensure_alive("forward_logits_from_embedding_async")?;
+            let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
             let _lora_guard = self.resolve_lora(state);
-            self.gpu_state.seq_len.store(pos, Ordering::Relaxed);
             let enc = self
                 .forward_inner_compute_tail_seeded(
                     HiddenSeed::Embedding(embedding),
@@ -9103,10 +9388,9 @@ impl GpuLfmModel {
                     DecodeTail::LogitsUnsubmitted(TailArgmax::None),
                 )
                 .ok_or_else(|| anyhow::anyhow!("LogitsUnsubmitted returned None"))?;
-            Ok::<_, anyhow::Error>(self.ctx.begin_download_with_encoder(
-                enc,
-                &self.logits_buf,
-                expected_bytes as u64,
+            Ok::<_, anyhow::Error>((
+                saved_gpu_seq,
+                self.submit_tail_download(enc, &self.logits_buf, expected_bytes as u64),
             ))
         }?;
         finish_seq_readback_with(
@@ -9114,6 +9398,7 @@ impl GpuLfmModel {
             "GPU logits",
             &self.gpu_state.seq_len,
             &mut state.seq_len,
+            saved_gpu_seq,
             pos + 1,
             || pending.recv(),
             |slice| {
@@ -9132,12 +9417,12 @@ impl GpuLfmModel {
         pos: usize,
         state: &mut InferenceState,
     ) -> Result<u32> {
-        let pending = {
+        let (saved_gpu_seq, pending) = {
             let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.ctx
                 .ensure_alive("forward_greedy_from_embedding_async")?;
+            let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
             let _lora_guard = self.resolve_lora(state);
-            self.gpu_state.seq_len.store(pos, Ordering::Relaxed);
             let enc = self
                 .forward_inner_compute_tail_seeded(
                     HiddenSeed::Embedding(embedding),
@@ -9146,10 +9431,13 @@ impl GpuLfmModel {
                     DecodeTail::LogitsUnsubmitted(TailArgmax::Dispatch),
                 )
                 .ok_or_else(|| anyhow::anyhow!("LogitsUnsubmitted returned None"))?;
-            Ok::<_, anyhow::Error>(self.ctx.begin_download_with_encoder(
-                enc,
-                &self.argmax_out_buf,
-                std::mem::size_of::<u32>() as u64,
+            Ok::<_, anyhow::Error>((
+                saved_gpu_seq,
+                self.submit_tail_download(
+                    enc,
+                    &self.argmax_out_buf,
+                    std::mem::size_of::<u32>() as u64,
+                ),
             ))
         }?;
         finish_seq_readback_with(
@@ -9157,6 +9445,7 @@ impl GpuLfmModel {
             "GPU argmax",
             &self.gpu_state.seq_len,
             &mut state.seq_len,
+            saved_gpu_seq,
             pos + 1,
             || pending.recv(),
             |slice| Ok(bytemuck::pod_read_unaligned::<u32>(slice)),
@@ -9205,11 +9494,13 @@ impl GpuLfmModel {
                 }
                 self.encode_argmax_into(&mut pass);
             }
-            self.ctx.begin_download_with_encoder(
+            let pending = self.ctx.begin_download_with_encoder(
                 enc,
                 &self.argmax_out_buf,
                 std::mem::size_of::<u32>() as u64,
-            )
+            );
+            self.ctx.finish_profiler();
+            pending
         };
         let bytes = pending.recv().await?;
         if bytes.len() < std::mem::size_of::<u32>() {
@@ -11016,6 +11307,53 @@ impl GpuLfmModel {
             .2 = 0;
     }
 
+    fn validate_prefill_input(&self, input: PrefillInput<'_>, start_pos: usize) {
+        let n = input.len();
+        if n == 0 {
+            return;
+        }
+        // Bounds checks — make a misuse fail deterministically rather
+        // than show up later as a wgpu validation error during a buffer
+        // copy or as silent out-of-bounds attention reads.
+        let end_pos = start_pos
+            .checked_add(n)
+            .expect("prefill start_pos + n overflow");
+        assert!(
+            end_pos <= self.gpu_state.max_seq_len,
+            "prefill start_pos {start_pos} + n {n} exceeds max_seq_len {}",
+            self.gpu_state.max_seq_len,
+        );
+        if !self.config.is_causal {
+            assert_eq!(
+                start_pos, 0,
+                "bidirectional prefill must run in one pass from start_pos == 0"
+            );
+        }
+        match input {
+            PrefillInput::Tokens(tokens) => {
+                let vocab = self.config.vocab_size;
+                for &token in tokens {
+                    assert!(
+                        (token as usize) < vocab,
+                        "token_id {token} out of range (vocab_size={vocab})"
+                    );
+                }
+            }
+            PrefillInput::Embeddings { rows, n: rows_n } => {
+                let hs = self.config.hidden_size;
+                let expected_elems = rows_n
+                    .checked_mul(hs)
+                    .expect("prefill embeddings: n_tokens * hidden_size overflow");
+                assert_eq!(
+                    rows.len(),
+                    expected_elems,
+                    "prefill embeddings length mismatch: expected {expected_elems} ({rows_n} * {hs}), got {}",
+                    rows.len(),
+                );
+            }
+        }
+    }
+
     /// Mirrors `MetalLfmModel::prefill_layers_and_logits`; the Metal version is the
     /// canonical reference for the dispatch order + buffer assignment.
     fn encode_prefill_batched_locked(
@@ -11028,14 +11366,7 @@ impl GpuLfmModel {
     ) -> wgpu::CommandEncoder {
         let n = input.len();
         debug_assert!(n > 0);
-        // Bounds checks — make a misuse fail deterministically rather
-        // than show up later as a wgpu validation error during a buffer
-        // copy or as silent out-of-bounds attention reads.
-        assert!(
-            start_pos + n <= self.gpu_state.max_seq_len,
-            "prefill start_pos {start_pos} + n {n} exceeds max_seq_len {}",
-            self.gpu_state.max_seq_len,
-        );
+        self.validate_prefill_input(input, start_pos);
         debug_assert!(
             n <= self.gpu_state.max_seq_len.min(MAX_PREFILL_TOKENS),
             "n {n} exceeds chunk capacity (max_seq_len = {}, MAX_PREFILL_TOKENS = {MAX_PREFILL_TOKENS})",
@@ -11103,12 +11434,7 @@ impl GpuLfmModel {
                     bytemuck::cast_slice(&staged),
                 );
             }
-            PrefillInput::Embeddings { rows, n: rows_n } => {
-                assert_eq!(
-                    rows.len(),
-                    rows_n * hs,
-                    "prefill embeddings must be n * hidden_size floats"
-                );
+            PrefillInput::Embeddings { rows, n: _ } => {
                 self.ctx
                     .queue
                     .write_buffer(&self.prefill_batch_buf, 0, bytemuck::cast_slice(rows));
@@ -11903,8 +12229,24 @@ impl GpuLfmModel {
         state: &mut InferenceState,
         all_logits: bool,
         need_logits: bool,
-    ) -> Vec<f32> {
+    ) -> (Vec<f32>, bool) {
         let n = input.len();
+        let empty_or_zero_logits = || {
+            if !need_logits && !all_logits {
+                Vec::new()
+            } else if !all_logits {
+                vec![0.0f32; self.config.vocab_size]
+            } else {
+                vec![0.0f32; n * self.config.vocab_size]
+            }
+        };
+        if n > 0 {
+            self.validate_prefill_input(input, start_pos);
+            if self.ctx.device_is_lost() {
+                return (empty_or_zero_logits(), false);
+            }
+        }
+        let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
         let host_prof = std::env::var("CERA_GPU_HOST_PROFILE").as_deref() == Ok("1");
         let passes_before = crate::backend::wgpu::io_stats::snapshot().passes;
         let t_enc = crate::time::Instant::now();
@@ -11918,20 +12260,35 @@ impl GpuLfmModel {
             );
         }
         self.submit_and_wait(enc);
-        self.gpu_state
-            .seq_len
-            .store(start_pos + n, Ordering::Relaxed);
-        state.seq_len = start_pos + n;
         self.ctx.finish_profiler();
-        if !need_logits && !all_logits {
-            Vec::new()
+        let end_pos = start_pos
+            .checked_add(n)
+            .expect("prefill start_pos + n overflow");
+        if self.ctx.device_is_lost() {
+            self.gpu_state
+                .seq_len
+                .store(saved_gpu_seq, Ordering::Relaxed);
+            return (empty_or_zero_logits(), false);
+        }
+        let (out, ok) = if !need_logits && !all_logits {
+            (Vec::new(), true)
         } else if !all_logits {
             self.ctx
-                .download_f32(&self.logits_buf, self.config.vocab_size)
+                .download_f32_checked(&self.logits_buf, self.config.vocab_size)
         } else {
             self.ctx
-                .download_f32(&self.prefill_all_logits_buf, n * self.config.vocab_size)
+                .download_f32_checked(&self.prefill_all_logits_buf, n * self.config.vocab_size)
+        };
+        let healthy = ok && !self.ctx.device_is_lost();
+        if healthy {
+            self.gpu_state.seq_len.store(end_pos, Ordering::Relaxed);
+            state.seq_len = end_pos;
+        } else {
+            self.gpu_state
+                .seq_len
+                .store(saved_gpu_seq, Ordering::Relaxed);
         }
+        (out, healthy)
     }
 
     /// Append `n_tokens` embedding rows (an image's projected patches) through the batched prefill
@@ -11951,20 +12308,18 @@ impl GpuLfmModel {
         state: &mut InferenceState,
         compute_logits: bool,
         download_logits: bool,
-    ) -> Option<Vec<f32>> {
+    ) -> Option<(Vec<f32>, bool)> {
         let hs = self.config.hidden_size;
         let chunk = self.gpu_state.max_seq_len.min(MAX_PREFILL_TOKENS);
         if !self.config.is_causal {
-            if self.config.architecture == "lfm3" {
-                assert_eq!(
-                    state.seq_len, 0,
-                    "bidirectional prefill must run in one pass from start_pos == 0"
-                );
-            }
-            if state.seq_len == 0
-                && (n_tokens > chunk
-                    || !self.batched_prefill
-                    || self.unbatchable_matmul_weight().is_some())
+            assert_eq!(
+                state.seq_len, 0,
+                "bidirectional prefill must run in one pass from start_pos == 0"
+            );
+            if self.config.architecture != "lfm3"
+                || n_tokens > chunk
+                || !self.batched_prefill
+                || self.unbatchable_matmul_weight().is_some()
             {
                 return Some(self.bidirectional_prefill_logits_locked(
                     embeddings,
@@ -11979,14 +12334,17 @@ impl GpuLfmModel {
             return None;
         }
         let host_prof = std::env::var("CERA_GPU_HOST_PROFILE").as_deref() == Ok("1");
+        let base_pos = state.seq_len;
+        let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
         let mut done = 0usize;
+        let mut pending_final_end_pos = None;
         while done < n_tokens {
             let end = (done + chunk).min(n_tokens);
             let is_last = end == n_tokens;
             let rows = &embeddings[done * hs..end * hs];
-            // `state.seq_len`, as the per-frame path: a spliced image lands where the caller's
-            // state says, whatever `start_pos` was passed in.
-            let pos = state.seq_len;
+            // `base_pos + done`, anchored at initial `state.seq_len`: a spliced image lands
+            // where the caller's state says, without mutating `state.seq_len` on partial chunks.
+            let pos = base_pos + done;
             let n = end - done;
             let t_enc = crate::time::Instant::now();
             let enc = self.encode_prefill_batched_locked(
@@ -12003,16 +12361,46 @@ impl GpuLfmModel {
                 );
             }
             self.submit_and_wait(enc);
-            self.gpu_state.seq_len.store(pos + n, Ordering::Relaxed);
-            state.seq_len = pos + n;
             self.ctx.finish_profiler();
+            if self.ctx.device_is_lost() {
+                self.gpu_state
+                    .seq_len
+                    .store(saved_gpu_seq, Ordering::Relaxed);
+                return Some((
+                    if download_logits {
+                        vec![0.0f32; self.config.vocab_size]
+                    } else {
+                        Vec::new()
+                    },
+                    false,
+                ));
+            }
+            if is_last && download_logits {
+                pending_final_end_pos = Some(pos + n);
+            } else if is_last {
+                self.gpu_state.seq_len.store(pos + n, Ordering::Relaxed);
+                state.seq_len = pos + n;
+            }
             done = end;
         }
         Some(if download_logits {
-            self.ctx
-                .download_f32(&self.logits_buf, self.config.vocab_size)
+            let (out, ok) = self
+                .ctx
+                .download_f32_checked(&self.logits_buf, self.config.vocab_size);
+            let healthy = ok && !self.ctx.device_is_lost();
+            if healthy {
+                if let Some(end_pos) = pending_final_end_pos {
+                    self.gpu_state.seq_len.store(end_pos, Ordering::Relaxed);
+                    state.seq_len = end_pos;
+                }
+            } else {
+                self.gpu_state
+                    .seq_len
+                    .store(saved_gpu_seq, Ordering::Relaxed);
+            }
+            (out, healthy)
         } else {
-            Vec::new()
+            (Vec::new(), true)
         })
     }
 
@@ -12023,12 +12411,15 @@ impl GpuLfmModel {
         state: &mut InferenceState,
         compute_logits: bool,
         download_logits: bool,
-    ) -> Vec<f32> {
+    ) -> (Vec<f32>, bool) {
         let _ = self.bidirectional_trunk_into(embeddings, 0, true);
-        self.gpu_state.seq_len.store(n_tokens, Ordering::Relaxed);
-        state.seq_len = n_tokens;
+        if self.ctx.device_is_lost() {
+            return (Vec::new(), false);
+        }
         if !compute_logits {
-            return Vec::new();
+            self.gpu_state.seq_len.store(n_tokens, Ordering::Relaxed);
+            state.seq_len = n_tokens;
+            return (Vec::new(), true);
         }
         let mut enc = self.new_encoder();
         let scale_bg = self
@@ -12049,11 +12440,23 @@ impl GpuLfmModel {
         }
         self.submit_and_wait(enc);
         self.ctx.finish_profiler();
+        if self.ctx.device_is_lost() {
+            return (Vec::new(), false);
+        }
         if download_logits {
-            self.ctx
-                .download_f32(&self.logits_buf, self.config.vocab_size)
+            let (out, ok) = self
+                .ctx
+                .download_f32_checked(&self.logits_buf, self.config.vocab_size);
+            let healthy = ok && !self.ctx.device_is_lost();
+            if healthy {
+                self.gpu_state.seq_len.store(n_tokens, Ordering::Relaxed);
+                state.seq_len = n_tokens;
+            }
+            (out, healthy)
         } else {
-            Vec::new()
+            self.gpu_state.seq_len.store(n_tokens, Ordering::Relaxed);
+            state.seq_len = n_tokens;
+            (Vec::new(), true)
         }
     }
 
@@ -12076,11 +12479,25 @@ impl GpuLfmModel {
         if !self.batched_prefill || self.unbatchable_matmul_weight().is_some() {
             anyhow::bail!("batched prefill verification not supported for this model");
         }
+        if !self.config.is_causal {
+            anyhow::ensure!(
+                start_pos == 0,
+                "bidirectional prefill must run in one pass from start_pos == 0"
+            );
+            anyhow::ensure!(
+                self.config.architecture == "lfm3",
+                "forward_prefill_logits_all_async is unsupported on bidirectional non-lfm3 models"
+            );
+        }
+        let end_pos = start_pos
+            .checked_add(n)
+            .ok_or_else(|| anyhow::anyhow!("prefill start_pos {start_pos} + n {n} overflow"))?;
         let vocab = self.config.vocab_size;
         let expected_bytes = n * vocab * std::mem::size_of::<f32>();
-        let pending = {
+        let (saved_gpu_seq, pending) = {
             let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.ctx.ensure_alive("forward_prefill_logits_all_async")?;
+            let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
             let _lora_guard = self.resolve_lora(state);
             let enc = self.encode_prefill_batched_locked(
                 PrefillInput::Tokens(tokens),
@@ -12089,11 +12506,13 @@ impl GpuLfmModel {
                 true,
                 true,
             );
-            Ok::<_, anyhow::Error>(self.ctx.begin_download_with_encoder(
+            let pending = self.ctx.begin_download_with_encoder(
                 enc,
                 &self.prefill_all_logits_buf,
                 expected_bytes as u64,
-            ))
+            );
+            self.ctx.finish_profiler();
+            Ok::<_, anyhow::Error>((saved_gpu_seq, pending))
         }?;
 
         finish_seq_readback_with(
@@ -12101,7 +12520,8 @@ impl GpuLfmModel {
             "GPU prefill logits",
             &self.gpu_state.seq_len,
             &mut state.seq_len,
-            start_pos + n,
+            saved_gpu_seq,
+            end_pos,
             || pending.recv(),
             |slice| {
                 let mut out = vec![0.0f32; n * vocab];
@@ -12131,11 +12551,25 @@ impl GpuLfmModel {
         if !self.batched_prefill || self.unbatchable_matmul_weight().is_some() {
             anyhow::bail!("batched prefill verification not supported for this model");
         }
+        if !self.config.is_causal {
+            anyhow::ensure!(
+                start_pos == 0,
+                "bidirectional prefill must run in one pass from start_pos == 0"
+            );
+            anyhow::ensure!(
+                self.config.architecture == "lfm3",
+                "forward_prefill_argmax_all_async is unsupported on bidirectional non-lfm3 models"
+            );
+        }
+        let end_pos = start_pos
+            .checked_add(n)
+            .ok_or_else(|| anyhow::anyhow!("prefill start_pos {start_pos} + n {n} overflow"))?;
         let vocab = self.config.vocab_size;
         let expected_bytes = std::mem::size_of_val(tokens);
-        let pending = {
+        let (saved_gpu_seq, pending) = {
             let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.ctx.ensure_alive("forward_prefill_argmax_all_async")?;
+            let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
             let _lora_guard = self.resolve_lora(state);
             let mut enc = self.encode_prefill_batched_locked(
                 PrefillInput::Tokens(tokens),
@@ -12186,11 +12620,13 @@ impl GpuLfmModel {
                 pass.dispatch_workgroups(1, 1, 1);
             }
 
-            Ok::<_, anyhow::Error>(self.ctx.begin_download_with_encoder(
+            let pending = self.ctx.begin_download_with_encoder(
                 enc,
                 &self.argmax_out_buf,
                 expected_bytes as u64,
-            ))
+            );
+            self.ctx.finish_profiler();
+            Ok::<_, anyhow::Error>((saved_gpu_seq, pending))
         }?;
 
         finish_seq_readback_with(
@@ -12198,7 +12634,8 @@ impl GpuLfmModel {
             "GPU prefill argmax",
             &self.gpu_state.seq_len,
             &mut state.seq_len,
-            start_pos + n,
+            saved_gpu_seq,
+            end_pos,
             || pending.recv(),
             |slice| {
                 let mut out = vec![0u32; n];
@@ -12338,6 +12775,45 @@ impl GpuLfmModel {
             }
         }
         StateSnapshot::new(layers, seq_len)
+    }
+
+    /// Validate a cached snapshot against this wgpu model's buffers and compression mode.
+    fn validate_snapshot_for_gpu(&self, snapshot: &StateSnapshot) -> Result<(), String> {
+        snapshot.validate_for_model(&self.config)?;
+        if snapshot.seq_len > self.gpu_state.max_seq_len {
+            return Err("snapshot seq_len exceeds wgpu max_seq_len".into());
+        }
+        let has_tq = self.tq_cache().is_some();
+        let d_conv = self.config.conv_kernel_size.unwrap_or(3).saturating_sub(1);
+        let expected_conv_bytes = d_conv * self.config.hidden_size * std::mem::size_of::<f32>();
+        for (i, layer_snap) in snapshot.layers.iter().enumerate() {
+            match (self.config.block_types[i], layer_snap) {
+                (BlockType::Attention, LayerSnapshot::Attention { k_data, v_data }) if !has_tq => {
+                    if !k_data.len().is_multiple_of(8) || !v_data.len().is_multiple_of(8) {
+                        return Err(format!(
+                            "layer {i}: f32 Attention byte length is not a multiple of 8"
+                        ));
+                    }
+                }
+                (BlockType::Attention, LayerSnapshot::AttentionF16 { k_data, v_data })
+                    if !has_tq =>
+                {
+                    if !k_data.len().is_multiple_of(4) || !v_data.len().is_multiple_of(4) {
+                        return Err(format!(
+                            "layer {i}: AttentionF16 byte length is not a multiple of 4"
+                        ));
+                    }
+                }
+                (BlockType::Attention, LayerSnapshot::AttentionCompressed { .. }) if has_tq => {}
+                (BlockType::GatedConv, LayerSnapshot::Conv { buffer }) => {
+                    if buffer.len() != expected_conv_bytes {
+                        return Err(format!("layer {i}: wgpu conv buffer byte length mismatch"));
+                    }
+                }
+                _ => return Err(format!("layer {i}: incompatible snapshot layer for wgpu")),
+            }
+        }
+        Ok(())
     }
 
     /// Lock-free body of `Model::restore_state`. See
@@ -12519,6 +12995,7 @@ impl GpuLfmModel {
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.gpu_state.seq_len.store(0, Ordering::Relaxed);
         self.zero_conv_buffers_locked();
+        let _ = self.ctx.take_readback_fault();
     }
 
     /// Asynchronously captures a resumable snapshot of GPU session state
@@ -12631,6 +13108,8 @@ impl GpuLfmModel {
     /// writes.
     pub fn restore_session_state(&self, snapshot: &StateSnapshot) {
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.validate_snapshot_for_gpu(snapshot)
+            .unwrap_or_else(|e| panic!("invalid StateSnapshot for GpuLfmModel: {e}"));
         self.restore_state_locked(snapshot);
     }
 
@@ -13408,6 +13887,7 @@ impl GpuLfmModel {
             );
             self.emit_prefill_cmds(&mut enc, &mut cmds, "bidir_out_last", 1);
             self.submit_and_wait(enc);
+            self.ctx.finish_profiler();
             return Vec::new();
         }
 
@@ -13434,6 +13914,7 @@ impl GpuLfmModel {
             self.flush_submit(&mut enc, split);
         }
         self.submit_and_wait(enc);
+        self.ctx.finish_profiler();
         self.ctx.download_f32(&buf_a, n * hs)
     }
 }
@@ -13450,11 +13931,19 @@ impl Model for GpuLfmModel {
     }
 
     fn acquire_session(&self) -> Result<Option<super::ModelSessionLease>, CeraError> {
-        self.session_gate.try_acquire().map(Some)
+        let lease = self.session_gate.try_acquire()?;
+        let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.ctx.take_readback_fault();
+        Ok(Some(lease))
     }
 
     fn supports_all_logits(&self) -> bool {
-        self.batched_prefill && self.unbatchable_matmul_weight().is_none()
+        Self::supports_all_logits_for(
+            self.config.is_causal,
+            &self.config.architecture,
+            self.batched_prefill,
+            self.unbatchable_matmul_weight().is_none(),
+        )
     }
 
     fn forward_prefill_logits_all(
@@ -13469,8 +13958,17 @@ impl Model for GpuLfmModel {
         if n == 0 {
             return Vec::new();
         }
+        if !self.config.is_causal {
+            assert_eq!(
+                start_pos, 0,
+                "bidirectional prefill must run in one pass from start_pos == 0"
+            );
+            assert_eq!(
+                self.config.architecture, "lfm3",
+                "forward_prefill_logits_all is unsupported on bidirectional non-lfm3 models"
+            );
+        }
         if n == 1 {
-            self.gpu_state.seq_len.store(start_pos, Ordering::Relaxed);
             return self.forward_inner(tokens, start_pos, state);
         }
         assert!(
@@ -13484,6 +13982,7 @@ impl Model for GpuLfmModel {
             true,
             true,
         )
+        .0
     }
 
     fn truncate_kv(&self, state: &mut InferenceState, len: usize) {
@@ -13591,7 +14090,7 @@ impl Model for GpuLfmModel {
                 token_id < vocab,
                 "token_id {token_id} out of range (vocab_size={vocab})"
             );
-            self.forward_inner_compute(&[token], pos, &mut dummy);
+            self.forward_inner_compute_tail(&[token], pos, &mut dummy, DecodeTail::Hidden);
             out.extend_from_slice(&self.ctx.download_f32(&self.hidden_buf, hs));
         }
         out
@@ -13651,14 +14150,12 @@ impl Model for GpuLfmModel {
         // Stage the caller's adapter for the per-layer encoders; the guard
         // clears it on the way out.
         let _lora_guard = self.resolve_lora(state);
-        self.gpu_state.seq_len.store(pos, Ordering::Relaxed);
         self.forward_inner(tokens, pos, state)
     }
 
     fn forward_greedy(&self, tokens: &[u32], pos: usize, state: &mut InferenceState) -> u32 {
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let _lora_guard = self.resolve_lora(state);
-        self.gpu_state.seq_len.store(pos, Ordering::Relaxed);
         self.forward_greedy_inner_with_tail(tokens, pos, state, TailArgmax::DispatchAndStage)
     }
 
@@ -13681,6 +14178,18 @@ impl Model for GpuLfmModel {
             }
             return crate::sampler::argmax(&logits);
         }
+        assert_eq!(tokens.len(), 1, "GPU forward expects single token");
+        assert!(
+            pos < self.gpu_state.max_seq_len,
+            "GPU seq_len {pos} exceeds max_seq_len {}",
+            self.gpu_state.max_seq_len,
+        );
+        let token_id = tokens[0] as usize;
+        assert!(
+            token_id < self.config.vocab_size,
+            "token_id {token_id} out of range (vocab_size={})",
+            self.config.vocab_size
+        );
         let mut padded = [u32::MAX; 4];
         let len = ban_ids.len().min(4);
         padded[..len].copy_from_slice(&ban_ids[..len]);
@@ -13709,7 +14218,6 @@ impl Model for GpuLfmModel {
             }
         }
         let _lora_guard = self.resolve_lora(state);
-        self.gpu_state.seq_len.store(pos, Ordering::Relaxed);
         self.forward_greedy_inner_with_tail(tokens, pos, state, TailArgmax::DispatchAndStageBanned)
     }
 
@@ -13742,6 +14250,7 @@ impl Model for GpuLfmModel {
     ) -> Vec<f32> {
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let _lora_guard = self.resolve_lora(state);
+        let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
         // `state.seq_len`, not the `pos` argument, matching the CPU model:
         // embeddings are appended at the cache's current end, and callers
         // splicing an image into a prompt track position through the state.
@@ -13757,8 +14266,20 @@ impl Model for GpuLfmModel {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        self.ctx
-            .finish_mapped_f32(&self.logits_readback_buf, self.config.vocab_size, rx)
+        let (out, ok) = self.ctx.finish_mapped_f32_checked(
+            &self.logits_readback_buf,
+            self.config.vocab_size,
+            rx,
+        );
+        if ok && !self.ctx.device_is_lost() {
+            self.gpu_state.seq_len.fetch_add(1, Ordering::Relaxed);
+            state.seq_len += 1;
+        } else {
+            self.gpu_state
+                .seq_len
+                .store(saved_gpu_seq, Ordering::Relaxed);
+        }
+        out
     }
 
     /// The audio path's counterpart to [`Model::forward`]: same layer stack and
@@ -13779,13 +14300,22 @@ impl Model for GpuLfmModel {
     ) -> Vec<f32> {
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let _lora_guard = self.resolve_lora(state);
+        let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
         // `state.seq_len` over the `pos` argument for the same reason as
         // `forward_from_embedding` above, and matching the CPU model, which
         // ignores its own `pos` here too.
         let pos = state.seq_len;
         self.forward_inner_compute_tail(tokens, pos, state, DecodeTail::Hidden);
-        self.ctx
-            .download_f32(&self.hidden_buf, self.config.hidden_size)
+        let (out, ok) = self
+            .ctx
+            .download_f32_checked(&self.hidden_buf, self.config.hidden_size);
+        if !ok || self.ctx.device_is_lost() {
+            self.gpu_state
+                .seq_len
+                .store(saved_gpu_seq, Ordering::Relaxed);
+            state.seq_len = pos;
+        }
+        out
     }
 
     /// [`Model::forward_embedding`] seeded by a hidden vector rather than a
@@ -13799,6 +14329,7 @@ impl Model for GpuLfmModel {
     ) -> Vec<f32> {
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let _lora_guard = self.resolve_lora(state);
+        let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
         let pos = state.seq_len;
         self.forward_inner_compute_tail_seeded(
             HiddenSeed::Embedding(embedding),
@@ -13806,8 +14337,16 @@ impl Model for GpuLfmModel {
             state,
             DecodeTail::Hidden,
         );
-        self.ctx
-            .download_f32(&self.hidden_buf, self.config.hidden_size)
+        let (out, ok) = self
+            .ctx
+            .download_f32_checked(&self.hidden_buf, self.config.hidden_size);
+        if !ok || self.ctx.device_is_lost() {
+            self.gpu_state
+                .seq_len
+                .store(saved_gpu_seq, Ordering::Relaxed);
+            state.seq_len = pos;
+        }
+        out
     }
 
     /// Overridden so an image costs **one** logits readback instead of one per
@@ -13868,12 +14407,42 @@ impl Model for GpuLfmModel {
         start_pos: usize,
         state: &mut InferenceState,
     ) -> Vec<f32> {
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        let vocab = self.config.vocab_size;
+        for &token in tokens {
+            assert!(
+                (token as usize) < vocab,
+                "token_id {token} out of range (vocab_size={vocab})"
+            );
+        }
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
         // Stage the caller's adapter so both prefill paths apply it: the
         // batched-GEMM path runs the in-batch LoRA hooks (two NT GEMMs per
         // target), and the sequential fallback loop runs the decode hooks. The
         // guard clears `active_lora` on the way out.
         let _lora_guard = self.resolve_lora(state);
+        if !self.config.is_causal {
+            assert_eq!(
+                start_pos, 0,
+                "bidirectional prefill must run in one pass from start_pos == 0"
+            );
+        }
+        let end_pos = start_pos
+            .checked_add(tokens.len())
+            .expect("prefill start_pos + n overflow");
+        assert!(
+            end_pos <= self.gpu_state.max_seq_len,
+            "prefill start_pos {start_pos} + n {} exceeds max_seq_len {}",
+            tokens.len(),
+            self.gpu_state.max_seq_len,
+        );
+        if self.ctx.device_is_lost() {
+            return vec![0.0f32; vocab];
+        }
+        let saved_gpu_seq = self.gpu_state.seq_len.load(Ordering::Relaxed);
+        let saved_state_seq = state.seq_len;
         // Ask the *resolved* adapter, not `state.lora`. `resolve_lora` drops an
         // adapter carrying routed-FFN deltas entirely, and such a run is a pure
         // base-model prefill whose KV is cacheable. Reading `state.lora` here
@@ -13925,6 +14494,8 @@ impl Model for GpuLfmModel {
             if let Some((snapshot, prefix_len)) = hit
                 && prefix_len < full_tokens.len()
                 && prefix_len > 0
+                && snapshot.seq_len == prefix_len
+                && self.validate_snapshot_for_gpu(&snapshot).is_ok()
             {
                 // Strict-prefix hits only. A `prefix_len == tokens.len()`
                 // hit would force `use_len = tokens.len() - 1`, but the
@@ -13988,24 +14559,25 @@ impl Model for GpuLfmModel {
         // state and KV cache writes carry across chunks naturally.
         let unbatchable = self.unbatchable_matmul_weight();
         if !tokens.is_empty() && !self.config.is_causal {
-            if self.config.architecture == "lfm3" {
-                assert_eq!(
-                    start_pos, 0,
-                    "bidirectional prefill must run in one pass from start_pos == 0"
-                );
-            }
             let chunk_size = self.gpu_state.max_seq_len.min(MAX_PREFILL_TOKENS);
-            if start_pos == 0
-                && (tokens.len() > chunk_size || !self.batched_prefill || unbatchable.is_some())
+            if self.config.architecture != "lfm3"
+                || tokens.len() > chunk_size
+                || !self.batched_prefill
+                || unbatchable.is_some()
             {
                 let emb = self.embed_rows(tokens);
-                return self.bidirectional_prefill_logits_locked(
-                    &emb,
-                    tokens.len(),
-                    state,
-                    true,
-                    true,
-                );
+                let (mut logits, ok) =
+                    self.bidirectional_prefill_logits_locked(&emb, tokens.len(), state, true, true);
+                if !ok || self.ctx.device_is_lost() || state.seq_len != end_pos {
+                    self.gpu_state
+                        .seq_len
+                        .store(saved_gpu_seq, Ordering::Relaxed);
+                    state.seq_len = saved_state_seq;
+                    if logits.len() != vocab {
+                        logits = vec![0.0f32; vocab];
+                    }
+                }
+                return logits;
             }
         }
         if let Some((layer, name, dtype)) = unbatchable
@@ -14032,23 +14604,40 @@ impl Model for GpuLfmModel {
             let chunk_size = self.gpu_state.max_seq_len.min(MAX_PREFILL_TOKENS);
             let mut logits = Vec::new();
             let mut pos = 0usize;
+            let mut all_ok = true;
             while pos < tokens.len() {
                 let end = (pos + chunk_size).min(tokens.len());
                 let is_last = end >= tokens.len();
-                logits = self.forward_prefill_batched_locked(
+                let chunk_start = start_pos
+                    .checked_add(pos)
+                    .expect("prefill start_pos + pos overflow");
+                let (chunk_logits, ok) = self.forward_prefill_batched_locked(
                     PrefillInput::Tokens(&tokens[pos..end]),
-                    start_pos + pos,
+                    chunk_start,
                     state,
                     false,
                     is_last,
                 );
+                logits = chunk_logits;
+                if !ok || self.ctx.device_is_lost() {
+                    all_ok = false;
+                    break;
+                }
                 pos = end;
             }
-            // Only cache base-model KV (an adapted run's KV must never be
-            // reused) and only for a prefill that started at 0, since the cache
-            // key is the whole prefix. A continuation chunk's `tokens` is a
-            // fragment, not a prefix.
-            if cache_eligible {
+            if !all_ok || self.ctx.device_is_lost() || state.seq_len != end_pos {
+                self.gpu_state
+                    .seq_len
+                    .store(saved_gpu_seq, Ordering::Relaxed);
+                state.seq_len = saved_state_seq;
+                if logits.len() != vocab {
+                    logits = vec![0.0f32; vocab];
+                }
+            } else if cache_eligible {
+                // Only cache base-model KV (an adapted run's KV must never be
+                // reused) and only for a prefill that started at 0, since the cache
+                // key is the whole prefix. A continuation chunk's `tokens` is a
+                // fragment, not a prefix.
                 self.maybe_snapshot_prefix_locked(full_tokens);
             }
             return logits;
@@ -14069,25 +14658,43 @@ impl Model for GpuLfmModel {
         // 4095 = ~1 GB at vocab=65536). Empty `tokens` makes
         // `last` underflow; guarded by `if !tokens.is_empty()`.
         let mut logits = Vec::new();
+        let mut last_ok = true;
         if !tokens.is_empty() {
             let last = tokens.len() - 1;
             for (i, &token) in tokens.iter().enumerate() {
+                let tok_pos = start_pos
+                    .checked_add(i)
+                    .expect("prefill start_pos + i overflow");
                 if i == last {
-                    logits = self.forward_inner(&[token], start_pos + i, state);
+                    let (out, ok) = self.forward_inner_checked(&[token], tok_pos, state);
+                    logits = out;
+                    last_ok = ok;
                 } else {
-                    self.forward_inner_compute(&[token], start_pos + i, state);
+                    self.forward_inner_compute(&[token], tok_pos, state);
+                }
+                if !last_ok || self.ctx.device_is_lost() {
+                    break;
                 }
             }
         }
-        // Skip the cache insert with a LoRA active: the snapshot's KV reflects
-        // the adapter, not the base model, and would poison later base runs.
-        if cache_eligible {
+        if !last_ok || self.ctx.device_is_lost() || state.seq_len != end_pos {
+            self.gpu_state
+                .seq_len
+                .store(saved_gpu_seq, Ordering::Relaxed);
+            state.seq_len = saved_state_seq;
+            if logits.len() != vocab {
+                logits = vec![0.0f32; vocab];
+            }
+        } else if cache_eligible {
+            // Skip the cache insert with a LoRA active: the snapshot's KV reflects
+            // the adapter, not the base model, and would poison later base runs.
             self.maybe_snapshot_prefix_locked(full_tokens);
         }
         logits
     }
 
     fn configure_cache(&self, config: crate::kv_cache::KvCacheConfig) {
+        let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let id = self.cache_namespace();
         *self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner()) =
             KvPrefixCache::for_model(config, &self.config, &self.model_id, &id);
@@ -14124,6 +14731,8 @@ impl Model for GpuLfmModel {
 
     fn restore_state(&self, snapshot: &StateSnapshot) {
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.validate_snapshot_for_gpu(snapshot)
+            .unwrap_or_else(|e| panic!("invalid StateSnapshot for GpuLfmModel: {e}"));
         self.restore_state_locked(snapshot);
     }
 
@@ -14138,10 +14747,15 @@ impl Model for GpuLfmModel {
     }
 
     /// Dense-target hooks via `resolve_lora` (routed-FFN targets excluded, as
-    /// above). LFM3 (`"lfm3"`) is excluded until LoRA hooks are wired for
-    /// `attn_gate` and post-norm sublayers.
+    /// above). LFM3 (`"lfm3"`) and bidirectional LFM2 (`!is_causal`) stay `false`
+    /// until LoRA hooks are wired for `attn_gate`, post-norm sublayers, and
+    /// `bidirectional_trunk_into`.
     fn supports_lora(&self) -> bool {
-        self.config.architecture != "lfm3"
+        self.config.architecture != "lfm3" && self.config.is_causal
+    }
+
+    fn supports_classifier_lora(&self) -> bool {
+        false
     }
 
     fn turboquant_supported(&self) -> bool {
@@ -14241,21 +14855,41 @@ impl Model for GpuLfmModel {
     }
 
     fn supports_kv_shift(&self) -> bool {
-        // Mirror of CPU `LfmModel` / Metal `MetalLfmModel` — the wgpu backend
-        // implements the GPU-side shift via the `kv_shift` WGSL kernel +
-        // `copy_buffer_to_buffer`. See `Self::shift_kv`.
-        //
-        // Not implemented for the compressed cache: the shift re-rotates stored K
-        // by a RoPE delta, which needs the raw vectors, and TurboQuant only keeps
-        // 2-bit rotated indices. Report `false` so `Session` warns accurately
-        // instead of promising a shift the overflow path will refuse.
-        // LFM3 is also excluded because `encode_kv_shift_layers` uses model-global
-        // RoPE params rather than LFM3's per-layer local/global RoPE settings.
-        self.config.architecture != "lfm3" && self.tq.get().is_none()
+        Self::supports_kv_shift_for(
+            &self.config,
+            self.kv_shift_supported,
+            self.tq.get().is_some(),
+            self.has_freq_factors,
+            self.layers.iter().map(|lw| {
+                (
+                    lw.is_non_causal,
+                    lw.sliding_window.is_some(),
+                    lw.rope_theta.to_bits(),
+                    lw.has_freq_factors,
+                )
+            }),
+        )
     }
 
     fn shift_kv(&self, state: &mut InferenceState, n_keep: usize, shift: usize) {
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.supports_kv_shift() {
+            tracing::warn!(
+                arch = %self.config.architecture,
+                is_causal = self.config.is_causal,
+                kv_shift_supported = self.kv_shift_supported,
+                compressed = self.tq.get().is_some(),
+                "shift_kv unsupported for model configuration; skipping unscaled RoPE shift"
+            );
+            eprintln!(
+                "[cera::gpu] shift_kv unsupported for model configuration (arch={}, is_causal={}, kv_shift_supported={}, compressed={}); skipping unscaled RoPE shift",
+                self.config.architecture,
+                self.config.is_causal,
+                self.kv_shift_supported,
+                self.tq.get().is_some()
+            );
+            return;
+        }
         assert!(shift > 0, "shift must be > 0");
         let cur_len = self.gpu_state.seq_len.load(Ordering::Relaxed);
         // This bounds check (and the caller's `Session::can_shift` gate) authorize
@@ -14270,7 +14904,7 @@ impl Model for GpuLfmModel {
             state.seq_len,
         );
         assert!(
-            n_keep + shift <= cur_len,
+            n_keep.checked_add(shift).is_some_and(|end| end <= cur_len),
             "shift range out of bounds: n_keep={n_keep} + shift={shift} > seq_len={cur_len}",
         );
         // Shifting a compressed cache is not implemented. `Session::can_shift`
@@ -14298,11 +14932,11 @@ impl Model for GpuLfmModel {
             self.encode_kv_shift_layers(n_keep, shift, retained);
         }
 
-        // Decrement both seq_len mirrors: the GPU-side `AtomicUsize` drives the
-        // forward path's KV write offsets + bounds checks; `state.seq_len` is the
-        // value the Session reads.
-        self.gpu_state.seq_len.store(new_seq_len, Ordering::Relaxed);
-        state.seq_len = new_seq_len;
+        // Decrement both seq_len mirrors unless the shift/device failed mid-flight.
+        if !self.ctx.device_is_lost() {
+            self.gpu_state.seq_len.store(new_seq_len, Ordering::Relaxed);
+            state.seq_len = new_seq_len;
+        }
     }
 
     fn config(&self) -> &ModelConfig {
@@ -14907,6 +15541,50 @@ async fn gemm_q4_0_microbench_async(
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use crate::backend::wgpu::{DevicePollExt, GpuContext, gpu_or_skip, require_flash_or_skip};
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    fn gpu_env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<OsString>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: Option<&str>) -> Self {
+            let lock = gpu_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os(key);
+            // SAFETY: Protected by `gpu_env_lock()` for the guard lifetime.
+            unsafe {
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self {
+                key,
+                prev,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: Protected by `self._lock`, dropped after `Drop::drop` finishes.
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
 
     /// The attention chunk plan covers every query exactly once, in order, keeps each chunk
     /// within the work cap (down to the one-workgroup floor), and splits a long call on a phone's
@@ -15909,34 +16587,31 @@ mod tests {
     #[test]
     fn use_attention_f16_env_toggle() {
         let key = "CERA_WGPU_ATTN_F32";
-        // SAFETY: Test serializes environment access for this variable.
-        unsafe {
-            std::env::remove_var(key);
-            assert!(
-                super::use_attention_f16(),
-                "unset must default to fp16 attention enabled"
-            );
-            std::env::set_var(key, "0");
-            assert!(
-                super::use_attention_f16(),
-                "0 must keep fp16 attention enabled"
-            );
-            std::env::set_var(key, "false");
-            assert!(
-                super::use_attention_f16(),
-                "false must keep fp16 attention enabled"
-            );
-            std::env::set_var(key, "off");
-            assert!(
-                super::use_attention_f16(),
-                "off must keep fp16 attention enabled"
-            );
-            std::env::set_var(key, "1");
-            assert!(!super::use_attention_f16(), "1 must force f32 attention");
-            std::env::set_var(key, "true");
-            assert!(!super::use_attention_f16(), "true must force f32 attention");
-            std::env::remove_var(key);
-        }
+        let _guard = EnvVarGuard::set(key, None);
+        assert!(
+            super::use_attention_f16(),
+            "unset must default to fp16 attention enabled"
+        );
+        // SAFETY: Serialized by `_guard`'s mutex.
+        unsafe { std::env::set_var(key, "0") };
+        assert!(
+            super::use_attention_f16(),
+            "0 must keep fp16 attention enabled"
+        );
+        unsafe { std::env::set_var(key, "false") };
+        assert!(
+            super::use_attention_f16(),
+            "false must keep fp16 attention enabled"
+        );
+        unsafe { std::env::set_var(key, "off") };
+        assert!(
+            super::use_attention_f16(),
+            "off must keep fp16 attention enabled"
+        );
+        unsafe { std::env::set_var(key, "1") };
+        assert!(!super::use_attention_f16(), "1 must force f32 attention");
+        unsafe { std::env::set_var(key, "true") };
+        assert!(!super::use_attention_f16(), "true must force f32 attention");
     }
 
     /// The host GRID_X in `push_bidir_dispatch` and the shader GRID_X in
@@ -18120,7 +18795,7 @@ mod tests {
         ));
 
         // direct-b path must be enabled
-        unsafe { std::env::set_var("CERA_WGPU_GEMM_DIRECT_B", "0") };
+        let _guard = EnvVarGuard::set("CERA_WGPU_GEMM_DIRECT_B", Some("0"));
         assert!(!super::can_fuse_gate_up_shape(
             crate::tensor::DType::Q4_0,
             &gate_shape,
@@ -18131,7 +18806,6 @@ mod tests {
             n,
             k as u32
         ));
-        unsafe { std::env::remove_var("CERA_WGPU_GEMM_DIRECT_B") };
     }
 
     /// Regression test for WebGPU OPFS streaming (`OpfsGpuWeightSource`):
@@ -18396,15 +19070,18 @@ mod tests {
     fn async_readback_helpers_defer_seq_len_and_validate_snapshot_lengths() {
         use std::sync::atomic::Ordering;
 
-        let gpu_seq = std::sync::atomic::AtomicUsize::new(5);
+        let gpu_seq = std::sync::atomic::AtomicUsize::new(3);
         let mut state_seq = 5usize;
 
-        // Truncated readback must fail WITHOUT advancing gpu_seq or state_seq.
+        // Simulate compute advancing `gpu_seq` to 6 ahead of readback; truncated
+        // readback must roll `gpu_seq` back to `saved_gpu_seq` (5) WITHOUT advancing state_seq.
+        gpu_seq.store(6, Ordering::Relaxed);
         let err_short = pollster::block_on(super::finish_seq_readback_with(
             16,
             "GPU logits",
             &gpu_seq,
             &mut state_seq,
+            5,
             6,
             || async { Ok(vec![0u8; 8]) },
             |_| Ok(1u32),
@@ -18414,12 +19091,14 @@ mod tests {
         assert_eq!(gpu_seq.load(Ordering::Relaxed), 5);
         assert_eq!(state_seq, 5);
 
-        // Readback channel/map failure must fail WITHOUT advancing gpu_seq or state_seq.
+        // Readback channel/map failure must roll `gpu_seq` back to `saved_gpu_seq` (5) WITHOUT advancing state_seq.
+        gpu_seq.store(6, Ordering::Relaxed);
         let err_recv = pollster::block_on(super::finish_seq_readback_with(
             4,
             "GPU argmax",
             &gpu_seq,
             &mut state_seq,
+            5,
             6,
             || async { Err::<Vec<u8>, _>(anyhow::anyhow!("GPU device lost (mid-flight)")) },
             |_| Ok(1u32),
@@ -18429,12 +19108,34 @@ mod tests {
         assert_eq!(gpu_seq.load(Ordering::Relaxed), 5);
         assert_eq!(state_seq, 5);
 
+        // Dropping an unresolved future must roll `gpu_seq` back via `AsyncSeqRollback`.
+        gpu_seq.store(6, Ordering::Relaxed);
+        {
+            let fut = super::finish_seq_readback_with(
+                4,
+                "GPU argmax",
+                &gpu_seq,
+                &mut state_seq,
+                5,
+                6,
+                std::future::pending::<anyhow::Result<Vec<u8>>>,
+                |slice| Ok(bytemuck::pod_read_unaligned::<u32>(slice)),
+            );
+            let mut fut = std::pin::pin!(fut);
+            let noop = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(noop);
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(gpu_seq.load(Ordering::Relaxed), 5);
+        assert_eq!(state_seq, 5);
+
         // Valid readback decodes and commits both gpu_seq and state_seq.
         let ok = pollster::block_on(super::finish_seq_readback_with(
             4,
             "GPU argmax",
             &gpu_seq,
             &mut state_seq,
+            5,
             6,
             || async { Ok(42u32.to_le_bytes().to_vec()) },
             |slice| Ok(bytemuck::pod_read_unaligned::<u32>(slice)),
@@ -18581,7 +19282,7 @@ mod tests {
         };
         let probe = ctx.clone();
         let gguf = crate::model::lfm2::release_tests::synthetic_lfm2_gguf();
-        let model =
+        let mut model =
             super::GpuLfmModel::from_gguf_with_ctx(gguf, 256, "async-lost-test".into(), ctx)
                 .unwrap();
         let n_embd = model.config().hidden_size;
@@ -18591,40 +19292,229 @@ mod tests {
         let tok0 = pollster::block_on(model.forward_greedy_async(1, 0, &mut state)).unwrap();
         assert!((tok0 as usize) < vocab);
         assert_eq!(state.seq_len, 1);
+        assert_eq!(
+            model
+                .gpu_state
+                .seq_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        let oob = vocab as u32;
+        let panic_msg = |p: Box<dyn std::any::Any + Send>| -> String {
+            p.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_default()
+        };
+        for op in 0..5 {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
+                0 => {
+                    let _ = pollster::block_on(model.forward_greedy_async(oob, 1, &mut state));
+                }
+                1 => {
+                    let _ = pollster::block_on(model.forward_logits_async(oob, 1, &mut state));
+                }
+                2 => {
+                    let _ = pollster::block_on(model.forward_embedding_async(oob, 1, &mut state));
+                }
+                3 => {
+                    let _ = pollster::block_on(model.forward_prefill_logits_all_async(
+                        &[oob, 1],
+                        1,
+                        &mut state,
+                    ));
+                }
+                _ => {
+                    let _ = pollster::block_on(model.forward_prefill_argmax_all_async(
+                        &[oob, 1],
+                        1,
+                        &mut state,
+                    ));
+                }
+            }));
+            let msg = panic_msg(res.expect_err("async OOB token must panic"));
+            assert!(msg.contains("out of range"), "op={op}: {msg}");
+            assert_eq!(state.seq_len, 1, "op={op} mutated state.seq_len");
+            assert_eq!(
+                model
+                    .gpu_state
+                    .seq_len
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "op={op} mutated gpu_state.seq_len"
+            );
+        }
+
+        // Mid-flight readback map failure on live device must roll back `gpu_state.seq_len`
+        // to `saved_gpu_seq` without advancing `state.seq_len` or poisoning `device_is_lost()`.
+        let live_embed = vec![0.0f32; n_embd];
+        for op in 0..8 {
+            probe.simulate_next_readback_map_failure();
+            let err = match op {
+                0 => pollster::block_on(model.forward_greedy_async(1, 1, &mut state)).unwrap_err(),
+                1 => pollster::block_on(model.forward_logits_async(1, 1, &mut state)).unwrap_err(),
+                2 => {
+                    pollster::block_on(model.forward_embedding_async(1, 1, &mut state)).unwrap_err()
+                }
+                3 => pollster::block_on(model.forward_hidden_from_embedding_async(
+                    &live_embed,
+                    1,
+                    &mut state,
+                ))
+                .unwrap_err(),
+                4 => pollster::block_on(model.forward_logits_from_embedding_async(
+                    &live_embed,
+                    1,
+                    &mut state,
+                ))
+                .unwrap_err(),
+                5 => pollster::block_on(model.forward_greedy_from_embedding_async(
+                    &live_embed,
+                    1,
+                    &mut state,
+                ))
+                .unwrap_err(),
+                6 => pollster::block_on(model.forward_prefill_logits_all_async(
+                    &[1, 2],
+                    1,
+                    &mut state,
+                ))
+                .unwrap_err(),
+                _ => pollster::block_on(model.forward_prefill_argmax_all_async(
+                    &[1, 2],
+                    1,
+                    &mut state,
+                ))
+                .unwrap_err(),
+            };
+            assert!(format!("{err:#}").contains("readback"), "op={op}: {err:#}");
+            assert!(!probe.device_is_lost(), "op={op} poisoned device_is_lost");
+            assert!(!probe.has_readback_fault(), "op={op} left readback fault");
+            assert_eq!(state.seq_len, 1, "op={op} mutated state.seq_len");
+            assert_eq!(
+                model
+                    .gpu_state
+                    .seq_len
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "op={op} leaked gpu_state.seq_len"
+            );
+        }
+
+        // Transient readback failure on `seed_embeddings_locked` (batched & unbatched) and
+        // `forward_prefill` when `saved_state_seq == end_pos` must restore both `gpu_state.seq_len`
+        // and `state.seq_len` back from the pre-call position (1) without poisoning `device_is_lost`.
+        let was_batched = model.batched_prefill;
+        assert!(was_batched && model.unbatchable_matmul_weight().is_none());
+        let emb_seed = vec![0.0f32; 2 * n_embd];
+        for use_batched in [true, false] {
+            model.batched_prefill = use_batched;
+            probe.simulate_next_readback_map_failure();
+            let seed_out = model.seed_embeddings_locked(&emb_seed, 2, 0, &mut state, true, true);
+            assert_eq!(seed_out, vec![0.0f32; vocab], "use_batched={use_batched}");
+            assert_eq!(state.seq_len, 1, "seed use_batched={use_batched}");
+            assert_eq!(
+                model
+                    .gpu_state
+                    .seq_len
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "seed use_batched={use_batched}"
+            );
+            assert!(!probe.device_is_lost());
+            assert!(model.take_decode_error().is_some());
+
+            probe.simulate_next_readback_map_failure();
+            let pf_out = model.forward_prefill(&[1], 0, &mut state);
+            assert_eq!(
+                pf_out,
+                vec![0.0f32; vocab],
+                "pf n=1 use_batched={use_batched}"
+            );
+            assert_eq!(state.seq_len, 1, "pf n=1 use_batched={use_batched}");
+            assert_eq!(
+                model
+                    .gpu_state
+                    .seq_len
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "pf n=1 use_batched={use_batched}"
+            );
+            assert!(!probe.device_is_lost());
+            assert!(model.take_decode_error().is_some());
+        }
+        model.batched_prefill = was_batched;
 
         probe.simulate_device_lost("test: async model lost");
         let embed = vec![0.0f32; n_embd];
 
-        let err_greedy =
-            pollster::block_on(model.forward_greedy_async(1, 1, &mut state)).unwrap_err();
-        assert!(format!("{err_greedy:#}").contains("test: async model lost"));
+        for (name, err) in [
+            (
+                "forward_greedy_async",
+                pollster::block_on(model.forward_greedy_async(1, 1, &mut state)).unwrap_err(),
+            ),
+            (
+                "forward_logits_async",
+                pollster::block_on(model.forward_logits_async(1, 1, &mut state)).unwrap_err(),
+            ),
+            (
+                "forward_embedding_async",
+                pollster::block_on(model.forward_embedding_async(1, 1, &mut state)).unwrap_err(),
+            ),
+            (
+                "forward_hidden_from_embedding_async",
+                pollster::block_on(
+                    model.forward_hidden_from_embedding_async(&embed, 1, &mut state),
+                )
+                .unwrap_err(),
+            ),
+            (
+                "forward_logits_from_embedding_async",
+                pollster::block_on(
+                    model.forward_logits_from_embedding_async(&embed, 1, &mut state),
+                )
+                .unwrap_err(),
+            ),
+            (
+                "forward_greedy_from_embedding_async",
+                pollster::block_on(
+                    model.forward_greedy_from_embedding_async(&embed, 1, &mut state),
+                )
+                .unwrap_err(),
+            ),
+            (
+                "lm_head_argmax_async",
+                pollster::block_on(model.lm_head_argmax_async(&embed)).unwrap_err(),
+            ),
+            (
+                "forward_prefill_logits_all_async",
+                pollster::block_on(model.forward_prefill_logits_all_async(&[1, 2], 1, &mut state))
+                    .unwrap_err(),
+            ),
+            (
+                "forward_prefill_argmax_all_async",
+                pollster::block_on(model.forward_prefill_argmax_all_async(&[1, 2], 1, &mut state))
+                    .unwrap_err(),
+            ),
+            (
+                "snapshot_session_state_async",
+                pollster::block_on(model.snapshot_session_state_async()).unwrap_err(),
+            ),
+        ] {
+            assert!(
+                format!("{err:#}").contains("test: async model lost"),
+                "{name}: {err:#}"
+            );
+        }
         assert_eq!(state.seq_len, 1);
-
-        assert!(pollster::block_on(model.forward_logits_async(1, 1, &mut state)).is_err());
-        assert!(pollster::block_on(model.forward_embedding_async(1, 1, &mut state)).is_err());
-        assert!(
-            pollster::block_on(model.forward_hidden_from_embedding_async(&embed, 1, &mut state))
-                .is_err()
+        assert_eq!(
+            model
+                .gpu_state
+                .seq_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
         );
-        assert!(
-            pollster::block_on(model.forward_logits_from_embedding_async(&embed, 1, &mut state))
-                .is_err()
-        );
-        assert!(
-            pollster::block_on(model.forward_greedy_from_embedding_async(&embed, 1, &mut state))
-                .is_err()
-        );
-        assert!(pollster::block_on(model.lm_head_argmax_async(&embed)).is_err());
-        assert!(
-            pollster::block_on(model.forward_prefill_logits_all_async(&[1, 2], 1, &mut state))
-                .is_err()
-        );
-        assert!(
-            pollster::block_on(model.forward_prefill_argmax_all_async(&[1, 2], 1, &mut state))
-                .is_err()
-        );
-        assert!(pollster::block_on(model.snapshot_session_state_async()).is_err());
-        assert_eq!(state.seq_len, 1);
     }
 
     /// Parallelized row-tiled repacks must agree bit-for-bit with single-row repacks across
@@ -19568,5 +20458,638 @@ mod tests {
         let switched = m_greedy.forward(&[tok], pos_switch, &mut st_greedy);
         let expected = m_logits.forward(&[tok], pos_switch, &mut st_logits);
         assert_eq!(switched, expected);
+    }
+
+    #[test]
+    fn r5_g6_device_free_shift_all_logits_overflow_and_namespace_contracts() {
+        use crate::kv_cache::KvCompression;
+        use crate::model::{BlockType, ModelConfig, ScalarMultipliers};
+
+        let cfg = ModelConfig {
+            architecture: "lfm2".into(),
+            n_layers: 2,
+            hidden_size: 64,
+            intermediate_size: 128,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 32,
+            vocab_size: 32,
+            max_seq_len: 128,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            block_types: vec![BlockType::GatedConv, BlockType::Attention],
+            conv_kernel_size: Some(3),
+            ssm: None,
+            kv_heads_per_layer: vec![0, 2],
+            scalars: ScalarMultipliers::default(),
+            moe: None,
+            is_causal: true,
+            class_labels: Vec::new(),
+        };
+        let theta_bits = cfg.rope_theta.to_bits();
+        let good_layers = [
+            (false, false, theta_bits, false),
+            (false, false, theta_bits, false),
+        ];
+        assert!(super::GpuLfmModel::supports_kv_shift_for(
+            &cfg,
+            true,
+            false,
+            false,
+            good_layers
+        ));
+        assert!(!super::GpuLfmModel::supports_kv_shift_for(
+            &cfg,
+            false,
+            false,
+            false,
+            good_layers
+        ));
+        assert!(!super::GpuLfmModel::supports_kv_shift_for(
+            &cfg,
+            true,
+            true,
+            false,
+            good_layers
+        ));
+        let mut lfm3_cfg = cfg.clone();
+        lfm3_cfg.architecture = "lfm3".into();
+        assert!(!super::GpuLfmModel::supports_kv_shift_for(
+            &lfm3_cfg,
+            true,
+            false,
+            false,
+            good_layers
+        ));
+        let mut non_causal = cfg.clone();
+        non_causal.is_causal = false;
+        assert!(!super::GpuLfmModel::supports_kv_shift_for(
+            &non_causal,
+            true,
+            false,
+            false,
+            good_layers
+        ));
+        assert!(!super::GpuLfmModel::supports_kv_shift_for(
+            &cfg,
+            true,
+            false,
+            false,
+            [
+                (false, false, theta_bits, false),
+                (false, true, theta_bits, false)
+            ],
+        ));
+        assert!(!super::GpuLfmModel::supports_kv_shift_for(
+            &cfg,
+            true,
+            false,
+            false,
+            [
+                (false, false, theta_bits, false),
+                (false, false, 500_000.0f32.to_bits(), false)
+            ],
+        ));
+        assert!(!super::GpuLfmModel::supports_kv_shift_for(
+            &cfg,
+            true,
+            false,
+            false,
+            [
+                (false, false, theta_bits, false),
+                (false, false, theta_bits, true)
+            ],
+        ));
+
+        assert!(super::GpuLfmModel::supports_all_logits_for(
+            true, "lfm2", true, true
+        ));
+        assert!(super::GpuLfmModel::supports_all_logits_for(
+            false, "lfm3", true, true
+        ));
+        assert!(!super::GpuLfmModel::supports_all_logits_for(
+            false, "lfm2", true, true
+        ));
+        assert!(!super::GpuLfmModel::supports_all_logits_for(
+            true, "lfm2", false, true
+        ));
+        assert!(!super::GpuLfmModel::supports_all_logits_for(
+            true, "lfm2", true, false
+        ));
+
+        assert!(matches!(
+            crate::model::context_overflow_error(128, usize::MAX),
+            crate::CeraError::ContextOverflow {
+                max_seq_len: 128,
+                by: u32::MAX,
+            }
+        ));
+
+        let ns_plain = super::GpuLfmModel::namespace_for("", "m1");
+        let ns_tq = super::GpuLfmModel::namespace_for(
+            &KvCompression::turboquant(9).resolved_for(&cfg).cache_tag(),
+            "m1",
+        );
+        assert_eq!(ns_plain, "wgpu:m1");
+        assert!(ns_tq.starts_with("wgpu:") && ns_tq != ns_plain);
+    }
+
+    #[test]
+    fn gpu_lfm_oob_token_panics_before_mutating_seq_len() {
+        use crate::kv_cache::InferenceState;
+        use crate::model::Model;
+
+        let Some(ctx) = crate::backend::wgpu::gpu_or_skip() else {
+            return;
+        };
+        let mut gguf = crate::model::lfm2::release_tests::synthetic_lfm2_gguf();
+        let declared_vocab = 48usize;
+        gguf.metadata.insert(
+            "lfm2.vocab_size".into(),
+            crate::gguf::GgufValue::U32(declared_vocab as u32),
+        );
+        let model =
+            super::GpuLfmModel::from_gguf_with_ctx(gguf, 64, "oob-tok".into(), ctx).unwrap();
+        assert_eq!(model.config().vocab_size, declared_vocab);
+        let oob = declared_vocab as u32;
+        let panic_msg = |p: Box<dyn std::any::Any + Send>| -> String {
+            p.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_default()
+        };
+
+        for op in 0..8 {
+            let mut state = InferenceState::from_config(model.config()).unwrap();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
+                0 => {
+                    let _ = model.forward(&[oob], 0, &mut state);
+                }
+                1 => {
+                    let _ = model.forward_greedy(&[oob], 0, &mut state);
+                }
+                2 => {
+                    let _ = model.forward_greedy_excluding(&[oob], 0, &mut state, &[1]);
+                }
+                3 => {
+                    let _ = model.forward_greedy_excluding(&[oob], 0, &mut state, &[1, 2, 3, 4, 5]);
+                }
+                4 => {
+                    let _ = model.forward_embedding(&[oob], 0, &mut state);
+                }
+                5 => {
+                    let _ = model.forward_prefill(&[oob], 0, &mut state);
+                }
+                6 => {
+                    let _ = model.forward_prefill_logits_all(&[oob], 0, &mut state);
+                }
+                _ => {
+                    let _ = model.forward_prefill(&[1, oob], 0, &mut state);
+                }
+            }));
+            let msg = panic_msg(res.expect_err("OOB padded-vocab token must panic"));
+            assert!(msg.contains("out of range"), "op={op}: {msg}");
+            assert_eq!(state.seq_len, 0, "op={op} mutated seq_len");
+            assert_eq!(
+                model
+                    .gpu_state
+                    .seq_len
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "op={op} mutated gpu_state.seq_len"
+            );
+        }
+
+        // Non-zero `pos`, out-of-range `pos`, and mismatched `gpu_state.seq_len != state.seq_len`
+        // must also validate before mutating `gpu_state.seq_len` or `state.seq_len`.
+        let mut live = InferenceState::from_config(model.config()).unwrap();
+        let _ = model.forward(&[1], 0, &mut live);
+        let mut other_live = InferenceState::from_config(model.config()).unwrap();
+        let _ = model.forward(&[1], 0, &mut other_live);
+        let _ = model.forward(&[2], 1, &mut other_live);
+        assert_eq!(live.seq_len, 1);
+        assert_eq!(
+            model
+                .gpu_state
+                .seq_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        for op in 0..9 {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
+                0 => {
+                    let _ = model.forward(&[oob], 5, &mut live);
+                }
+                1 => {
+                    let _ = model.forward_greedy(&[oob], 5, &mut live);
+                }
+                2 => {
+                    let _ = model.forward_greedy_excluding(&[oob], 5, &mut live, &[1]);
+                }
+                3 => {
+                    let _ = model.forward_embedding(&[oob], 5, &mut live);
+                }
+                4 => {
+                    let _ = model.forward_prefill(&[oob, 1], 5, &mut live);
+                }
+                5 => {
+                    let _ = model.forward_prefill_logits_all(&[oob, 1], 5, &mut live);
+                }
+                6 => {
+                    let _ = model.forward(&[1], 64, &mut live);
+                }
+                7 => {
+                    let _ = model.forward_prefill(&[1], 64, &mut live);
+                }
+                _ => {
+                    let hs = model.config().hidden_size;
+                    model.seed_embeddings(&vec![0.0f32; hs], 1, 64, &mut live);
+                }
+            }));
+            let msg = panic_msg(res.expect_err("invalid op must panic"));
+            let want = if op < 6 {
+                "out of range"
+            } else {
+                "exceeds max_seq_len"
+            };
+            assert!(msg.contains(want), "op={op}: {msg}");
+            assert_eq!(live.seq_len, 1, "op={op} mutated state.seq_len");
+            assert_eq!(
+                model
+                    .gpu_state
+                    .seq_len
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                2,
+                "op={op} mutated gpu_state.seq_len"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_lfm_sync_paths_abort_on_lost_device_without_mutating_seq_len() {
+        use crate::kv_cache::InferenceState;
+        use crate::model::Model;
+
+        let Some(ctx) = crate::backend::wgpu::gpu_or_skip() else {
+            return;
+        };
+        let probe = ctx.clone();
+        let gguf = crate::model::lfm2::release_tests::synthetic_lfm2_gguf();
+        let model =
+            super::GpuLfmModel::from_gguf_with_ctx(gguf, 64, "sync-lost-test".into(), ctx).unwrap();
+        let hs = model.config().hidden_size;
+        let vocab = model.config().vocab_size;
+        let mut state = InferenceState::from_config(model.config()).unwrap();
+        let tok0 = model.forward_greedy(&[1], 0, &mut state);
+        assert!((tok0 as usize) < vocab);
+        assert_eq!(state.seq_len, 1);
+
+        let mut ran_ok = false;
+        let ok_res = super::GpuLfmModel::run_hidden_gpu_step_with(
+            &probe,
+            "forward_hidden_gpu",
+            || {
+                ran_ok = true;
+            },
+            &42usize,
+        );
+        assert!(ran_ok);
+        assert_eq!(*ok_res.expect("healthy hidden step must succeed"), 42);
+
+        let mut ran_mid = false;
+        let err_mid = super::GpuLfmModel::run_hidden_gpu_step_with(
+            &probe,
+            "forward_hidden_gpu",
+            || {
+                ran_mid = true;
+                probe.simulate_device_lost("test: sync model lost");
+            },
+            &42usize,
+        )
+        .expect_err("mid-dispatch device loss must reject hidden buffer return");
+        assert!(ran_mid);
+        let msg_mid = format!("{err_mid:#}");
+        assert!(msg_mid.contains("forward_hidden_gpu"), "{msg_mid}");
+        assert!(msg_mid.contains("test: sync model lost"), "{msg_mid}");
+
+        let mut ran_after = false;
+        let err_after = super::GpuLfmModel::run_hidden_gpu_step_with(
+            &probe,
+            "forward_hidden_from_embedding_gpu",
+            || {
+                ran_after = true;
+            },
+            &42usize,
+        )
+        .expect_err("post-loss entry check must reject before closure runs");
+        assert!(!ran_after);
+        let msg_after = format!("{err_after:#}");
+        assert!(
+            msg_after.contains("forward_hidden_from_embedding_gpu"),
+            "{msg_after}"
+        );
+        let logits = model.forward(&[1], 5, &mut state);
+        assert_eq!(logits.len(), vocab);
+        assert!(logits.iter().all(|&x| x == 0.0));
+        assert_eq!(state.seq_len, 1);
+        assert_eq!(
+            model
+                .gpu_state
+                .seq_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(model.take_decode_error().is_some());
+
+        let _ = model.forward_greedy(&[1], 5, &mut state);
+        assert_eq!(state.seq_len, 1);
+        assert_eq!(
+            model
+                .gpu_state
+                .seq_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        let prefill_logits = model.forward_prefill(&[1, 2], 5, &mut state);
+        assert_eq!(prefill_logits.len(), vocab);
+        assert!(prefill_logits.iter().all(|&x| x == 0.0));
+        assert_eq!(state.seq_len, 1);
+        assert_eq!(
+            model
+                .gpu_state
+                .seq_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        let all_logits = model.forward_prefill_logits_all(&[1, 2], 5, &mut state);
+        assert_eq!(all_logits.len(), 2 * vocab);
+        assert!(all_logits.iter().all(|&x| x == 0.0));
+        assert_eq!(state.seq_len, 1);
+        assert_eq!(
+            model
+                .gpu_state
+                .seq_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        let embed = vec![0.0f32; hs];
+        let emb_logits = model.forward_from_embedding(&embed, 1, &mut state);
+        assert_eq!(emb_logits.len(), vocab);
+        assert!(emb_logits.iter().all(|&x| x == 0.0));
+        assert_eq!(state.seq_len, 1);
+        assert_eq!(
+            model
+                .gpu_state
+                .seq_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        assert!(model.forward_hidden_gpu(1, 5, &mut state).is_err());
+        assert_eq!(state.seq_len, 1);
+        assert_eq!(
+            model
+                .gpu_state
+                .seq_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        assert!(
+            model
+                .forward_hidden_from_embedding_gpu(&embed, 5, &mut state)
+                .is_err()
+        );
+        assert_eq!(state.seq_len, 1);
+        assert_eq!(
+            model
+                .gpu_state
+                .seq_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        model.seed_embeddings(&vec![0.0f32; 2 * hs], 2, 0, &mut state);
+        assert_eq!(state.seq_len, 1);
+        assert_eq!(
+            model
+                .gpu_state
+                .seq_len
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[test]
+    fn gpu_lfm_causal_hidden_states_matches_per_step_decode_tail_hidden() {
+        use crate::kv_cache::InferenceState;
+        use crate::model::Model;
+
+        let Some(ctx) = crate::backend::wgpu::gpu_or_skip() else {
+            return;
+        };
+        let gguf = crate::model::lfm2::release_tests::synthetic_lfm2_gguf();
+        let model = super::GpuLfmModel::from_gguf_with_ctx(
+            gguf.clone(),
+            64,
+            "causal-hs-test".into(),
+            ctx.clone(),
+        )
+        .unwrap();
+        let ctrl =
+            super::GpuLfmModel::from_gguf_with_ctx(gguf, 64, "causal-hs-ctrl".into(), ctx).unwrap();
+        assert!(model.config().is_causal);
+        let hs = model.config().hidden_size;
+        let tokens = [1u32, 2, 3];
+
+        // Generation state before/after causal `hidden_states` must remain isolated from `hs_scratch`.
+        let mut gen_st = InferenceState::from_config(model.config()).unwrap();
+        let mut ctrl_st = InferenceState::from_config(ctrl.config()).unwrap();
+        let _ = model.forward(&[4], 0, &mut gen_st);
+        let _ = model.forward(&[5], 1, &mut gen_st);
+        let _ = ctrl.forward(&[4], 0, &mut ctrl_st);
+        let _ = ctrl.forward(&[5], 1, &mut ctrl_st);
+
+        let mut st_batch = InferenceState::from_config(model.config()).unwrap();
+        let got = model.hidden_states(&tokens, &mut st_batch);
+        assert_eq!(got.len(), tokens.len() * hs);
+        assert_eq!(st_batch.seq_len, 0);
+
+        let logits_after = model.forward(&[6], 2, &mut gen_st);
+        let logits_ctrl = ctrl.forward(&[6], 2, &mut ctrl_st);
+        let gen_drift = logits_after
+            .iter()
+            .zip(logits_ctrl.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            gen_drift < 1e-4,
+            "causal hidden_states polluted generation conv/KV state: max_diff={gen_drift}"
+        );
+
+        let mut st_step = InferenceState::from_config(ctrl.config()).unwrap();
+        ctrl.reset_session_state();
+        let mut want = Vec::with_capacity(tokens.len() * hs);
+        for (pos, &tok) in tokens.iter().enumerate() {
+            want.extend_from_slice(&ctrl.forward_embedding(&[tok], pos, &mut st_step));
+        }
+        assert_eq!(want.len(), got.len());
+        let max_diff = got
+            .iter()
+            .zip(want.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-3 && got.iter().all(|x| x.is_finite()),
+            "causal hidden_states diverged from forward_hidden_gpu: max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn gpu_lfm_r8_gates_readback_fault_restore_and_lora() {
+        use crate::kv_cache::{InferenceState, LayerSnapshot};
+        use crate::model::Model;
+        use std::sync::atomic::Ordering;
+
+        let Some(ctx) = crate::backend::wgpu::gpu_or_skip() else {
+            return;
+        };
+        let gguf = crate::model::lfm2::release_tests::synthetic_lfm2_gguf();
+        let model =
+            super::GpuLfmModel::from_gguf_with_ctx(gguf, 64, "r8-gates-test".into(), ctx.clone())
+                .unwrap();
+        let vocab = model.config().vocab_size;
+        let hs = model.config().hidden_size;
+        let mut state = InferenceState::from_config(model.config()).unwrap();
+
+        // Advance cleanly by 1 token, then snapshot valid state.
+        let logits0 = model.forward(&[1], 0, &mut state);
+        assert_eq!(logits0.len(), vocab);
+        assert_eq!(state.seq_len, 1);
+        let snap_good = pollster::block_on(model.snapshot_session_state_async()).unwrap();
+
+        // 1. Mid-flight readback map failure (`R8-G2` / `R8-G1`) must abort without mutating seq_len
+        // or poisoning `device_is_lost()`, and `reset_session_state` / `acquire_session` must drain it.
+        ctx.simulate_next_readback_map_failure();
+        let z_fwd = model.forward(&[2], 1, &mut state);
+        assert_eq!(z_fwd, vec![0.0f32; vocab]);
+        assert_eq!(state.seq_len, 1);
+        assert_eq!(model.gpu_state.seq_len.load(Ordering::Relaxed), 1);
+        assert!(!ctx.device_is_lost());
+        assert!(model.take_decode_error().is_some());
+
+        ctx.simulate_next_readback_map_failure();
+        let z_emb = model.forward_embedding(&[2], 1, &mut state);
+        assert_eq!(z_emb, vec![0.0f32; hs]);
+        assert_eq!(state.seq_len, 1);
+        assert!(model.take_decode_error().is_some());
+
+        ctx.simulate_next_readback_map_failure();
+        let z_pf = model.forward_prefill(&[2, 3], 1, &mut state);
+        assert_eq!(z_pf, vec![0.0f32; vocab]);
+        assert_eq!(state.seq_len, 1);
+        assert_eq!(model.gpu_state.seq_len.load(Ordering::Relaxed), 1);
+        assert!(model.take_decode_error().is_some());
+
+        // Transient fault clears across `reset_session_state` and `acquire_session`.
+        ctx.simulate_next_readback_map_failure();
+        let _ = model.forward_greedy(&[2], 1, &mut state);
+        assert!(ctx.has_readback_fault());
+        model.reset_session_state();
+        assert!(!ctx.has_readback_fault());
+        ctx.simulate_next_readback_map_failure();
+        let _ = model.forward(&[2], 0, &mut state);
+        let _lease = model.acquire_session().unwrap();
+        assert!(!ctx.has_readback_fault());
+        assert!(model.take_decode_error().is_none());
+
+        // 2. Corrupted snapshots and seq_len mismatches (`R8-G4`) must be rejected before mutating GPU `seq_len` or layers.
+        model.restore_state(&snap_good);
+        assert_eq!(model.gpu_state.seq_len.load(Ordering::Relaxed), 1);
+        let panic_msg = |p: Box<dyn std::any::Any + Send>| -> String {
+            p.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_default()
+        };
+
+        // Advance GPU seq_len to 2, verify batched `forward_prefill` at `start_pos == 0` with
+        // `saved_state_seq == end_pos == 2` rolls back on transient map failure without poisoning,
+        // then test restoring corrupted `seq_len == 1` snapshots against non-colliding value `2`.
+        let mut state_pos2 = InferenceState::from_config(model.config()).unwrap();
+        let _ = model.forward(&[1], 0, &mut state_pos2);
+        let _ = model.forward(&[2], 1, &mut state_pos2);
+        assert_eq!(state_pos2.seq_len, 2);
+        assert_eq!(model.gpu_state.seq_len.load(Ordering::Relaxed), 2);
+        ctx.simulate_next_readback_map_failure();
+        let z_re = model.forward_prefill(&[1, 2], 0, &mut state_pos2);
+        assert_eq!(z_re, vec![0.0f32; vocab]);
+        assert_eq!(state_pos2.seq_len, 2);
+        assert_eq!(model.gpu_state.seq_len.load(Ordering::Relaxed), 2);
+        assert!(!ctx.device_is_lost());
+        assert!(model.take_decode_error().is_some());
+
+        let mut wrong_seq_snap = snap_good.clone();
+        wrong_seq_snap.seq_len = 3;
+        let r_seq = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            model.restore_state(&wrong_seq_snap);
+        }));
+        let msg_seq = panic_msg(r_seq.expect_err("seq_len != kv cache len must panic"));
+        assert!(
+            msg_seq.contains("invalid StateSnapshot for GpuLfmModel"),
+            "{msg_seq}"
+        );
+        assert_eq!(model.gpu_state.seq_len.load(Ordering::Relaxed), 2);
+
+        let mut short_snap = snap_good.clone();
+        match short_snap.layers.get_mut(1) {
+            Some(LayerSnapshot::Attention { k_data, .. })
+            | Some(LayerSnapshot::AttentionF16 { k_data, .. }) => k_data.truncate(2),
+            other => panic!("expected attention layer snapshot at index 1, got {other:?}"),
+        }
+        let r_short = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            model.restore_state(&short_snap);
+        }));
+        let msg_short = panic_msg(r_short.expect_err("truncated attention snapshot must panic"));
+        assert!(
+            msg_short.contains("invalid StateSnapshot for GpuLfmModel"),
+            "{msg_short}"
+        );
+        assert_eq!(model.gpu_state.seq_len.load(Ordering::Relaxed), 2);
+
+        let mut bad_conv = snap_good.clone();
+        match bad_conv.layers.get_mut(0) {
+            Some(LayerSnapshot::Conv { buffer }) => buffer.truncate(4),
+            other => panic!("expected conv layer snapshot at index 0, got {other:?}"),
+        }
+        let r_conv = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            model.restore_session_state(&bad_conv);
+        }));
+        let msg_conv = panic_msg(r_conv.expect_err("truncated conv snapshot must panic"));
+        assert!(
+            msg_conv.contains("invalid StateSnapshot for GpuLfmModel"),
+            "{msg_conv}"
+        );
+        assert_eq!(model.gpu_state.seq_len.load(Ordering::Relaxed), 2);
+
+        // 3. Bidirectional GpuLfmModel (`R8-G5`) declines both LoRA and classifier LoRA.
+        let bidir_gguf = crate::model::lfm2::bidirectional_float_tests::bidirectional_gguf(true);
+        let bidir =
+            super::GpuLfmModel::from_gguf_with_ctx(bidir_gguf, 64, "r8-bidir-lora".into(), ctx)
+                .unwrap();
+        assert!(!bidir.supports_lora());
+        assert!(!bidir.supports_classifier_lora());
+        let cls_adapter = crate::lora::LoraAdapterWeights::new_classifier_for_testing(
+            vec![0.0; 2],
+            None,
+            vec!["c".into()],
+        );
+        assert!(matches!(
+            crate::session::ensure_adapter_runs(&bidir, &cls_adapter),
+            Err(crate::session::CeraError::LoraUnsupportedByBackend(_))
+        ));
     }
 }

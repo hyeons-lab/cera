@@ -107,6 +107,8 @@ pub struct BailingMoe3Model {
     output_norm_weight: Vec<f32>,
     output_ref: Option<WeightRef>,
     layers: Vec<LayerRefs>,
+    decode_error: std::sync::Mutex<Option<crate::CeraError>>,
+    session_gate: crate::model::ModelSessionGate,
     #[allow(dead_code)]
     model_id: String,
 }
@@ -314,10 +316,10 @@ impl BailingMoe3Model {
             .context("mla_key_dim arithmetic overflow")?;
         let cache_head_dim = mla_key_dim.max(kda_head_dim);
 
-        let embd_tensor = gguf
-            .get_tensor("token_embd.weight")
+        let embd_info = gguf
+            .tensor_info("token_embd.weight")
             .context("missing token_embd.weight")?;
-        let embd_shape = embd_tensor.shape();
+        let embd_shape = &embd_info.shape;
         ensure!(
             embd_shape.len() >= 2 && embd_shape[0] == hidden_size,
             "invalid token_embd.weight shape: {embd_shape:?}, expected [{hidden_size}, vocab_size]"
@@ -341,10 +343,10 @@ impl BailingMoe3Model {
         );
 
         let output_ref = if gguf.tensors.contains_key("output.weight") {
-            let out_tensor = gguf
-                .get_tensor("output.weight")
+            let out_info = gguf
+                .tensor_info("output.weight")
                 .context("missing output.weight")?;
-            let out_shape = out_tensor.shape();
+            let out_shape = &out_info.shape;
             ensure!(
                 out_shape.len() >= 2 && out_shape[0] == hidden_size && out_shape[1] == vocab_size,
                 "invalid output.weight shape: {out_shape:?}, expected [{hidden_size}, {vocab_size}]"
@@ -431,29 +433,24 @@ impl BailingMoe3Model {
                     "layer {il} ssm_f_a shape mismatch: expected [{d_inner_kda}, {hidden_size}]"
                 );
 
-                let ssm_dt_bias = if let Ok(t) = gguf.get_tensor(&format!("blk.{il}.ssm_dt.bias")) {
-                    t.try_to_f32_vec().context("dequantize ssm_dt.bias")?
-                } else if let Ok(t) = gguf.get_tensor(&format!("blk.{il}.ssm_dt_b.bias")) {
-                    t.try_to_f32_vec().context("dequantize ssm_dt_b.bias")?
-                } else {
-                    gguf.get_tensor(&format!("blk.{il}.ssm_dt.weight"))
-                        .with_context(|| format!("missing blk.{il}.ssm_dt bias"))?
-                        .try_to_f32_vec()
-                        .context("dequantize ssm_dt.weight")?
-                };
+                let ssm_dt_bias = gguf
+                    .load_first_f32_vec(&[
+                        format!("blk.{il}.ssm_dt.bias"),
+                        format!("blk.{il}.ssm_dt_b.bias"),
+                        format!("blk.{il}.ssm_dt.weight"),
+                    ])
+                    .with_context(|| format!("missing or invalid blk.{il}.ssm_dt bias"))?;
                 ensure!(
                     ssm_dt_bias.len() == d_inner_kda,
                     "layer {il} ssm_dt bias len mismatch: expected {d_inner_kda}"
                 );
 
-                let ssm_a = if let Ok(t) = gguf.get_tensor(&format!("blk.{il}.ssm_a")) {
-                    t.try_to_f32_vec().context("dequantize ssm_a")?
-                } else {
-                    gguf.get_tensor(&format!("blk.{il}.ssm_a.weight"))
-                        .with_context(|| format!("missing blk.{il}.ssm_a"))?
-                        .try_to_f32_vec()
-                        .context("dequantize ssm_a.weight")?
-                };
+                let ssm_a = gguf
+                    .load_first_f32_vec(&[
+                        format!("blk.{il}.ssm_a"),
+                        format!("blk.{il}.ssm_a.weight"),
+                    ])
+                    .with_context(|| format!("missing or invalid blk.{il}.ssm_a"))?;
                 ensure!(
                     ssm_a.len() == n_heads,
                     "layer {il} ssm_a len mismatch: expected {n_heads}"
@@ -472,15 +469,12 @@ impl BailingMoe3Model {
                     "layer {il} ssm_g_a shape mismatch: expected [{d_inner_kda}, {hidden_size}]"
                 );
 
-                let ssm_norm = if let Ok(t) = gguf.get_tensor(&format!("blk.{il}.ssm_norm.weight"))
-                {
-                    t.try_to_f32_vec().context("dequantize ssm_norm.weight")?
-                } else {
-                    gguf.get_tensor(&format!("blk.{il}.ssm_o_norm.weight"))
-                        .with_context(|| format!("missing blk.{il}.ssm_norm.weight"))?
-                        .try_to_f32_vec()
-                        .context("dequantize ssm_o_norm.weight")?
-                };
+                let ssm_norm = gguf
+                    .load_first_f32_vec(&[
+                        format!("blk.{il}.ssm_norm.weight"),
+                        format!("blk.{il}.ssm_o_norm.weight"),
+                    ])
+                    .with_context(|| format!("missing or invalid blk.{il}.ssm_norm.weight"))?;
                 ensure!(
                     ssm_norm.len() == kda_head_dim,
                     "layer {il} ssm_norm len mismatch: expected {kda_head_dim}"
@@ -738,16 +732,12 @@ impl BailingMoe3Model {
                     router.m,
                     router.k
                 );
-                let exp_probs_b = if let Ok(t) =
-                    gguf.get_tensor(&format!("blk.{il}.exp_probs_b.bias"))
-                {
-                    t.try_to_f32_vec().context("dequantize exp_probs_b.bias")?
-                } else if let Ok(t) = gguf.get_tensor(&format!("blk.{il}.ffn_exp_probs_b.bias")) {
-                    t.try_to_f32_vec()
-                        .context("dequantize ffn_exp_probs_b.bias")?
-                } else {
-                    vec![0.0f32; n_expert]
-                };
+                let exp_probs_b = gguf
+                    .load_first_optional_f32_vec(&[
+                        format!("blk.{il}.exp_probs_b.bias"),
+                        format!("blk.{il}.ffn_exp_probs_b.bias"),
+                    ])?
+                    .unwrap_or_else(|| vec![0.0f32; n_expert]);
                 ensure!(
                     exp_probs_b.len() == n_expert,
                     "layer {il} exp_probs_b len mismatch: expected {n_expert}, got {}",
@@ -892,6 +882,8 @@ impl BailingMoe3Model {
             output_norm_weight,
             output_ref,
             layers,
+            decode_error: std::sync::Mutex::new(None),
+            session_gate: crate::model::ModelSessionGate::default(),
             model_id,
         })
     }
@@ -1530,37 +1522,75 @@ impl BailingMoe3Model {
 
         state.scratch.logits[..vocab_size].to_vec()
     }
+
+    fn record_fault(&self, err: crate::CeraError) {
+        eprintln!("cera-bailingmoe3: {err}");
+        crate::model::record_first_fault(&self.decode_error, err);
+    }
+
+    fn validate_token_id(&self, token_id: usize, caller: &str) -> Option<usize> {
+        let cfg = &self.config;
+        if token_id >= cfg.vocab_size || token_id >= self.embd_ref.m {
+            tracing::error!(
+                target: "cera::bailingmoe3",
+                token_id,
+                vocab_size = cfg.vocab_size,
+                embd_rows = self.embd_ref.m,
+                caller,
+                "token ID out of range"
+            );
+            self.record_fault(crate::CeraError::Backend(format!(
+                "{caller}: token ID {token_id} out of range (vocab_size={}, embd_rows={})",
+                cfg.vocab_size, self.embd_ref.m
+            )));
+            return None;
+        }
+        Some(token_id)
+    }
+
+    fn validate_state(
+        &self,
+        state: &InferenceState,
+        expected_pos: usize,
+    ) -> Result<(), crate::kv_cache::KvRewindError> {
+        state.check_forward_state_for_config_with_head_dims(
+            &self.config,
+            self.kv_lora_rank + self.qk_rope_head_dim,
+            self.kv_lora_rank,
+            Some(expected_pos),
+            false,
+        )
+    }
 }
 
 impl Model for BailingMoe3Model {
     fn forward(&self, tokens: &[u32], pos: usize, state: &mut InferenceState) -> Vec<f32> {
         if tokens.is_empty() {
             tracing::warn!(target: "cera::bailingmoe3", "forward called with empty token slice");
+            self.record_fault(crate::CeraError::EmptyInput);
             return Vec::new();
         }
         if tokens.len() > 1 {
             return self.forward_prefill(tokens, pos, state);
         }
-        if pos != state.seq_len {
+        if let Err(err) = self.validate_state(state, pos) {
             tracing::error!(
                 target: "cera::bailingmoe3",
                 pos,
                 state_seq_len = state.seq_len,
-                "pos does not match state.seq_len"
+                error = %err,
+                "invalid inference state for bailingmoe3 forward"
             );
+            self.record_fault(crate::CeraError::Backend(format!(
+                "invalid bailingmoe3 inference state at pos {pos}: {err}"
+            )));
             return Vec::new();
         }
-        let token_id = tokens[0] as usize;
+        let Some(token_id) = self.validate_token_id(tokens[0] as usize, "bailingmoe3 forward")
+        else {
+            return Vec::new();
+        };
         let cfg = &self.config;
-        if token_id >= cfg.vocab_size {
-            tracing::error!(
-                target: "cera::bailingmoe3",
-                token_id,
-                vocab_size = cfg.vocab_size,
-                "token ID out of range"
-            );
-            return Vec::new();
-        }
 
         let mut hidden_stack = [0.0f32; 4096];
         let mut hidden_heap;
@@ -1595,31 +1625,31 @@ impl Model for BailingMoe3Model {
     ) -> Vec<f32> {
         if tokens.is_empty() {
             tracing::warn!(target: "cera::bailingmoe3", "forward_prefill requires at least one token");
+            self.record_fault(crate::CeraError::EmptyInput);
             return Vec::new();
         }
-        if start_pos != state.seq_len {
+        if let Err(err) = self.validate_state(state, start_pos) {
             tracing::error!(
                 target: "cera::bailingmoe3",
                 start_pos,
                 state_seq_len = state.seq_len,
-                "start_pos does not match state.seq_len"
+                error = %err,
+                "invalid inference state for bailingmoe3 forward_prefill"
             );
+            self.record_fault(crate::CeraError::Backend(format!(
+                "invalid bailingmoe3 inference state at start_pos {start_pos}: {err}"
+            )));
             return Vec::new();
         }
 
         let n = tokens.len();
         let cfg = &self.config;
 
-        for (i, &token) in tokens.iter().enumerate() {
-            let token_id = token as usize;
-            if token_id >= cfg.vocab_size {
-                tracing::error!(
-                    target: "cera::bailingmoe3",
-                    token_id,
-                    pos = start_pos + i,
-                    vocab_size = cfg.vocab_size,
-                    "token ID out of range during prefill"
-                );
+        for &token in tokens {
+            if self
+                .validate_token_id(token as usize, "bailingmoe3 forward_prefill")
+                .is_none()
+            {
                 return Vec::new();
             }
         }
@@ -1644,6 +1674,44 @@ impl Model for BailingMoe3Model {
         }
 
         self.forward(&[tokens[n - 1]], start_pos + n - 1, state)
+    }
+
+    fn forward_prefill_chunked(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        state: &mut InferenceState,
+        ubatch: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> (usize, Option<Vec<f32>>) {
+        if tokens.is_empty() {
+            self.record_fault(crate::CeraError::EmptyInput);
+            return (0, None);
+        }
+        super::run_chunked_prefill(tokens, start_pos, ubatch, cancel, |chunk, pos| {
+            let logits = self.forward_prefill(chunk, pos, state);
+            if logits.is_empty() {
+                (0, None)
+            } else {
+                (chunk.len(), Some(logits))
+            }
+        })
+    }
+
+    fn acquire_session(&self) -> Result<Option<crate::model::ModelSessionLease>, crate::CeraError> {
+        let lease = self.session_gate.try_acquire()?;
+        // Any fault recorded by a previous session or direct call belongs to
+        // that caller, not the new session taking exclusive ownership.
+        let _ = crate::model::take_fault(&self.decode_error);
+        Ok(Some(lease))
+    }
+
+    fn model_owned_kv(&self) -> bool {
+        false
+    }
+
+    fn take_decode_error(&self) -> Option<crate::CeraError> {
+        crate::model::take_fault(&self.decode_error)
     }
 
     fn config(&self) -> &ModelConfig {
@@ -1687,7 +1755,9 @@ impl Model for BailingMoe3Model {
         compression: &crate::kv_cache::KvCompression,
         max_seq_len: usize,
     ) -> Result<(), crate::session::CeraError> {
-        super::reset_cpu_kv(self, state, compression, max_seq_len)
+        super::reset_cpu_kv(self, state, compression, max_seq_len)?;
+        let _ = crate::model::take_fault(&self.decode_error);
+        Ok(())
     }
 
     fn check_kv_rewind(
@@ -1695,7 +1765,12 @@ impl Model for BailingMoe3Model {
         state: &InferenceState,
         len: usize,
     ) -> Result<(), crate::kv_cache::KvRewindError> {
-        state.check_truncate_to(len)
+        state.check_rewind_for_config_with_head_dims(
+            &self.config,
+            self.kv_lora_rank + self.qk_rope_head_dim,
+            self.kv_lora_rank,
+            len,
+        )
     }
 
     fn try_truncate_kv(
@@ -1703,7 +1778,12 @@ impl Model for BailingMoe3Model {
         state: &mut InferenceState,
         len: usize,
     ) -> Result<(), crate::kv_cache::KvRewindError> {
-        state.try_truncate_to(len)
+        state.try_truncate_for_config_with_head_dims(
+            &self.config,
+            self.kv_lora_rank + self.qk_rope_head_dim,
+            self.kv_lora_rank,
+            len,
+        )
     }
 
     fn truncate_kv(&self, state: &mut InferenceState, len: usize) {
@@ -1771,5 +1851,295 @@ pub fn select_bailingmoe_experts(
         } else {
             *w *= norm_factor;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::GgufBuilder;
+    use std::sync::atomic::AtomicBool;
+
+    fn tiny_bailingmoe3_builder() -> GgufBuilder {
+        const HS: usize = 16;
+        const INTER: usize = 32;
+        const N_HEADS: usize = 2;
+        const KDA_HD: usize = 8; // d_inner_kda = 16
+        const KDA_CONV: usize = 2;
+        const KV_LORA: usize = 8;
+        const QK_ROPE: usize = 4;
+        const QK_HD: usize = 12; // nope = 8
+        const V_HD: usize = 8;
+        const VOCAB: usize = 16;
+
+        let zeros = |n: usize| vec![0.01f32; n];
+        let ones = |n: usize| vec![1.0f32; n];
+
+        GgufBuilder::new()
+            .kv_str("general.architecture", "bailingmoe3")
+            .kv_u32("bailingmoe3.block_count", 2)
+            .kv_u32("bailingmoe3.embedding_length", HS as u32)
+            .kv_u32("bailingmoe3.feed_forward_length", INTER as u32)
+            .kv_u32("bailingmoe3.attention.head_count", N_HEADS as u32)
+            .kv_u32("bailingmoe3.leading_dense_block_count", 2)
+            .kv_i32_array("bailingmoe3.attention.head_count_kv", vec![0, 1])
+            .kv_u32("bailingmoe3.kda.head_dim", KDA_HD as u32)
+            .kv_u32("bailingmoe3.ssm.conv_kernel", KDA_CONV as u32)
+            .kv_u32("bailingmoe3.attention.kv_lora_rank", KV_LORA as u32)
+            .kv_u32("bailingmoe3.rope.dimension_count", QK_ROPE as u32)
+            .kv_u32("bailingmoe3.attention.key_length_mla", QK_HD as u32)
+            .kv_u32("bailingmoe3.attention.value_length_mla", V_HD as u32)
+            .tensor_f32("token_embd.weight", &[HS, VOCAB], &zeros(HS * VOCAB))
+            .tensor_f32("output_norm.weight", &[HS], &ones(HS))
+            // Layer 0: KDA + dense FFN
+            .tensor_f32("blk.0.attn_norm.weight", &[HS], &ones(HS))
+            .tensor_f32("blk.0.ffn_norm.weight", &[HS], &ones(HS))
+            .tensor_f32(
+                "blk.0.attn_q.weight",
+                &[HS, N_HEADS * KDA_HD],
+                &zeros(HS * N_HEADS * KDA_HD),
+            )
+            .tensor_f32(
+                "blk.0.attn_k.weight",
+                &[HS, N_HEADS * KDA_HD],
+                &zeros(HS * N_HEADS * KDA_HD),
+            )
+            .tensor_f32(
+                "blk.0.attn_v.weight",
+                &[HS, N_HEADS * KDA_HD],
+                &zeros(HS * N_HEADS * KDA_HD),
+            )
+            .tensor_f32(
+                "blk.0.ssm_conv1d_q.weight",
+                &[KDA_CONV, N_HEADS * KDA_HD],
+                &zeros(KDA_CONV * N_HEADS * KDA_HD),
+            )
+            .tensor_f32(
+                "blk.0.ssm_conv1d_k.weight",
+                &[KDA_CONV, N_HEADS * KDA_HD],
+                &zeros(KDA_CONV * N_HEADS * KDA_HD),
+            )
+            .tensor_f32(
+                "blk.0.ssm_conv1d_v.weight",
+                &[KDA_CONV, N_HEADS * KDA_HD],
+                &zeros(KDA_CONV * N_HEADS * KDA_HD),
+            )
+            .tensor_f32(
+                "blk.0.ssm_f_a.weight",
+                &[HS, N_HEADS * KDA_HD],
+                &zeros(HS * N_HEADS * KDA_HD),
+            )
+            .tensor_f32(
+                "blk.0.ssm_dt.bias",
+                &[N_HEADS * KDA_HD],
+                &zeros(N_HEADS * KDA_HD),
+            )
+            .tensor_f32("blk.0.ssm_a", &[N_HEADS], &zeros(N_HEADS))
+            .tensor_f32(
+                "blk.0.ssm_beta.weight",
+                &[HS, N_HEADS],
+                &zeros(HS * N_HEADS),
+            )
+            .tensor_f32(
+                "blk.0.ssm_g_a.weight",
+                &[HS, N_HEADS * KDA_HD],
+                &zeros(HS * N_HEADS * KDA_HD),
+            )
+            .tensor_f32("blk.0.ssm_norm.weight", &[KDA_HD], &ones(KDA_HD))
+            .tensor_f32(
+                "blk.0.attn_output.weight",
+                &[N_HEADS * KDA_HD, HS],
+                &zeros(N_HEADS * KDA_HD * HS),
+            )
+            .tensor_f32("blk.0.ffn_gate.weight", &[HS, INTER], &zeros(HS * INTER))
+            .tensor_f32("blk.0.ffn_up.weight", &[HS, INTER], &zeros(HS * INTER))
+            .tensor_f32("blk.0.ffn_down.weight", &[INTER, HS], &zeros(INTER * HS))
+            // Layer 1: MLA + dense FFN
+            .tensor_f32("blk.1.attn_norm.weight", &[HS], &ones(HS))
+            .tensor_f32("blk.1.ffn_norm.weight", &[HS], &ones(HS))
+            .tensor_f32(
+                "blk.1.attn_q.weight",
+                &[HS, N_HEADS * QK_HD],
+                &zeros(HS * N_HEADS * QK_HD),
+            )
+            .tensor_f32(
+                "blk.1.attn_kv_a_mqa.weight",
+                &[HS, KV_LORA + QK_ROPE],
+                &zeros(HS * (KV_LORA + QK_ROPE)),
+            )
+            .tensor_f32("blk.1.attn_kv_a_norm.weight", &[KV_LORA], &ones(KV_LORA))
+            .tensor_f32(
+                "blk.1.attn_k_b.weight",
+                &[N_HEADS * KV_LORA * (QK_HD - QK_ROPE)],
+                &zeros(N_HEADS * KV_LORA * (QK_HD - QK_ROPE)),
+            )
+            .tensor_f32(
+                "blk.1.attn_v_b.weight",
+                &[N_HEADS * V_HD * KV_LORA],
+                &zeros(N_HEADS * V_HD * KV_LORA),
+            )
+            .tensor_f32(
+                "blk.1.attn_gate.weight",
+                &[HS, N_HEADS],
+                &zeros(HS * N_HEADS),
+            )
+            .tensor_f32(
+                "blk.1.attn_output.weight",
+                &[N_HEADS * V_HD, HS],
+                &zeros(N_HEADS * V_HD * HS),
+            )
+            .tensor_f32("blk.1.ffn_gate.weight", &[HS, INTER], &zeros(HS * INTER))
+            .tensor_f32("blk.1.ffn_up.weight", &[HS, INTER], &zeros(HS * INTER))
+            .tensor_f32("blk.1.ffn_down.weight", &[INTER, HS], &zeros(INTER * HS))
+    }
+
+    fn tiny_bailingmoe3_model() -> BailingMoe3Model {
+        let bytes = tiny_bailingmoe3_builder().build_bytes();
+        let gguf = GgufFile::from_bytes(std::sync::Arc::from(bytes.into_boxed_slice())).unwrap();
+        BailingMoe3Model::from_gguf(gguf, 32).unwrap()
+    }
+
+    #[test]
+    fn bailingmoe3_forward_prefill_chunked_records_fault_and_drains_without_mutation() {
+        let model = tiny_bailingmoe3_model();
+        let cancel = AtomicBool::new(false);
+
+        // 1. Corrupt layer count fails closed, keeps seq_len unchanged, and records decode error.
+        let mut bad_layers = InferenceState::new(1);
+        assert!(model.forward(&[1], 0, &mut bad_layers).is_empty());
+        assert_eq!(bad_layers.seq_len, 0);
+        let err = model
+            .take_decode_error()
+            .expect("invalid state must record decode error");
+        assert!(
+            err.to_string()
+                .contains("invalid bailingmoe3 inference state"),
+            "{err}"
+        );
+        assert!(
+            model.take_decode_error().is_none(),
+            "take_decode_error must drain slot"
+        );
+
+        // 2. Truncated DeltaNet conv_state fails via forward_prefill_chunked without counting bogus KV.
+        let mut short_conv = InferenceState::from_config(model.config()).unwrap();
+        if let LayerState::DeltaNet { conv_state, .. } = &mut short_conv.layers[0] {
+            conv_state.truncate(1);
+        }
+        let (consumed, logits) =
+            model.forward_prefill_chunked(&[1, 2, 3], 0, &mut short_conv, 2, &cancel);
+        assert_eq!((consumed, logits), (0, None));
+        assert_eq!(short_conv.seq_len, 0);
+        assert!(model.take_decode_error().is_some());
+
+        // 3. Out-of-range token after valid token in prefill_chunked fails before mutating seq_len.
+        let mut good = InferenceState::from_config(model.config()).unwrap();
+        let (consumed, logits) = model.forward_prefill_chunked(&[1, 999], 0, &mut good, 0, &cancel);
+        assert_eq!((consumed, logits), (0, None));
+        assert_eq!(good.seq_len, 0);
+        let tok_err = model
+            .take_decode_error()
+            .expect("out-of-range token must record decode error");
+        assert!(
+            tok_err.to_string().contains("token ID 999 out of range"),
+            "{tok_err}"
+        );
+    }
+
+    #[test]
+    fn bailingmoe3_acquire_session_serializes_owners_and_isolates_faults() {
+        let model = std::sync::Arc::new(tiny_bailingmoe3_model());
+        let lease1 = model
+            .acquire_session()
+            .expect("first session acquires gate")
+            .expect("stateful BailingMoe3Model must yield a session lease");
+        assert!(
+            matches!(model.acquire_session(), Err(crate::CeraError::Busy)),
+            "second concurrent session must fail closed with Busy"
+        );
+
+        let mut bad_layers = InferenceState::new(1);
+        assert!(model.forward(&[1], 0, &mut bad_layers).is_empty());
+        assert!(matches!(
+            model.acquire_session(),
+            Err(crate::CeraError::Busy)
+        ));
+
+        drop(lease1);
+        let lease2 = model
+            .acquire_session()
+            .expect("session gate releases when first lease drops")
+            .expect("second session must also receive a lease");
+        assert!(
+            model.take_decode_error().is_none(),
+            "stale decode_error from prior session must not leak to next session"
+        );
+        drop(lease2);
+        assert!(model.forward(&[1], 0, &mut bad_layers).is_empty());
+        assert!(
+            model
+                .try_reset_kv(&mut bad_layers, &crate::kv_cache::KvCompression::None, 16)
+                .is_ok()
+        );
+        assert!(
+            model.take_decode_error().is_none(),
+            "try_reset_kv must drain stale decode_error"
+        );
+        assert!(!model.model_owned_kv());
+    }
+
+    #[test]
+    fn bailingmoe3_corrupt_primary_or_optional_candidate_errors_instead_of_fallback() {
+        // 1. Corrupt primary `blk.0.ssm_dt.bias` (I32) must not fall through to `blk.0.ssm_dt.weight`.
+        let g_dt = tiny_bailingmoe3_builder()
+            .tensor("blk.0.ssm_dt.bias", &[16], 26, vec![0u8; 64])
+            .tensor_f32("blk.0.ssm_dt.weight", &[16], &[0.01; 16])
+            .build();
+        let e_dt = format!(
+            "{:#}",
+            BailingMoe3Model::from_gguf(g_dt, 32)
+                .err()
+                .expect("I32 ssm_dt.bias must error instead of falling back")
+        );
+        assert!(
+            e_dt.contains("blk.0.ssm_dt.bias") && e_dt.contains("I32"),
+            "{e_dt}"
+        );
+
+        // 2. Complete MoE layer 1 fixture except corrupt optional `blk.1.exp_probs_b.bias` (I32)
+        // must fail on that tensor rather than missing experts or silent zeros.
+        let g_exp = tiny_bailingmoe3_builder()
+            .kv_u32("bailingmoe3.leading_dense_block_count", 1)
+            .kv_u32("bailingmoe3.expert_count", 2)
+            .kv_u32("bailingmoe3.expert_used_count", 1)
+            .kv_u32("bailingmoe3.expert_feed_forward_length", 32)
+            .tensor_f32("blk.1.ffn_gate_inp.weight", &[16, 2], &[0.01; 32])
+            .tensor("blk.1.exp_probs_b.bias", &[2], 26, vec![0u8; 8])
+            .tensor_f32(
+                "blk.1.ffn_gate_exps.weight",
+                &[16, 32, 2],
+                &[0.01; 16 * 32 * 2],
+            )
+            .tensor_f32(
+                "blk.1.ffn_up_exps.weight",
+                &[16, 32, 2],
+                &[0.01; 16 * 32 * 2],
+            )
+            .tensor_f32(
+                "blk.1.ffn_down_exps.weight",
+                &[32, 16, 2],
+                &[0.01; 32 * 16 * 2],
+            )
+            .build();
+        let e_exp = format!(
+            "{:#}",
+            BailingMoe3Model::from_gguf(g_exp, 32)
+                .err()
+                .expect("I32 exp_probs_b.bias must error instead of falling back")
+        );
+        assert!(
+            e_exp.contains("blk.1.exp_probs_b.bias") && e_exp.contains("I32"),
+            "{e_exp}"
+        );
     }
 }

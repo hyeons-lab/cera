@@ -132,7 +132,11 @@ fn conv_window_fits_the_scratch_for_every_row_count() {
         }
     }
     // A scratch that is too small is an error, not an overlap.
-    assert!(ConvWindow::plan(0, 1000, 64, 8).is_err());
+    let plan_err = ConvWindow::plan(0, 1000, 64, 8).unwrap_err();
+    assert!(
+        plan_err.to_string().contains("encoder conv window needs"),
+        "{plan_err}"
+    );
 }
 
 #[test]
@@ -344,7 +348,7 @@ fn encoder_spec(n_layers: usize) -> fx::Spec {
 /// A non-causal conv/attention model on the fake device, one fd per buffer so
 /// the interpreter can tell them apart.
 fn build_encoder(n_layers: usize) -> HexagonLfmModel {
-    fx::DISTINCT_FDS.with(|d| d.set(true));
+    let _fds = fx::DistinctFdsGuard::set(true);
     fx::build(encoder_spec(n_layers))
 }
 
@@ -677,7 +681,7 @@ fn only_a_non_causal_dense_trunk_reports_the_encoder_pass() {
     assert!(encoder.supports_media_prefix());
 
     // The same layers with a causal config are refused.
-    fx::DISTINCT_FDS.with(|d| d.set(false));
+    let _fds = fx::DistinctFdsGuard::set(false);
     let mut causal = encoder_spec(4);
     causal.config.is_causal = true;
     let causal = fx::build(causal);
@@ -729,7 +733,7 @@ fn a_pass_emits_the_bidirectional_ops_and_no_lm_head() {
     let text = batches.join("");
     // No LM head: the causal prefill of the same layers and rows has exactly one
     // more MulMat (the head), and nothing else differs in the matmul count.
-    fx::DISTINCT_FDS.with(|d| d.set(false));
+    let _fds = fx::DistinctFdsGuard::set(false);
     let causal = {
         let mut spec = encoder_spec(4);
         spec.config.is_causal = true;
@@ -788,7 +792,7 @@ fn a_pass_emits_the_bidirectional_ops_and_no_lm_head() {
 #[test]
 fn attention_emission_is_the_causal_prefills() {
     let fa_lines = |causal: bool| -> Vec<String> {
-        fx::DISTINCT_FDS.with(|d| d.set(false));
+        let _fds = fx::DistinctFdsGuard::set(false);
         let mut spec = encoder_spec(4);
         spec.config.is_causal = causal;
         let model = fx::build(spec);
@@ -1008,7 +1012,7 @@ fn a_pass_refuses_what_it_cannot_run() {
 /// reviewing the dump.
 #[test]
 fn encoder_op_sequence_is_pinned() {
-    fx::DISTINCT_FDS.with(|d| d.set(false));
+    let _fds = fx::DistinctFdsGuard::set(false);
     let model = fx::build(encoder_spec(4));
     let mut state = text_state(&model);
     let mut seed = 3;
@@ -1128,15 +1132,118 @@ fn real_lfm2_gguf_runs_both_passes_at_full_size_on_the_fake_device() {
 #[test]
 fn an_unplanned_lm_head_serves_the_encoder_and_refuses_logits() {
     let mut model = build_encoder(4);
+    assert!(model.supports_all_logits());
     model.lm_head = HexagonWeight::unplanned(HS);
     assert!(!model.lm_head.is_planned());
+    assert!(!model.supports_all_logits());
     let mut state = text_state(&model);
     let rows = model
         .encode_rows(EncoderInput::Tokens(&[3, 1, 4, 1, 5]), None, &mut state)
         .unwrap();
     assert_eq!(rows.len(), 5 * HS);
+    op_capture::take();
     let e = model
         .try_forward_prefill_chunk(&[3, 1, 4, 1, 5, 0, 0, 0], 0, &mut state)
         .unwrap_err();
     assert!(e.to_string().contains("bidirectional encoding only"), "{e}");
+    let dec_e = model
+        .try_forward_input(DecodeInput::Token(1), DecodeOutput::Logits, 0, &mut state)
+        .unwrap_err();
+    assert!(
+        dec_e.to_string().contains("bidirectional encoding only"),
+        "{dec_e}"
+    );
+    assert!(
+        op_capture::take().is_empty(),
+        "upfront lm_head_weight check must reject before enqueueing DSP ops"
+    );
+}
+
+#[test]
+fn queue_session_caps_guard_restores_caps_and_encoder_flags_on_unwind() {
+    let (_driver, mut device) = op_capture::fresh_device();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let session = device.queue_session_mut();
+        let _guard = crate::model::hexagon_lfm2::encoder::QueueSessionCapsGuard::new(
+            session,
+            Some(7),
+            Some(11),
+        )
+        .with_encoder(PassWait::Block, true);
+        panic!("simulated unwind");
+    }));
+    let panic_payload = res.expect_err("simulated unwind must panic");
+    let panic_msg = panic_payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic_payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(panic_msg.contains("simulated unwind"), "{panic_msg}");
+    let session = device.queue_session_mut();
+    assert_eq!(session.tensor_flush_cap(), None);
+    let prev_piped = session.set_pipelined(false);
+    assert!(!prev_piped);
+    let prev_block = session.set_blocking_wait(false);
+    assert!(!prev_block);
+}
+
+#[test]
+fn encoder_pass_single_unwind_restores_queue_session_caps_and_flags() {
+    let model = build_encoder(4);
+    let mut state = text_state(&model);
+    let (init_blocked, init_piped, init_cap) = {
+        let mut dev = model.device.lock().unwrap_or_else(|e| e.into_inner());
+        let s = dev.queue_session_mut();
+        let blocked = s.set_blocking_wait(false);
+        let piped = s.set_pipelined(false);
+        s.set_blocking_wait(blocked);
+        s.set_pipelined(piped);
+        (blocked, piped, s.tensor_flush_cap())
+    };
+    op_capture::take();
+    op_capture::panic_on_next_record();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        model.encode_rows(EncoderInput::Tokens(&[3, 1, 4]), None, &mut state)
+    }));
+    op_capture::take();
+    let flush_panic = res.expect_err("injected flush panic must unwind encoder_pass_single");
+    let flush_msg = flush_panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| flush_panic.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        flush_msg.contains("op_capture: injected panic"),
+        "{flush_msg}"
+    );
+    let mut dev = model.device.lock().unwrap_or_else(|e| e.into_inner());
+    let s = dev.queue_session_mut();
+    assert_eq!(s.tensor_flush_cap(), init_cap);
+    assert_eq!(s.set_blocking_wait(init_blocked), init_blocked);
+    assert_eq!(s.set_pipelined(init_piped), init_piped);
+}
+
+#[test]
+fn encoder_plan_overflow_saturates_by_to_u32_max() {
+    assert!(matches!(
+        EncoderShape::plan(usize::MAX - 4, 8, 128),
+        Err(crate::CeraError::ContextOverflow {
+            max_seq_len: 128,
+            by: u32::MAX,
+        })
+    ));
+    assert!(matches!(
+        EncoderShape::plan(usize::MAX, 1, 128),
+        Err(crate::CeraError::ContextOverflow {
+            max_seq_len: 128,
+            by: u32::MAX,
+        })
+    ));
+    assert!(matches!(
+        plan_pass(usize::MAX - 4, 40, 128, 16),
+        Err(crate::CeraError::ContextOverflow {
+            max_seq_len: 128,
+            by: u32::MAX,
+        })
+    ));
 }

@@ -925,6 +925,101 @@ impl GgufFile {
         }
     }
 
+    /// Get a u32 metadata value if present, failing explicitly if stored under another type.
+    pub fn typed_u32(&self, key: &str) -> Result<Option<u32>> {
+        match self.metadata.get(key) {
+            None => Ok(None),
+            Some(GgufValue::U32(v)) => Ok(Some(*v)),
+            Some(_) => bail!("{key} must be stored as a u32"),
+        }
+    }
+
+    /// Resolve the first present `u32` metadata key across aliases, failing if any present alias
+    /// has a non-`u32` type.
+    pub fn first_typed_u32(&self, keys: &[&str]) -> Result<Option<u32>> {
+        for &key in keys {
+            if let Some(v) = self.typed_u32(key)? {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Get an f32 metadata value if present, failing explicitly if stored under another type.
+    pub fn typed_f32(&self, key: &str) -> Result<Option<f32>> {
+        match self.metadata.get(key) {
+            None => Ok(None),
+            Some(GgufValue::F32(v)) => Ok(Some(*v)),
+            Some(_) => bail!("{key} must be stored as an f32"),
+        }
+    }
+
+    /// Resolve the first present `f32` metadata key across aliases, failing if any present alias
+    /// has a non-`f32` type.
+    pub fn first_typed_f32(&self, keys: &[&str]) -> Result<Option<f32>> {
+        for &key in keys {
+            if let Some(v) = self.typed_f32(key)? {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Get a string array metadata value if present, failing explicitly on type mismatch.
+    pub fn typed_string_array(&self, key: &str) -> Result<Option<Vec<&str>>> {
+        match self.metadata.get(key) {
+            None => Ok(None),
+            Some(GgufValue::Array(arr)) => {
+                let mut strings = Vec::with_capacity(arr.len());
+                for v in arr {
+                    match v {
+                        GgufValue::String(s) => strings.push(s.as_str()),
+                        _ => bail!("{key} elements must be strings"),
+                    }
+                }
+                Ok(Some(strings))
+            }
+            Some(_) => bail!("{key} must be stored as a string array"),
+        }
+    }
+
+    /// Get an i32 array metadata value if present, failing explicitly on type mismatch.
+    pub fn typed_i32_array(&self, key: &str) -> Result<Option<Vec<i32>>> {
+        match self.metadata.get(key) {
+            None => Ok(None),
+            Some(GgufValue::Array(arr)) => {
+                let mut ints = Vec::with_capacity(arr.len());
+                for v in arr {
+                    match v {
+                        GgufValue::I32(i) => ints.push(*i),
+                        _ => bail!("{key} elements must be i32"),
+                    }
+                }
+                Ok(Some(ints))
+            }
+            Some(_) => bail!("{key} must be stored as an i32 array"),
+        }
+    }
+
+    /// Resolve the first present metadata key across aliases stored as either a `u32` or an `i32`
+    /// array containing a positive count, failing if a present key has another type.
+    pub fn first_typed_u32_or_pos_i32_array(&self, keys: &[&str]) -> Result<Option<u32>> {
+        for &key in keys {
+            match self.metadata.get(key) {
+                None => continue,
+                Some(GgufValue::U32(v)) => return Ok(Some(*v)),
+                Some(GgufValue::Array(_)) => {
+                    let arr = self.typed_i32_array(key)?.unwrap_or_default();
+                    if let Some(&v) = arr.iter().find(|&&v| v > 0) {
+                        return Ok(Some(v as u32));
+                    }
+                }
+                Some(_) => bail!("{key} must be stored as a u32 or i32 array"),
+            }
+        }
+        Ok(None)
+    }
+
     /// Get a u32 metadata value.
     pub fn get_u32(&self, key: &str) -> Option<u32> {
         match self.metadata.get(key) {
@@ -1102,12 +1197,97 @@ impl GgufFile {
         Ok((info, start..end))
     }
 
+    /// Validate a tensor's header metadata and bounds without copying its payload.
+    pub fn tensor_info(&self, name: &str) -> Result<&TensorInfo> {
+        let (info, _range) = self.tensor_range(name)?;
+        Ok(info)
+    }
+
+    /// Look up and validate an optional tensor's metadata without copying payload bytes.
+    pub fn try_tensor_info(&self, name: &str) -> Result<Option<&TensorInfo>> {
+        if !self.tensors.contains_key(name) {
+            return Ok(None);
+        }
+        self.tensor_info(name).map(Some)
+    }
+
+    /// Look up an optional tensor's 2D/1D metadata without copying payload bytes.
+    pub fn try_tensor_meta(&self, name: &str) -> Result<Option<(usize, usize, usize, DType)>> {
+        if !self.tensors.contains_key(name) {
+            return Ok(None);
+        }
+        self.tensor_meta(name).map(Some)
+    }
+
     /// Load a tensor by name, returning an owned Tensor. Copies from the
     /// backing buffer (mmap or owned).
     pub fn get_tensor(&self, name: &str) -> Result<Tensor> {
         let (info, range) = self.tensor_range(name)?;
         let data = self.data.as_slice()[range].to_vec();
         Ok(Tensor::new(data, info.shape.clone(), info.dtype))
+    }
+
+    /// Load the first candidate present in the GGUF header without hiding
+    /// corrupt or truncated primary candidates.
+    pub fn load_first_tensor<S: AsRef<str>>(&self, candidates: &[S]) -> Result<Tensor> {
+        for candidate in candidates {
+            if let Some(t) = self.try_get_tensor(candidate.as_ref())? {
+                return Ok(t);
+            }
+        }
+        let names: Vec<&str> = candidates.iter().map(AsRef::as_ref).collect();
+        anyhow::bail!("missing tensor (tried {names:?})")
+    }
+
+    /// Load a tensor by name if present in the GGUF header, returning `Ok(None)`
+    /// only when `name` is absent and propagating metadata/bounds errors otherwise.
+    pub fn try_get_tensor(&self, name: &str) -> Result<Option<Tensor>> {
+        if !self.tensors.contains_key(name) {
+            return Ok(None);
+        }
+        self.get_tensor(name).map(Some)
+    }
+
+    /// Load and decode `name` as `Vec<f32>`, returning an error instead of
+    /// panicking on unsupported dtypes or corrupt payload lengths.
+    pub fn load_f32_vec(&self, name: &str) -> Result<Vec<f32>> {
+        self.get_tensor(name)?
+            .try_to_f32_vec()
+            .with_context(|| format!("failed to decode tensor {name} as f32"))
+    }
+
+    /// Load and decode an optional `name` as `Vec<f32>`, returning `Ok(None)`
+    /// only when absent and propagating header/bounds/decode errors otherwise.
+    pub fn load_optional_f32_vec(&self, name: &str) -> Result<Option<Vec<f32>>> {
+        let Some(tensor) = self.try_get_tensor(name)? else {
+            return Ok(None);
+        };
+        tensor
+            .try_to_f32_vec()
+            .with_context(|| format!("failed to decode tensor {name} as f32"))
+            .map(Some)
+    }
+
+    /// Load and decode the first candidate present in the GGUF header as `Vec<f32>`.
+    pub fn load_first_optional_f32_vec<S: AsRef<str>>(
+        &self,
+        candidates: &[S],
+    ) -> Result<Option<Vec<f32>>> {
+        for candidate in candidates {
+            if let Some(vec) = self.load_optional_f32_vec(candidate.as_ref())? {
+                return Ok(Some(vec));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Load and decode the first candidate present in the GGUF header, or fail if none exist.
+    pub fn load_first_f32_vec<S: AsRef<str>>(&self, candidates: &[S]) -> Result<Vec<f32>> {
+        if let Some(vec) = self.load_first_optional_f32_vec(candidates)? {
+            return Ok(vec);
+        }
+        let names: Vec<&str> = candidates.iter().map(AsRef::as_ref).collect();
+        anyhow::bail!("missing tensor (tried {names:?})")
     }
 
     /// Get a reference to a tensor's raw data without copying. Valid for
@@ -1300,7 +1480,11 @@ fn format_gguf_value(value: &GgufValue) -> String {
         GgufValue::Bool(v) => format!("{v}"),
         GgufValue::String(s) => {
             if s.len() > 100 {
-                format!("\"{}...\" ({} chars)", &s[..100], s.len())
+                let mut end = 100.min(s.len());
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("\"{}...\" ({} chars)", &s[..end], s.len())
             } else {
                 format!("\"{s}\"")
             }
@@ -1360,13 +1544,25 @@ mod tests {
     #[test]
     fn test_tensor_data_size_overflow() {
         // numel overflow: huge dimensions
-        assert!(tensor_data_size(&[usize::MAX, 2], DType::F32).is_err());
+        let Err(err) = tensor_data_size(&[usize::MAX, 2], DType::F32) else {
+            panic!("overflowing dimensions must fail");
+        };
+        assert!(
+            format!("{err:#}").contains("tensor numel overflow"),
+            "{err:#}"
+        );
     }
 
     #[test]
     fn test_tensor_data_size_bad_block_alignment() {
         // Q8_0 block_size=32, 100 is not divisible by 32
-        assert!(tensor_data_size(&[100], DType::Q8_0).is_err());
+        let Err(err) = tensor_data_size(&[100], DType::Q8_0) else {
+            panic!("misaligned block count must fail");
+        };
+        assert!(
+            format!("{err:#}").contains("not divisible by block size 32"),
+            "{err:#}"
+        );
     }
 
     #[test]
@@ -1565,9 +1761,13 @@ mod tests {
             (0, 1 << 40),
             (1 << 32, 1 << 32),
         ] {
+            let err = match GgufFile::from_bytes(header_with_counts(tensors, kvs)) {
+                Ok(_) => panic!("expected an error for tensors={tensors}, kv={kvs}"),
+                Err(e) => format!("{e:#}"),
+            };
             assert!(
-                GgufFile::from_bytes(header_with_counts(tensors, kvs)).is_err(),
-                "expected an error for tensors={tensors}, kv={kvs}"
+                err.contains("read ") || err.contains("unknown GGUF"),
+                "tensors={tensors}, kv={kvs}: {err}"
             );
         }
     }
@@ -1600,7 +1800,11 @@ mod tests {
         assert!(GgufFile::from_bytes(nested_array_gguf(1)).is_ok());
         // `nested_array_gguf(d)` holds d + 1 arrays, so this is exactly the limit.
         assert!(GgufFile::from_bytes(nested_array_gguf(MAX_ARRAY_DEPTH as usize - 1)).is_ok());
-        assert!(GgufFile::from_bytes(nested_array_gguf(MAX_ARRAY_DEPTH as usize)).is_err());
+        let limit_err = match GgufFile::from_bytes(nested_array_gguf(MAX_ARRAY_DEPTH as usize)) {
+            Ok(_) => panic!("expected an error at MAX_ARRAY_DEPTH"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(limit_err.contains("nested"), "{limit_err}");
         match GgufFile::from_bytes(nested_array_gguf(100_000)) {
             Ok(_) => panic!("expected an error for a 100k-deep array chain"),
             Err(e) => assert!(format!("{e:#}").contains("nested"), "unexpected error: {e}"),
@@ -1634,7 +1838,11 @@ mod tests {
             }
         }
         // ...a count just under it fails only because the elements are missing...
-        assert!(GgufFile::from_bytes(array_gguf(9_999_999, 3)).is_err());
+        let eof_err = match GgufFile::from_bytes(array_gguf(9_999_999, 3)) {
+            Ok(_) => panic!("expected EOF error for truncated array"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(eof_err.contains("read u8"), "{eof_err}");
         // ...and an honest array parses.
         assert!(GgufFile::from_bytes(array_gguf(3, 3)).is_ok());
     }
@@ -1798,7 +2006,13 @@ mod tests {
         .expect("valid header-only GGUF must parse");
         assert_eq!(parsed.tensors["w"].size_bytes, 16);
         assert!(parsed.mmap_data().is_empty());
-        assert!(parsed.tensor_data("w").is_err());
+        let Err(td_err) = parsed.tensor_data("w") else {
+            panic!("header-only tensor_data must fail closed");
+        };
+        assert!(
+            format!("{td_err:#}").contains("extends beyond GGUF buffer"),
+            "{td_err:#}"
+        );
 
         // A file_size smaller than `data_offset + size_bytes` must fail closed.
         let header_only: Arc<[u8]> = Arc::from(&full_bytes[..full.data_offset()]);
@@ -1985,5 +2199,81 @@ mod expert_slice_tests {
             unmapped_err.contains("unsupported GGML type"),
             "{unmapped_err}"
         );
+    }
+
+    #[test]
+    fn load_f32_vec_and_optional_helpers_fail_closed_on_corrupt_or_i32_tensors() {
+        let gguf_bytes = GgufBuilder::new()
+            .tensor_f32("good.weight", &[2], &[1.25, -2.5])
+            .tensor_f32("fallback.weight", &[2], &[3.0, 4.0])
+            .tensor("bad_i32.weight", &[2], GGML_TYPE_I32, vec![0u8; 8])
+            .tensor("bad_q5_0.weight", &[32], GGML_TYPE_Q5_0, vec![0u8; 22])
+            .build_bytes();
+        let gguf = GgufFile::from_bytes(Arc::from(gguf_bytes.into_boxed_slice())).unwrap();
+
+        assert_eq!(gguf.load_f32_vec("good.weight").unwrap(), vec![1.25, -2.5]);
+        assert!(
+            gguf.load_optional_f32_vec("missing.weight")
+                .unwrap()
+                .is_none()
+        );
+        let bad_i32_err = format!(
+            "{:#}",
+            gguf.load_optional_f32_vec("bad_i32.weight")
+                .expect_err("present I32 tensor must error rather than masquerade as None")
+        );
+        assert!(bad_i32_err.contains("bad_i32.weight"), "{bad_i32_err}");
+        let bad_q5_err = format!(
+            "{:#}",
+            gguf.load_optional_f32_vec("bad_q5_0.weight").expect_err(
+                "present unsupported Q5_0 tensor must error rather than masquerade as None"
+            )
+        );
+        assert!(bad_q5_err.contains("bad_q5_0.weight"), "{bad_q5_err}");
+        let f32_len_err = format!(
+            "{:#}",
+            crate::tensor::Tensor::new(vec![0u8; 8], vec![4], crate::tensor::DType::F32)
+                .try_to_f32_vec()
+                .expect_err("corrupt-length F32 tensor must return Err from try_to_f32_vec instead of panicking")
+        );
+        assert!(
+            f32_len_err.contains("F32 tensor size mismatch"),
+            "{f32_len_err}"
+        );
+        assert_eq!(
+            gguf.load_first_optional_f32_vec(&["absent.weight", "fallback.weight"])
+                .unwrap(),
+            Some(vec![3.0, 4.0])
+        );
+        let first_q5_err = format!(
+            "{:#}",
+            gguf.load_first_optional_f32_vec(&["bad_q5_0.weight", "fallback.weight"])
+                .expect_err("corrupt first candidate must fail closed instead of falling back")
+        );
+        assert!(first_q5_err.contains("bad_q5_0.weight"), "{first_q5_err}");
+        let first_i32_err = format!(
+            "{:#}",
+            gguf.load_first_optional_f32_vec(&["bad_i32.weight", "fallback.weight"])
+                .expect_err("i32 first candidate must fail closed instead of falling back")
+        );
+        assert!(first_i32_err.contains("bad_i32.weight"), "{first_i32_err}");
+    }
+
+    #[test]
+    fn format_gguf_value_truncates_multibyte_utf8_on_char_boundary() {
+        let mut s = "a".repeat(99);
+        s.push_str("😀extra");
+        assert!(s.len() > 100);
+        assert!(!s.is_char_boundary(100));
+        let formatted = format_gguf_value(&GgufValue::String(s));
+        assert!(
+            formatted.contains("...") && formatted.starts_with('"'),
+            "{formatted}"
+        );
+
+        let emojis = format!("x{}", "😀".repeat(30));
+        assert!(!emojis.is_char_boundary(100));
+        let formatted_e = format_gguf_value(&GgufValue::String(emojis));
+        assert!(formatted_e.contains("..."), "{formatted_e}");
     }
 }

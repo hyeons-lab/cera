@@ -41,6 +41,7 @@ const KEY_N_FF: &str = "clip.audio.feed_forward_length";
 const KEY_N_HEAD: &str = "clip.audio.attention.head_count";
 const KEY_LN_EPS: &str = "clip.audio.attention.layer_norm_epsilon";
 const KEY_N_MEL_BINS: &str = "clip.audio.num_mel_bins";
+const MAX_AUDIO_ENCODER_MEL_BINS: usize = 4096;
 
 /// Returns whether a GGUF mmproj file contains an audio encoder rather than a vision encoder.
 pub fn is_audio_encoder_gguf(gguf: &GgufFile) -> bool {
@@ -154,6 +155,7 @@ pub struct AudioEncoderConfig {
 /// in_channels, kernel_size]` for normal conv or `[out_channels, 1,
 /// kernel_size]` for depthwise — interpretation is the forward
 /// pass's job, not the loader's).
+#[derive(Clone)]
 pub struct ConvLayerWeights {
     pub name: String,
     pub weight: Vec<f32>,
@@ -382,6 +384,10 @@ impl AudioEncoderWeights {
             .with_context(|| format!("missing `{KEY_N_HEAD}`"))? as usize;
         // before any weight load, so a hand-built file refuses here instead of
         // panicking in the attention forward (which poisons the FFI session)
+        anyhow::ensure!(
+            n_layer >= 1,
+            "audio encoder must have at least one Conformer block"
+        );
         anyhow::ensure!(n_head >= 1, "the audio encoder has no heads");
         anyhow::ensure!(n_embd >= 1, "the audio encoder has no width");
         anyhow::ensure!(
@@ -401,6 +407,10 @@ impl AudioEncoderWeights {
             gguf.get_u32(KEY_N_MEL_BINS)
                 .with_context(|| format!("missing `{KEY_N_MEL_BINS}`"))? as usize;
         anyhow::ensure!(n_mel_bins >= 1, "the audio encoder has no mel bins");
+        anyhow::ensure!(
+            n_mel_bins <= MAX_AUDIO_ENCODER_MEL_BINS,
+            "audio encoder n_mel_bins ({n_mel_bins}) exceeds maximum {MAX_AUDIO_ENCODER_MEL_BINS}"
+        );
         // `n_ff` is derived from the loaded ffn_up tensor below, not
         // from `KEY_N_FF`. The metadata key is unreliable on the
         // real LFM2.5-Audio-1.5B mmproj GGUF (says 512 but the
@@ -423,12 +433,14 @@ impl AudioEncoderWeights {
         let (stem_ch, stem_f) = stem_geometry(&stem_shapes, n_mel_bins, 0)?;
         let pre_encode_out_w = MmapWeight::from_gguf(gguf, "a.pre_encode.out.weight")
             .context("loading a.pre_encode.out.weight")?;
+        let expected_pre_encode_cols = stem_ch
+            .checked_mul(stem_f)
+            .context("audio encoder pre_encode column count overflow")?;
         anyhow::ensure!(
-            pre_encode_out_w.cols == stem_ch * stem_f,
+            pre_encode_out_w.cols == expected_pre_encode_cols,
             "a.pre_encode.out.weight has {} columns but the conv stem produces {stem_ch} channels \
-             x {stem_f} frequency bins = {}",
-            pre_encode_out_w.cols,
-            stem_ch * stem_f
+             x {stem_f} frequency bins = {expected_pre_encode_cols}",
+            pre_encode_out_w.cols
         );
         // its rows are the encoder width every later stage runs at, and the bias is added row by
         // row: a short one would be silently truncated, a wrong row count asserts on the first clip
@@ -460,79 +472,21 @@ impl AudioEncoderWeights {
 
         // Derive `n_ff` from the first block's `ffn_up.weight.rows`
         // (same "tensor is the source of truth" pattern as
-        // `llm_hidden_size` below). Validate every per-block FFN
-        // tensor against the derived `n_ff` and the metadata
-        // `n_embd` so corrupted or mismatched
-        // blocks are caught at load time instead of producing
-        // a misleading panic deep inside `conformer_ffn_forward`.
+        // `llm_hidden_size` below). Validate every per-block FFN,
+        // self-attention, conv-module, and LayerNorm tensor against
+        // `n_ff`, `n_embd`, and `POS_EMB_DIM` so corrupted or mismatched
+        // blocks are caught at load time instead of panicking in release builds.
         anyhow::ensure!(
             !layers.is_empty(),
             "audio encoder must have at least one Conformer block"
         );
         let n_ff = layers[0].ffn_up_w.rows;
+        anyhow::ensure!(n_ff >= 1, "block 0 ffn_up rows must be > 0");
+        let two_n_embd = n_embd
+            .checked_mul(2)
+            .context("audio encoder conv_pw1 row count overflow")?;
         for (il, layer) in layers.iter().enumerate() {
-            // FFN-1
-            anyhow::ensure!(
-                layer.ffn_up_w.rows == n_ff && layer.ffn_up_w.cols == n_embd,
-                "block {il} ffn_up shape ({}, {}) != ({n_ff}, {n_embd})",
-                layer.ffn_up_w.rows,
-                layer.ffn_up_w.cols
-            );
-            anyhow::ensure!(
-                layer.ffn_up_b.len() == n_ff,
-                "block {il} ffn_up.bias len ({}) != n_ff ({n_ff})",
-                layer.ffn_up_b.len()
-            );
-            anyhow::ensure!(
-                layer.ffn_down_w.rows == n_embd && layer.ffn_down_w.cols == n_ff,
-                "block {il} ffn_down shape ({}, {}) != ({n_embd}, {n_ff})",
-                layer.ffn_down_w.rows,
-                layer.ffn_down_w.cols
-            );
-            anyhow::ensure!(
-                layer.ffn_down_b.len() == n_embd,
-                "block {il} ffn_down.bias len ({}) != n_embd ({n_embd})",
-                layer.ffn_down_b.len()
-            );
-            // FFN-2
-            anyhow::ensure!(
-                layer.ffn_up_1_w.rows == n_ff && layer.ffn_up_1_w.cols == n_embd,
-                "block {il} ffn_up_1 shape ({}, {}) != ({n_ff}, {n_embd})",
-                layer.ffn_up_1_w.rows,
-                layer.ffn_up_1_w.cols
-            );
-            anyhow::ensure!(
-                layer.ffn_up_1_b.len() == n_ff,
-                "block {il} ffn_up_1.bias len ({}) != n_ff ({n_ff})",
-                layer.ffn_up_1_b.len()
-            );
-            anyhow::ensure!(
-                layer.ffn_down_1_w.rows == n_embd && layer.ffn_down_1_w.cols == n_ff,
-                "block {il} ffn_down_1 shape ({}, {}) != ({n_embd}, {n_ff})",
-                layer.ffn_down_1_w.rows,
-                layer.ffn_down_1_w.cols
-            );
-            anyhow::ensure!(
-                layer.ffn_down_1_b.len() == n_embd,
-                "block {il} ffn_down_1.bias len ({}) != n_embd ({n_embd})",
-                layer.ffn_down_1_b.len()
-            );
-            // Pre-FFN LayerNorm weights (n_embd-wide, both FFN-1
-            // and FFN-2 paths). Shape errors here would manifest
-            // as a silent zip-truncation in `add_inplace` during
-            // the forward pass; fail loudly at load instead.
-            anyhow::ensure!(
-                layer.ffn_norm_w.len() == n_embd && layer.ffn_norm_b.len() == n_embd,
-                "block {il} ffn_norm w/b lens ({}, {}) != n_embd ({n_embd})",
-                layer.ffn_norm_w.len(),
-                layer.ffn_norm_b.len()
-            );
-            anyhow::ensure!(
-                layer.ffn_norm_1_w.len() == n_embd && layer.ffn_norm_1_b.len() == n_embd,
-                "block {il} ffn_norm_1 w/b lens ({}, {}) != n_embd ({n_embd})",
-                layer.ffn_norm_1_w.len(),
-                layer.ffn_norm_1_b.len()
-            );
+            check_conformer_block(il, layer, n_embd, two_n_embd, n_ff)?;
         }
         if let Some(meta) = metadata_n_ff
             && meta != n_ff
@@ -556,6 +510,7 @@ impl AudioEncoderWeights {
                 .context("loading mm.a.mlp.3.weight")?,
             down_b: load_vec_f32(gguf, "mm.a.mlp.3.bias")?,
         };
+        check_conformer_mlp_adapter(&mlp_adapter, n_embd)?;
 
         // The adapter's down-projection rows match the LLM hidden
         // size, which is the authoritative source for `llm_hidden_size`.
@@ -580,24 +535,126 @@ impl AudioEncoderWeights {
     }
 }
 
-/// A `u32` metadata value that is absent or exactly that type: another type is an error
-/// naming the key, not a silent fall back to the default (a corrupt file would load as a
-/// different graph).
-fn typed_u32(gguf: &GgufFile, key: &str) -> Result<Option<u32>> {
-    match gguf.metadata.get(key) {
-        None => Ok(None),
-        Some(crate::gguf::GgufValue::U32(v)) => Ok(Some(*v)),
-        Some(_) => anyhow::bail!("{key} must be stored as a u32"),
-    }
+fn check_conformer_block(
+    il: usize,
+    layer: &ConformerLayerWeights,
+    n_embd: usize,
+    two_n_embd: usize,
+    n_ff: usize,
+) -> Result<()> {
+    let check_mat = |name: &str, w: &MmapWeight, rows: usize, cols: usize| -> Result<()> {
+        anyhow::ensure!(
+            w.rows == rows && w.cols == cols,
+            "block {il} {name} shape ({}, {}) != ({rows}, {cols})",
+            w.rows,
+            w.cols
+        );
+        Ok(())
+    };
+    let check_vec = |name: &str, v: &[f32], want: usize| -> Result<()> {
+        anyhow::ensure!(
+            v.len() == want,
+            "block {il} {name} len ({}) != {want}",
+            v.len()
+        );
+        Ok(())
+    };
+
+    // FFN-1
+    check_mat("ffn_up", &layer.ffn_up_w, n_ff, n_embd)?;
+    check_vec("ffn_up.bias", &layer.ffn_up_b, n_ff)?;
+    check_mat("ffn_down", &layer.ffn_down_w, n_embd, n_ff)?;
+    check_vec("ffn_down.bias", &layer.ffn_down_b, n_embd)?;
+    check_vec("ffn_norm.weight", &layer.ffn_norm_w, n_embd)?;
+    check_vec("ffn_norm.bias", &layer.ffn_norm_b, n_embd)?;
+
+    // Self-attention + relative position bias
+    check_vec("ln1.weight", &layer.ln1_w, n_embd)?;
+    check_vec("ln1.bias", &layer.ln1_b, n_embd)?;
+    check_mat("attn_q.weight", &layer.attn_q_w, n_embd, n_embd)?;
+    check_vec("attn_q.bias", &layer.attn_q_b, n_embd)?;
+    check_mat("attn_k.weight", &layer.attn_k_w, n_embd, n_embd)?;
+    check_vec("attn_k.bias", &layer.attn_k_b, n_embd)?;
+    check_mat("attn_v.weight", &layer.attn_v_w, n_embd, n_embd)?;
+    check_vec("attn_v.bias", &layer.attn_v_b, n_embd)?;
+    check_mat("attn_out.weight", &layer.attn_o_w, n_embd, n_embd)?;
+    check_vec("attn_out.bias", &layer.attn_o_b, n_embd)?;
+    check_vec("pos_bias_u", &layer.pos_bias_u, n_embd)?;
+    check_vec("pos_bias_v", &layer.pos_bias_v, n_embd)?;
+    check_mat(
+        "linear_pos.weight",
+        &layer.linear_pos_w,
+        n_embd,
+        POS_EMB_DIM,
+    )?;
+
+    // Convolution module
+    check_vec("norm_conv.weight", &layer.norm_conv_w, n_embd)?;
+    check_vec("norm_conv.bias", &layer.norm_conv_b, n_embd)?;
+    check_mat("conv_pw1.weight", &layer.conv_pw1_w, two_n_embd, n_embd)?;
+    check_vec("conv_pw1.bias", &layer.conv_pw1_b, two_n_embd)?;
+    let kernel_size = match layer.conv_dw_shape.as_slice() {
+        [k, c] | [k, 1, c] if *k > 0 && *c == n_embd => *k,
+        _ => anyhow::bail!(
+            "block {il} conv_dw.weight shape {:?} invalid for n_embd={n_embd} (expected [k, {n_embd}] or [k, 1, {n_embd}] with k > 0)",
+            layer.conv_dw_shape
+        ),
+    };
+    let expected_conv_dw = kernel_size
+        .checked_mul(n_embd)
+        .context("audio encoder conv_dw element count overflow")?;
+    check_vec("conv_dw.weight", &layer.conv_dw_w, expected_conv_dw)?;
+    check_vec("conv_dw.bias", &layer.conv_dw_b, n_embd)?;
+    check_vec("conv_norm.weight", &layer.conv_norm_w, n_embd)?;
+    check_vec("conv_norm.bias", &layer.conv_norm_b, n_embd)?;
+    check_mat("conv_pw2.weight", &layer.conv_pw2_w, n_embd, n_embd)?;
+    check_vec("conv_pw2.bias", &layer.conv_pw2_b, n_embd)?;
+
+    // FFN-2 + final norm
+    check_mat("ffn_up_1", &layer.ffn_up_1_w, n_ff, n_embd)?;
+    check_vec("ffn_up_1.bias", &layer.ffn_up_1_b, n_ff)?;
+    check_mat("ffn_down_1", &layer.ffn_down_1_w, n_embd, n_ff)?;
+    check_vec("ffn_down_1.bias", &layer.ffn_down_1_b, n_embd)?;
+    check_vec("ffn_norm_1.weight", &layer.ffn_norm_1_w, n_embd)?;
+    check_vec("ffn_norm_1.bias", &layer.ffn_norm_1_b, n_embd)?;
+    check_vec("ln2.weight", &layer.ln2_w, n_embd)?;
+    check_vec("ln2.bias", &layer.ln2_b, n_embd)?;
+
+    Ok(())
 }
 
-/// [`typed_u32`] for `f32`.
-fn typed_f32(gguf: &GgufFile, key: &str) -> Result<Option<f32>> {
-    match gguf.metadata.get(key) {
-        None => Ok(None),
-        Some(crate::gguf::GgufValue::F32(v)) => Ok(Some(*v)),
-        Some(_) => anyhow::bail!("{key} must be stored as an f32"),
-    }
+fn check_conformer_mlp_adapter(mlp: &AudioMlpAdapterWeights, n_embd: usize) -> Result<()> {
+    anyhow::ensure!(
+        mlp.norm_w.len() == n_embd && mlp.norm_b.len() == n_embd,
+        "mlp_adapter mm.a.mlp.0 w/b lens ({}, {}) != n_embd ({n_embd})",
+        mlp.norm_w.len(),
+        mlp.norm_b.len()
+    );
+    let n_ff_adapter = mlp.up_w.rows;
+    anyhow::ensure!(
+        n_ff_adapter > 0 && mlp.up_w.cols == n_embd,
+        "mlp_adapter mm.a.mlp.1.weight shape ({}, {}) invalid for n_embd={n_embd}",
+        mlp.up_w.rows,
+        mlp.up_w.cols
+    );
+    anyhow::ensure!(
+        mlp.up_b.len() == n_ff_adapter,
+        "mlp_adapter mm.a.mlp.1.bias len ({}) != n_ff_adapter ({n_ff_adapter})",
+        mlp.up_b.len()
+    );
+    let llm_hidden_size = mlp.down_w.rows;
+    anyhow::ensure!(
+        llm_hidden_size > 0 && mlp.down_w.cols == n_ff_adapter,
+        "mlp_adapter mm.a.mlp.3.weight shape ({}, {}) invalid for n_ff_adapter={n_ff_adapter}",
+        mlp.down_w.rows,
+        mlp.down_w.cols
+    );
+    anyhow::ensure!(
+        mlp.down_b.len() == llm_hidden_size,
+        "mlp_adapter mm.a.mlp.3.bias len ({}) != llm_hidden_size ({llm_hidden_size})",
+        mlp.down_b.len()
+    );
+    Ok(())
 }
 
 /// A stem conv layer's tensors must be as large as its shape says: the forward's conv2d only
@@ -635,7 +692,10 @@ fn check_stem_layer_extent(layer: &ConvLayerWeights) -> Result<()> {
 /// `[kw, kh, in_per_group, out]`. The frequency axis is convolved by `kh` and the time axis
 /// by `kw` (`conv_stem_forward_lfm3a`), so this follows `kh`; the 5-layer stem alternates
 /// full and depthwise convolutions, the 3-layer one is stride 2 throughout.
-fn lfm3a_stem_geometry(layer_shapes: &[&[usize]], n_mel_bins: usize) -> Result<(usize, usize)> {
+pub(crate) fn lfm3a_stem_geometry(
+    layer_shapes: &[&[usize]],
+    n_mel_bins: usize,
+) -> Result<(usize, usize)> {
     stem_geometry(layer_shapes, n_mel_bins, 1)
 }
 
@@ -678,11 +738,16 @@ fn stem_geometry(
             out_ch % groups == 0,
             "lfm3a conv stem layer {pos}: out channels ({out_ch}) not divisible by groups ({groups})"
         );
+        let in_groups_ch = in_per_group
+            .checked_mul(groups)
+            .context("lfm3a conv stem input channel product overflow")?;
         anyhow::ensure!(
-            in_per_group * groups == cur_ch,
+            in_groups_ch == cur_ch,
             "lfm3a conv stem layer {pos}: in_per_group ({in_per_group}) * groups ({groups}) != cur_ch ({cur_ch})"
         );
-        let padded_f = cur_f + 2 * pad;
+        let padded_f = cur_f
+            .checked_add(2 * pad)
+            .context("conv stem padded mel width overflow")?;
         anyhow::ensure!(
             padded_f >= kernel_f,
             "conv stem layer {pos}: frequency kernel ({kernel_f}) > padded mel width ({padded_f})"
@@ -758,24 +823,34 @@ fn load_lfm3a_encoder(gguf: &Arc<GgufFile>) -> Result<AudioEncoderWeights> {
         "invalid head_count_kv ({n_head_kv}) for head_count ({n_head})"
     );
     let d_head = n_embd / n_head;
+    anyhow::ensure!(
+        d_head > 0 && d_head.is_multiple_of(2),
+        "audio encoder head_dim ({d_head}) must be a positive even integer"
+    );
     let n_embd_kv = n_head_kv * d_head;
 
-    let eps = typed_f32(gguf, KEY_LN_EPS)?.unwrap_or(1e-5);
+    let eps = gguf.typed_f32(KEY_LN_EPS)?.unwrap_or(1e-5);
     anyhow::ensure!(
         eps.is_finite() && eps > 0.0,
         "the audio encoder epsilon ({eps}) is not positive and finite"
     );
-    let n_mel_bins = typed_u32(gguf, KEY_N_MEL_BINS)?.map_or(128, |v| v as usize);
+    let n_mel_bins = gguf.typed_u32(KEY_N_MEL_BINS)?.map_or(128, |v| v as usize);
     anyhow::ensure!(n_mel_bins >= 1, "the audio encoder has no mel bins");
+    anyhow::ensure!(
+        n_mel_bins <= MAX_AUDIO_ENCODER_MEL_BINS,
+        "lfm3a audio encoder n_mel_bins ({n_mel_bins}) exceeds maximum {MAX_AUDIO_ENCODER_MEL_BINS}"
+    );
 
-    let rope_theta = typed_f32(gguf, "clip.audio.rope.freq_base")?.unwrap_or(1_000_000.0);
+    let rope_theta = gguf
+        .typed_f32("clip.audio.rope.freq_base")?
+        .unwrap_or(1_000_000.0);
     anyhow::ensure!(
         rope_theta.is_finite() && rope_theta > 0.0,
         "the audio encoder rope base ({rope_theta}) is not positive and finite"
     );
-    let sliding_window = match typed_u32(gguf, "clip.audio.window_size")? {
+    let sliding_window = match gguf.typed_u32("clip.audio.window_size")? {
         Some(v) => Some(v),
-        None => typed_u32(gguf, "clip.audio.attention.sliding_window")?,
+        None => gguf.typed_u32("clip.audio.attention.sliding_window")?,
     }
     .map_or(150, |v| v as usize);
 
@@ -794,7 +869,9 @@ fn load_lfm3a_encoder(gguf: &Arc<GgufFile>) -> Result<AudioEncoderWeights> {
     }
     let stem_shapes: Vec<&[usize]> = stem_layers.iter().map(|l| l.shape.as_slice()).collect();
     let (cur_ch, cur_f) = lfm3a_stem_geometry(&stem_shapes, n_mel_bins)?;
-    let expected_pre_encode_cols = cur_ch * cur_f;
+    let expected_pre_encode_cols = cur_ch
+        .checked_mul(cur_f)
+        .context("lfm3a pre_encode column count overflow")?;
 
     let (pre_encode_out_w, pre_encode_out_b) =
         if gguf.tensors.contains_key("a.pre_encode.out.weight") {
@@ -946,8 +1023,11 @@ fn load_lfm3a_block(
     let pfx = format!("a.blk.{il}");
     let dummy_wt = || MmapWeight::from_owned_f32(Vec::new(), 0, 0);
 
-    let ln1_w = load_vec_f32(gguf, &format!("{pfx}.ln1.weight"))
-        .or_else(|_| load_vec_f32(gguf, &format!("{pfx}.attn_norm.weight")))
+    let ln1_w = gguf
+        .load_first_f32_vec(&[
+            format!("{pfx}.ln1.weight"),
+            format!("{pfx}.attn_norm.weight"),
+        ])
         .with_context(|| format!("loading {pfx}.ln1.weight"))?;
     anyhow::ensure!(
         ln1_w.len() == n_embd,
@@ -970,8 +1050,11 @@ fn load_lfm3a_block(
         );
     }
 
-    let ln2_w = load_vec_f32(gguf, &format!("{pfx}.ln2.weight"))
-        .or_else(|_| load_vec_f32(gguf, &format!("{pfx}.ffn_norm.weight")))
+    let ln2_w = gguf
+        .load_first_f32_vec(&[
+            format!("{pfx}.ln2.weight"),
+            format!("{pfx}.ffn_norm.weight"),
+        ])
         .with_context(|| format!("loading {pfx}.ln2.weight"))?;
     anyhow::ensure!(
         ln2_w.len() == n_embd,
@@ -1008,8 +1091,10 @@ fn load_lfm3a_block(
 
     if is_shortconv {
         let conv_dw_t = gguf
-            .get_tensor(&format!("{pfx}.conv_dw.weight"))
-            .or_else(|_| gguf.get_tensor(&format!("{pfx}.shortconv.conv.weight")))
+            .load_first_tensor(&[
+                format!("{pfx}.conv_dw.weight"),
+                format!("{pfx}.shortconv.conv.weight"),
+            ])
             .with_context(|| format!("loading {pfx}.conv_dw.weight"))?;
         let conv_dw_shape = conv_dw_t.shape().to_vec();
         let conv_dw_w = conv_dw_t.try_to_f32_vec()?;
@@ -1021,9 +1106,17 @@ fn load_lfm3a_block(
             ],
         )?;
         anyhow::ensure!(
-            (conv_dw_shape.len() == 2 || conv_dw_shape.len() == 3)
-                && conv_dw_shape[0] > 0
-                && conv_dw_w.len() == conv_dw_shape[0] * n_embd
+            conv_dw_shape.len() == 2 || conv_dw_shape.len() == 3,
+            "lfm3a block {il} conv_dw rank ({}) must be 2 or 3 (shape {:?})",
+            conv_dw_shape.len(),
+            conv_dw_shape
+        );
+        let expected_conv_dw = conv_dw_shape[0]
+            .checked_mul(n_embd)
+            .context("lfm3a conv_dw element count overflow")?;
+        anyhow::ensure!(
+            conv_dw_shape[0] > 0
+                && conv_dw_w.len() == expected_conv_dw
                 && (conv_dw_b.is_empty() || conv_dw_b.len() == n_embd),
             "lfm3a block {il} conv_dw shape {:?} / len ({}) / bias len ({}) invalid for n_embd={n_embd}",
             conv_dw_shape,
@@ -1031,9 +1124,14 @@ fn load_lfm3a_block(
             conv_dw_b.len()
         );
 
-        let conv_pw1_w = MmapWeight::from_gguf(gguf, &format!("{pfx}.conv_pw1.weight"))
-            .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx}.shortconv.in_proj.weight")))
-            .with_context(|| format!("loading {pfx}.conv_pw1.weight"))?;
+        let conv_pw1_w = MmapWeight::resolve_first(
+            gguf,
+            &[
+                format!("{pfx}.conv_pw1.weight"),
+                format!("{pfx}.shortconv.in_proj.weight"),
+            ],
+        )
+        .with_context(|| format!("loading {pfx}.conv_pw1.weight"))?;
         let conv_pw1_b = load_optional_vec_f32(
             gguf,
             &[
@@ -1042,9 +1140,14 @@ fn load_lfm3a_block(
             ],
         )?;
 
-        let conv_pw2_w = MmapWeight::from_gguf(gguf, &format!("{pfx}.conv_pw2.weight"))
-            .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx}.shortconv.out_proj.weight")))
-            .with_context(|| format!("loading {pfx}.conv_pw2.weight"))?;
+        let conv_pw2_w = MmapWeight::resolve_first(
+            gguf,
+            &[
+                format!("{pfx}.conv_pw2.weight"),
+                format!("{pfx}.shortconv.out_proj.weight"),
+            ],
+        )
+        .with_context(|| format!("loading {pfx}.conv_pw2.weight"))?;
         let conv_pw2_b = load_optional_vec_f32(
             gguf,
             &[
@@ -1134,9 +1237,14 @@ fn load_lfm3a_block(
         let attn_v_w = MmapWeight::from_gguf(gguf, &format!("{pfx}.attn_v.weight"))
             .with_context(|| format!("loading {pfx}.attn_v.weight"))?;
         let attn_v_b = load_optional_vec_f32(gguf, &[format!("{pfx}.attn_v.bias")])?;
-        let attn_o_w = MmapWeight::from_gguf(gguf, &format!("{pfx}.attn_out.weight"))
-            .or_else(|_| MmapWeight::from_gguf(gguf, &format!("{pfx}.attn_output.weight")))
-            .with_context(|| format!("loading {pfx}.attn_out.weight"))?;
+        let attn_o_w = MmapWeight::resolve_first(
+            gguf,
+            &[
+                format!("{pfx}.attn_out.weight"),
+                format!("{pfx}.attn_output.weight"),
+            ],
+        )
+        .with_context(|| format!("loading {pfx}.attn_out.weight"))?;
         let attn_o_b = load_optional_vec_f32(
             gguf,
             &[
@@ -2523,15 +2631,14 @@ pub fn audio_encoder_forward(
 ///
 /// Followed by `(channel, time, freq) -> (time, channel * freq)` permutation and linear
 /// projection (`a.pre_encode.out` or `a.conv1d.3`) to `n_embd`.
-pub fn conv_stem_forward_lfm3a(
+/// Run only the 2D convolutional layers of the LFM3A stem and flatten the output to
+/// `[t_out, plane]` (`(time, channel * freq)`), returning `(flat_seq, t_out, plane)`.
+pub(crate) fn conv_stem_lfm3a_features(
     mel: &[f32],
     n_frames: usize,
-    weights: &ConvStemWeights,
-    config: &AudioEncoderConfig,
-) -> (Vec<f32>, usize) {
-    let n_mel_bins = config.n_mel_bins;
-    let n_embd = config.n_embd;
-
+    layers: &[ConvLayerWeights],
+    n_mel_bins: usize,
+) -> (Vec<f32>, usize, usize) {
     assert_eq!(
         mel.len(),
         n_frames * n_mel_bins,
@@ -2540,14 +2647,14 @@ pub fn conv_stem_forward_lfm3a(
         n_frames,
         n_mel_bins,
     );
-    let n_stem = weights.layers.len();
+    let n_stem = layers.len();
     assert!(
         n_stem == 5 || n_stem == 3,
         "conv_stem_forward_lfm3a: expected 5 or 3 stem conv layers; got {n_stem}",
     );
 
     if n_frames == 0 {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, 0);
     }
 
     // Transpose time-major `[n_frames, n_mel_bins]` into `[n_mel_bins, n_frames]`
@@ -2565,7 +2672,7 @@ pub fn conv_stem_forward_lfm3a(
     let mut cur_h: usize = n_mel_bins;
     let mut cur_w: usize = n_frames;
 
-    for (pos, layer) in weights.layers.iter().enumerate() {
+    for (pos, layer) in layers.iter().enumerate() {
         assert_eq!(
             layer.shape.len(),
             4,
@@ -2651,10 +2758,6 @@ pub fn conv_stem_forward_lfm3a(
     let f_out = cur_h;
     let t_out = cur_w;
     let plane = cur_ch * f_out;
-    assert_eq!(weights.pre_encode_out_w.cols, plane);
-    assert_eq!(weights.pre_encode_out_w.rows, n_embd);
-    assert_eq!(weights.pre_encode_out_b.len(), n_embd);
-
     let mut flat_seq = vec![0.0f32; t_out * plane];
     for ti in 0..t_out {
         let dst_row = &mut flat_seq[ti * plane..(ti + 1) * plane];
@@ -2662,6 +2765,25 @@ pub fn conv_stem_forward_lfm3a(
             *dst = cur_data[k * t_out + ti];
         }
     }
+    (flat_seq, t_out, plane)
+}
+
+pub fn conv_stem_forward_lfm3a(
+    mel: &[f32],
+    n_frames: usize,
+    weights: &ConvStemWeights,
+    config: &AudioEncoderConfig,
+) -> (Vec<f32>, usize) {
+    let n_embd = config.n_embd;
+    let (flat_seq, t_out, plane) =
+        conv_stem_lfm3a_features(mel, n_frames, &weights.layers, config.n_mel_bins);
+    if t_out == 0 {
+        return (Vec::new(), 0);
+    }
+    assert_eq!(weights.pre_encode_out_w.cols, plane);
+    assert_eq!(weights.pre_encode_out_w.rows, n_embd);
+    assert_eq!(weights.pre_encode_out_b.len(), n_embd);
+
     let mut encoder_in = vec![0.0f32; t_out * n_embd];
     weights
         .pre_encode_out_w
@@ -2679,7 +2801,7 @@ pub fn conv_stem_forward_lfm3a(
 }
 
 /// Apply Neox-style rotary position embedding in place to a single head vector of length `d_head`.
-fn apply_rope_neox_head(head: &mut [f32], pos: usize, rope_theta: f32) {
+pub(crate) fn apply_rope_neox_head(head: &mut [f32], pos: usize, rope_theta: f32) {
     let d_head = head.len();
     let half = d_head / 2;
     if half == 0 {
@@ -3557,6 +3679,101 @@ mod tests {
                 "unexpected message: {msg}"
             );
         }
+
+        let corrupt_primary = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .tensor("a.blk.0.ln1.weight", &[4], 26, vec![0u8; 16])
+                .tensor_f32("a.blk.0.attn_norm.weight", &[4], &[1.0; 4])
+                .build(),
+        );
+        let corrupt_err = format!(
+            "{:#}",
+            load_lfm3a_block(&corrupt_primary, 0, 4, 8, 2, 1, 2, 10_000.0, 0)
+                .err()
+                .expect("I32 a.blk.0.ln1.weight must fail instead of falling back")
+        );
+        assert!(
+            corrupt_err.contains("a.blk.0.ln1.weight") && corrupt_err.contains("I32"),
+            "{corrupt_err}"
+        );
+
+        let odd_hd = Arc::new(
+            file(6, 2)
+                .kv_str("clip.audio.projector_type", "lfm3a")
+                .build(),
+        );
+        let odd_err = format!(
+            "{:#}",
+            AudioEncoderWeights::from_gguf(&odd_hd)
+                .err()
+                .expect("odd d_head=3 must be rejected")
+        );
+        assert!(odd_err.contains("even integer"), "{odd_err}");
+
+        let too_many_bins = Arc::new(file(4, 2).kv_u32(KEY_N_MEL_BINS, 4097).build());
+        let bins_err = match AudioEncoderWeights::from_gguf(&too_many_bins) {
+            Ok(_) => panic!("expected n_mel_bins > 4096 to fail"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(bins_err.contains("exceeds maximum 4096"), "{bins_err}");
+
+        let lfm3a_too_many_bins = Arc::new(
+            file(4, 2)
+                .kv_str("clip.audio.projector_type", "lfm3a")
+                .kv_u32(KEY_N_MEL_BINS, 4097)
+                .build(),
+        );
+        let lfm3a_bins_err = match AudioEncoderWeights::from_gguf(&lfm3a_too_many_bins) {
+            Ok(_) => panic!("expected lfm3a n_mel_bins > 4096 to fail"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            lfm3a_bins_err.contains("exceeds maximum 4096"),
+            "{lfm3a_bins_err}"
+        );
+
+        let Err(stem_err) = lfm3a_stem_geometry(&[&[3, 3, 1, 4]], usize::MAX) else {
+            panic!("usize::MAX mel bins must overflow padded_f");
+        };
+        assert!(
+            format!("{stem_err:#}").contains("conv stem padded mel width overflow"),
+            "{stem_err:#}"
+        );
+
+        let lfm3a_dw_base = || {
+            crate::gguf::GgufBuilder::new()
+                .tensor_f32("a.blk.0.ln1.weight", &[4], &[1.0; 4])
+                .tensor_f32("a.blk.0.ln2.weight", &[4], &[1.0; 4])
+                .tensor_f32("a.blk.0.ffn_gate.weight", &[4, 8], &[1.0; 32])
+                .tensor_f32("a.blk.0.ffn_up.weight", &[4, 8], &[1.0; 32])
+                .tensor_f32("a.blk.0.ffn_down.weight", &[8, 4], &[1.0; 32])
+        };
+
+        let rank1_dw = Arc::new(
+            lfm3a_dw_base()
+                .tensor_f32("a.blk.0.conv_dw.weight", &[4], &[1.0; 4])
+                .build(),
+        );
+        let rank1_err = format!(
+            "{:#}",
+            load_lfm3a_block(&rank1_dw, 0, 4, 8, 2, 1, 2, 10_000.0, 0)
+                .err()
+                .expect("1D conv_dw.weight must be rejected")
+        );
+        assert!(rank1_err.contains("conv_dw rank (1)"), "{rank1_err}");
+
+        let rank0_dw = Arc::new(
+            lfm3a_dw_base()
+                .tensor("a.blk.0.conv_dw.weight", &[], 0, vec![0u8; 4])
+                .build(),
+        );
+        let rank0_err = format!(
+            "{:#}",
+            load_lfm3a_block(&rank0_dw, 0, 4, 8, 2, 1, 2, 10_000.0, 0)
+                .err()
+                .expect("0D conv_dw.weight must be rejected")
+        );
+        assert!(rank0_err.contains("conv_dw rank (0)"), "{rank0_err}");
     }
 
     /// Loads the real `mmproj-LFM2.5-Audio-1.5B-Q4_0.gguf` if it
@@ -4931,5 +5148,173 @@ mod tests {
         assert!(t_out > 0);
         assert_eq!(out.len(), t_out * llm_hidden_size);
         assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn legacy_conformer_from_gguf_validates_all_block_and_adapter_shapes() {
+        use crate::gguf::GgufBuilder;
+
+        let build_legacy_gguf =
+            |conv_dw_shape: &[usize], override_tensor: Option<(&str, &[usize])>| {
+                let n_embd = 4usize;
+                let n_ff = 4usize;
+                let n_ff_adapter = 6usize;
+                let llm_hidden_size = 5usize;
+                let mut specs: Vec<(&str, Vec<usize>)> = vec![
+                    ("a.conv1d.0.weight", vec![3, 3, 1, 1]),
+                    ("a.conv1d.0.bias", vec![1]),
+                    ("a.conv1d.2.weight", vec![3, 3, 1, 1]),
+                    ("a.conv1d.2.bias", vec![1]),
+                    ("a.conv1d.3.weight", vec![1, 1, 1, 1]),
+                    ("a.conv1d.3.bias", vec![1]),
+                    ("a.conv1d.5.weight", vec![3, 3, 1, 1]),
+                    ("a.conv1d.5.bias", vec![1]),
+                    ("a.conv1d.6.weight", vec![1, 1, 1, 1]),
+                    ("a.conv1d.6.bias", vec![1]),
+                    ("a.pre_encode.out.weight", vec![1, n_embd]),
+                    ("a.pre_encode.out.bias", vec![n_embd]),
+                    ("a.blk.0.ffn_norm.weight", vec![n_embd]),
+                    ("a.blk.0.ffn_norm.bias", vec![n_embd]),
+                    ("a.blk.0.ffn_up.weight", vec![n_embd, n_ff]),
+                    ("a.blk.0.ffn_up.bias", vec![n_ff]),
+                    ("a.blk.0.ffn_down.weight", vec![n_ff, n_embd]),
+                    ("a.blk.0.ffn_down.bias", vec![n_embd]),
+                    ("a.blk.0.ln1.weight", vec![n_embd]),
+                    ("a.blk.0.ln1.bias", vec![n_embd]),
+                    ("a.blk.0.attn_q.weight", vec![n_embd, n_embd]),
+                    ("a.blk.0.attn_q.bias", vec![n_embd]),
+                    ("a.blk.0.attn_k.weight", vec![n_embd, n_embd]),
+                    ("a.blk.0.attn_k.bias", vec![n_embd]),
+                    ("a.blk.0.attn_v.weight", vec![n_embd, n_embd]),
+                    ("a.blk.0.attn_v.bias", vec![n_embd]),
+                    ("a.blk.0.attn_out.weight", vec![n_embd, n_embd]),
+                    ("a.blk.0.attn_out.bias", vec![n_embd]),
+                    ("a.blk.0.pos_bias_u", vec![n_embd]),
+                    ("a.blk.0.pos_bias_v", vec![n_embd]),
+                    ("a.blk.0.linear_pos.weight", vec![POS_EMB_DIM, n_embd]),
+                    ("a.blk.0.norm_conv.weight", vec![n_embd]),
+                    ("a.blk.0.norm_conv.bias", vec![n_embd]),
+                    ("a.blk.0.conv_pw1.weight", vec![n_embd, 2 * n_embd]),
+                    ("a.blk.0.conv_pw1.bias", vec![2 * n_embd]),
+                    ("a.blk.0.conv_dw.weight", conv_dw_shape.to_vec()),
+                    ("a.blk.0.conv_dw.bias", vec![n_embd]),
+                    ("a.blk.0.conv_norm.weight", vec![n_embd]),
+                    ("a.blk.0.conv_norm.bias", vec![n_embd]),
+                    ("a.blk.0.conv_pw2.weight", vec![n_embd, n_embd]),
+                    ("a.blk.0.conv_pw2.bias", vec![n_embd]),
+                    ("a.blk.0.ffn_norm_1.weight", vec![n_embd]),
+                    ("a.blk.0.ffn_norm_1.bias", vec![n_embd]),
+                    ("a.blk.0.ffn_up_1.weight", vec![n_embd, n_ff]),
+                    ("a.blk.0.ffn_up_1.bias", vec![n_ff]),
+                    ("a.blk.0.ffn_down_1.weight", vec![n_ff, n_embd]),
+                    ("a.blk.0.ffn_down_1.bias", vec![n_embd]),
+                    ("a.blk.0.ln2.weight", vec![n_embd]),
+                    ("a.blk.0.ln2.bias", vec![n_embd]),
+                    ("mm.a.mlp.0.weight", vec![n_embd]),
+                    ("mm.a.mlp.0.bias", vec![n_embd]),
+                    ("mm.a.mlp.1.weight", vec![n_embd, n_ff_adapter]),
+                    ("mm.a.mlp.1.bias", vec![n_ff_adapter]),
+                    ("mm.a.mlp.3.weight", vec![n_ff_adapter, llm_hidden_size]),
+                    ("mm.a.mlp.3.bias", vec![llm_hidden_size]),
+                ];
+                let mut b = GgufBuilder::new()
+                    .kv_u32(KEY_N_LAYER, 1)
+                    .kv_u32(KEY_N_EMBD, n_embd as u32)
+                    .kv_u32(KEY_N_FF, n_ff as u32)
+                    .kv_u32(KEY_N_HEAD, 1)
+                    .kv_f32(KEY_LN_EPS, 1e-5)
+                    .kv_u32(KEY_N_MEL_BINS, 8);
+                for (name, mut dims) in specs.drain(..) {
+                    if let Some((target, bad_dims)) = override_tensor
+                        && name == target
+                    {
+                        dims = bad_dims.to_vec();
+                    }
+                    let count: usize = dims.iter().product();
+                    let vals = vec![0.1f32; count];
+                    b = b.tensor_f32(name, &dims, &vals);
+                }
+                Arc::new(b.build())
+            };
+
+        // Positive baselines: both 2D [k, c] and 3D [k, 1, c] depthwise conv shapes load and run.
+        for dw_shape in [&[3usize, 4][..], &[3usize, 1, 4][..]] {
+            let gguf = build_legacy_gguf(dw_shape, None);
+            let w = AudioEncoderWeights::from_gguf(&gguf)
+                .unwrap_or_else(|e| panic!("valid legacy conformer {dw_shape:?} failed: {e:#}"));
+            let (out, t_out) = audio_encoder_forward(&vec![0.0f32; 8 * 16], 16, &w);
+            assert!(t_out > 0);
+            assert_eq!(out.len(), t_out * 5);
+        }
+
+        // Upfront n_layer == 0 refuses before reading stem tensors.
+        let zero_layers = Arc::new(
+            GgufBuilder::new()
+                .kv_u32(KEY_N_LAYER, 0)
+                .kv_u32(KEY_N_EMBD, 4)
+                .kv_u32(KEY_N_HEAD, 1)
+                .kv_f32(KEY_LN_EPS, 1e-5)
+                .kv_u32(KEY_N_MEL_BINS, 8)
+                .build(),
+        );
+        let zero_err = match AudioEncoderWeights::from_gguf(&zero_layers) {
+            Ok(_) => panic!("expected n_layer == 0 to fail"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            zero_err.contains("at least one Conformer block"),
+            "{zero_err}"
+        );
+
+        let mutations: [(&str, &[usize], &str); 21] = [
+            ("a.blk.0.ln1.weight", &[3], "ln1.weight"),
+            ("a.blk.0.attn_q.weight", &[4, 3], "attn_q.weight"),
+            ("a.blk.0.attn_k.bias", &[3], "attn_k.bias"),
+            ("a.blk.0.attn_v.weight", &[3, 4], "attn_v.weight"),
+            ("a.blk.0.attn_out.bias", &[3], "attn_out.bias"),
+            ("a.blk.0.pos_bias_u", &[3], "pos_bias_u"),
+            ("a.blk.0.pos_bias_v", &[3], "pos_bias_v"),
+            ("a.blk.0.linear_pos.weight", &[511, 4], "linear_pos.weight"),
+            ("a.blk.0.norm_conv.bias", &[3], "norm_conv.bias"),
+            ("a.blk.0.conv_pw1.weight", &[4, 7], "conv_pw1.weight"),
+            ("a.blk.0.conv_pw1.bias", &[7], "conv_pw1.bias"),
+            ("a.blk.0.conv_dw.weight", &[12], "conv_dw.weight"),
+            ("a.blk.0.conv_dw.weight", &[3, 5], "conv_dw.weight"),
+            ("a.blk.0.conv_dw.bias", &[3], "conv_dw.bias"),
+            ("a.blk.0.conv_norm.weight", &[3], "conv_norm.weight"),
+            ("a.blk.0.conv_pw2.weight", &[4, 3], "conv_pw2.weight"),
+            ("a.blk.0.conv_pw2.bias", &[3], "conv_pw2.bias"),
+            ("a.blk.0.ln2.bias", &[3], "ln2.bias"),
+            ("mm.a.mlp.0.weight", &[3], "mm.a.mlp.0"),
+            ("mm.a.mlp.1.weight", &[3, 6], "mm.a.mlp.1.weight"),
+            ("mm.a.mlp.1.bias", &[5], "mm.a.mlp.1.bias"),
+        ];
+        for (tensor, dims, want) in mutations {
+            let gguf = build_legacy_gguf(&[3, 4], Some((tensor, dims)));
+            let err = match AudioEncoderWeights::from_gguf(&gguf) {
+                Ok(_) => panic!("expected {tensor} shape {dims:?} to fail"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                err.contains(want),
+                "{tensor} {dims:?}: expected `{want}` in `{err}`"
+            );
+        }
+
+        // Adapter mm.a.mlp.3 shape & bias mismatches.
+        for (tensor, dims, want) in [
+            ("mm.a.mlp.3.weight", &[5usize, 5][..], "mm.a.mlp.3.weight"),
+            ("mm.a.mlp.3.bias", &[4usize][..], "mm.a.mlp.3.bias"),
+        ] {
+            let gguf = build_legacy_gguf(&[3, 4], Some((tensor, dims)));
+            let err = match AudioEncoderWeights::from_gguf(&gguf) {
+                Ok(_) => panic!("expected {tensor} shape {dims:?} to fail"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                err.contains(want),
+                "{tensor} {dims:?}: expected `{want}` in `{err}`"
+            );
+        }
     }
 }

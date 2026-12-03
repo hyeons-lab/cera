@@ -538,13 +538,17 @@ pub(crate) mod fake {
         pub(crate) fail_kernel_load: bool,
         pub(crate) fail_bo_map: bool,
         pub(crate) run_wait_state: Option<i32>,
+        pub(crate) fail_run_wait_after: Option<usize>,
         pub(crate) fail_runlist_wait: bool,
+        pub(crate) fail_runlist_wait_after: Option<usize>,
     }
 
     struct State {
         cfg: Config,
         next_handle: usize,
         next_bo_handle: usize,
+        run_wait_calls: usize,
+        runlist_wait_calls: usize,
         events: Vec<Event>,
         backing: std::collections::HashMap<usize, Box<[u8]>>,
     }
@@ -555,6 +559,8 @@ pub(crate) mod fake {
             cfg: Config::default(),
             next_handle: 0x1000,
             next_bo_handle: 1,
+            run_wait_calls: 0,
+            runlist_wait_calls: 0,
             events: Vec::new(),
             backing: std::collections::HashMap::new(),
         });
@@ -775,10 +781,19 @@ pub(crate) mod fake {
     unsafe extern "C" fn f_run_wait(
         _r: *mut c_void,
         _timeout_ms: u32,
-        _err: *mut c_char,
-        _err_len: usize,
+        err: *mut c_char,
+        err_len: usize,
     ) -> i32 {
-        STATE.with(|s| s.borrow().cfg.run_wait_state.unwrap_or(4))
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let call_idx = st.run_wait_calls;
+            st.run_wait_calls += 1;
+            if st.cfg.fail_run_wait_after.is_some_and(|n| call_idx >= n) {
+                write_err(err, err_len, "synthetic run wait failure");
+                return st.cfg.run_wait_state.filter(|&v| v != 4).unwrap_or(5);
+            }
+            st.cfg.run_wait_state.unwrap_or(4)
+        })
     }
 
     unsafe extern "C" fn f_run_free(_r: *mut c_void) {}
@@ -832,7 +847,14 @@ pub(crate) mod fake {
                 handle: l as usize,
                 timeout_ms,
             });
-            if st.cfg.fail_runlist_wait {
+            let call_idx = st.runlist_wait_calls;
+            st.runlist_wait_calls += 1;
+            if st.cfg.fail_runlist_wait
+                || st
+                    .cfg
+                    .fail_runlist_wait_after
+                    .is_some_and(|n| call_idx >= n)
+            {
                 write_err(err, err_len, "synthetic runlist wait timeout");
                 -1
             } else {
@@ -880,6 +902,8 @@ pub(crate) mod fake {
             if st.backing.is_empty() {
                 st.next_bo_handle = 1;
             }
+            st.run_wait_calls = 0;
+            st.runlist_wait_calls = 0;
             st.events.clear();
         });
         struct Guard;

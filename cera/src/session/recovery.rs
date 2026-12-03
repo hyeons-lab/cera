@@ -167,7 +167,7 @@ impl Session {
         }
     }
 
-    pub(super) fn with_ingest_recovery(
+    pub(crate) fn with_ingest_recovery(
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<(), CeraError>,
     ) -> Result<(), CeraError> {

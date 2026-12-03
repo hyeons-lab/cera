@@ -114,6 +114,20 @@ pub trait GpuWeightSource {
         None
     }
 
+    /// Whether global causal RoPE KV shifting on GPU/Metal matches this source's
+    /// rotary and masking semantics (`LlamaModel` excludes YaRN, sliding-window,
+    /// partial-RoPE, and non-causal configs).
+    #[cfg_attr(
+        not(any(
+            feature = "gpu",
+            all(feature = "metal", any(target_os = "macos", target_os = "ios"))
+        )),
+        allow(dead_code)
+    )]
+    fn supports_kv_shift(&self) -> bool {
+        true
+    }
+
     /// Longest context the GPU backends can serve (for example, the
     /// attention temperature scaling floor).
     #[cfg_attr(not(any(feature = "gpu", feature = "metal")), allow(dead_code))]

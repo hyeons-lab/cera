@@ -208,6 +208,87 @@ impl PassWait {
     }
 }
 
+/// Restores per-pass `HexagonQueueSession` flush caps (and optional wait/pipelined
+/// overrides) on scope exit or panic unwind so an early return cannot leak pass settings.
+pub(super) struct QueueSessionCapsGuard<'a> {
+    session: Option<&'a mut HexagonQueueSession>,
+    wait: Option<(bool, u64)>,
+    pipelined: Option<bool>,
+}
+
+impl<'a> QueueSessionCapsGuard<'a> {
+    pub(super) fn new(
+        session: &'a mut HexagonQueueSession,
+        max_ops: Option<usize>,
+        max_tensors: Option<usize>,
+    ) -> Self {
+        session.set_max_ops_per_flush(max_ops);
+        session.set_max_tensors_per_flush(max_tensors);
+        Self {
+            session: Some(session),
+            wait: None,
+            pipelined: None,
+        }
+    }
+
+    pub(super) fn with_encoder(mut self, wait: PassWait, pipelined: bool) -> Self {
+        let session = self
+            .session
+            .as_deref_mut()
+            .expect("active QueueSessionCapsGuard");
+        self.wait = Some(wait.begin(session));
+        self.pipelined = Some(session.set_pipelined(pipelined));
+        self
+    }
+
+    fn reset_caps(
+        session: &mut HexagonQueueSession,
+        wait: Option<(bool, u64)>,
+        pipelined: Option<bool>,
+    ) {
+        session.set_max_ops_per_flush(None);
+        session.set_max_tensors_per_flush(None);
+        if let Some(polled) = wait {
+            PassWait::restore(session, polled);
+        }
+        if let Some(prev) = pipelined {
+            session.set_pipelined(prev);
+        }
+    }
+
+    pub(super) fn restore(mut self) -> &'a mut HexagonQueueSession {
+        let session = self.session.take().expect("active QueueSessionCapsGuard");
+        Self::reset_caps(session, self.wait.take(), self.pipelined.take());
+        session
+    }
+}
+
+impl std::ops::Deref for QueueSessionCapsGuard<'_> {
+    type Target = HexagonQueueSession;
+
+    fn deref(&self) -> &Self::Target {
+        self.session
+            .as_deref()
+            .expect("active QueueSessionCapsGuard")
+    }
+}
+
+impl std::ops::DerefMut for QueueSessionCapsGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.session
+            .as_deref_mut()
+            .expect("active QueueSessionCapsGuard")
+    }
+}
+
+impl Drop for QueueSessionCapsGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            Self::reset_caps(session, self.wait.take(), self.pipelined.take());
+        }
+    }
+}
+
 /// Trace line for an rpcmem allocation made on a request's path (under
 /// `CERA_HEXAGON_TRACE_PASS`).
 pub(super) fn trace_alloc(what: &str, bytes: usize, started: std::time::Instant) {
@@ -313,12 +394,14 @@ impl EncoderShape {
         }
         let m = n_real.max(ENCODER_MIN_ROWS);
         // The padding rows also write their K/V, so the cache needs their slots.
-        let slots = start_pos + m;
+        let Some(slots) = start_pos.checked_add(m) else {
+            return Err(crate::model::context_overflow_error(
+                max_seq_len,
+                usize::MAX,
+            ));
+        };
         if slots > max_seq_len {
-            return Err(CeraError::ContextOverflow {
-                max_seq_len: max_seq_len as u32,
-                by: (slots - max_seq_len) as u32,
-            });
+            return Err(crate::model::context_overflow_error(max_seq_len, slots));
         }
         Ok(Self {
             start_pos,
@@ -397,17 +480,19 @@ pub(super) fn plan_pass(
         return EncoderShape::plan(start_pos, n_real, max_seq_len).map(PassPlan::Single);
     }
     if n_real > ENCODER_MAX_PASS_ROWS {
-        return Err(CeraError::ContextOverflow {
-            max_seq_len: ENCODER_MAX_PASS_ROWS as u32,
-            by: (n_real - ENCODER_MAX_PASS_ROWS) as u32,
-        });
+        return Err(crate::model::context_overflow_error(
+            ENCODER_MAX_PASS_ROWS,
+            n_real,
+        ));
     }
-    let slots = start_pos + n_real;
+    let Some(slots) = start_pos.checked_add(n_real) else {
+        return Err(crate::model::context_overflow_error(
+            max_seq_len,
+            usize::MAX,
+        ));
+    };
     if slots > max_seq_len {
-        return Err(CeraError::ContextOverflow {
-            max_seq_len: max_seq_len as u32,
-            by: (slots - max_seq_len) as u32,
-        });
+        return Err(crate::model::context_overflow_error(max_seq_len, slots));
     }
     Ok(PassPlan::Long(LongPlan {
         start_pos,
@@ -746,16 +831,24 @@ impl HexagonLfmModel {
         }
     }
 
-    /// Queue-session settings of a pass whose smallest chunk is `min_rows`: the
-    /// same flush policy as the causal prefill chunk (see `PREFILL_MAX_ROWS` and
-    /// `MAX_TENSORS_PER_FLUSH` for why). The caller resets it on every path.
-    fn set_encoder_flush_policy(&self, session: &mut HexagonQueueSession, min_rows: usize) {
-        session.set_max_ops_per_flush(if min_rows < SMALL_M_FLUSH_CAP_ROWS {
+    /// Queue-session settings of a pass whose smallest chunk is `min_rows` and
+    /// wait policy reflects `wait_rows`: the same flush policy as the causal
+    /// prefill chunk (see `PREFILL_MAX_ROWS` and `MAX_TENSORS_PER_FLUSH` for
+    /// why). The returned RAII guard resets flush caps, poll mode, and
+    /// pipelined mode on `restore()` or unwind.
+    fn begin_encoder_session<'a>(
+        &self,
+        session: &'a mut HexagonQueueSession,
+        min_rows: usize,
+        wait_rows: usize,
+    ) -> QueueSessionCapsGuard<'a> {
+        let max_ops = if min_rows < SMALL_M_FLUSH_CAP_ROWS {
             Some(MAX_OPS_PER_FLUSH)
         } else {
             None
-        });
-        session.set_max_tensors_per_flush(self.encoder_batch_tensor_cap);
+        };
+        QueueSessionCapsGuard::new(session, max_ops, self.encoder_batch_tensor_cap)
+            .with_encoder(PassWait::for_rows(wait_rows), pipeline_enabled())
     }
 
     /// The single-chunk pass: every row in one padded block (the pass up to
@@ -844,10 +937,7 @@ impl HexagonLfmModel {
         let session = device.queue_session_mut();
         session.drop_pending_batch();
         let dispatches_before = session.dispatch_attempts();
-        self.set_encoder_flush_policy(session, m);
-        let wait = PassWait::for_rows(m);
-        let polled = wait.begin(session);
-        let piped = session.set_pipelined(pipeline_enabled());
+        let mut session = self.begin_encoder_session(session, m, m);
 
         let save_state = capture == Capture::Prefix;
         let final_normed = if self.layers.len().is_multiple_of(2) {
@@ -856,6 +946,7 @@ impl HexagonLfmModel {
             so.normed_b
         };
         let run_res = (|| -> Result<(), CeraError> {
+            let session = &mut *session;
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let (cur_act, next_act, cur_normed) = self.layer_buffers(layer_idx);
                 match layer {
@@ -919,10 +1010,7 @@ impl HexagonLfmModel {
             })?;
             Ok(())
         })();
-        session.set_max_ops_per_flush(None);
-        session.set_max_tensors_per_flush(None);
-        PassWait::restore(session, polled);
-        session.set_pipelined(piped);
+        let session = session.restore();
         // Whatever a failed pass left in flight still answers: read it, so the next pass
         // starts with an idle queue.
         let run_res = run_res.and_then(|()| session.drain());
@@ -1090,13 +1178,11 @@ impl HexagonLfmModel {
         let session = device.queue_session_mut();
         session.drop_pending_batch();
         let dispatches_before = session.dispatch_attempts();
-        self.set_encoder_flush_policy(session, chunk_min);
-        let wait = PassWait::for_rows(n);
-        let polled = wait.begin(session);
-        let piped = session.set_pipelined(pipeline_enabled());
+        let mut session = self.begin_encoder_session(session, chunk_min, n);
 
         let save_state = capture == Capture::Prefix;
         let run_res = (|| -> Result<(), CeraError> {
+            let session = &mut *session;
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let (cur_act, next_act, cur_normed) = self.layer_buffers(layer_idx);
                 let res_at = |c: &LongChunk| lay.res + c.first * row;
@@ -1229,10 +1315,7 @@ impl HexagonLfmModel {
             })?;
             Ok(())
         })();
-        session.set_max_ops_per_flush(None);
-        session.set_max_tensors_per_flush(None);
-        PassWait::restore(session, polled);
-        session.set_pipelined(piped);
+        let session = session.restore();
         // Whatever a failed pass left in flight still answers: read it, so the next pass
         // starts with an idle queue.
         let run_res = run_res.and_then(|()| session.drain());
@@ -1296,6 +1379,12 @@ impl HexagonLfmModel {
     ) -> Result<MutexGuard<'_, Option<RpcmemBuffer>>, CeraError> {
         let mut guard = self.encoder_long.lock().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref().is_none_or(|b| b.size() < bytes) {
+            if guard.is_some() && session.outstanding_batches() > 0 {
+                return Err(CeraError::Backend(
+                    "cannot replace NPU encoder long buffer while a DSP batch is still in flight"
+                        .to_string(),
+                ));
+            }
             if let Some(old) = guard.take() {
                 session.release_dsp_reference(&old);
             }

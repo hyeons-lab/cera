@@ -255,12 +255,12 @@ pub fn configure_thread_pool() -> usize {
     1
 }
 
+#[cfg(not(target_arch = "aarch64"))]
+use crate::quant::vec_dot_q6_k_f32;
 use crate::quant::{
-    BlockQ4_0, BlockQ4_1, BlockQ4KM, BlockQ5K, BlockQ8_0, f16_to_f32, vec_dot_q4_0_f32,
+    BlockQ4_0, BlockQ4_1, BlockQ4KM, BlockQ5K, BlockQ6K, BlockQ8_0, f16_to_f32, vec_dot_q4_0_f32,
     vec_dot_q4_1_f32, vec_dot_q4_k_m_f32, vec_dot_q5_k_f32, vec_dot_q8_0_f32,
 };
-#[cfg(not(target_arch = "aarch64"))]
-use crate::quant::{BlockQ6K, vec_dot_q6_k_f32};
 use crate::tensor::DType;
 use std::mem::size_of;
 
@@ -280,9 +280,21 @@ use std::mem::size_of;
 /// pre-zeroed (or pre-filled with a broadcast bias if you want to
 /// fold the bias-add into the gemm).
 pub fn matmul_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize) {
-    debug_assert_eq!(a.len(), m * k);
-    debug_assert_eq!(b.len(), k * n);
-    debug_assert_eq!(c.len(), m * n);
+    assert_eq!(
+        a.len(),
+        m.checked_mul(k).expect("matmul_f32: a size overflow"),
+        "matmul_f32: a length mismatch"
+    );
+    assert_eq!(
+        b.len(),
+        k.checked_mul(n).expect("matmul_f32: b size overflow"),
+        "matmul_f32: b length mismatch"
+    );
+    assert_eq!(
+        c.len(),
+        m.checked_mul(n).expect("matmul_f32: c size overflow"),
+        "matmul_f32: c length mismatch"
+    );
 
     for i in 0..m {
         for p in 0..k {
@@ -294,17 +306,58 @@ pub fn matmul_f32(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: us
     }
 }
 
+/// Release-enforced bounds check for quantized matmul dispatchers.
+#[allow(clippy::too_many_arguments)]
+fn assert_matmul_quant_bounds(
+    fn_name: &str,
+    block_elems: usize,
+    block_bytes: usize,
+    a_len: usize,
+    b_len: usize,
+    c_len: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> (usize, usize) {
+    assert!(
+        k.is_multiple_of(block_elems),
+        "{fn_name}: k ({k}) must be a multiple of {block_elems}"
+    );
+    let blocks_per_row = k / block_elems;
+    let bytes_per_row = blocks_per_row
+        .checked_mul(block_bytes)
+        .unwrap_or_else(|| panic!("{fn_name}: row byte size overflow"));
+    let a_need = m
+        .checked_mul(bytes_per_row)
+        .unwrap_or_else(|| panic!("{fn_name}: a_quant size overflow"));
+    let b_need = k
+        .checked_mul(n)
+        .unwrap_or_else(|| panic!("{fn_name}: b size overflow"));
+    let c_need = m
+        .checked_mul(n)
+        .unwrap_or_else(|| panic!("{fn_name}: c size overflow"));
+    assert_eq!(a_len, a_need, "{fn_name}: a_quant length mismatch");
+    assert_eq!(b_len, b_need, "{fn_name}: b length mismatch");
+    assert_eq!(c_len, c_need, "{fn_name}: c length mismatch");
+    (blocks_per_row, bytes_per_row)
+}
+
 /// Quantized Q4_0 × f32 matmul: `C[m,n] = dequant(A_q4_0)[m,k] * B[k,n]`.
 ///
 /// `a_quant` is raw Q4_0 bytes, row-major with `m` rows of `k` elements each.
 /// Each row is k/32 blocks of 18 bytes.
 pub fn matmul_q4_0_f32(a_quant: &[u8], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize) {
-    debug_assert_eq!(k % 32, 0);
-    let blocks_per_row = k / 32;
-    let bytes_per_row = blocks_per_row * size_of::<BlockQ4_0>();
-    debug_assert_eq!(a_quant.len(), m * bytes_per_row);
-    debug_assert_eq!(b.len(), k * n);
-    debug_assert_eq!(c.len(), m * n);
+    let (blocks_per_row, bytes_per_row) = assert_matmul_quant_bounds(
+        "matmul_q4_0_f32",
+        32,
+        size_of::<BlockQ4_0>(),
+        a_quant.len(),
+        b.len(),
+        c.len(),
+        m,
+        n,
+        k,
+    );
 
     for i in 0..m {
         let row_start = i * bytes_per_row;
@@ -327,12 +380,17 @@ pub fn matmul_q4_0_f32(a_quant: &[u8], b: &[f32], c: &mut [f32], m: usize, n: us
 /// `a_quant` is raw Q8_0 bytes, row-major with `m` rows of `k` elements each.
 /// Each row is k/32 blocks of 34 bytes.
 pub fn matmul_q8_0_f32(a_quant: &[u8], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize) {
-    debug_assert_eq!(k % 32, 0);
-    let blocks_per_row = k / 32;
-    let bytes_per_row = blocks_per_row * size_of::<BlockQ8_0>();
-    debug_assert_eq!(a_quant.len(), m * bytes_per_row);
-    debug_assert_eq!(b.len(), k * n);
-    debug_assert_eq!(c.len(), m * n);
+    let (blocks_per_row, bytes_per_row) = assert_matmul_quant_bounds(
+        "matmul_q8_0_f32",
+        32,
+        size_of::<BlockQ8_0>(),
+        a_quant.len(),
+        b.len(),
+        c.len(),
+        m,
+        n,
+        k,
+    );
 
     for i in 0..m {
         let row_start = i * bytes_per_row;
@@ -356,12 +414,17 @@ pub fn matmul_q8_0_f32(a_quant: &[u8], b: &[f32], c: &mut [f32], m: usize, n: us
 /// `a_quant` is raw Q4_K_M bytes, row-major with `m` rows of `k` elements each.
 /// Each row is k/256 blocks of 144 bytes.
 pub fn matmul_q4km_f32(a_quant: &[u8], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize) {
-    debug_assert_eq!(k % 256, 0);
-    let blocks_per_row = k / 256;
-    let bytes_per_row = blocks_per_row * size_of::<BlockQ4KM>();
-    debug_assert_eq!(a_quant.len(), m * bytes_per_row);
-    debug_assert_eq!(b.len(), k * n);
-    debug_assert_eq!(c.len(), m * n);
+    let (blocks_per_row, bytes_per_row) = assert_matmul_quant_bounds(
+        "matmul_q4km_f32",
+        256,
+        size_of::<BlockQ4KM>(),
+        a_quant.len(),
+        b.len(),
+        c.len(),
+        m,
+        n,
+        k,
+    );
 
     for i in 0..m {
         let row_start = i * bytes_per_row;
@@ -1169,16 +1232,22 @@ pub fn gemv_q4_0_f32(
     q8_scales: &mut Vec<f32>,
     q8_quants: &mut Vec<i8>,
 ) {
-    debug_assert_eq!(x.len(), k);
-    debug_assert_eq!(y.len(), m);
-    debug_assert_eq!(k % 32, 0, "Q4_0 GEMV: k must be divisible by 32");
-
-    let blocks_per_row = k / 32;
-    let row_bytes = blocks_per_row * size_of::<BlockQ4_0>();
-    debug_assert_eq!(a_quant.len(), m * row_bytes);
+    let (blocks_per_row, need_bytes) = assert_gemv_quant_bounds(
+        "gemv_q4_0_f32",
+        32,
+        size_of::<BlockQ4_0>(),
+        a_quant.len(),
+        x.len(),
+        y.len(),
+        m,
+        k,
+    );
+    let a_quant = &a_quant[..need_bytes];
+    let y = &mut y[..m];
 
     #[cfg(target_arch = "aarch64")]
     {
+        let _ = blocks_per_row;
         unsafe {
             crate::backend::simd::neon::gemv_q4_0_f32_neon(
                 a_quant, x, y, m, k, q8_scales, q8_quants,
@@ -1188,6 +1257,7 @@ pub fn gemv_q4_0_f32(
 
     #[cfg(not(target_arch = "aarch64"))]
     {
+        let row_bytes = blocks_per_row * size_of::<BlockQ4_0>();
         // x86 int8: quantize the activation to Q8_0 once, then keep the whole
         // dot product in int8 instead of widening every weight to f32 —
         // `dpbusd` on the VNNI arm, the `maddubs` emulation on the AVX2 one.
@@ -1550,40 +1620,154 @@ pub fn int8_gemm_available() -> bool {
 // win is amortizing the removed reduction across prefill columns; decode (n=1)
 // is dispatch-bound and keeps the standard mmap layout.
 
-/// Repack `m x k` standard Q4_0 weight rows into the 8-row-interleaved layout
-/// consumed by `gemm_q4_0_8x8_q8_0`, plus the per-(super-row, block) f32 row
-/// scales. Requires `m % 8 == 0` and `k % 32 == 0` (see [`q4_0_repack_supported`]).
+/// Validate alignment, source byte extent, and overflow-checked repack output
+/// counts for a caller's `(m, k)` matrix, returning `(nb_src, nb_sub, sr_count,
+/// packed_len, scales_len)`.
+#[allow(dead_code)]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn checked_repack_sizes(
+    fn_name: &str,
+    m: usize,
+    m_align: usize,
+    k: usize,
+    k_align: usize,
+    sub_elems: usize,
+    src_len: usize,
+    src_bsz: usize,
+    pack_per_blk: usize,
+    scale_per_blk: usize,
+) -> (usize, usize, usize, usize, usize) {
+    assert!(
+        m.is_multiple_of(m_align),
+        "{fn_name}: m must be a multiple of {m_align}"
+    );
+    assert!(
+        k.is_multiple_of(k_align),
+        "{fn_name}: k must be a multiple of {k_align}"
+    );
+    let nb_src = k / k_align;
+    let src_need = m
+        .checked_mul(nb_src)
+        .and_then(|blocks| blocks.checked_mul(src_bsz))
+        .unwrap_or_else(|| panic!("{fn_name}: src size overflow for {m}x{k}"));
+    assert_eq!(
+        src_len, src_need,
+        "{fn_name}: src is {src_len} bytes, need {src_need} for {m}x{k}"
+    );
+    let sr_count = m / m_align;
+    let nb_sub = k / sub_elems;
+    let sr_nb = sr_count
+        .checked_mul(nb_sub)
+        .unwrap_or_else(|| panic!("{fn_name}: block grid overflow"));
+    let packed_len = sr_nb
+        .checked_mul(pack_per_blk)
+        .unwrap_or_else(|| panic!("{fn_name}: packed byte overflow"));
+    let scales_len = sr_nb
+        .checked_mul(scale_per_blk)
+        .unwrap_or_else(|| panic!("{fn_name}: scale count overflow"));
+    (nb_src, nb_sub, sr_count, packed_len, scales_len)
+}
+
+/// Validates alignment and checked byte/scale counts for a repacked weight matrix.
+#[allow(dead_code)]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn checked_repacked_weight_counts(
+    fn_name: &str,
+    m: usize,
+    m_align: usize,
+    k: usize,
+    k_align: usize,
+    blk_elems: usize,
+    pack_per_blk: usize,
+    scale_per_blk: usize,
+) -> (usize, usize) {
+    assert!(
+        k.is_multiple_of(k_align) && m.is_multiple_of(m_align),
+        "{fn_name}: need k%{k_align}==0 and m%{m_align}==0, got m={m} k={k}"
+    );
+    let sr_nb = (m / m_align)
+        .checked_mul(k / blk_elems)
+        .unwrap_or_else(|| panic!("{fn_name}: block grid overflow"));
+    let expected_packed = sr_nb
+        .checked_mul(pack_per_blk)
+        .unwrap_or_else(|| panic!("{fn_name}: packed byte overflow"));
+    let expected_scales = sr_nb
+        .checked_mul(scale_per_blk)
+        .unwrap_or_else(|| panic!("{fn_name}: scale count overflow"));
+    (expected_packed, expected_scales)
+}
+
+/// Validates prequantized activation and output buffer bounds before repacked GEMM dispatch.
+#[allow(dead_code)]
+#[inline]
+fn assert_preq_gemm_buffers(
+    fn_name: &str,
+    m: usize,
+    n: usize,
+    k: usize,
+    b_scales: &[f32],
+    b_quants: &[i8],
+    out: &[f32],
+) -> (usize, usize, usize) {
+    let nb = k / 32;
+    let b_scales_need = n
+        .checked_mul(nb)
+        .unwrap_or_else(|| panic!("{fn_name}: b_scales overflow"));
+    let b_quants_need = n
+        .checked_mul(k)
+        .unwrap_or_else(|| panic!("{fn_name}: b_quants overflow"));
+    let out_need = m
+        .checked_mul(n)
+        .unwrap_or_else(|| panic!("{fn_name}: out overflow"));
+    assert!(
+        b_quants.len() >= b_quants_need && b_scales.len() >= b_scales_need && out.len() == out_need,
+        "{fn_name}: activation/output buffers wrong for {m}x{n}x{k}"
+    );
+    (nb, b_scales_need, b_quants_need)
+}
+
+/// Validates float activation and output buffer lengths before repacked GEMM dispatch.
+#[allow(dead_code)]
+#[inline]
+fn assert_f32_gemm_buffers(
+    fn_name: &str,
+    m: usize,
+    n: usize,
+    k: usize,
+    x_len: usize,
+    out_len: usize,
+) {
+    let x_need = n
+        .checked_mul(k)
+        .unwrap_or_else(|| panic!("{fn_name}: x overflow"));
+    let out_need = m
+        .checked_mul(n)
+        .unwrap_or_else(|| panic!("{fn_name}: out overflow"));
+    assert!(
+        x_len >= x_need && out_len == out_need,
+        "{fn_name}: activation/output buffers wrong for {m}x{n}x{k}"
+    );
+}
+
+/// Repack `m x k` standard Q4_0 weight rows into the 8-row-interleaved `i8`
+/// layout consumed by `aarch64` `gemm_q4_0_8x8_q8_0`, plus the per-(super-row,
+/// block) f32 row scales. Requires `m % 8 == 0` and `k % 32 == 0` (see
+/// [`q4_0_repack_supported`]).
 ///
-/// Returns `(packed, scales)`. In `packed`, byte `i` of k-group `g`'s 16 bytes
-/// (at `(sr*nb + b)*128 + g*16 + i`) holds row `8*sr + i/4` in its low nibble
-/// and row `8*sr + 4 + i/4` in its high nibble, both at k-element `4*g + i%4` —
-/// exactly what the kernel's low/high nibble unpack reassembles into a
-/// lane-per-row weight vector. `scales[(sr*nb + b)*8 + r]` is row `8*sr + r`'s
-/// f32 scale for block `b`. The *nibble* footprint is unchanged — 128 bytes per
-/// super-row block (8× a `BlockQ4_0`'s 16 `qs` bytes).
+/// Returns `(packed, scales)`. In `packed`, each super-row block occupies 256
+/// pre-decoded `i8` bytes (two 4-row halves across eight 4-element k-groups)
+/// and `scales[(sr * nb + b) * 8 + r]` holds row `8 * sr + r`'s f32 scale for
+/// block `b`.
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(has_blas, allow(dead_code))]
 pub(crate) fn repack_q4_0_8x8(src: &[u8], m: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
-    assert!(
-        m.is_multiple_of(8),
-        "repack_q4_0_8x8: m must be a multiple of 8"
-    );
-    assert!(
-        k.is_multiple_of(32),
-        "repack_q4_0_8x8: k must be a multiple of 32"
-    );
-    let nb = k / 32;
     let bsz = size_of::<crate::quant::BlockQ4_0>();
-    assert_eq!(
-        src.len(),
-        m * nb * bsz,
-        "repack_q4_0_8x8: src is {} bytes, need {} for {m}x{k}",
-        src.len(),
-        m * nb * bsz,
-    );
-    let sr_count = m / 8;
-    let mut packed = vec![0u8; sr_count * nb * 256];
-    let mut scales = vec![0.0f32; sr_count * nb * 8];
+    let (nb, _, sr_count, packed_len, scales_len) =
+        checked_repack_sizes("repack_q4_0_8x8", m, 8, k, 32, 32, src.len(), bsz, 256, 8);
+    let mut packed = vec![0u8; packed_len];
+    let mut scales = vec![0.0f32; scales_len];
 
     let nibble = |row: usize, b: usize, e: usize| -> i8 {
         let qs = (row * nb + b) * bsz + 2;
@@ -1636,26 +1820,21 @@ pub(crate) fn repack_q4_0_8x8(src: &[u8], m: usize, k: usize) -> (Vec<u8>, Vec<f
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[cfg_attr(has_blas, allow(dead_code))]
 pub(crate) fn repack_q4_0_smmla_8x8(src: &[u8], m: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
-    assert!(
-        m.is_multiple_of(8),
-        "repack_q4_0_smmla_8x8: m must be a multiple of 8"
-    );
-    assert!(
-        k.is_multiple_of(32),
-        "repack_q4_0_smmla_8x8: k must be a multiple of 32"
-    );
-    let nb = k / 32;
     let bsz = size_of::<crate::quant::BlockQ4_0>();
-    assert_eq!(
+    let (nb, _, sr_count, packed_len, scales_len) = checked_repack_sizes(
+        "repack_q4_0_smmla_8x8",
+        m,
+        8,
+        k,
+        32,
+        32,
         src.len(),
-        m * nb * bsz,
-        "repack_q4_0_smmla_8x8: src is {} bytes, need {} for {m}x{k}",
-        src.len(),
-        m * nb * bsz,
+        bsz,
+        256,
+        8,
     );
-    let sr_count = m / 8;
-    let mut packed = vec![0u8; sr_count * nb * 256];
-    let mut scales = vec![0.0f32; sr_count * nb * 8];
+    let mut packed = vec![0u8; packed_len];
+    let mut scales = vec![0.0f32; scales_len];
 
     let nibble = |row: usize, b: usize, e: usize| -> i8 {
         let qs = (row * nb + b) * bsz + 2;
@@ -1709,18 +1888,21 @@ pub(crate) fn repack_q8_0_smmla_8x8(src: &[u8], m: usize, k: usize) -> (Vec<u8>,
         k > 0 && k.is_multiple_of(32),
         "repack_q8_0_smmla_8x8: k must be a positive multiple of 32"
     );
-    let nb = k / 32;
     let bsz = size_of::<crate::quant::BlockQ8_0>();
-    assert_eq!(
+    let (nb, _, _sr_count, packed_len, scales_len) = checked_repack_sizes(
+        "repack_q8_0_smmla_8x8",
+        m,
+        8,
+        k,
+        32,
+        32,
         src.len(),
-        m * nb * bsz,
-        "repack_q8_0_smmla_8x8: src is {} bytes, need {} for {m}x{k}",
-        src.len(),
-        m * nb * bsz,
+        bsz,
+        256,
+        8,
     );
-    let sr_count = m / 8;
-    let mut packed = vec![0u8; sr_count * nb * 256];
-    let mut scales = vec![0.0f32; sr_count * nb * 8];
+    let mut packed = vec![0u8; packed_len];
+    let mut scales = vec![0.0f32; scales_len];
 
     let one_super_row = |sr: usize, packed: &mut [u8], scales: &mut [f32]| {
         for b in 0..nb {
@@ -1854,17 +2036,20 @@ pub fn repack_q4_0_dec4(src: &[u8], m: usize, k: usize) -> Vec<u8> {
         k > 0 && k.is_multiple_of(32),
         "repack_q4_0_dec4: k must be a positive multiple of 32"
     );
-    let nb = k / 32;
     let bsz = size_of::<crate::quant::BlockQ4_0>();
-    assert_eq!(
+    let (nb, _, _groups, out_len, _) = checked_repack_sizes(
+        "repack_q4_0_dec4",
+        m,
+        4,
+        k,
+        32,
+        32,
         src.len(),
-        m * nb * bsz,
-        "repack_q4_0_dec4: src is {} bytes, need {} for {m}x{k}",
-        src.len(),
-        m * nb * bsz,
+        bsz,
+        Q4_0_DEC4_RECORD,
+        0,
     );
-    let groups = m / 4;
-    let mut out = vec![0u8; groups * nb * Q4_0_DEC4_RECORD];
+    let mut out = vec![0u8; out_len];
     let one_group = |g: usize, dst: &mut [u8]| {
         for b in 0..nb {
             let rec = &mut dst[b * Q4_0_DEC4_RECORD..(b + 1) * Q4_0_DEC4_RECORD];
@@ -1896,26 +2081,11 @@ pub fn repack_q4_0_dec4(src: &[u8], m: usize, k: usize) -> Vec<u8> {
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(has_blas, allow(dead_code))]
 pub(crate) fn repack_q4_0_8x8(src: &[u8], m: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
-    assert!(
-        m.is_multiple_of(8),
-        "repack_q4_0_8x8: m must be a multiple of 8"
-    );
-    assert!(
-        k.is_multiple_of(32),
-        "repack_q4_0_8x8: k must be a multiple of 32"
-    );
-    let nb = k / 32;
     let bsz = size_of::<crate::quant::BlockQ4_0>();
-    assert_eq!(
-        src.len(),
-        m * nb * bsz,
-        "repack_q4_0_8x8: src is {} bytes, need {} for {m}x{k}",
-        src.len(),
-        m * nb * bsz,
-    );
-    let sr_count = m / 8;
-    let mut packed = vec![0u8; sr_count * nb * 128];
-    let mut scales = vec![0.0f32; sr_count * nb * 8];
+    let (nb, _, sr_count, packed_len, scales_len) =
+        checked_repack_sizes("repack_q4_0_8x8", m, 8, k, 32, 32, src.len(), bsz, 128, 8);
+    let mut packed = vec![0u8; packed_len];
+    let mut scales = vec![0.0f32; scales_len];
     let nibble = |row: usize, b: usize, e: usize| -> u8 {
         let qs = (row * nb + b) * bsz + 2;
         if e < 16 {
@@ -1963,27 +2133,21 @@ pub(crate) fn q4_0_repack_supported(m: usize, k: usize) -> bool {
 /// for zero-permute AVX-512 VNNI (`w0 = raw & 0xF`, `w1 = (raw >> 4) & 0xF`) and hardware `vcvtph2ps`.
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
 pub(crate) fn repack_q4_0_lin16(src: &[u8], m: usize, k: usize) -> (Vec<u8>, Vec<u16>) {
-    assert!(
-        m.is_multiple_of(16),
-        "repack_q4_0_lin16: m must be a multiple of 16"
-    );
-    assert!(
-        k.is_multiple_of(32),
-        "repack_q4_0_lin16: k must be a multiple of 32"
-    );
-    let nb = k / 32;
     let blk_bytes = std::mem::size_of::<crate::quant::BlockQ4_0>();
-    let expected = m * nb * blk_bytes;
-    assert_eq!(
+    let (nb, _, sr_count, packed_len, scales_len) = checked_repack_sizes(
+        "repack_q4_0_lin16",
+        m,
+        16,
+        k,
+        32,
+        32,
         src.len(),
-        expected,
-        "repack_q4_0_lin16: src is {} bytes, need {} for {m}x{k}",
-        src.len(),
-        expected
+        blk_bytes,
+        256,
+        16,
     );
-    let sr_count = m / 16;
-    let mut packed = vec![0u8; sr_count * nb * 256];
-    let mut scales_f16 = vec![0u16; sr_count * nb * 16];
+    let mut packed = vec![0u8; packed_len];
+    let mut scales_f16 = vec![0u16; scales_len];
     for sr in 0..sr_count {
         for block in 0..nb {
             let p_base = (sr * nb + block) * 256;
@@ -2028,17 +2192,35 @@ pub(crate) fn gemm_preq_repacked_q4_0_lin16_colmajor_dispatch(
     n: usize,
     k: usize,
 ) -> bool {
-    let _ = (packed, scales_f16, b_scales, b_quants, &out, m, n, k);
+    let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+        "gemm_preq_repacked_q4_0_lin16_colmajor_dispatch",
+        m,
+        16,
+        k,
+        32,
+        32,
+        256,
+        16,
+    );
+    assert!(
+        packed.len() >= expected_packed && scales_f16.len() >= expected_scales,
+        "gemm_preq_repacked_q4_0_lin16_colmajor_dispatch: repacked weights too small for {m}x{k}"
+    );
+    let (_nb, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q4_0_lin16_colmajor_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
+    );
     #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
-    if avx512_vnni_lin16_available() && m.is_multiple_of(16) && k.is_multiple_of(32) {
-        let nb = k / 32;
-        assert!(
-            packed.len() >= (m / 16) * nb * 256
-                && scales_f16.len() >= (m / 16) * nb * 16
-                && b_quants.len() >= n * k
-                && b_scales.len() >= n * nb
-                && out.len() == m * n
-        );
+    if avx512_vnni_lin16_available() {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         unsafe {
             crate::backend::simd::avx512_vnni::gemm_q4_0_lin16_colmajor_zmm(
                 packed, scales_f16, b_scales, b_quants, out, m, n, k,
@@ -2046,6 +2228,7 @@ pub(crate) fn gemm_preq_repacked_q4_0_lin16_colmajor_dispatch(
         }
         return true;
     }
+    let _ = (b_scales_need, b_quants_need);
     false
 }
 
@@ -2062,17 +2245,35 @@ pub(crate) fn gemm_preq_repacked_q4_0_lin16_rowmajor_dispatch(
     m: usize,
     k: usize,
 ) -> bool {
-    let _ = (packed, scales_f16, b_scales, b_quants, &out, n, m, k);
+    let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+        "gemm_preq_repacked_q4_0_lin16_rowmajor_dispatch",
+        m,
+        16,
+        k,
+        32,
+        32,
+        256,
+        16,
+    );
+    assert!(
+        packed.len() >= expected_packed && scales_f16.len() >= expected_scales,
+        "gemm_preq_repacked_q4_0_lin16_rowmajor_dispatch: repacked weights too small for {m}x{k}"
+    );
+    let (_nb, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q4_0_lin16_rowmajor_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
+    );
     #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
-    if avx512_vnni_lin16_available() && m.is_multiple_of(16) && k.is_multiple_of(32) {
-        let nb = k / 32;
-        assert!(
-            packed.len() >= (m / 16) * nb * 256
-                && scales_f16.len() >= (m / 16) * nb * 16
-                && b_quants.len() >= n * k
-                && b_scales.len() >= n * nb
-                && out.len() == m * n
-        );
+    if avx512_vnni_lin16_available() {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         unsafe {
             crate::backend::simd::avx512_vnni::gemm_q4_0_lin16_rowmajor_zmm(
                 packed, scales_f16, b_scales, b_quants, out, n, m, k,
@@ -2080,6 +2281,7 @@ pub(crate) fn gemm_preq_repacked_q4_0_lin16_rowmajor_dispatch(
         }
         return true;
     }
+    let _ = (b_scales_need, b_quants_need);
     false
 }
 
@@ -2098,30 +2300,38 @@ pub(crate) fn gemm_preq_repacked_q4_0_lin16_gate_up_silu_dispatch(
     n: usize,
     k: usize,
 ) -> bool {
-    let _ = (
-        gate_packed,
-        gate_scales_f16,
-        up_packed,
-        up_scales_f16,
-        b_scales,
-        b_quants,
-        &out,
+    let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+        "gemm_preq_repacked_q4_0_lin16_gate_up_silu_dispatch",
+        m,
+        16,
+        k,
+        32,
+        32,
+        256,
+        16,
+    );
+    assert!(
+        gate_packed.len() >= expected_packed
+            && up_packed.len() >= expected_packed
+            && gate_scales_f16.len() >= expected_scales
+            && up_scales_f16.len() >= expected_scales,
+        "gemm_preq_repacked_q4_0_lin16_gate_up_silu_dispatch: repacked weights too small for {m}x{k}"
+    );
+    let (_nb, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q4_0_lin16_gate_up_silu_dispatch",
         m,
         n,
         k,
+        b_scales,
+        b_quants,
+        out,
     );
     #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
-    if avx512_vnni_lin16_available() && m.is_multiple_of(16) && k.is_multiple_of(32) {
-        let nb = k / 32;
-        assert!(
-            gate_packed.len() >= (m / 16) * nb * 256
-                && up_packed.len() >= (m / 16) * nb * 256
-                && gate_scales_f16.len() >= (m / 16) * nb * 16
-                && up_scales_f16.len() >= (m / 16) * nb * 16
-                && b_quants.len() >= n * k
-                && b_scales.len() >= n * nb
-                && out.len() == m * n
-        );
+    if avx512_vnni_lin16_available() {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         unsafe {
             crate::backend::simd::avx512_vnni::gemm_q4_0_lin16_gate_up_silu_rowmajor_zmm(
                 gate_packed,
@@ -2138,6 +2348,7 @@ pub(crate) fn gemm_preq_repacked_q4_0_lin16_gate_up_silu_dispatch(
         }
         return true;
     }
+    let _ = (b_scales_need, b_quants_need);
     false
 }
 
@@ -2154,16 +2365,33 @@ pub(crate) fn gemm_f32_repacked_q4_0_lin16_rowmajor_dispatch(
     m: usize,
     k: usize,
 ) -> bool {
-    let _ = (packed, scales_f16, x, &out, n, m, k);
+    let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+        "gemm_f32_repacked_q4_0_lin16_rowmajor_dispatch",
+        m,
+        16,
+        k,
+        32,
+        32,
+        256,
+        16,
+    );
+    assert!(
+        packed.len() >= expected_packed && scales_f16.len() >= expected_scales,
+        "gemm_f32_repacked_q4_0_lin16_rowmajor_dispatch: repacked weights too small for {m}x{k}"
+    );
+    assert_f32_gemm_buffers(
+        "gemm_f32_repacked_q4_0_lin16_rowmajor_dispatch",
+        m,
+        n,
+        k,
+        x.len(),
+        out.len(),
+    );
     #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
-    if avx512_vnni_lin16_available() && m.is_multiple_of(16) && k.is_multiple_of(32) {
-        let nb = k / 32;
-        assert!(
-            packed.len() >= (m / 16) * nb * 256
-                && scales_f16.len() >= (m / 16) * nb * 16
-                && x.len() >= n * k
-                && out.len() == m * n
-        );
+    if avx512_vnni_lin16_available() {
+        if m == 0 || n == 0 {
+            return true;
+        }
         unsafe {
             crate::backend::simd::avx512_vnni::gemm_f32_lin16_rowmajor_zmm(
                 packed, scales_f16, x, out, n, m, k,
@@ -2190,35 +2418,54 @@ pub(crate) fn gemm_f32_repacked_q4_0_lin16_pair_rowmajor_dispatch(
     n: usize,
     k: usize,
 ) -> bool {
-    let _ = (
-        packed_a,
-        scales_f16_a,
-        &out_a,
+    let (exp_pa, exp_sa) = checked_repacked_weight_counts(
+        "gemm_f32_repacked_q4_0_lin16_pair_rowmajor_dispatch",
         m_a,
-        packed_b,
-        scales_f16_b,
-        &out_b,
+        16,
+        k,
+        32,
+        32,
+        256,
+        16,
+    );
+    let (exp_pb, exp_sb) = checked_repacked_weight_counts(
+        "gemm_f32_repacked_q4_0_lin16_pair_rowmajor_dispatch",
         m_b,
-        x,
+        16,
+        k,
+        32,
+        32,
+        256,
+        16,
+    );
+    assert!(
+        packed_a.len() >= exp_pa
+            && scales_f16_a.len() >= exp_sa
+            && packed_b.len() >= exp_pb
+            && scales_f16_b.len() >= exp_sb,
+        "gemm_f32_repacked_q4_0_lin16_pair_rowmajor_dispatch: repacked weights too small"
+    );
+    assert_f32_gemm_buffers(
+        "gemm_f32_repacked_q4_0_lin16_pair_rowmajor_dispatch",
+        m_a,
         n,
         k,
+        x.len(),
+        out_a.len(),
+    );
+    assert_f32_gemm_buffers(
+        "gemm_f32_repacked_q4_0_lin16_pair_rowmajor_dispatch",
+        m_b,
+        n,
+        k,
+        x.len(),
+        out_b.len(),
     );
     #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
-    if avx512_vnni_lin16_available()
-        && m_a.is_multiple_of(16)
-        && m_b.is_multiple_of(16)
-        && k.is_multiple_of(32)
-    {
-        let nb = k / 32;
-        assert!(
-            packed_a.len() >= (m_a / 16) * nb * 256
-                && scales_f16_a.len() >= (m_a / 16) * nb * 16
-                && packed_b.len() >= (m_b / 16) * nb * 256
-                && scales_f16_b.len() >= (m_b / 16) * nb * 16
-                && x.len() >= n * k
-                && out_a.len() == m_a * n
-                && out_b.len() == m_b * n
-        );
+    if avx512_vnni_lin16_available() {
+        if n == 0 || (m_a == 0 && m_b == 0) {
+            return true;
+        }
         unsafe {
             crate::backend::simd::avx512_vnni::gemm_f32_lin16_pair_rowmajor_zmm(
                 packed_a,
@@ -2253,28 +2500,36 @@ pub(crate) fn gemm_f32_repacked_q4_0_lin16_gate_up_silu_dispatch(
     n: usize,
     k: usize,
 ) -> bool {
-    let _ = (
-        gate_packed,
-        gate_scales_f16,
-        up_packed,
-        up_scales_f16,
-        x,
-        &out,
+    let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+        "gemm_f32_repacked_q4_0_lin16_gate_up_silu_dispatch",
+        m,
+        16,
+        k,
+        32,
+        32,
+        256,
+        16,
+    );
+    assert!(
+        gate_packed.len() >= expected_packed
+            && up_packed.len() >= expected_packed
+            && gate_scales_f16.len() >= expected_scales
+            && up_scales_f16.len() >= expected_scales,
+        "gemm_f32_repacked_q4_0_lin16_gate_up_silu_dispatch: repacked weights too small for {m}x{k}"
+    );
+    assert_f32_gemm_buffers(
+        "gemm_f32_repacked_q4_0_lin16_gate_up_silu_dispatch",
         m,
         n,
         k,
+        x.len(),
+        out.len(),
     );
     #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
-    if avx512_vnni_lin16_available() && m.is_multiple_of(16) && k.is_multiple_of(32) {
-        let nb = k / 32;
-        assert!(
-            gate_packed.len() >= (m / 16) * nb * 256
-                && up_packed.len() >= (m / 16) * nb * 256
-                && gate_scales_f16.len() >= (m / 16) * nb * 16
-                && up_scales_f16.len() >= (m / 16) * nb * 16
-                && x.len() >= n * k
-                && out.len() == m * n
-        );
+    if avx512_vnni_lin16_available() {
+        if m == 0 || n == 0 {
+            return true;
+        }
         unsafe {
             crate::backend::simd::avx512_vnni::gemm_f32_lin16_gate_up_silu_rowmajor_zmm(
                 gate_packed,
@@ -2308,40 +2563,56 @@ pub(crate) fn gemm_preq_repacked_q4_0_dispatch(
     n: usize,
     k: usize,
 ) -> bool {
-    let nb = k / 32;
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(
-            k.is_multiple_of(32) && m.is_multiple_of(16),
-            "gemm_preq_repacked_q4_0_dispatch: need k%32==0 and m%16==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q4_0_dispatch",
+            m,
+            16,
+            k,
+            32,
+            32,
+            512,
+            16,
         );
-        let expected_bytes_per_block = 512;
         assert!(
-            packed.len() >= (m / 16) * nb * expected_bytes_per_block
-                && scales.len() >= (m / 16) * nb * 16,
+            packed.len() >= expected_packed && scales.len() >= expected_scales,
             "gemm_preq_repacked_q4_0_dispatch: repacked weights too small for {m}x{k}"
         );
     }
     #[cfg(target_arch = "x86_64")]
     {
-        assert!(
-            k.is_multiple_of(32) && m.is_multiple_of(8),
-            "gemm_preq_repacked_q4_0_dispatch: need k%32==0 and m%8==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q4_0_dispatch",
+            m,
+            8,
+            k,
+            32,
+            32,
+            128,
+            8,
         );
-        let expected_bytes_per_block = 128;
         assert!(
-            packed.len() >= (m / 8) * nb * expected_bytes_per_block
-                && scales.len() >= (m / 8) * nb * 8,
+            packed.len() >= expected_packed && scales.len() >= expected_scales,
             "gemm_preq_repacked_q4_0_dispatch: repacked weights too small for {m}x{k}"
         );
     }
-    assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb && out.len() == m * n,
-        "gemm_preq_repacked_q4_0_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
+    let (_nb, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q4_0_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
     );
+    let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
 
     #[cfg(target_arch = "aarch64")]
     if crate::backend::simd::neon::k_quant_gemm_available() {
+        if m == 0 || n == 0 {
+            return true;
+        }
         unsafe {
             crate::backend::simd::neon::gemm_q4_0_8x8_q8_0(
                 packed, scales, b_scales, b_quants, out, m, n, k,
@@ -2354,6 +2625,9 @@ pub(crate) fn gemm_preq_repacked_q4_0_dispatch(
     {
         #[cfg(feature = "avx512")]
         if vnni_int8_available() {
+            if m == 0 || n == 0 {
+                return true;
+            }
             unsafe {
                 crate::backend::simd::avx512_vnni::gemm_q4_0_8x8_q8_0_zmm(
                     packed, scales, b_scales, b_quants, out, m, n, k,
@@ -2362,6 +2636,9 @@ pub(crate) fn gemm_preq_repacked_q4_0_dispatch(
             return true;
         }
         if avx2_int8_available() {
+            if m == 0 || n == 0 {
+                return true;
+            }
             unsafe {
                 crate::backend::simd::avx2_int8::gemm_q4_0_8x8_q8_0(
                     packed, scales, b_scales, b_quants, out, m, n, k,
@@ -2386,40 +2663,56 @@ pub(crate) fn gemm_preq_repacked_q4_0_rowmajor_dispatch(
     m: usize,
     k: usize,
 ) -> bool {
-    let nb = k / 32;
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(
-            k.is_multiple_of(32) && m.is_multiple_of(8),
-            "gemm_preq_repacked_q4_0_rowmajor_dispatch: need k%32==0 and m%8==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q4_0_rowmajor_dispatch",
+            m,
+            8,
+            k,
+            32,
+            32,
+            256,
+            8,
         );
-        let expected_bytes_per_block = 256;
         assert!(
-            packed.len() >= (m / 8) * nb * expected_bytes_per_block
-                && scales.len() >= (m / 8) * nb * 8,
+            packed.len() >= expected_packed && scales.len() >= expected_scales,
             "gemm_preq_repacked_q4_0_rowmajor_dispatch: repacked weights too small for {m}x{k}"
         );
     }
     #[cfg(target_arch = "x86_64")]
     {
-        assert!(
-            k.is_multiple_of(32) && m.is_multiple_of(8),
-            "gemm_preq_repacked_q4_0_rowmajor_dispatch: need k%32==0 and m%8==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q4_0_rowmajor_dispatch",
+            m,
+            8,
+            k,
+            32,
+            32,
+            128,
+            8,
         );
-        let expected_bytes_per_block = 128;
         assert!(
-            packed.len() >= (m / 8) * nb * expected_bytes_per_block
-                && scales.len() >= (m / 8) * nb * 8,
+            packed.len() >= expected_packed && scales.len() >= expected_scales,
             "gemm_preq_repacked_q4_0_rowmajor_dispatch: repacked weights too small for {m}x{k}"
         );
     }
-    assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb && out.len() == m * n,
-        "gemm_preq_repacked_q4_0_rowmajor_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
+    let (_nb, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q4_0_rowmajor_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
     );
+    let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
 
     #[cfg(target_arch = "aarch64")]
     if crate::backend::simd::neon::k_quant_gemm_available() {
+        if m == 0 || n == 0 {
+            return true;
+        }
         unsafe {
             crate::backend::simd::neon::gemm_q4_0_8x8_q8_0_rowmajor(
                 packed, scales, b_scales, b_quants, out, n, m, k,
@@ -2432,6 +2725,9 @@ pub(crate) fn gemm_preq_repacked_q4_0_rowmajor_dispatch(
     {
         #[cfg(feature = "avx512")]
         if vnni_int8_available() {
+            if m == 0 || n == 0 {
+                return true;
+            }
             unsafe {
                 crate::backend::simd::avx512_vnni::gemm_q4_0_8x8_q8_0_rowmajor_zmm(
                     packed, scales, b_scales, b_quants, out, n, m, k,
@@ -2440,6 +2736,9 @@ pub(crate) fn gemm_preq_repacked_q4_0_rowmajor_dispatch(
             return true;
         }
         if avx2_int8_available() {
+            if m == 0 || n == 0 {
+                return true;
+            }
             unsafe {
                 crate::backend::simd::avx2_int8::gemm_q4_0_8x8_q8_0_rowmajor(
                     packed, scales, b_scales, b_quants, out, n, m, k,
@@ -2474,31 +2773,49 @@ pub fn gemm_preq_repacked_q4_0_gate_up_silu_dispatch(
             m.is_multiple_of(8) && k.is_multiple_of(32),
             "gemm_preq_repacked_q4_0_gate_up_silu_dispatch: m={m} must be %8 and k={k} must be %32"
         );
-        let sr_count = m / 8;
+        let sr_nb = (m / 8)
+            .checked_mul(nb)
+            .expect("gemm_preq_repacked_q4_0_gate_up_silu_dispatch: block grid overflow");
         #[cfg(target_arch = "aarch64")]
         let expected_bytes_per_block = 256;
         #[cfg(target_arch = "x86_64")]
         let expected_bytes_per_block = 128;
+        let expected_packed = sr_nb
+            .checked_mul(expected_bytes_per_block)
+            .expect("gemm_preq_repacked_q4_0_gate_up_silu_dispatch: packed byte overflow");
+        let expected_scales = sr_nb
+            .checked_mul(8)
+            .expect("gemm_preq_repacked_q4_0_gate_up_silu_dispatch: scale count overflow");
         assert_eq!(
             gate_packed.len(),
-            sr_count * nb * expected_bytes_per_block,
+            expected_packed,
             "gate packed bytes mismatch"
         );
-        assert_eq!(
-            up_packed.len(),
-            sr_count * nb * expected_bytes_per_block,
-            "up packed bytes mismatch"
-        );
-        assert_eq!(gate_scales.len(), sr_count * nb * 8, "gate scales mismatch");
-        assert_eq!(up_scales.len(), sr_count * nb * 8, "up scales mismatch");
+        assert_eq!(up_packed.len(), expected_packed, "up packed bytes mismatch");
+        assert_eq!(gate_scales.len(), expected_scales, "gate scales mismatch");
+        assert_eq!(up_scales.len(), expected_scales, "up scales mismatch");
     }
+    let b_scales_need = n
+        .checked_mul(nb)
+        .expect("gemm_preq_repacked_q4_0_gate_up_silu_dispatch: b_scales overflow");
+    let b_quants_need = n
+        .checked_mul(k)
+        .expect("gemm_preq_repacked_q4_0_gate_up_silu_dispatch: b_quants overflow");
+    let out_need = m
+        .checked_mul(n)
+        .expect("gemm_preq_repacked_q4_0_gate_up_silu_dispatch: out overflow");
     assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb && out.len() == m * n,
+        b_quants.len() >= b_quants_need && b_scales.len() >= b_scales_need && out.len() == out_need,
         "gemm_preq_repacked_q4_0_gate_up_silu_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
     );
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
 
     #[cfg(target_arch = "aarch64")]
     if crate::backend::simd::neon::k_quant_gemm_available() {
+        if m == 0 || n == 0 {
+            return true;
+        }
         unsafe {
             crate::backend::simd::neon::gemm_q4_0_gate_up_silu_rowmajor(
                 gate_packed,
@@ -2520,6 +2837,9 @@ pub fn gemm_preq_repacked_q4_0_gate_up_silu_dispatch(
     {
         #[cfg(feature = "avx512")]
         if vnni_int8_available() {
+            if m == 0 || n == 0 {
+                return true;
+            }
             unsafe {
                 crate::backend::simd::avx512_vnni::gemm_q4_0_gate_up_silu_rowmajor_zmm(
                     gate_packed,
@@ -2537,6 +2857,9 @@ pub fn gemm_preq_repacked_q4_0_gate_up_silu_dispatch(
             return true;
         }
         if avx2_int8_available() {
+            if m == 0 || n == 0 {
+                return true;
+            }
             unsafe {
                 crate::backend::simd::avx2_int8::gemm_q4_0_gate_up_silu_rowmajor(
                     gate_packed,
@@ -2593,7 +2916,10 @@ pub(crate) fn repack_q4_1_smmla_8x8(
         src.len() >= total_src_bytes,
         "repack_q4_1_smmla_8x8: weight too small"
     );
-    let mut q40 = Vec::with_capacity(total_blocks * Q40);
+    let q40_cap = total_blocks
+        .checked_mul(Q40)
+        .expect("repack_q4_1_smmla_8x8: q40 scratch overflow");
+    let mut q40 = Vec::with_capacity(q40_cap);
     let mut mprime = Vec::with_capacity(total_blocks);
     for blk in src[..total_src_bytes].as_chunks::<Q41>().0 {
         let d = u16::from_le_bytes([blk[0], blk[1]]);
@@ -2623,25 +2949,54 @@ pub(crate) fn gemm_preq_repacked_q4_1_smmla_dispatch(
     n: usize,
     k: usize,
 ) -> bool {
-    let _ = (packed, scales, mprime, b_scales, b_quants, &out, m, n, k);
+    let _ = (packed, scales, mprime);
     #[cfg(target_arch = "aarch64")]
     {
-        if n == 0 || m == 0 {
-            return true;
-        }
-        if n < 4
-            || super::cpu_features::cpu_features().tier != super::cpu_features::CpuTier::NeonI8mm
-        {
-            return false;
-        }
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q4_1_smmla_dispatch",
+            m,
+            8,
+            k,
+            32,
+            32,
+            256,
+            8,
+        );
         assert!(
-            mprime.len() >= m * (k / 32),
+            packed.len() >= expected_packed && scales.len() >= expected_scales,
+            "gemm_preq_repacked_q4_1_smmla_dispatch: repacked weights too small for {m}x{k}"
+        );
+        let mprime_need = m
+            .checked_mul(k / 32)
+            .expect("gemm_preq_repacked_q4_1_smmla_dispatch: mprime overflow");
+        assert!(
+            mprime.len() >= mprime_need,
             "gemm_preq_repacked_q4_1_smmla_dispatch: mprime too small for {m}x{k}"
         );
+    }
+    let (_nb, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q4_1_smmla_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
+    );
+
+    #[cfg(target_arch = "aarch64")]
+    if super::cpu_features::cpu_features().tier == super::cpu_features::CpuTier::NeonI8mm {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        if n < 4 {
+            return false;
+        }
         if !gemm_preq_repacked_q4_0_smmla_dispatch(packed, scales, b_scales, b_quants, out, m, n, k)
         {
             return false;
         }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         unsafe {
             crate::backend::simd::neon::q4_1_min_correction(
                 mprime, b_scales, b_quants, out, m, n, k,
@@ -2649,7 +3004,8 @@ pub(crate) fn gemm_preq_repacked_q4_1_smmla_dispatch(
         }
         return true;
     }
-    #[allow(unreachable_code)]
+
+    let _ = (b_scales_need, b_quants_need);
     false
 }
 
@@ -2672,28 +3028,41 @@ pub(crate) fn gemm_preq_repacked_q4_0_smmla_dispatch(
     k: usize,
 ) -> bool {
     let _ = (packed, scales);
-    if n == 0 || m == 0 {
-        return true;
-    }
-    let nb = k / 32;
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(
-            k.is_multiple_of(32) && m.is_multiple_of(8),
-            "gemm_preq_repacked_q4_0_smmla_dispatch: need k%32==0 and m%8==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q4_0_smmla_dispatch",
+            m,
+            8,
+            k,
+            32,
+            32,
+            256,
+            8,
         );
         assert!(
-            packed.len() >= (m / 8) * nb * 256 && scales.len() >= (m / 8) * nb * 8,
+            packed.len() >= expected_packed && scales.len() >= expected_scales,
             "gemm_preq_repacked_q4_0_smmla_dispatch: repacked weights too small for {m}x{k}"
         );
     }
-    assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb && out.len() == m * n,
-        "gemm_preq_repacked_q4_0_smmla_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
+    let (_nb, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q4_0_smmla_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
     );
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (b_scales_need, b_quants_need);
 
     #[cfg(target_arch = "aarch64")]
     if super::cpu_features::cpu_features().tier == super::cpu_features::CpuTier::NeonI8mm {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         let tiled = with_smmla_tiles(
             b_scales,
             b_quants,
@@ -2748,18 +3117,33 @@ pub(crate) fn interleave_q8_tiles(
     out_q: &mut [i8],
     out_s: &mut [f32],
 ) {
-    let nb = dim / 32;
-    let tiles = n / 4;
     assert!(
         dim > 0 && dim.is_multiple_of(32),
         "interleave_q8_tiles: dim {dim} must be positive and divisible by 32"
     );
+    let nb = dim / 32;
+    let tiles = n / 4;
+    let q_need = n
+        .checked_mul(dim)
+        .expect("interleave_q8_tiles: quants overflow");
+    let s_need = n
+        .checked_mul(nb)
+        .expect("interleave_q8_tiles: scales overflow");
+    let tile_nb = tiles
+        .checked_mul(nb)
+        .expect("interleave_q8_tiles: tile grid overflow");
+    let oq_need = tile_nb
+        .checked_mul(128)
+        .expect("interleave_q8_tiles: out_q overflow");
+    let os_need = tile_nb
+        .checked_mul(8)
+        .expect("interleave_q8_tiles: out_s overflow");
     assert!(
-        quants.len() >= n * dim && scales.len() >= n * nb,
+        quants.len() >= q_need && scales.len() >= s_need,
         "interleave_q8_tiles: activations too small for {n}x{dim}"
     );
     assert!(
-        out_q.len() >= tiles * nb * 128 && out_s.len() >= tiles * nb * 8,
+        out_q.len() >= oq_need && out_s.len() >= os_need,
         "interleave_q8_tiles: output too small for {tiles} tiles of {nb} blocks"
     );
     if tiles == 0 {
@@ -2903,31 +3287,39 @@ pub(crate) fn gemm_preq_repacked_q4_0_smmla_rowmajor_dispatch(
     k: usize,
 ) -> bool {
     let _ = (packed, scales);
-    if n == 0 || m == 0 {
-        return true;
-    }
-    let nb = k / 32;
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(
-            k.is_multiple_of(32) && m.is_multiple_of(8),
-            "gemm_preq_repacked_q4_0_smmla_rowmajor_dispatch: need k%32==0 and m%8==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q4_0_smmla_rowmajor_dispatch",
+            m,
+            8,
+            k,
+            32,
+            32,
+            256,
+            8,
         );
         assert!(
-            packed.len() >= (m / 8) * nb * 256 && scales.len() >= (m / 8) * nb * 8,
+            packed.len() >= expected_packed && scales.len() >= expected_scales,
             "gemm_preq_repacked_q4_0_smmla_rowmajor_dispatch: repacked weights too small for {m}x{k}"
         );
     }
-    assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb && out.len() == m * n,
-        "gemm_preq_repacked_q4_0_smmla_rowmajor_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
+    let (_nb, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q4_0_smmla_rowmajor_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
     );
-    if n == 0 {
-        return true;
-    }
 
     #[cfg(target_arch = "aarch64")]
     if super::cpu_features::cpu_features().tier == super::cpu_features::CpuTier::NeonI8mm {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         let tiled = with_smmla_tiles(
             b_scales,
             b_quants,
@@ -2958,6 +3350,7 @@ pub(crate) fn gemm_preq_repacked_q4_0_smmla_rowmajor_dispatch(
         return true;
     }
 
+    let _ = (b_scales_need, b_quants_need);
     false
 }
 
@@ -2981,40 +3374,45 @@ pub(crate) fn gemm_preq_repacked_q4_0_smmla_gate_up_silu_dispatch(
     k: usize,
 ) -> bool {
     let _ = (gate_packed, gate_scales, up_packed, up_scales);
-    if n == 0 || m == 0 {
-        return true;
-    }
-    let nb = k / 32;
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(
-            m.is_multiple_of(8) && k.is_multiple_of(32),
-            "gemm_preq_repacked_q4_0_smmla_gate_up_silu_dispatch: m={m} must be %8 and k={k} must be %32"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q4_0_smmla_gate_up_silu_dispatch",
+            m,
+            8,
+            k,
+            32,
+            32,
+            256,
+            8,
         );
-        let sr_count = m / 8;
         assert_eq!(
             gate_packed.len(),
-            sr_count * nb * 256,
+            expected_packed,
             "gate packed bytes mismatch"
         );
-        assert_eq!(
-            up_packed.len(),
-            sr_count * nb * 256,
-            "up packed bytes mismatch"
-        );
-        assert_eq!(gate_scales.len(), sr_count * nb * 8, "gate scales mismatch");
-        assert_eq!(up_scales.len(), sr_count * nb * 8, "up scales mismatch");
+        assert_eq!(up_packed.len(), expected_packed, "up packed bytes mismatch");
+        assert_eq!(gate_scales.len(), expected_scales, "gate scales mismatch");
+        assert_eq!(up_scales.len(), expected_scales, "up scales mismatch");
     }
-    assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb && out.len() == m * n,
-        "gemm_preq_repacked_q4_0_smmla_gate_up_silu_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
+    let (_nb, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q4_0_smmla_gate_up_silu_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
     );
-    if n == 0 {
-        return true;
-    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (b_scales_need, b_quants_need);
 
     #[cfg(target_arch = "aarch64")]
     if super::cpu_features::cpu_features().tier == super::cpu_features::CpuTier::NeonI8mm {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         let tiled = with_smmla_tiles(
             b_scales,
             b_quants,
@@ -3083,28 +3481,12 @@ pub(crate) fn gemm_preq_repacked_q4_0_smmla_gate_up_silu_dispatch(
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(has_blas, allow(dead_code))]
 pub(crate) fn repack_q4_k_8x8(src: &[u8], m: usize, k: usize) -> (Vec<u8>, Vec<f32>, Vec<f32>) {
-    assert!(
-        m.is_multiple_of(8),
-        "repack_q4_k_8x8: m must be a multiple of 8"
-    );
-    assert!(
-        k.is_multiple_of(256),
-        "repack_q4_k_8x8: k must be a multiple of 256"
-    );
-    let sb = k / 256;
-    let nb32 = k / 32;
     let bsz = size_of::<crate::quant::BlockQ4KM>();
-    assert_eq!(
-        src.len(),
-        m * sb * bsz,
-        "repack_q4_k_8x8: src is {} bytes, need {} for {m}x{k}",
-        src.len(),
-        m * sb * bsz,
-    );
-    let sr_count = m / 8;
-    let mut packed = vec![0u8; sr_count * nb32 * 256];
-    let mut dsc = vec![0.0f32; sr_count * nb32 * 8];
-    let mut dmn = vec![0.0f32; sr_count * nb32 * 8];
+    let (sb, nb32, sr_count, packed_len, scales_len) =
+        checked_repack_sizes("repack_q4_k_8x8", m, 8, k, 256, 32, src.len(), bsz, 256, 8);
+    let mut packed = vec![0u8; packed_len];
+    let mut dsc = vec![0.0f32; scales_len];
+    let mut dmn = vec![0.0f32; scales_len];
     const D_OFF: usize = std::mem::offset_of!(crate::quant::BlockQ4KM, d);
     const DMIN_OFF: usize = std::mem::offset_of!(crate::quant::BlockQ4KM, dmin);
     const SC_OFF: usize = std::mem::offset_of!(crate::quant::BlockQ4KM, scales);
@@ -3333,28 +3715,12 @@ fn repack_k_smmla_8x8(
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(has_blas, allow(dead_code))]
 pub(crate) fn repack_q4_k_8x8(src: &[u8], m: usize, k: usize) -> (Vec<u8>, Vec<f32>, Vec<f32>) {
-    assert!(
-        m.is_multiple_of(8),
-        "repack_q4_k_8x8: m must be a multiple of 8"
-    );
-    assert!(
-        k.is_multiple_of(256),
-        "repack_q4_k_8x8: k must be a multiple of 256"
-    );
-    let sb = k / 256; // super-blocks per row
-    let nb32 = k / 32; // 32-element blocks per row
     let bsz = size_of::<crate::quant::BlockQ4KM>();
-    assert_eq!(
-        src.len(),
-        m * sb * bsz,
-        "repack_q4_k_8x8: src is {} bytes, need {} for {m}x{k}",
-        src.len(),
-        m * sb * bsz,
-    );
-    let sr_count = m / 8;
-    let mut packed = vec![0u8; sr_count * nb32 * 128];
-    let mut dsc = vec![0.0f32; sr_count * nb32 * 8];
-    let mut dmn = vec![0.0f32; sr_count * nb32 * 8];
+    let (sb, nb32, sr_count, packed_len, scales_len) =
+        checked_repack_sizes("repack_q4_k_8x8", m, 8, k, 256, 32, src.len(), bsz, 128, 8);
+    let mut packed = vec![0u8; packed_len];
+    let mut dsc = vec![0.0f32; scales_len];
+    let mut dmn = vec![0.0f32; scales_len];
     // Field offsets within `BlockQ4KM`, derived from the struct rather than
     // hard-coded, so this repack stays correct if the block layout ever moves.
     const D_OFF: usize = std::mem::offset_of!(crate::quant::BlockQ4KM, d);
@@ -3414,27 +3780,11 @@ pub(crate) fn repack_q4_k_8x8(src: &[u8], m: usize, k: usize) -> (Vec<u8>, Vec<f
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(has_blas, allow(dead_code))]
 pub(crate) fn repack_q6_k_8x8(src: &[u8], m: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
-    assert!(
-        m.is_multiple_of(8),
-        "repack_q6_k_8x8: m must be a multiple of 8"
-    );
-    assert!(
-        k.is_multiple_of(256),
-        "repack_q6_k_8x8: k must be a multiple of 256"
-    );
-    let sb = k / 256;
-    let nb16 = k / 16;
     let bsz = size_of::<crate::quant::BlockQ6K>();
-    assert_eq!(
-        src.len(),
-        m * sb * bsz,
-        "repack_q6_k_8x8: src is {} bytes, need {} for {m}x{k}",
-        src.len(),
-        m * sb * bsz,
-    );
-    let sr_count = m / 8;
-    let mut packed = vec![0u8; sr_count * nb16 * 128];
-    let mut scales = vec![0.0f32; sr_count * nb16 * 8];
+    let (sb, nb16, sr_count, packed_len, scales_len) =
+        checked_repack_sizes("repack_q6_k_8x8", m, 8, k, 256, 16, src.len(), bsz, 128, 8);
+    let mut packed = vec![0u8; packed_len];
+    let mut scales = vec![0.0f32; scales_len];
     const QL_OFF: usize = std::mem::offset_of!(crate::quant::BlockQ6K, ql);
     const QH_OFF: usize = std::mem::offset_of!(crate::quant::BlockQ6K, qh);
     const SC_OFF: usize = std::mem::offset_of!(crate::quant::BlockQ6K, scales);
@@ -3499,27 +3849,21 @@ pub(crate) fn repack_q6_k_8x8(src: &[u8], m: usize, k: usize) -> (Vec<u8>, Vec<f
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(has_blas, allow(dead_code))]
 pub(crate) fn repack_q6_k_smmla_8x8(src: &[u8], m: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
-    assert!(
-        m.is_multiple_of(8),
-        "repack_q6_k_smmla_8x8: m must be a multiple of 8"
-    );
-    assert!(
-        k.is_multiple_of(256),
-        "repack_q6_k_smmla_8x8: k must be a multiple of 256"
-    );
-    let sb = k / 256;
-    let nb16 = k / 16;
     let bsz = size_of::<crate::quant::BlockQ6K>();
-    assert_eq!(
+    let (sb, nb16, sr_count, packed_len, scales_len) = checked_repack_sizes(
+        "repack_q6_k_smmla_8x8",
+        m,
+        8,
+        k,
+        256,
+        16,
         src.len(),
-        m * sb * bsz,
-        "repack_q6_k_smmla_8x8: src is {} bytes, need {} for {m}x{k}",
-        src.len(),
-        m * sb * bsz,
+        bsz,
+        128,
+        8,
     );
-    let sr_count = m / 8;
-    let mut packed = vec![0u8; sr_count * nb16 * 128];
-    let mut scales = vec![0.0f32; sr_count * nb16 * 8];
+    let mut packed = vec![0u8; packed_len];
+    let mut scales = vec![0.0f32; scales_len];
     const QL_OFF: usize = std::mem::offset_of!(crate::quant::BlockQ6K, ql);
     const QH_OFF: usize = std::mem::offset_of!(crate::quant::BlockQ6K, qh);
     const SC_OFF: usize = std::mem::offset_of!(crate::quant::BlockQ6K, scales);
@@ -3627,42 +3971,60 @@ pub(crate) fn gemm_preq_repacked_q4_k_dispatch(
     n: usize,
     k: usize,
 ) -> bool {
-    let nb32 = k / 32;
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(
-            k.is_multiple_of(256) && m.is_multiple_of(8),
-            "gemm_preq_repacked_q4_k_dispatch: need k%256==0 and m%8==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q4_k_dispatch",
+            m,
+            8,
+            k,
+            256,
+            32,
+            256,
+            8,
         );
-        let expected_bytes_per_block = 256;
         assert!(
-            packed.len() >= (m / 8) * nb32 * expected_bytes_per_block
-                && dsc.len() >= (m / 8) * nb32 * 8
-                && dmn.len() >= (m / 8) * nb32 * 8,
+            packed.len() >= expected_packed
+                && dsc.len() >= expected_scales
+                && dmn.len() >= expected_scales,
             "gemm_preq_repacked_q4_k_dispatch: repacked weights too small for {m}x{k}"
         );
     }
     #[cfg(target_arch = "x86_64")]
     {
-        assert!(
-            k.is_multiple_of(256) && m.is_multiple_of(8),
-            "gemm_preq_repacked_q4_k_dispatch: need k%256==0 and m%8==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q4_k_dispatch",
+            m,
+            8,
+            k,
+            256,
+            32,
+            128,
+            8,
         );
-        let expected_bytes_per_block = 128;
         assert!(
-            packed.len() >= (m / 8) * nb32 * expected_bytes_per_block
-                && dsc.len() >= (m / 8) * nb32 * 8
-                && dmn.len() >= (m / 8) * nb32 * 8,
+            packed.len() >= expected_packed
+                && dsc.len() >= expected_scales
+                && dmn.len() >= expected_scales,
             "gemm_preq_repacked_q4_k_dispatch: repacked weights too small for {m}x{k}"
         );
     }
-    assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb32 && out.len() == m * n,
-        "gemm_preq_repacked_q4_k_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
+    let (_nb32, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q4_k_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
     );
+    let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
 
     #[cfg(target_arch = "aarch64")]
     if crate::backend::simd::neon::k_quant_gemm_available() {
+        if m == 0 || n == 0 {
+            return true;
+        }
         unsafe {
             crate::backend::simd::neon::gemm_q4_k_8x8_q8_0(
                 packed, dsc, dmn, b_scales, b_quants, out, m, n, k,
@@ -3675,6 +4037,9 @@ pub(crate) fn gemm_preq_repacked_q4_k_dispatch(
     {
         #[cfg(feature = "avx512")]
         if vnni_int8_available() {
+            if m == 0 || n == 0 {
+                return true;
+            }
             // SAFETY: `vnni_int8_available()` proved the VNNI tier; the kernel
             // re-asserts its own length invariants in debug.
             unsafe {
@@ -3685,6 +4050,9 @@ pub(crate) fn gemm_preq_repacked_q4_k_dispatch(
             return true;
         }
         if avx2_int8_available() {
+            if m == 0 || n == 0 {
+                return true;
+            }
             // SAFETY: `avx2_int8_available()` proved avx2+fma; same as above.
             unsafe {
                 crate::backend::simd::avx2_int8::gemm_q4_k_8x8_q8_0(
@@ -3713,27 +4081,41 @@ pub(crate) fn gemm_preq_repacked_q4_k_smmla_dispatch(
     k: usize,
 ) -> bool {
     let _ = (packed, dsc, dmn);
-    let nb32 = k / 32;
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(
-            k.is_multiple_of(256) && m.is_multiple_of(8),
-            "gemm_preq_repacked_q4_k_smmla_dispatch: need k%256==0 and m%8==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q4_k_smmla_dispatch",
+            m,
+            8,
+            k,
+            256,
+            32,
+            256,
+            8,
         );
         assert!(
-            packed.len() >= (m / 8) * nb32 * 256
-                && dsc.len() >= (m / 8) * nb32 * 8
-                && dmn.len() >= (m / 8) * nb32 * 8,
+            packed.len() >= expected_packed
+                && dsc.len() >= expected_scales
+                && dmn.len() >= expected_scales,
             "gemm_preq_repacked_q4_k_smmla_dispatch: repacked weights too small for {m}x{k}"
         );
     }
-    assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb32 && out.len() == m * n,
-        "gemm_preq_repacked_q4_k_smmla_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
+    let (_nb32, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q4_k_smmla_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
     );
 
     #[cfg(target_arch = "aarch64")]
     if super::cpu_features::cpu_features().tier == super::cpu_features::CpuTier::NeonI8mm {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         unsafe {
             crate::backend::simd::neon::gemm_q4_k_smmla_8x4_q8_0(
                 packed, dsc, dmn, b_scales, b_quants, out, m, n, k,
@@ -3742,6 +4124,7 @@ pub(crate) fn gemm_preq_repacked_q4_k_smmla_dispatch(
         return true;
     }
 
+    let _ = (b_scales_need, b_quants_need);
     false
 }
 
@@ -3760,27 +4143,41 @@ pub(crate) fn gemm_preq_repacked_q4_k_rowmajor_dispatch(
     k: usize,
 ) -> bool {
     let _ = (packed, dsc, dmn);
-    let nb32 = k / 32;
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(
-            k.is_multiple_of(256) && m.is_multiple_of(8),
-            "gemm_preq_repacked_q4_k_rowmajor_dispatch: need k%256==0 and m%8==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q4_k_rowmajor_dispatch",
+            m,
+            8,
+            k,
+            256,
+            32,
+            256,
+            8,
         );
         assert!(
-            packed.len() >= (m / 8) * nb32 * 256
-                && dsc.len() >= (m / 8) * nb32 * 8
-                && dmn.len() >= (m / 8) * nb32 * 8,
+            packed.len() >= expected_packed
+                && dsc.len() >= expected_scales
+                && dmn.len() >= expected_scales,
             "gemm_preq_repacked_q4_k_rowmajor_dispatch: repacked weights too small for {m}x{k}"
         );
     }
-    assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb32 && out.len() == m * n,
-        "gemm_preq_repacked_q4_k_rowmajor_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
+    let (_nb32, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q4_k_rowmajor_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
     );
 
     #[cfg(target_arch = "aarch64")]
     if crate::backend::simd::neon::k_quant_gemm_available() {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         unsafe {
             crate::backend::simd::neon::gemm_q4_k_8x8_q8_0_rowmajor(
                 packed, dsc, dmn, b_scales, b_quants, out, n, m, k,
@@ -3789,6 +4186,7 @@ pub(crate) fn gemm_preq_repacked_q4_k_rowmajor_dispatch(
         return true;
     }
 
+    let _ = (b_scales_need, b_quants_need);
     false
 }
 
@@ -3807,27 +4205,41 @@ pub(crate) fn gemm_preq_repacked_q4_k_smmla_rowmajor_dispatch(
     k: usize,
 ) -> bool {
     let _ = (packed, dsc, dmn);
-    let nb32 = k / 32;
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(
-            k.is_multiple_of(256) && m.is_multiple_of(8),
-            "gemm_preq_repacked_q4_k_smmla_rowmajor_dispatch: need k%256==0 and m%8==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q4_k_smmla_rowmajor_dispatch",
+            m,
+            8,
+            k,
+            256,
+            32,
+            256,
+            8,
         );
         assert!(
-            packed.len() >= (m / 8) * nb32 * 256
-                && dsc.len() >= (m / 8) * nb32 * 8
-                && dmn.len() >= (m / 8) * nb32 * 8,
+            packed.len() >= expected_packed
+                && dsc.len() >= expected_scales
+                && dmn.len() >= expected_scales,
             "gemm_preq_repacked_q4_k_smmla_rowmajor_dispatch: repacked weights too small for {m}x{k}"
         );
     }
-    assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb32 && out.len() == m * n,
-        "gemm_preq_repacked_q4_k_smmla_rowmajor_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
+    let (_nb32, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q4_k_smmla_rowmajor_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
     );
 
     #[cfg(target_arch = "aarch64")]
     if super::cpu_features::cpu_features().tier == super::cpu_features::CpuTier::NeonI8mm {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         unsafe {
             crate::backend::simd::neon::gemm_q4_k_smmla_8x4_q8_0_rowmajor(
                 packed, dsc, dmn, b_scales, b_quants, out, n, m, k,
@@ -3836,6 +4248,7 @@ pub(crate) fn gemm_preq_repacked_q4_k_smmla_rowmajor_dispatch(
         return true;
     }
 
+    let _ = (b_scales_need, b_quants_need);
     false
 }
 
@@ -3863,21 +4276,42 @@ pub fn gemm_preq_repacked_q4_k_gate_up_silu_dispatch(
             m.is_multiple_of(8) && k.is_multiple_of(256),
             "gemm_preq_repacked_q4_k_gate_up_silu_dispatch: m={m} must be %8 and k={k} must be %256"
         );
-        let sr_count = m / 8;
-        assert_eq!(gate_packed.len(), sr_count * nb32 * 256);
-        assert_eq!(up_packed.len(), sr_count * nb32 * 256);
-        assert_eq!(gate_dsc.len(), sr_count * nb32 * 8);
-        assert_eq!(up_dsc.len(), sr_count * nb32 * 8);
-        assert_eq!(gate_dmn.len(), sr_count * nb32 * 8);
-        assert_eq!(up_dmn.len(), sr_count * nb32 * 8);
+        let sr_nb = (m / 8)
+            .checked_mul(nb32)
+            .expect("gemm_preq_repacked_q4_k_gate_up_silu_dispatch: block grid overflow");
+        let expected_packed = sr_nb
+            .checked_mul(256)
+            .expect("gemm_preq_repacked_q4_k_gate_up_silu_dispatch: packed byte overflow");
+        let expected_scales = sr_nb
+            .checked_mul(8)
+            .expect("gemm_preq_repacked_q4_k_gate_up_silu_dispatch: scale count overflow");
+        assert_eq!(gate_packed.len(), expected_packed);
+        assert_eq!(up_packed.len(), expected_packed);
+        assert_eq!(gate_dsc.len(), expected_scales);
+        assert_eq!(up_dsc.len(), expected_scales);
+        assert_eq!(gate_dmn.len(), expected_scales);
+        assert_eq!(up_dmn.len(), expected_scales);
     }
+    let b_scales_need = n
+        .checked_mul(nb32)
+        .expect("gemm_preq_repacked_q4_k_gate_up_silu_dispatch: b_scales overflow");
+    let b_quants_need = n
+        .checked_mul(k)
+        .expect("gemm_preq_repacked_q4_k_gate_up_silu_dispatch: b_quants overflow");
+    let out_need = m
+        .checked_mul(n)
+        .expect("gemm_preq_repacked_q4_k_gate_up_silu_dispatch: out overflow");
     assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb32 && out.len() == m * n,
+        b_quants.len() >= b_quants_need && b_scales.len() >= b_scales_need && out.len() == out_need,
         "gemm_preq_repacked_q4_k_gate_up_silu_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
     );
 
     #[cfg(target_arch = "aarch64")]
     if crate::backend::simd::neon::k_quant_gemm_available() {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         unsafe {
             crate::backend::simd::neon::gemm_q4_k_gate_up_silu_rowmajor(
                 gate_packed,
@@ -3918,28 +4352,41 @@ pub(crate) fn gemm_preq_repacked_q4_k_smmla_gate_up_silu_dispatch(
     k: usize,
 ) -> bool {
     let _ = (gate_packed, gate_dsc, gate_dmn, up_packed, up_dsc, up_dmn);
-    let nb32 = k / 32;
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(
-            m.is_multiple_of(8) && k.is_multiple_of(256),
-            "gemm_preq_repacked_q4_k_smmla_gate_up_silu_dispatch: m={m} must be %8 and k={k} must be %256"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q4_k_smmla_gate_up_silu_dispatch",
+            m,
+            8,
+            k,
+            256,
+            32,
+            256,
+            8,
         );
-        let sr_count = m / 8;
-        assert_eq!(gate_packed.len(), sr_count * nb32 * 256);
-        assert_eq!(up_packed.len(), sr_count * nb32 * 256);
-        assert_eq!(gate_dsc.len(), sr_count * nb32 * 8);
-        assert_eq!(up_dsc.len(), sr_count * nb32 * 8);
-        assert_eq!(gate_dmn.len(), sr_count * nb32 * 8);
-        assert_eq!(up_dmn.len(), sr_count * nb32 * 8);
+        assert_eq!(gate_packed.len(), expected_packed);
+        assert_eq!(up_packed.len(), expected_packed);
+        assert_eq!(gate_dsc.len(), expected_scales);
+        assert_eq!(up_dsc.len(), expected_scales);
+        assert_eq!(gate_dmn.len(), expected_scales);
+        assert_eq!(up_dmn.len(), expected_scales);
     }
-    assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb32 && out.len() == m * n,
-        "gemm_preq_repacked_q4_k_smmla_gate_up_silu_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
+    let (_nb32, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q4_k_smmla_gate_up_silu_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
     );
 
     #[cfg(target_arch = "aarch64")]
     if super::cpu_features::cpu_features().tier == super::cpu_features::CpuTier::NeonI8mm {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         unsafe {
             crate::backend::simd::neon::gemm_q4_k_smmla_gate_up_silu_rowmajor(
                 gate_packed,
@@ -3959,6 +4406,7 @@ pub(crate) fn gemm_preq_repacked_q4_k_smmla_gate_up_silu_dispatch(
         return true;
     }
 
+    let _ = (b_scales_need, b_quants_need);
     false
 }
 
@@ -3976,27 +4424,39 @@ pub(crate) fn gemm_preq_repacked_q6_k_dispatch(
     k: usize,
 ) -> bool {
     let _ = (packed, scales);
-    let nb32 = k / 32;
-    #[cfg(target_arch = "aarch64")]
-    let nb16 = k / 16;
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(
-            k.is_multiple_of(256) && m.is_multiple_of(8),
-            "gemm_preq_repacked_q6_k_dispatch: need k%256==0 and m%8==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q6_k_dispatch",
+            m,
+            8,
+            k,
+            256,
+            16,
+            128,
+            8,
         );
         assert!(
-            packed.len() >= (m / 8) * nb16 * 128 && scales.len() >= (m / 8) * nb16 * 8,
+            packed.len() >= expected_packed && scales.len() >= expected_scales,
             "gemm_preq_repacked_q6_k_dispatch: repacked weights too small for {m}x{k}"
         );
     }
-    assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb32 && out.len() == m * n,
-        "gemm_preq_repacked_q6_k_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
+    let (_nb32, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q6_k_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
     );
 
     #[cfg(target_arch = "aarch64")]
     if crate::backend::simd::neon::k_quant_gemm_available() {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         unsafe {
             crate::backend::simd::neon::gemm_q6_k_8x8_q8_0(
                 packed, scales, b_scales, b_quants, out, m, n, k,
@@ -4005,6 +4465,7 @@ pub(crate) fn gemm_preq_repacked_q6_k_dispatch(
         return true;
     }
 
+    let _ = (b_scales_need, b_quants_need);
     false
 }
 
@@ -4022,27 +4483,39 @@ pub(crate) fn gemm_preq_repacked_q6_k_smmla_dispatch(
     k: usize,
 ) -> bool {
     let _ = (packed, scales);
-    let nb32 = k / 32;
-    #[cfg(target_arch = "aarch64")]
-    let nb16 = k / 16;
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(
-            k.is_multiple_of(256) && m.is_multiple_of(8),
-            "gemm_preq_repacked_q6_k_smmla_dispatch: need k%256==0 and m%8==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q6_k_smmla_dispatch",
+            m,
+            8,
+            k,
+            256,
+            16,
+            128,
+            8,
         );
         assert!(
-            packed.len() >= (m / 8) * nb16 * 128 && scales.len() >= (m / 8) * nb16 * 8,
+            packed.len() >= expected_packed && scales.len() >= expected_scales,
             "gemm_preq_repacked_q6_k_smmla_dispatch: repacked weights too small for {m}x{k}"
         );
     }
-    assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb32 && out.len() == m * n,
-        "gemm_preq_repacked_q6_k_smmla_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
+    let (_nb32, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q6_k_smmla_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
     );
 
     #[cfg(target_arch = "aarch64")]
     if super::cpu_features::cpu_features().tier == super::cpu_features::CpuTier::NeonI8mm {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         unsafe {
             crate::backend::simd::neon::gemm_q6_k_smmla_8x4_q8_0(
                 packed, scales, b_scales, b_quants, out, m, n, k,
@@ -4051,6 +4524,7 @@ pub(crate) fn gemm_preq_repacked_q6_k_smmla_dispatch(
         return true;
     }
 
+    let _ = (b_scales_need, b_quants_need);
     false
 }
 
@@ -4068,27 +4542,39 @@ pub(crate) fn gemm_preq_repacked_q6_k_rowmajor_dispatch(
     k: usize,
 ) -> bool {
     let _ = (packed, scales);
-    let nb32 = k / 32;
-    #[cfg(target_arch = "aarch64")]
-    let nb16 = k / 16;
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(
-            k.is_multiple_of(256) && m.is_multiple_of(8),
-            "gemm_preq_repacked_q6_k_rowmajor_dispatch: need k%256==0 and m%8==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q6_k_rowmajor_dispatch",
+            m,
+            8,
+            k,
+            256,
+            16,
+            128,
+            8,
         );
         assert!(
-            packed.len() >= (m / 8) * nb16 * 128 && scales.len() >= (m / 8) * nb16 * 8,
+            packed.len() >= expected_packed && scales.len() >= expected_scales,
             "gemm_preq_repacked_q6_k_rowmajor_dispatch: repacked weights too small for {m}x{k}"
         );
     }
-    assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb32 && out.len() == m * n,
-        "gemm_preq_repacked_q6_k_rowmajor_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
+    let (_nb32, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q6_k_rowmajor_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
     );
 
     #[cfg(target_arch = "aarch64")]
     if crate::backend::simd::neon::k_quant_gemm_available() {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         unsafe {
             crate::backend::simd::neon::gemm_q6_k_8x8_q8_0_rowmajor(
                 packed, scales, b_scales, b_quants, out, n, m, k,
@@ -4097,6 +4583,7 @@ pub(crate) fn gemm_preq_repacked_q6_k_rowmajor_dispatch(
         return true;
     }
 
+    let _ = (b_scales_need, b_quants_need);
     false
 }
 
@@ -4114,27 +4601,39 @@ pub(crate) fn gemm_preq_repacked_q6_k_smmla_rowmajor_dispatch(
     k: usize,
 ) -> bool {
     let _ = (packed, scales);
-    let nb32 = k / 32;
-    #[cfg(target_arch = "aarch64")]
-    let nb16 = k / 16;
     #[cfg(target_arch = "aarch64")]
     {
-        assert!(
-            k.is_multiple_of(256) && m.is_multiple_of(8),
-            "gemm_preq_repacked_q6_k_smmla_rowmajor_dispatch: need k%256==0 and m%8==0, got m={m} k={k}"
+        let (expected_packed, expected_scales) = checked_repacked_weight_counts(
+            "gemm_preq_repacked_q6_k_smmla_rowmajor_dispatch",
+            m,
+            8,
+            k,
+            256,
+            16,
+            128,
+            8,
         );
         assert!(
-            packed.len() >= (m / 8) * nb16 * 128 && scales.len() >= (m / 8) * nb16 * 8,
+            packed.len() >= expected_packed && scales.len() >= expected_scales,
             "gemm_preq_repacked_q6_k_smmla_rowmajor_dispatch: repacked weights too small for {m}x{k}"
         );
     }
-    assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * nb32 && out.len() == m * n,
-        "gemm_preq_repacked_q6_k_smmla_rowmajor_dispatch: activation/output buffers wrong for {m}x{n}x{k}"
+    let (_nb32, b_scales_need, b_quants_need) = assert_preq_gemm_buffers(
+        "gemm_preq_repacked_q6_k_smmla_rowmajor_dispatch",
+        m,
+        n,
+        k,
+        b_scales,
+        b_quants,
+        out,
     );
 
     #[cfg(target_arch = "aarch64")]
     if super::cpu_features::cpu_features().tier == super::cpu_features::CpuTier::NeonI8mm {
+        if m == 0 || n == 0 {
+            return true;
+        }
+        let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
         unsafe {
             crate::backend::simd::neon::gemm_q6_k_smmla_8x4_q8_0_rowmajor(
                 packed, scales, b_scales, b_quants, out, n, m, k,
@@ -4143,6 +4642,7 @@ pub(crate) fn gemm_preq_repacked_q6_k_smmla_rowmajor_dispatch(
         return true;
     }
 
+    let _ = (b_scales_need, b_quants_need);
     false
 }
 
@@ -4180,27 +4680,42 @@ pub fn gemm_preq_dispatch(
         "gemm_preq_dispatch: k={k} is not a multiple of {:?}'s block size",
         dtype
     );
+    let data_need = m
+        .checked_mul(blocks)
+        .and_then(|x| x.checked_mul(dtype.block_bytes()))
+        .expect("gemm_preq_dispatch: weight buffer size overflow");
     assert!(
-        data.len() >= m * blocks * dtype.block_bytes(),
+        data.len() >= data_need,
         "gemm_preq_dispatch: weights are {} bytes, need {} for {m}x{k} {:?}",
         data.len(),
-        m * blocks * dtype.block_bytes(),
+        data_need,
         dtype
     );
+    let b_scales_need = n
+        .checked_mul(k / 32)
+        .expect("gemm_preq_dispatch: activation scale buffer overflow");
+    let b_quants_need = n
+        .checked_mul(k)
+        .expect("gemm_preq_dispatch: activation quant buffer overflow");
+    let out_need = m
+        .checked_mul(n)
+        .expect("gemm_preq_dispatch: out buffer overflow");
     // `out` is `==`, not `>=`: the kernels derive their strip/row index from
     // `out.len()` rather than from `m`, so an over-long output buffer walks past
     // row `m` and reads weights out of bounds. `>=` here would read as a
     // guarantee it does not provide — and would also undercut the `data` assert
     // above, whose sufficiency depends on the row count being exactly `m`.
     assert!(
-        b_quants.len() >= n * k && b_scales.len() >= n * (k / 32) && out.len() == m * n,
+        b_quants.len() >= b_quants_need && b_scales.len() >= b_scales_need && out.len() == out_need,
         "gemm_preq_dispatch: activation/output buffers wrong for {m}x{n}x{k} \
          (quants {}, scales {}, out {} — out must be exactly {})",
         b_quants.len(),
         b_scales.len(),
         out.len(),
-        m * n
+        out_need
     );
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    let (b_scales, b_quants) = (&b_scales[..b_scales_need], &b_quants[..b_quants_need]);
 
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -4241,23 +4756,33 @@ pub fn gemm_preq_dispatch(
                 use $m as kern;
                 match dtype {
                     DType::Q4_0 => {
-                        kern::gemm_q4_0_q8_0(data, b_scales, b_quants, out, m, n, k);
+                        if m > 0 && n > 0 {
+                            kern::gemm_q4_0_q8_0(data, b_scales, b_quants, out, m, n, k);
+                        }
                         true
                     }
                     DType::Q8_0 => {
-                        kern::gemm_q8_0_q8_0(data, b_scales, b_quants, out, m, n, k);
+                        if m > 0 && n > 0 {
+                            kern::gemm_q8_0_q8_0(data, b_scales, b_quants, out, m, n, k);
+                        }
                         true
                     }
                     DType::Q4_1 => {
-                        kern::gemm_q4_1_q8_0(data, b_scales, b_quants, out, m, n, k);
+                        if m > 0 && n > 0 {
+                            kern::gemm_q4_1_q8_0(data, b_scales, b_quants, out, m, n, k);
+                        }
                         true
                     }
                     DType::Q4KM => {
-                        kern::gemm_q4_k_q8_0(data, b_scales, b_quants, out, m, n, k);
+                        if m > 0 && n > 0 {
+                            kern::gemm_q4_k_q8_0(data, b_scales, b_quants, out, m, n, k);
+                        }
                         true
                     }
                     DType::Q6K => {
-                        kern::gemm_q6_k_q8_0(data, b_scales, b_quants, out, m, n, k);
+                        if m > 0 && n > 0 {
+                            kern::gemm_q6_k_q8_0(data, b_scales, b_quants, out, m, n, k);
+                        }
                         true
                     }
                     _ => false,
@@ -4316,56 +4841,66 @@ pub fn gemv_with_preq(
     m: usize,
     k: usize,
 ) {
-    if y.len() < m {
-        debug_assert!(
-            false,
-            "gemv_with_preq: destination buffer underflow: {} < {}",
-            y.len(),
-            m
-        );
-        return;
-    }
+    assert!(
+        y.len() >= m,
+        "gemv_with_preq: destination buffer underflow: {} < {m}",
+        y.len()
+    );
     let y = &mut y[..m];
     #[cfg(target_arch = "aarch64")]
-    match dtype {
-        DType::Q4_0 => gemv_q4_0_with_q8(a_quant, x_scales, x_quants, y, m, k),
-        DType::Q8_0 => unsafe {
-            crate::backend::simd::neon::gemv_q8_0_q8_0_neon(a_quant, x_scales, x_quants, y, m, k)
-        },
-        DType::Q6K => unsafe {
-            crate::backend::simd::neon::gemv_q6k_q8_0_neon(a_quant, x_scales, x_quants, y, m, k)
-        },
-        DType::Q5KM => unsafe {
-            crate::backend::simd::neon::gemv_q5k_q8_0_neon(a_quant, x_scales, x_quants, y, m, k)
-        },
-        // Q4_1's GEMV *is* the batched GEMM at `n = 1` (see `gemv_q4_1_f32`), and
-        // the caller has already quantized `x` with the same routine that GEMM
-        // expects: `quantize_f32_to_q8_0_neon`, which is what
-        // `quantize_f32_to_q8_0_into` resolves to here. Handing it straight in is
-        // therefore bit-identical to letting the `_` arm re-quantize, and skips
-        // an O(k) quantize per layer per token on the one tensor this matters for
-        // (a mixed-quant GGUF's Q4_1 `ffn_down`, which is the decode hot path).
-        //
-        // Sliced to this GEMM's exact `k`: the kernels assert `n*k` quants and
-        // `n*(k/32)` scales, and while every call site today resizes the scratch
-        // to exactly this `k` immediately beforehand, the sibling arms hand the
-        // full slice to kernels that read `k` elements unchecked, so a slice
-        // that panics is the better failure than one that reads past the end.
-        // Same treatment `transformer::gemm_preq` applies.
-        DType::Q4_1 if q4_1_gemm_available() => {
-            let ok = unsafe {
-                crate::backend::simd::neon::gemv_q4_1_q8_0_neon(
-                    a_quant, x_scales, x_quants, y, m, k,
-                )
-            };
-            if !ok {
-                gemv_dispatch(dtype, a_quant, x_f32, y, m, k, None);
+    {
+        let check_q8_inputs = |block_elems: usize, block_bytes: usize| -> (&[u8], &[f32], &[i8]) {
+            let (blocks_per_row, need_a) = assert_gemv_quant_bounds(
+                "gemv_with_preq",
+                block_elems,
+                block_bytes,
+                a_quant.len(),
+                x_f32.len(),
+                y.len(),
+                m,
+                k,
+            );
+            let _ = blocks_per_row;
+            let scales_need = k / 32;
+            assert!(
+                x_quants.len() >= k && x_scales.len() >= scales_need,
+                "gemv_with_preq: pre-quantized input buffer underflow (x_quants={}, need {k}, x_scales={}, need {scales_need})",
+                x_quants.len(),
+                x_scales.len()
+            );
+            (&a_quant[..need_a], &x_scales[..scales_need], &x_quants[..k])
+        };
+        match dtype {
+            DType::Q4_0 => {
+                let (a, xs, xq) = check_q8_inputs(32, size_of::<crate::quant::BlockQ4_0>());
+                gemv_q4_0_with_q8(a, xs, xq, y, m, k);
             }
+            DType::Q8_0 => {
+                let (a, xs, xq) = check_q8_inputs(32, size_of::<BlockQ8_0>());
+                unsafe { crate::backend::simd::neon::gemv_q8_0_q8_0_neon(a, xs, xq, y, m, k) }
+            }
+            DType::Q6K => {
+                let (a, xs, xq) = check_q8_inputs(256, size_of::<BlockQ6K>());
+                unsafe { crate::backend::simd::neon::gemv_q6k_q8_0_neon(a, xs, xq, y, m, k) }
+            }
+            DType::Q5KM => {
+                let (a, xs, xq) = check_q8_inputs(256, size_of::<BlockQ5K>());
+                unsafe { crate::backend::simd::neon::gemv_q5k_q8_0_neon(a, xs, xq, y, m, k) }
+            }
+            DType::Q4_1 if q4_1_gemm_available() => {
+                let (a, xs, xq) = check_q8_inputs(32, size_of::<BlockQ4_1>());
+                let ok =
+                    unsafe { crate::backend::simd::neon::gemv_q4_1_q8_0_neon(a, xs, xq, y, m, k) };
+                if !ok {
+                    gemv_dispatch(dtype, a_quant, x_f32, y, m, k, None);
+                }
+            }
+            DType::Q4KM => {
+                let (a, xs, xq) = check_q8_inputs(256, size_of::<BlockQ4KM>());
+                unsafe { crate::backend::simd::neon::gemv_q4k_q8_0_neon(a, xs, xq, y, m, k) }
+            }
+            _ => gemv_dispatch(dtype, a_quant, x_f32, y, m, k, None),
         }
-        DType::Q4KM => unsafe {
-            crate::backend::simd::neon::gemv_q4k_q8_0_neon(a_quant, x_scales, x_quants, y, m, k)
-        },
-        _ => gemv_dispatch(dtype, a_quant, x_f32, y, m, k, None),
     }
 
     #[cfg(not(target_arch = "aarch64"))]
@@ -4399,7 +4934,9 @@ pub fn gemv_with_preq_argmax(
         && crate::backend::cpu_features::cpu_features().tier
             >= crate::backend::cpu_features::CpuTier::NeonDotprod
         && k.is_multiple_of(256)
-        && a_quant.len() >= m * (k / 256) * std::mem::size_of::<crate::quant::BlockQ6K>()
+        && m.checked_mul(k / 256)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<crate::quant::BlockQ6K>()))
+            .is_some_and(|need| a_quant.len() >= need)
         && x_quants.len() >= k
         && x_scales.len() >= k / 32
     {
@@ -4428,6 +4965,131 @@ pub fn gemv_with_preq_argmax(
     })
 }
 
+/// Release-enforced bounds check for quantized GEMV dispatchers.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn assert_gemv_quant_bounds(
+    fn_name: &str,
+    block_elems: usize,
+    block_bytes: usize,
+    a_len: usize,
+    x_len: usize,
+    y_len: usize,
+    m: usize,
+    k: usize,
+) -> (usize, usize) {
+    assert_eq!(x_len, k, "{fn_name}: x must have k elements");
+    assert!(y_len >= m, "{fn_name}: y buffer too small");
+    assert!(
+        k.is_multiple_of(block_elems),
+        "{fn_name}: k={k} must be divisible by {block_elems}"
+    );
+    let blocks_per_row = k / block_elems;
+    let row_bytes = blocks_per_row
+        .checked_mul(block_bytes)
+        .unwrap_or_else(|| panic!("{fn_name}: row byte size overflow"));
+    let need_bytes = m
+        .checked_mul(row_bytes)
+        .unwrap_or_else(|| panic!("{fn_name}: matrix byte size overflow"));
+    assert!(
+        a_len >= need_bytes,
+        "{fn_name}: a_quant buffer too small ({a_len} < {need_bytes})"
+    );
+    (blocks_per_row, need_bytes)
+}
+
+/// Checked byte length of a quantized GEMV weight matrix (`m` rows of `k` elements), or `None` on invalid dimensions or overflow.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn checked_gemv_mat_bytes(
+    m: usize,
+    k: usize,
+    block_elems: usize,
+    block_bytes: usize,
+) -> Option<usize> {
+    if k == 0 || !k.is_multiple_of(block_elems) {
+        return None;
+    }
+    (k / block_elems)
+        .checked_mul(block_bytes)
+        .and_then(|row_bytes| m.checked_mul(row_bytes))
+}
+
+/// Checked byte length of a `Q4_0` dec4-repacked matrix (`m / 4` row groups by `nb` blocks), or `None` on overflow.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(has_blas, allow(dead_code))]
+#[inline]
+fn checked_dec4_bytes(m: usize, nb: usize) -> Option<usize> {
+    (m / 4)
+        .checked_mul(nb)
+        .and_then(|recs| recs.checked_mul(Q4_0_DEC4_RECORD))
+}
+
+/// Validates `k` alignment and pre-quantized Q8_0 activation slices (`x_scales`, `x_quants`) before a NEON GEMV call.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn assert_gemv_q8_x(
+    fn_name: &str,
+    k: usize,
+    block_elems: usize,
+    x_scales: &[f32],
+    x_quants: &[i8],
+) {
+    assert!(
+        k > 0 && k.is_multiple_of(block_elems),
+        "{fn_name}: k={k} must be non-zero and a multiple of {block_elems}"
+    );
+    let blocks_per_row = k / 32;
+    assert!(
+        x_scales.len() >= blocks_per_row && x_quants.len() >= k,
+        "{fn_name}: activation buffer underflow: x_scales.len()={} (need {blocks_per_row}), x_quants.len()={} (need {k})",
+        x_scales.len(),
+        x_quants.len()
+    );
+}
+
+/// Validates quantized weight matrix and output slice lengths for an `m x k` NEON GEMV call.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn assert_gemv_q8_mat(
+    fn_name: &str,
+    m: usize,
+    k: usize,
+    block_elems: usize,
+    block_bytes: usize,
+    mat: &[u8],
+    y: &[f32],
+) {
+    let min_bytes = checked_gemv_mat_bytes(m, k, block_elems, block_bytes)
+        .unwrap_or_else(|| panic!("{fn_name}: invalid or overflowing dimensions m={m}, k={k}"));
+    assert!(
+        mat.len() >= min_bytes && y.len() >= m,
+        "{fn_name}: buffer underflow: mat.len()={} (need {min_bytes}), y.len()={} (need {m})",
+        mat.len(),
+        y.len()
+    );
+}
+
+/// Validates dimensions (`m % 16 == 0`, `k % 32 == 0`) and buffer lengths for a dec4-repacked `Q4_0` NEON GEMV call.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(has_blas, allow(dead_code))]
+#[inline]
+fn assert_gemv_q8_dec4_mat(fn_name: &str, m: usize, k: usize, mat: &[u8], y: &[f32]) {
+    assert!(
+        k > 0 && m > 0 && k.is_multiple_of(32) && m.is_multiple_of(16),
+        "{fn_name}: invalid dimensions m={m}, k={k} (require m>0, k>0, m%16==0, k%32==0)"
+    );
+    let nb = k / 32;
+    let need = checked_dec4_bytes(m, nb)
+        .unwrap_or_else(|| panic!("{fn_name}: dimension overflow m={m}, k={k}"));
+    assert!(
+        mat.len() >= need && y.len() >= m,
+        "{fn_name}: buffer underflow: mat.len()={} (need {need}), y.len()={} (need {m})",
+        mat.len(),
+        y.len()
+    );
+}
+
 /// Q4_0 GEMV with pre-quantized Q8_0 input. Avoids re-quantizing x when
 /// the same input is used for multiple weight matrices (e.g., ffn_gate + ffn_up).
 #[cfg(target_arch = "aarch64")]
@@ -4439,15 +5101,16 @@ pub fn gemv_q4_0_with_q8(
     m: usize,
     k: usize,
 ) {
-    if y.len() < m {
-        debug_assert!(
-            false,
-            "gemv_q4_0_with_q8: destination buffer underflow: {} < {}",
-            y.len(),
-            m
-        );
-        return;
-    }
+    assert_gemv_q8_x("gemv_q4_0_with_q8", k, 32, x_scales, x_quants);
+    assert_gemv_q8_mat(
+        "gemv_q4_0_with_q8",
+        m,
+        k,
+        32,
+        std::mem::size_of::<crate::quant::BlockQ4_0>(),
+        a_quant,
+        y,
+    );
     let y = &mut y[..m];
     unsafe {
         crate::backend::simd::neon::gemv_q4_0_q8_0_neon(a_quant, x_scales, x_quants, y, m, k);
@@ -4469,23 +5132,10 @@ pub fn gemv_q4_0_fused2_with_q8(
     m: usize,
     k: usize,
 ) {
-    let blocks_per_row = k / 32;
-    let row_bytes = blocks_per_row * std::mem::size_of::<crate::quant::BlockQ4_0>();
-    if k == 0
-        || !k.is_multiple_of(32)
-        || a1_quant.len() < m * row_bytes
-        || a2_quant.len() < m * row_bytes
-        || x_scales.len() < blocks_per_row
-        || x_quants.len() < k
-        || y1.len() < m
-        || y2.len() < m
-    {
-        debug_assert!(
-            false,
-            "gemv_q4_0_fused2_with_q8: dimension or buffer underflow"
-        );
-        return;
-    }
+    let q4_bytes = std::mem::size_of::<crate::quant::BlockQ4_0>();
+    assert_gemv_q8_x("gemv_q4_0_fused2_with_q8", k, 32, x_scales, x_quants);
+    assert_gemv_q8_mat("gemv_q4_0_fused2_with_q8", m, k, 32, q4_bytes, a1_quant, y1);
+    assert_gemv_q8_mat("gemv_q4_0_fused2_with_q8", m, k, 32, q4_bytes, a2_quant, y2);
     unsafe {
         crate::backend::simd::neon::gemv_q4_0_q8_0_fused2_neon(
             a1_quant,
@@ -4512,22 +5162,32 @@ pub fn gemv_q4_0_gate_up_swiglu_with_q8(
     m: usize,
     k: usize,
 ) {
-    let blocks_per_row = k / 32;
-    let row_bytes = blocks_per_row * std::mem::size_of::<crate::quant::BlockQ4_0>();
-    if k == 0
-        || !k.is_multiple_of(32)
-        || out.len() < m
-        || gate_quant.len() < m * row_bytes
-        || up_quant.len() < m * row_bytes
-        || x_scales.len() < blocks_per_row
-        || x_quants.len() < k
-    {
-        debug_assert!(
-            false,
-            "gemv_q4_0_gate_up_swiglu_with_q8: buffer bounds mismatch"
-        );
-        return;
-    }
+    let q4_bytes = std::mem::size_of::<crate::quant::BlockQ4_0>();
+    assert_gemv_q8_x(
+        "gemv_q4_0_gate_up_swiglu_with_q8",
+        k,
+        32,
+        x_scales,
+        x_quants,
+    );
+    assert_gemv_q8_mat(
+        "gemv_q4_0_gate_up_swiglu_with_q8",
+        m,
+        k,
+        32,
+        q4_bytes,
+        gate_quant,
+        out,
+    );
+    assert_gemv_q8_mat(
+        "gemv_q4_0_gate_up_swiglu_with_q8",
+        m,
+        k,
+        32,
+        q4_bytes,
+        up_quant,
+        out,
+    );
     unsafe {
         crate::backend::simd::neon::gemv_q4_0_gate_up_swiglu_neon(
             gate_quant,
@@ -4553,22 +5213,32 @@ pub fn gemv_q4k_gate_up_swiglu_with_q8(
     m: usize,
     k: usize,
 ) {
-    let blocks_per_row = k / 256;
-    let row_bytes = blocks_per_row * std::mem::size_of::<crate::quant::BlockQ4KM>();
-    if k == 0
-        || !k.is_multiple_of(256)
-        || out.len() < m
-        || gate_quant.len() < m * row_bytes
-        || up_quant.len() < m * row_bytes
-        || x_scales.len() < k / 32
-        || x_quants.len() < k
-    {
-        debug_assert!(
-            false,
-            "gemv_q4k_gate_up_swiglu_with_q8: buffer bounds mismatch"
-        );
-        return;
-    }
+    let q4k_bytes = std::mem::size_of::<crate::quant::BlockQ4KM>();
+    assert_gemv_q8_x(
+        "gemv_q4k_gate_up_swiglu_with_q8",
+        k,
+        256,
+        x_scales,
+        x_quants,
+    );
+    assert_gemv_q8_mat(
+        "gemv_q4k_gate_up_swiglu_with_q8",
+        m,
+        k,
+        256,
+        q4k_bytes,
+        gate_quant,
+        out,
+    );
+    assert_gemv_q8_mat(
+        "gemv_q4k_gate_up_swiglu_with_q8",
+        m,
+        k,
+        256,
+        q4k_bytes,
+        up_quant,
+        out,
+    );
     unsafe {
         crate::backend::simd::neon::gemv_q4k_gate_up_swiglu_neon(
             gate_quant,
@@ -4594,22 +5264,32 @@ pub fn gemv_q5k_gate_up_swiglu_with_q8(
     m: usize,
     k: usize,
 ) {
-    let blocks_per_row = k / 256;
-    let row_bytes = blocks_per_row * std::mem::size_of::<crate::quant::BlockQ5K>();
-    if k == 0
-        || !k.is_multiple_of(256)
-        || out.len() < m
-        || gate_quant.len() < m * row_bytes
-        || up_quant.len() < m * row_bytes
-        || x_scales.len() < k / 32
-        || x_quants.len() < k
-    {
-        debug_assert!(
-            false,
-            "gemv_q5k_gate_up_swiglu_with_q8: buffer bounds mismatch"
-        );
-        return;
-    }
+    let q5k_bytes = std::mem::size_of::<crate::quant::BlockQ5K>();
+    assert_gemv_q8_x(
+        "gemv_q5k_gate_up_swiglu_with_q8",
+        k,
+        256,
+        x_scales,
+        x_quants,
+    );
+    assert_gemv_q8_mat(
+        "gemv_q5k_gate_up_swiglu_with_q8",
+        m,
+        k,
+        256,
+        q5k_bytes,
+        gate_quant,
+        out,
+    );
+    assert_gemv_q8_mat(
+        "gemv_q5k_gate_up_swiglu_with_q8",
+        m,
+        k,
+        256,
+        q5k_bytes,
+        up_quant,
+        out,
+    );
     unsafe {
         crate::backend::simd::neon::gemv_q5k_gate_up_swiglu_neon(
             gate_quant,
@@ -4641,25 +5321,35 @@ pub fn gemv_q4_0_concat3_with_q8(
     m3: usize,
     k: usize,
 ) {
-    let blocks_per_row = k / 32;
-    let row_bytes = blocks_per_row * std::mem::size_of::<crate::quant::BlockQ4_0>();
-    if k == 0
-        || !k.is_multiple_of(32)
-        || a1_quant.len() < m1 * row_bytes
-        || a2_quant.len() < m2 * row_bytes
-        || a3_quant.len() < m3 * row_bytes
-        || x_scales.len() < blocks_per_row
-        || x_quants.len() < k
-        || y1.len() < m1
-        || y2.len() < m2
-        || y3.len() < m3
-    {
-        debug_assert!(
-            false,
-            "gemv_q4_0_concat3_with_q8: dimension or buffer underflow"
-        );
-        return;
-    }
+    let q4_bytes = std::mem::size_of::<crate::quant::BlockQ4_0>();
+    assert_gemv_q8_x("gemv_q4_0_concat3_with_q8", k, 32, x_scales, x_quants);
+    assert_gemv_q8_mat(
+        "gemv_q4_0_concat3_with_q8",
+        m1,
+        k,
+        32,
+        q4_bytes,
+        a1_quant,
+        y1,
+    );
+    assert_gemv_q8_mat(
+        "gemv_q4_0_concat3_with_q8",
+        m2,
+        k,
+        32,
+        q4_bytes,
+        a2_quant,
+        y2,
+    );
+    assert_gemv_q8_mat(
+        "gemv_q4_0_concat3_with_q8",
+        m3,
+        k,
+        32,
+        q4_bytes,
+        a3_quant,
+        y3,
+    );
 
     unsafe {
         crate::backend::simd::neon::gemv_q4_0_q8_0_concat3_neon(
@@ -4692,22 +5382,8 @@ pub fn gemv_q4_0_dec4_with_q8(
     m: usize,
     k: usize,
 ) {
-    let nb = k / 32;
-    if k == 0
-        || m == 0
-        || !k.is_multiple_of(32)
-        || !m.is_multiple_of(16)
-        || packed.len() < m / 4 * nb * Q4_0_DEC4_RECORD
-        || x_scales.len() < nb
-        || x_quants.len() < k
-        || y.len() < m
-    {
-        debug_assert!(
-            false,
-            "gemv_q4_0_dec4_with_q8: dimension or buffer underflow"
-        );
-        return;
-    }
+    assert_gemv_q8_x("gemv_q4_0_dec4_with_q8", k, 32, x_scales, x_quants);
+    assert_gemv_q8_dec4_mat("gemv_q4_0_dec4_with_q8", m, k, packed, y);
     // SAFETY: a decode-repacked weight exists only where `q4_0_dec4_supported` saw dotprod and fp16.
     unsafe {
         crate::backend::simd::neon::gemv_q4_0_dec4_neon(
@@ -4733,23 +5409,15 @@ pub fn gemv_q4_0_dec4_gate_up_swiglu_with_q8(
     m: usize,
     k: usize,
 ) {
-    let nb = k / 32;
-    if k == 0
-        || m == 0
-        || !k.is_multiple_of(32)
-        || !m.is_multiple_of(16)
-        || gate.len() < m / 4 * nb * Q4_0_DEC4_RECORD
-        || up.len() < m / 4 * nb * Q4_0_DEC4_RECORD
-        || x_scales.len() < nb
-        || x_quants.len() < k
-        || out.len() < m
-    {
-        debug_assert!(
-            false,
-            "gemv_q4_0_dec4_gate_up_swiglu_with_q8: dimension or buffer underflow"
-        );
-        return;
-    }
+    assert_gemv_q8_x(
+        "gemv_q4_0_dec4_gate_up_swiglu_with_q8",
+        k,
+        32,
+        x_scales,
+        x_quants,
+    );
+    assert_gemv_q8_dec4_mat("gemv_q4_0_dec4_gate_up_swiglu_with_q8", m, k, gate, out);
+    assert_gemv_q8_dec4_mat("gemv_q4_0_dec4_gate_up_swiglu_with_q8", m, k, up, out);
     // SAFETY: as `gemv_q4_0_dec4_with_q8`.
     unsafe {
         crate::backend::simd::neon::gemv_q4_0_dec4_gate_up_swiglu_neon(
@@ -4782,28 +5450,10 @@ pub fn gemv_q4_0_dec4_concat3_with_q8(
     m3: usize,
     k: usize,
 ) {
-    let nb = k / 32;
-    if k == 0
-        || m1 == 0
-        || m2 == 0
-        || m3 == 0
-        || !k.is_multiple_of(32)
-        || !(m1.is_multiple_of(16) && m2.is_multiple_of(16) && m3.is_multiple_of(16))
-        || a1.len() < m1 / 4 * nb * Q4_0_DEC4_RECORD
-        || a2.len() < m2 / 4 * nb * Q4_0_DEC4_RECORD
-        || a3.len() < m3 / 4 * nb * Q4_0_DEC4_RECORD
-        || x_scales.len() < nb
-        || x_quants.len() < k
-        || y1.len() < m1
-        || y2.len() < m2
-        || y3.len() < m3
-    {
-        debug_assert!(
-            false,
-            "gemv_q4_0_dec4_concat3_with_q8: dimension or buffer underflow"
-        );
-        return;
-    }
+    assert_gemv_q8_x("gemv_q4_0_dec4_concat3_with_q8", k, 32, x_scales, x_quants);
+    assert_gemv_q8_dec4_mat("gemv_q4_0_dec4_concat3_with_q8", m1, k, a1, y1);
+    assert_gemv_q8_dec4_mat("gemv_q4_0_dec4_concat3_with_q8", m2, k, a2, y2);
+    assert_gemv_q8_dec4_mat("gemv_q4_0_dec4_concat3_with_q8", m3, k, a3, y3);
     // SAFETY: as `gemv_q4_0_dec4_with_q8`.
     unsafe {
         crate::backend::simd::neon::gemv_q4_0_dec4_concat3_neon(
@@ -4848,18 +5498,27 @@ pub fn gemv_q4_0_smmla_concat3_with_q8(
         return false;
     }
     let nb = k / 32;
+    let smmla_pair = |m: usize| -> Option<(usize, usize)> {
+        let blocks = (m / 8).checked_mul(nb)?;
+        Some((blocks.checked_mul(256)?, blocks.checked_mul(8)?))
+    };
+    let (Some((p1_need, s1_need)), Some((p2_need, s2_need)), Some((p3_need, s3_need))) =
+        (smmla_pair(m1), smmla_pair(m2), smmla_pair(m3))
+    else {
+        return false;
+    };
     if k == 0
         || m1 == 0
         || m2 == 0
         || m3 == 0
         || !k.is_multiple_of(32)
         || !(m1.is_multiple_of(8) && m2.is_multiple_of(8) && m3.is_multiple_of(8))
-        || p1.len() < (m1 / 8) * nb * 256
-        || s1.len() < (m1 / 8) * nb * 8
-        || p2.len() < (m2 / 8) * nb * 256
-        || s2.len() < (m2 / 8) * nb * 8
-        || p3.len() < (m3 / 8) * nb * 256
-        || s3.len() < (m3 / 8) * nb * 8
+        || p1.len() < p1_need
+        || s1.len() < s1_need
+        || p2.len() < p2_need
+        || s2.len() < s2_need
+        || p3.len() < p3_need
+        || s3.len() < s3_need
         || x_scales.len() < nb
         || x_quants.len() < k
         || y1.len() < m1
@@ -4908,25 +5567,35 @@ pub fn gemv_q4k_concat3_with_q8(
     m3: usize,
     k: usize,
 ) {
-    let blocks_per_row = k / 256;
-    let row_bytes = blocks_per_row * std::mem::size_of::<crate::quant::BlockQ4KM>();
-    if k == 0
-        || !k.is_multiple_of(256)
-        || a1_quant.len() < m1 * row_bytes
-        || a2_quant.len() < m2 * row_bytes
-        || a3_quant.len() < m3 * row_bytes
-        || x_scales.len() < k / 32
-        || x_quants.len() < k
-        || y1.len() < m1
-        || y2.len() < m2
-        || y3.len() < m3
-    {
-        debug_assert!(
-            false,
-            "gemv_q4k_concat3_with_q8: dimension or buffer underflow"
-        );
-        return;
-    }
+    let q4k_bytes = std::mem::size_of::<crate::quant::BlockQ4KM>();
+    assert_gemv_q8_x("gemv_q4k_concat3_with_q8", k, 256, x_scales, x_quants);
+    assert_gemv_q8_mat(
+        "gemv_q4k_concat3_with_q8",
+        m1,
+        k,
+        256,
+        q4k_bytes,
+        a1_quant,
+        y1,
+    );
+    assert_gemv_q8_mat(
+        "gemv_q4k_concat3_with_q8",
+        m2,
+        k,
+        256,
+        q4k_bytes,
+        a2_quant,
+        y2,
+    );
+    assert_gemv_q8_mat(
+        "gemv_q4k_concat3_with_q8",
+        m3,
+        k,
+        256,
+        q4k_bytes,
+        a3_quant,
+        y3,
+    );
 
     unsafe {
         crate::backend::simd::neon::gemv_q4k_q8_0_concat3_neon(
@@ -4964,25 +5633,35 @@ pub fn gemv_q5k_concat3_with_q8(
     m3: usize,
     k: usize,
 ) {
-    let blocks_per_row = k / 256;
-    let row_bytes = blocks_per_row * std::mem::size_of::<crate::quant::BlockQ5K>();
-    if k == 0
-        || !k.is_multiple_of(256)
-        || a1_quant.len() < m1 * row_bytes
-        || a2_quant.len() < m2 * row_bytes
-        || a3_quant.len() < m3 * row_bytes
-        || x_scales.len() < k / 32
-        || x_quants.len() < k
-        || y1.len() < m1
-        || y2.len() < m2
-        || y3.len() < m3
-    {
-        debug_assert!(
-            false,
-            "gemv_q5k_concat3_with_q8: dimension or buffer underflow"
-        );
-        return;
-    }
+    let q5k_bytes = std::mem::size_of::<crate::quant::BlockQ5K>();
+    assert_gemv_q8_x("gemv_q5k_concat3_with_q8", k, 256, x_scales, x_quants);
+    assert_gemv_q8_mat(
+        "gemv_q5k_concat3_with_q8",
+        m1,
+        k,
+        256,
+        q5k_bytes,
+        a1_quant,
+        y1,
+    );
+    assert_gemv_q8_mat(
+        "gemv_q5k_concat3_with_q8",
+        m2,
+        k,
+        256,
+        q5k_bytes,
+        a2_quant,
+        y2,
+    );
+    assert_gemv_q8_mat(
+        "gemv_q5k_concat3_with_q8",
+        m3,
+        k,
+        256,
+        q5k_bytes,
+        a3_quant,
+        y3,
+    );
 
     unsafe {
         crate::backend::simd::neon::gemv_q5k_q8_0_concat3_neon(
@@ -5015,16 +5694,22 @@ pub fn gemv_q8_0_f32(
     q8_scales: &mut Vec<f32>,
     q8_quants: &mut Vec<i8>,
 ) {
-    debug_assert_eq!(x.len(), k);
-    debug_assert_eq!(y.len(), m);
-    debug_assert_eq!(k % 32, 0, "Q8_0 GEMV: k must be divisible by 32");
-
-    let blocks_per_row = k / 32;
-    let row_bytes = blocks_per_row * size_of::<BlockQ8_0>();
-    debug_assert_eq!(a_quant.len(), m * row_bytes);
+    let (blocks_per_row, need_bytes) = assert_gemv_quant_bounds(
+        "gemv_q8_0_f32",
+        32,
+        size_of::<BlockQ8_0>(),
+        a_quant.len(),
+        x.len(),
+        y.len(),
+        m,
+        k,
+    );
+    let a_quant = &a_quant[..need_bytes];
+    let y = &mut y[..m];
 
     #[cfg(target_arch = "aarch64")]
     {
+        let _ = blocks_per_row;
         unsafe {
             crate::backend::simd::neon::gemv_q8_0_f32_neon(
                 a_quant, x, y, m, k, q8_scales, q8_quants,
@@ -5034,6 +5719,7 @@ pub fn gemv_q8_0_f32(
 
     #[cfg(not(target_arch = "aarch64"))]
     {
+        let row_bytes = blocks_per_row * size_of::<BlockQ8_0>();
         // x86 VNNI int8 path — see the note in `gemv_q4_0_f32`.
         // `vnni_int8_available()`, not a hand-rolled tier compare: this predicate
         // and the one selecting the quantizer must not drift, and since the AVX2
@@ -5113,12 +5799,22 @@ pub fn gemv_q6k_f32(
     q8_scales: &mut Vec<f32>,
     q8_quants: &mut Vec<i8>,
 ) {
-    debug_assert_eq!(x.len(), k);
-    debug_assert_eq!(y.len(), m);
-    debug_assert_eq!(k % 256, 0, "Q6_K GEMV: k must be divisible by 256");
+    let (blocks_per_row, need_bytes) = assert_gemv_quant_bounds(
+        "gemv_q6k_f32",
+        256,
+        size_of::<BlockQ6K>(),
+        a_quant.len(),
+        x.len(),
+        y.len(),
+        m,
+        k,
+    );
+    let a_quant = &a_quant[..need_bytes];
+    let y = &mut y[..m];
 
     #[cfg(target_arch = "aarch64")]
     {
+        let _ = blocks_per_row;
         unsafe {
             crate::backend::simd::neon::gemv_q6k_f32_neon(
                 a_quant, x, y, m, k, q8_scales, q8_quants,
@@ -5128,9 +5824,7 @@ pub fn gemv_q6k_f32(
 
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let blocks_per_row = k / 256;
         let row_bytes = blocks_per_row * size_of::<BlockQ6K>();
-        debug_assert_eq!(a_quant.len(), m * row_bytes);
 
         let compute_row = |(i, yi): (usize, &mut f32)| {
             let row_start = i * row_bytes;
@@ -5153,12 +5847,19 @@ pub fn gemv_q6k_f32(
 
 /// Q4_K_M GEMV: `y[m] = A_q4km[m,k] @ x[k]`. Parallelized across rows.
 pub fn gemv_q4km_f32(a_quant: &[u8], x: &[f32], y: &mut [f32], m: usize, k: usize) {
-    debug_assert_eq!(x.len(), k);
-    debug_assert_eq!(y.len(), m);
-    debug_assert_eq!(k % 256, 0, "Q4_K_M GEMV: k must be divisible by 256");
-    let blocks_per_row = k / 256;
+    let (blocks_per_row, need_bytes) = assert_gemv_quant_bounds(
+        "gemv_q4km_f32",
+        256,
+        size_of::<BlockQ4KM>(),
+        a_quant.len(),
+        x.len(),
+        y.len(),
+        m,
+        k,
+    );
+    let a_quant = &a_quant[..need_bytes];
+    let y = &mut y[..m];
     let row_bytes = blocks_per_row * size_of::<BlockQ4KM>();
-    debug_assert_eq!(a_quant.len(), m * row_bytes);
 
     let compute_row = |(i, yi): (usize, &mut f32)| {
         let row_start = i * row_bytes;
@@ -5180,12 +5881,19 @@ pub fn gemv_q4km_f32(a_quant: &[u8], x: &[f32], y: &mut [f32], m: usize, k: usiz
 
 /// Q5_K GEMV: `y[m] = A_q5km[m,k] @ x[k]`. Parallelized across rows.
 pub fn gemv_q5km_f32(a_quant: &[u8], x: &[f32], y: &mut [f32], m: usize, k: usize) {
-    debug_assert_eq!(x.len(), k);
-    debug_assert_eq!(y.len(), m);
-    debug_assert_eq!(k % 256, 0, "Q5_K GEMV: k must be divisible by 256");
-    let blocks_per_row = k / 256;
+    let (blocks_per_row, need_bytes) = assert_gemv_quant_bounds(
+        "gemv_q5km_f32",
+        256,
+        size_of::<BlockQ5K>(),
+        a_quant.len(),
+        x.len(),
+        y.len(),
+        m,
+        k,
+    );
+    let a_quant = &a_quant[..need_bytes];
+    let y = &mut y[..m];
     let row_bytes = blocks_per_row * size_of::<BlockQ5K>();
-    debug_assert_eq!(a_quant.len(), m * row_bytes);
 
     let compute_row = |(i, yi): (usize, &mut f32)| {
         let row_start = i * row_bytes;
@@ -5279,12 +5987,19 @@ pub fn gemv_q4_1_f32(
     q8_scales: &mut Vec<f32>,
     q8_quants: &mut Vec<i8>,
 ) {
-    debug_assert_eq!(x.len(), k);
-    debug_assert_eq!(y.len(), m);
-    debug_assert_eq!(k % 32, 0, "Q4_1 GEMV: k must be divisible by 32");
-    let blocks_per_row = k / 32;
+    let (blocks_per_row, need_bytes) = assert_gemv_quant_bounds(
+        "gemv_q4_1_f32",
+        32,
+        size_of::<BlockQ4_1>(),
+        a_quant.len(),
+        x.len(),
+        y.len(),
+        m,
+        k,
+    );
+    let a_quant = &a_quant[..need_bytes];
+    let y = &mut y[..m];
     let row_bytes = blocks_per_row * size_of::<BlockQ4_1>();
-    debug_assert_eq!(a_quant.len(), m * row_bytes);
 
     // Ask before quantizing: on a host with no Q4_1 int8 kernel (aarch64 without
     // dotprod, x86 below Avx2, wasm/riscv) the resize and the O(k) quantize
@@ -5320,7 +6035,7 @@ pub fn gemv_q4_1_f32(
         for bi in 0..blocks_per_row {
             let offset = row_start + bi * size_of::<BlockQ4_1>();
             // SAFETY: row `i` spans `a_quant[i*row_bytes ..][..row_bytes]`, and
-            // the debug_assert above pins `a_quant.len()` to `m * row_bytes`.
+            // `assert_gemv_quant_bounds` plus the slice above pin `a_quant.len()` to `m * row_bytes`.
             let block = unsafe { &*(a_quant.as_ptr().add(offset) as *const BlockQ4_1) };
             sum += vec_dot_q4_1_f32(block, &x[bi * 32..(bi + 1) * 32]);
         }
@@ -5513,10 +6228,13 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 pub fn gemv_f32(a: &[u8], x: &[f32], y: &mut [f32], m: usize, k: usize) {
     assert_eq!(x.len(), k, "gemv_f32: x must have k elements");
     assert_eq!(y.len(), m, "gemv_f32: y must have m elements");
-    assert!(
-        a.len() >= m * k * std::mem::size_of::<f32>(),
-        "gemv_f32: a buffer too small"
-    );
+    let k_bytes = k
+        .checked_mul(std::mem::size_of::<f32>())
+        .expect("gemv_f32: row byte size overflow");
+    let need_bytes = m
+        .checked_mul(k_bytes)
+        .expect("gemv_f32: a buffer size overflow");
+    assert!(a.len() >= need_bytes, "gemv_f32: a buffer too small");
     if let Ok(a_f32) = bytemuck::try_cast_slice::<u8, f32>(a) {
         let compute_row = |(i, yi): (usize, &mut f32)| {
             let row = &a_f32[i * k..(i + 1) * k];
@@ -5529,7 +6247,6 @@ pub fn gemv_f32(a: &[u8], x: &[f32], y: &mut [f32], m: usize, k: usize) {
             y.iter_mut().enumerate().for_each(compute_row);
         }
     } else {
-        let k_bytes = k * std::mem::size_of::<f32>();
         let compute_row = |(i, yi): (usize, &mut f32)| {
             let row_bytes = &a[i * k_bytes..(i + 1) * k_bytes];
             let f32_ptr = row_bytes.as_ptr() as *const f32;
@@ -5566,7 +6283,15 @@ pub fn gemv_f16(a: &[u8], x: &[f32], y: &mut [f32], m: usize, k: usize) {
     // sized by the row length, so this is what keeps that in bounds. Hoisted
     // here so it costs one check per GEMV instead of one per row.
     assert_eq!(x.len(), k, "gemv_f16: x must have k elements");
-    debug_assert_eq!(y.len(), m);
+    assert!(y.len() >= m, "gemv_f16: y buffer too small");
+    let k_bytes = k
+        .checked_mul(std::mem::size_of::<u16>())
+        .expect("gemv_f16: row byte size overflow");
+    let need_bytes = m
+        .checked_mul(k_bytes)
+        .expect("gemv_f16: a buffer size overflow");
+    assert!(a.len() >= need_bytes, "gemv_f16: a buffer too small");
+    let y = &mut y[..m];
 
     if let Ok(a16) = bytemuck::try_cast_slice::<u8, u16>(a) {
         let compute_row = |(i, yi): (usize, &mut f32)| {
@@ -5580,7 +6305,6 @@ pub fn gemv_f16(a: &[u8], x: &[f32], y: &mut [f32], m: usize, k: usize) {
             y.iter_mut().enumerate().for_each(compute_row);
         }
     } else {
-        let k_bytes = k * std::mem::size_of::<u16>();
         let compute_row = |(i, yi): (usize, &mut f32)| {
             let row_bytes = &a[i * k_bytes..(i + 1) * k_bytes];
             let u16_ptr = row_bytes.as_ptr() as *const u16;
@@ -5682,7 +6406,15 @@ pub fn gemv_bf16(a: &[u8], x: &[f32], y: &mut [f32], m: usize, k: usize) {
     // As in `gemv_f16`: `zip` would silently stop at the shorter side, and
     // `gemv_f32` panics on a short `x`, so check once here rather than per row.
     assert_eq!(x.len(), k, "gemv_bf16: x must have k elements");
-    debug_assert_eq!(y.len(), m);
+    assert!(y.len() >= m, "gemv_bf16: y buffer too small");
+    let k_bytes = k
+        .checked_mul(std::mem::size_of::<u16>())
+        .expect("gemv_bf16: row byte size overflow");
+    let need_bytes = m
+        .checked_mul(k_bytes)
+        .expect("gemv_bf16: a buffer size overflow");
+    assert!(a.len() >= need_bytes, "gemv_bf16: a buffer too small");
+    let y = &mut y[..m];
 
     if let Ok(a16) = bytemuck::try_cast_slice::<u8, u16>(a) {
         let compute_row = |(i, yi): (usize, &mut f32)| {
@@ -5700,7 +6432,6 @@ pub fn gemv_bf16(a: &[u8], x: &[f32], y: &mut [f32], m: usize, k: usize) {
             y.iter_mut().enumerate().for_each(compute_row);
         }
     } else {
-        let k_bytes = k * std::mem::size_of::<u16>();
         let compute_row = |(i, yi): (usize, &mut f32)| {
             let row_bytes = &a[i * k_bytes..(i + 1) * k_bytes];
             let u16_ptr = row_bytes.as_ptr() as *const u16;
@@ -5772,12 +6503,40 @@ pub fn gemv_dispatch_active(
     k: usize,
     q8_scratch: Option<(&mut Vec<f32>, &mut Vec<i8>)>,
 ) {
-    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
-    if dtype == DType::Q6K && max_active > 0 && vnni_int8_available() {
-        with_gemv_scratch(q8_scratch, |s, q| unsafe {
-            crate::backend::simd::avx512_vnni::gemv_q6k_f32_active(
-                data, x, y, m, k, s, q, max_active,
-            );
+    if dtype == DType::Q6K {
+        assert_eq!(x.len(), k, "gemv_dispatch_active: x must have k elements");
+        assert!(y.len() >= m, "gemv_dispatch_active: y buffer too small");
+        assert_eq!(
+            k % 256,
+            0,
+            "gemv_dispatch_active: k must be divisible by 256 for Q6K"
+        );
+        let row_bytes = (k / 256) * size_of::<BlockQ6K>();
+        let needed_bytes = m
+            .checked_mul(row_bytes)
+            .expect("gemv_dispatch_active: matrix byte size overflow");
+        assert!(
+            data.len() >= needed_bytes,
+            "gemv_dispatch_active: a_quant buffer too small"
+        );
+        let data = &data[..needed_bytes];
+        let y = &mut y[..m];
+        #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+        if max_active > 0 && vnni_int8_available() {
+            with_gemv_scratch(q8_scratch, |s, q| {
+                // SAFETY: `vnni_int8_available()` confirmed AVX-512 VNNI/VL/AVX2/FMA support,
+                // and the assertions above guarantee `x.len() == k`, `k % 256 == 0`,
+                // `data.len() == m * row_bytes`, and `y.len() == m`.
+                unsafe {
+                    crate::backend::simd::avx512_vnni::gemv_q6k_f32_active(
+                        data, x, y, m, k, s, q, max_active,
+                    );
+                }
+            });
+            return;
+        }
+        with_gemv_max_active(max_active, || {
+            gemv_dispatch(dtype, data, x, y, m, k, q8_scratch)
         });
         return;
     }
@@ -5807,7 +6566,19 @@ pub fn gemv_dispatch(
     // would catch it runs on x86 only.
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     macro_rules! kq_gemv {
-        ($f:path) => {{
+        ($f:path, $block:ty) => {{
+            let (_, need_bytes) = assert_gemv_quant_bounds(
+                "gemv_dispatch",
+                256,
+                size_of::<$block>(),
+                data.len(),
+                x.len(),
+                y.len(),
+                m,
+                k,
+            );
+            let data = &data[..need_bytes];
+            let y = &mut y[..m];
             with_gemv_scratch(q8_scratch, |s, q| unsafe {
                 $f(data, x, y, m, k, s, q);
             });
@@ -5836,22 +6607,16 @@ pub fn gemv_dispatch(
         DType::BF16 => gemv_bf16(data, x, y, m, k),
         DType::Q6K => {
             #[cfg(target_arch = "aarch64")]
-            kq_gemv!(crate::backend::simd::neon::gemv_q6k_f32_neon);
+            kq_gemv!(crate::backend::simd::neon::gemv_q6k_f32_neon, BlockQ6K);
             #[cfg(not(target_arch = "aarch64"))]
             {
-                // VNNI hosts share arithmetic with the batched GEMM (the GEMV
-                // *is* the GEMM at n = 1), which the parity tests' tight naive
-                // bar depends on.
                 #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
                 if vnni_int8_available() {
-                    kq_gemv!(crate::backend::simd::avx512_vnni::gemv_q6k_f32);
+                    kq_gemv!(crate::backend::simd::avx512_vnni::gemv_q6k_f32, BlockQ6K);
                 }
-
-                // Same invariant one tier down: the AVX2 int8 GEMV is the AVX2
-                // GEMM at n = 1, so decode and prefill stay identical there too.
                 #[cfg(target_arch = "x86_64")]
                 if avx2_int8_available() {
-                    kq_gemv!(crate::backend::simd::avx2_int8::gemv_q6k_f32);
+                    kq_gemv!(crate::backend::simd::avx2_int8::gemv_q6k_f32, BlockQ6K);
                 }
                 with_gemv_scratch(q8_scratch, |s, q| {
                     gemv_q6k_f32(data, x, y, m, k, s, q);
@@ -5860,27 +6625,23 @@ pub fn gemv_dispatch(
         }
         DType::Q4KM => {
             #[cfg(target_arch = "aarch64")]
-            kq_gemv!(crate::backend::simd::neon::gemv_q4k_f32_neon);
+            kq_gemv!(crate::backend::simd::neon::gemv_q4k_f32_neon, BlockQ4KM);
             #[cfg(not(target_arch = "aarch64"))]
             {
-                // See the Q6K arm: int8 GEMV shared with the batched GEMM.
                 #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
                 if vnni_int8_available() {
-                    kq_gemv!(crate::backend::simd::avx512_vnni::gemv_q4k_f32);
+                    kq_gemv!(crate::backend::simd::avx512_vnni::gemv_q4k_f32, BlockQ4KM);
                 }
-
-                // Same invariant one tier down: the AVX2 int8 GEMV is the AVX2
-                // GEMM at n = 1, so decode and prefill stay identical there too.
                 #[cfg(target_arch = "x86_64")]
                 if avx2_int8_available() {
-                    kq_gemv!(crate::backend::simd::avx2_int8::gemv_q4k_f32);
+                    kq_gemv!(crate::backend::simd::avx2_int8::gemv_q4k_f32, BlockQ4KM);
                 }
                 gemv_q4km_f32(data, x, y, m, k);
             }
         }
         DType::Q5KM => {
             #[cfg(target_arch = "aarch64")]
-            kq_gemv!(crate::backend::simd::neon::gemv_q5k_f32_neon);
+            kq_gemv!(crate::backend::simd::neon::gemv_q5k_f32_neon, BlockQ5K);
             #[cfg(not(target_arch = "aarch64"))]
             gemv_q5km_f32(data, x, y, m, k);
         }
@@ -6176,24 +6937,30 @@ pub fn rmsnorm_unweighted(x: &mut [f32], eps: f32) {
 
 /// RMS normalization out-of-place: dst = src / rms(src) * weight.
 pub fn rmsnorm_into(src: &[f32], dst: &mut [f32], weight: &[f32], eps: f32) {
-    debug_assert_eq!(src.len(), weight.len());
-    debug_assert_eq!(dst.len(), weight.len());
+    assert_eq!(
+        src.len(),
+        weight.len(),
+        "rmsnorm_into: src.len() ({}) != weight.len() ({})",
+        src.len(),
+        weight.len()
+    );
+    assert_eq!(
+        dst.len(),
+        weight.len(),
+        "rmsnorm_into: dst.len() ({}) != weight.len() ({})",
+        dst.len(),
+        weight.len()
+    );
+    let n = src.len();
+    if n == 0 {
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        rmsnorm_neon(
-            src.as_ptr(),
-            dst.as_mut_ptr(),
-            weight.as_ptr(),
-            src.len(),
-            eps,
-        );
+        rmsnorm_neon(src.as_ptr(), dst.as_mut_ptr(), weight.as_ptr(), n, eps);
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let n = src.len();
-        if n == 0 {
-            return;
-        }
         let mean = sum_sq_f32(src) / n as f64;
         let inv_rms = (1.0 / (mean + eps as f64).sqrt()) as f32;
         unsafe {
@@ -7231,6 +7998,44 @@ pub fn conv2d(
 
 // ── Attention score/value computation ───────────────────────────────────────
 
+/// Validate slice lengths and KV cache index bounds in all builds for scalar attention kernels.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn assert_attn_bounds(
+    first_len: usize,
+    first_need: usize,
+    first_name: &str,
+    second_len: usize,
+    second_need: usize,
+    second_name: &str,
+    kv_len: usize,
+    kv_dim: usize,
+    kv_h_offset: usize,
+    head_dim: usize,
+    seq_len: usize,
+    fn_name: &str,
+) {
+    assert!(
+        first_len >= first_need,
+        "{fn_name}: {first_name} too small: len={first_len} < need={first_need}"
+    );
+    assert!(
+        second_len >= second_need,
+        "{fn_name}: {second_name} too small: len={second_len} < need={second_need}"
+    );
+    if seq_len > 0 {
+        let kv_need = (seq_len - 1)
+            .checked_mul(kv_dim)
+            .and_then(|o| o.checked_add(kv_h_offset))
+            .and_then(|o| o.checked_add(head_dim))
+            .unwrap_or_else(|| panic!("{fn_name}: KV cache extent overflow"));
+        assert!(
+            kv_len >= kv_need,
+            "{fn_name}: KV cache underflow: len={kv_len} < need={kv_need}"
+        );
+    }
+}
+
 /// Compute attention scores for one head: `scores[t] = dot(q_head, k_cache_row_t) * scale`.
 /// `k_cache` has stride `kv_dim` between timesteps; each key starts at offset `kv_h_offset`.
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
@@ -7244,11 +8049,20 @@ pub fn attn_scores(
     scale: f32,
     seq_len: usize,
 ) {
-    debug_assert!(q_head.len() >= head_dim);
-    debug_assert!(scores.len() >= seq_len);
-    if seq_len > 0 {
-        debug_assert!(k_cache.len() >= (seq_len - 1) * kv_dim + kv_h_offset + head_dim);
-    }
+    assert_attn_bounds(
+        q_head.len(),
+        head_dim,
+        "q_head",
+        scores.len(),
+        seq_len,
+        "scores",
+        k_cache.len(),
+        kv_dim,
+        kv_h_offset,
+        head_dim,
+        seq_len,
+        "attn_scores",
+    );
     // NEON pre-loads Q into a fixed 32 × `float32x4` array, so head_dim > 128
     // would index past it. No shipped model is that wide, but head_dim is a
     // runtime value here and the kernel's own check is a `debug_assert!`, so
@@ -7324,11 +8138,20 @@ pub fn attn_values(
     head_dim: usize,
     seq_len: usize,
 ) {
-    debug_assert!(scores.len() >= seq_len);
-    debug_assert!(attn_out.len() >= head_dim);
-    if seq_len > 0 {
-        debug_assert!(v_cache.len() >= (seq_len - 1) * kv_dim + kv_h_offset + head_dim);
-    }
+    assert_attn_bounds(
+        scores.len(),
+        seq_len,
+        "scores",
+        attn_out.len(),
+        head_dim,
+        "attn_out",
+        v_cache.len(),
+        kv_dim,
+        kv_h_offset,
+        head_dim,
+        seq_len,
+        "attn_values",
+    );
     // head_dim > 128 overruns the NEON accumulator array — see `attn_scores`.
     #[cfg(target_arch = "aarch64")]
     if head_dim <= 128 {
@@ -7649,11 +8472,20 @@ pub fn attn_scores_f16(
     scale: f32,
     seq_len: usize,
 ) {
-    debug_assert!(q_head.len() >= head_dim);
-    debug_assert!(scores.len() >= seq_len);
-    if seq_len > 0 {
-        debug_assert!(k_cache.len() >= (seq_len - 1) * kv_dim + kv_h_offset + head_dim);
-    }
+    assert_attn_bounds(
+        q_head.len(),
+        head_dim,
+        "q_head",
+        scores.len(),
+        seq_len,
+        "scores",
+        k_cache.len(),
+        kv_dim,
+        kv_h_offset,
+        head_dim,
+        seq_len,
+        "attn_scores_f16",
+    );
     // head_dim > 128 overruns the NEON Q array — see `attn_scores`.
     //
     // `fp16` is checked for the same reason the x86 arm below checks `f16c`;
@@ -7724,11 +8556,20 @@ pub fn attn_values_f16(
     head_dim: usize,
     seq_len: usize,
 ) {
-    debug_assert!(scores.len() >= seq_len);
-    debug_assert!(attn_out.len() >= head_dim);
-    if seq_len > 0 {
-        debug_assert!(v_cache.len() >= (seq_len - 1) * kv_dim + kv_h_offset + head_dim);
-    }
+    assert_attn_bounds(
+        scores.len(),
+        seq_len,
+        "scores",
+        attn_out.len(),
+        head_dim,
+        "attn_out",
+        v_cache.len(),
+        kv_dim,
+        kv_h_offset,
+        head_dim,
+        seq_len,
+        "attn_values_f16",
+    );
     // head_dim > 128 overruns the NEON accumulator array — see `attn_scores`.
     //
     // `fp16` is checked for the same reason the x86 arm below checks `f16c`;
@@ -8253,6 +9094,86 @@ pub fn flash_attention_gqa_cpu(
     );
 }
 
+/// Release-enforced bounds check for GQA flash-attention helpers.
+#[allow(clippy::too_many_arguments)]
+fn assert_flash_attn_gqa_bounds(
+    fn_name: &str,
+    q_mat: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    out: &[f32],
+    n_heads_start: usize,
+    group_size: usize,
+    n_queries: usize,
+    out_queries: usize,
+    q_stride: usize,
+    kv_dim: usize,
+    kv_h_offset: usize,
+    head_dim: usize,
+    start_pos: usize,
+    is_range: bool,
+) {
+    let out_need = group_size
+        .checked_mul(out_queries)
+        .and_then(|x| x.checked_mul(head_dim))
+        .unwrap_or_else(|| panic!("{fn_name}: output size overflow"));
+    assert!(
+        out.len() >= out_need,
+        "{fn_name}: out buffer too small for contiguous [group_size, n_queries, head_dim] output"
+    );
+    let max_q_rows = n_heads_start
+        .checked_add(group_size)
+        .and_then(|x| x.checked_mul(head_dim))
+        .unwrap_or_else(|| panic!("{fn_name}: q head extent overflow"));
+    // `flash_gather_q_vec` on aarch64 switches column-major vs row-major solely on
+    // `q_stride == n_queries`, and `flash_attention_gqa_avx512_tiled` reads column-major
+    // exclusively with `q_stride`.
+    #[cfg(target_arch = "aarch64")]
+    let neon_path = head_dim <= 128 && head_dim.is_multiple_of(4);
+    #[cfg(not(target_arch = "aarch64"))]
+    let neon_path = false;
+    let col_stride_ok = if is_range || neon_path {
+        q_stride == n_queries
+    } else {
+        q_stride >= n_queries
+    };
+    let col_major_q_ok = col_stride_ok
+        && (max_q_rows - 1)
+            .checked_mul(q_stride)
+            .and_then(|x| x.checked_add(n_queries))
+            .is_some_and(|need| q_mat.len() >= need);
+    #[cfg(target_arch = "aarch64")]
+    let neon_row_major_q_ok = neon_path
+        && q_stride != n_queries
+        && q_stride >= head_dim
+        && (n_queries - 1)
+            .checked_mul(q_stride)
+            .and_then(|x| x.checked_add(max_q_rows))
+            .is_some_and(|need| q_mat.len() >= need);
+    #[cfg(not(target_arch = "aarch64"))]
+    let neon_row_major_q_ok = false;
+    assert!(
+        col_major_q_ok || neon_row_major_q_ok,
+        "q_mat too small for the given head range and q_stride"
+    );
+    let max_kv = start_pos
+        .checked_add(n_queries)
+        .unwrap_or_else(|| panic!("{fn_name}: start_pos + n_queries overflow"));
+    let kv_row_end = kv_h_offset
+        .checked_add(head_dim)
+        .unwrap_or_else(|| panic!("{fn_name}: kv_h_offset + head_dim overflow"));
+    assert!(
+        kv_row_end <= kv_dim,
+        "{fn_name}: kv_h_offset ({kv_h_offset}) + head_dim ({head_dim}) > kv_dim ({kv_dim})"
+    );
+    let kv_need = (max_kv - 1)
+        .checked_mul(kv_dim)
+        .and_then(|x| x.checked_add(kv_row_end))
+        .unwrap_or_else(|| panic!("{fn_name}: kv cache extent overflow"));
+    assert!(k_cache.len() >= kv_need, "k_cache too small");
+    assert!(v_cache.len() >= kv_need, "v_cache too small");
+}
+
 /// Flash-attention over a GQA head group on CPU, with selectable causal or bidirectional masking.
 #[allow(clippy::too_many_arguments)]
 pub fn flash_attention_gqa_cpu_opt(
@@ -8271,6 +9192,27 @@ pub fn flash_attention_gqa_cpu_opt(
     start_pos: usize,
     is_causal: bool,
 ) {
+    if group_size == 0 || n_queries == 0 || head_dim == 0 {
+        return;
+    }
+    assert_flash_attn_gqa_bounds(
+        "flash_attention_gqa_cpu_opt",
+        q_mat,
+        k_cache,
+        v_cache,
+        out,
+        n_heads_start,
+        group_size,
+        n_queries,
+        n_queries,
+        q_stride,
+        kv_dim,
+        kv_h_offset,
+        head_dim,
+        start_pos,
+        false,
+    );
+
     // NEON kernel requires head_dim to be a multiple of 4 and <= 128.
     // Fall back to scalar for unsupported dimensions.
     #[cfg(target_arch = "aarch64")]
@@ -8478,31 +9420,25 @@ pub fn flash_attention_gqa_cpu_opt_range(
         q_lo <= q_hi && q_hi <= n_queries,
         "bad query range {q_lo}..{q_hi} for n_queries={n_queries}"
     );
-    assert!(
-        out.len() >= group_size * (q_hi - q_lo) * head_dim,
-        "out buffer too small for contiguous [group_size, q_hi - q_lo, head_dim] output"
-    );
-    assert!(
-        (n_queries == 0)
-            || (q_stride == n_queries
-                && q_mat.len()
-                    >= ((n_heads_start + group_size) * head_dim - 1) * q_stride + n_queries)
-            || (q_stride >= head_dim
-                && q_mat.len()
-                    >= (n_queries - 1) * q_stride + (n_heads_start + group_size) * head_dim),
-        "q_mat too small for the given head range and q_stride"
-    );
-    assert!(
-        (start_pos + n_queries == 0)
-            || (kv_h_offset + head_dim <= kv_dim
-                && k_cache.len() >= (start_pos + n_queries - 1) * kv_dim + kv_h_offset + head_dim),
-        "k_cache too small"
-    );
-    assert!(
-        (start_pos + n_queries == 0)
-            || (kv_h_offset + head_dim <= kv_dim
-                && v_cache.len() >= (start_pos + n_queries - 1) * kv_dim + kv_h_offset + head_dim),
-        "v_cache too small"
+    if group_size == 0 || n_queries == 0 || q_lo == q_hi {
+        return;
+    }
+    assert_flash_attn_gqa_bounds(
+        "flash_attention_gqa_cpu_opt_range",
+        q_mat,
+        k_cache,
+        v_cache,
+        out,
+        n_heads_start,
+        group_size,
+        n_queries,
+        q_hi - q_lo,
+        q_stride,
+        kv_dim,
+        kv_h_offset,
+        head_dim,
+        start_pos,
+        true,
     );
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -8741,16 +9677,28 @@ pub fn flash_attention_prefill_token_major_windowed(
         if n == 0 {
             return true;
         }
-        let hs = n_heads * head_dim;
+        let hs = n_heads
+            .checked_mul(head_dim)
+            .expect("flash_attention_prefill_token_major_windowed: hs overflow");
+        let q_need = n
+            .checked_mul(hs)
+            .expect("flash_attention_prefill_token_major_windowed: q/out overflow");
         let n_kv_heads = n_heads / group_size;
-        assert!(kv_dim >= n_kv_heads * head_dim, "kv_dim too small");
+        let kv_row = n_kv_heads
+            .checked_mul(head_dim)
+            .expect("flash_attention_prefill_token_major_windowed: kv row overflow");
+        assert!(kv_dim >= kv_row, "kv_dim too small");
         assert!(
-            q_mat.len() >= n * hs && out.len() >= n * hs,
+            q_mat.len() >= q_need && out.len() >= q_need,
             "q/out too small"
         );
+        let kv_need = start_pos
+            .checked_add(n)
+            .and_then(|tot| (tot - 1).checked_mul(kv_dim))
+            .and_then(|base| base.checked_add(kv_row))
+            .expect("flash_attention_prefill_token_major_windowed: kv cache overflow");
         assert!(
-            k_cache.len() >= (start_pos + n - 1) * kv_dim + n_kv_heads * head_dim
-                && v_cache.len() >= (start_pos + n - 1) * kv_dim + n_kv_heads * head_dim,
+            k_cache.len() >= kv_need && v_cache.len() >= kv_need,
             "k/v cache too small"
         );
 
@@ -10107,9 +11055,21 @@ pub(crate) fn vit_transpose_keys(
     head_dim: usize,
 ) {
     assert!(npad >= n_tokens && head_dim.is_multiple_of(4));
-    assert!(kt.len() >= head_dim * npad);
-    assert!(n_tokens == 0 || k.len() >= (n_tokens - 1) * n_embd + head_off + head_dim);
-    kt[..head_dim * npad].fill(0.0);
+    let kt_need = head_dim
+        .checked_mul(npad)
+        .expect("vit_transpose_keys: kt overflow");
+    assert!(kt.len() >= kt_need);
+    if n_tokens > 0 {
+        let head_end = head_off
+            .checked_add(head_dim)
+            .expect("vit_transpose_keys: head_off overflow");
+        let k_need = (n_tokens - 1)
+            .checked_mul(n_embd)
+            .and_then(|base| base.checked_add(head_end))
+            .expect("vit_transpose_keys: k extent overflow");
+        assert!(k.len() >= k_need);
+    }
+    kt[..kt_need].fill(0.0);
     let mut t = 0;
     // SAFETY: NEON is baseline on aarch64; every access is bounds-checked by the asserts above.
     unsafe {
@@ -10164,17 +11124,44 @@ pub(crate) fn vit_attention_chunk_neon(
     head_dim: usize,
     scale: f32,
 ) {
-    assert!(head_dim.is_multiple_of(8) && head_dim <= 128);
+    assert!(
+        head_dim > 0 && head_dim.is_multiple_of(8) && head_dim <= 128,
+        "vit_attention_chunk_neon: invalid head_dim {head_dim}"
+    );
     assert!(npad.is_multiple_of(8) && npad >= n_tokens && n_tokens > 0);
-    assert!(q0 + nq <= n_tokens && head_off + head_dim <= n_embd);
-    assert!(kt.len() >= head_dim * npad && out.len() >= nq * head_dim);
-    assert!(q.len() >= n_tokens * n_embd && v.len() >= n_tokens * n_embd);
+    let q_end = q0
+        .checked_add(nq)
+        .expect("vit_attention_chunk_neon: q range overflow");
+    let head_end = head_off
+        .checked_add(head_dim)
+        .expect("vit_attention_chunk_neon: head_off overflow");
+    assert!(q_end <= n_tokens && head_end <= n_embd);
+    let kt_need = head_dim
+        .checked_mul(npad)
+        .expect("vit_attention_chunk_neon: kt overflow");
+    let out_need = nq
+        .checked_mul(head_dim)
+        .expect("vit_attention_chunk_neon: out overflow");
+    let qv_need = n_tokens
+        .checked_mul(n_embd)
+        .expect("vit_attention_chunk_neon: q/v overflow");
+    assert!(
+        kt.len() >= kt_need && out.len() >= out_need,
+        "vit_attention_chunk_neon: kt/out buffer too small"
+    );
+    assert!(
+        q.len() >= qv_need && v.len() >= qv_need,
+        "vit_attention_chunk_neon: q/v buffer too small"
+    );
+    let scores_len = 8usize
+        .checked_mul(npad)
+        .expect("vit_attention_chunk_neon: scores buffer overflow");
     // SAFETY: NEON is baseline on aarch64; the asserts above bound every pointer access below.
     unsafe {
         use std::arch::aarch64::*;
         let exp_c = ExpConsts::new();
         let zeros = [0.0f32; 128];
-        let mut s = vec![0.0f32; 8 * npad];
+        let mut s = vec![0.0f32; scores_len];
         let s_ptr = s.as_mut_ptr();
         let kt_ptr = kt.as_ptr();
         let v_ptr = v.as_ptr();
@@ -10493,8 +11480,11 @@ pub fn transpose_matrix_f32_parallel(
     cols: usize,
     max_active: usize,
 ) {
-    assert_eq!(src.len(), rows * cols);
-    assert_eq!(dst.len(), cols * rows);
+    let elems = rows
+        .checked_mul(cols)
+        .expect("transpose_matrix_f32_parallel: dims overflow");
+    assert_eq!(src.len(), elems);
+    assert_eq!(dst.len(), elems);
     if rows == 0 || cols == 0 {
         return;
     }
@@ -11818,9 +12808,41 @@ pub fn par_qk_rmsnorm_rope64(
         && crate::backend::cpu_features::cpu_features().tier
             >= crate::backend::cpu_features::CpuTier::Avx512
     {
-        let hs = n_heads * 64;
-        let kv_dim = n_kv_heads * 64;
-        let k_ptr = k_mat.as_mut_ptr() as usize;
+        if n == 0 || (n_heads == 0 && n_kv_heads == 0) {
+            return true;
+        }
+        if n_heads == 0 {
+            return false;
+        }
+        let hs = n_heads
+            .checked_mul(64)
+            .expect("par_qk_rmsnorm_rope64: hs overflow");
+        let kv_dim = n_kv_heads
+            .checked_mul(64)
+            .expect("par_qk_rmsnorm_rope64: kv_dim overflow");
+        let q_need = n
+            .checked_mul(hs)
+            .expect("par_qk_rmsnorm_rope64: q_mat overflow");
+        let k_need = n
+            .checked_mul(kv_dim)
+            .expect("par_qk_rmsnorm_rope64: k_mat overflow");
+        let trig_need = n
+            .checked_mul(32)
+            .expect("par_qk_rmsnorm_rope64: trig table overflow");
+        assert!(
+            q_mat.len() >= q_need,
+            "par_qk_rmsnorm_rope64: q_mat too small"
+        );
+        assert!(
+            k_mat.len() >= k_need,
+            "par_qk_rmsnorm_rope64: k_mat too small"
+        );
+        assert!(
+            cos_table.len() >= trig_need && sin_table.len() >= trig_need,
+            "par_qk_rmsnorm_rope64: cos/sin tables too small"
+        );
+        let q_mat = &mut q_mat[..q_need];
+        let k_ptr = k_mat[..k_need].as_mut_ptr() as usize;
         let max_active = prefill_threads_for_tokens(n);
         par_rows_n_active(q_mat, hs, 8, max_active, move |(j, q)| {
             let k = unsafe {
@@ -12902,6 +13924,100 @@ pub fn f32_slice_to_f16_into(src: &[f32], dst: &mut [u16]) {
     }
 }
 
+/// Convert `n` little-endian BF16 bit patterns in `src_le` (`2 * n` bytes) to F16 in `dst`
+/// using AVX2 + F16C.
+///
+/// # Safety
+/// - The CPU must support `f16c` and `avx2`.
+/// - `src_le` must be valid for reads of `2 * n` bytes, and `dst` must be valid for
+///   non-overlapping writes of `n` `u16` values.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "f16c,avx2")]
+unsafe fn bf16_le_bytes_to_f16_f16c(src_le: *const u8, dst: *mut u16, n: usize) {
+    use core::arch::x86_64::*;
+    // SAFETY: Caller guarantees `f16c` + `avx2`, `2 * n` readable bytes at `src_le`, and `n`
+    // writable `u16`s at `dst`; the SIMD loop only accesses `i..i + 8` while `i + 8 <= n`, and
+    // the tail loop accesses `i < n`.
+    unsafe {
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let bf = _mm_loadu_si128(src_le.add(i * 2) as *const __m128i);
+            let f32_bits = _mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(bf));
+            let f16_bits =
+                _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_castsi256_ps(f32_bits));
+            _mm_storeu_si128(dst.add(i) as *mut __m128i, f16_bits);
+            i += 8;
+        }
+        while i < n {
+            let b = core::ptr::read_unaligned(src_le.add(i * 2) as *const u16).to_le();
+            *dst.add(i) = crate::quant::f32_to_f16(f32::from_bits((b as u32) << 16));
+            i += 1;
+        }
+    }
+}
+
+/// Convert `n` little-endian BF16 bit patterns in `src_le` (`2 * n` bytes) to f32 in `dst`
+/// using AVX2.
+///
+/// # Safety
+/// - The CPU must support `avx2`.
+/// - `src_le` must be valid for reads of `2 * n` bytes, and `dst` must be valid for
+///   non-overlapping writes of `n` `f32` values.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bf16_le_bytes_to_f32_avx2(src_le: *const u8, dst: *mut f32, n: usize) {
+    use core::arch::x86_64::*;
+    // SAFETY: Caller guarantees `avx2`, `2 * n` readable bytes at `src_le`, and `n` writable
+    // `f32`s at `dst`; the SIMD loop only accesses `i..i + 8` while `i + 8 <= n`, and the tail
+    // loop accesses `i < n`.
+    unsafe {
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let bf = _mm_loadu_si128(src_le.add(i * 2) as *const __m128i);
+            let f32_bits = _mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(bf));
+            _mm256_storeu_ps(dst.add(i), _mm256_castsi256_ps(f32_bits));
+            i += 8;
+        }
+        while i < n {
+            let b = core::ptr::read_unaligned(src_le.add(i * 2) as *const u16).to_le();
+            *dst.add(i) = f32::from_bits((b as u32) << 16);
+            i += 1;
+        }
+    }
+}
+
+/// Convert little-endian BF16 bytes (`src_le`) to IEEE-754 binary16 bit patterns (`dst`).
+#[cfg_attr(not(feature = "xdna"), allow(dead_code))]
+pub fn bf16_le_bytes_to_f16_into(src_le: &[u8], dst: &mut [u16]) {
+    let n = (src_le.len() / 2).min(dst.len());
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("f16c") && is_x86_feature_detected!("avx2") {
+        // SAFETY: `f16c` + `avx2` checked; `src_le` covers `2 * n` bytes and `dst` covers `n` elements.
+        unsafe { bf16_le_bytes_to_f16_f16c(src_le.as_ptr(), dst.as_mut_ptr(), n) };
+        return;
+    }
+    for (d, pair) in dst[..n].iter_mut().zip(src_le[..n * 2].as_chunks::<2>().0) {
+        let bits = u16::from_le_bytes(*pair);
+        *d = crate::quant::f32_to_f16(f32::from_bits((bits as u32) << 16));
+    }
+}
+
+/// Convert little-endian BF16 bytes (`src_le`) to `f32` values (`dst`).
+#[cfg_attr(not(feature = "xdna"), allow(dead_code))]
+pub fn bf16_le_bytes_to_f32_into(src_le: &[u8], dst: &mut [f32]) {
+    let n = (src_le.len() / 2).min(dst.len());
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: `avx2` checked; `src_le` covers `2 * n` bytes and `dst` covers `n` elements.
+        unsafe { bf16_le_bytes_to_f32_avx2(src_le.as_ptr(), dst.as_mut_ptr(), n) };
+        return;
+    }
+    for (d, pair) in dst[..n].iter_mut().zip(src_le[..n * 2].as_chunks::<2>().0) {
+        let bits = u16::from_le_bytes(*pair);
+        *d = f32::from_bits((bits as u32) << 16);
+    }
+}
+
 /// Convert `src` f32 values to IEEE-754 binary16 bit patterns in `dst`, parallelized when large.
 pub fn par_f32_slice_to_f16_into(src: &[f32], dst: &mut [u16]) {
     let n = src.len().min(dst.len());
@@ -13006,18 +14122,57 @@ pub fn shortconv_causal_prefill(
     if n == 0 || hs == 0 || d_conv == 0 {
         return;
     }
-    debug_assert!(proj_mat.len() >= n * 3 * hs);
-    debug_assert!(conv_wt.len() >= (d_conv + 1) * hs);
-    debug_assert!(buffer.len() >= d_conv * hs);
-    debug_assert!(out_proj_input.len() >= n * hs);
+    assert!(
+        d_conv <= 16,
+        "shortconv_causal_prefill: d_conv ({d_conv}) exceeds max 16"
+    );
+    let proj_need = n
+        .checked_mul(3)
+        .and_then(|x| x.checked_mul(hs))
+        .expect("shortconv_causal_prefill: proj_mat size overflow");
+    let wt_need = d_conv
+        .checked_add(1)
+        .and_then(|x| x.checked_mul(hs))
+        .expect("shortconv_causal_prefill: conv_wt size overflow");
+    let buf_len = d_conv
+        .checked_mul(hs)
+        .expect("shortconv_causal_prefill: buffer size overflow");
+    let out_need = n
+        .checked_mul(hs)
+        .expect("shortconv_causal_prefill: out_proj_input size overflow");
+    assert!(
+        proj_mat.len() >= proj_need,
+        "shortconv_causal_prefill: proj_mat too small: len={} < need={proj_need}",
+        proj_mat.len()
+    );
+    assert!(
+        conv_wt.len() >= wt_need,
+        "shortconv_causal_prefill: conv_wt too small: len={} < need={wt_need}",
+        conv_wt.len()
+    );
+    assert!(
+        buffer.len() >= buf_len,
+        "shortconv_causal_prefill: buffer too small: len={} < need={buf_len}",
+        buffer.len()
+    );
+    assert!(
+        out_proj_input.len() >= out_need,
+        "shortconv_causal_prefill: out_proj_input too small: len={} < need={out_need}",
+        out_proj_input.len()
+    );
 
     let (snap_ptr, snap_len) = match snapshots {
         Some(s) if first_kept < n && conv_cap > 0 => (s.as_mut_ptr(), s.len()),
         _ => (core::ptr::null_mut(), 0usize),
     };
-    let buf_len = d_conv * hs;
     if !snap_ptr.is_null() {
-        debug_assert!(snap_len >= conv_cap * buf_len);
+        let snap_need = conv_cap
+            .checked_mul(buf_len)
+            .expect("shortconv_causal_prefill: snapshots size overflow");
+        assert!(
+            snap_len >= snap_need,
+            "shortconv_causal_prefill: snapshots too small: len={snap_len} < need={snap_need}"
+        );
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -14688,6 +15843,40 @@ mod tests {
             let (data, bs, bq, mut out) = args();
             gemm_preq_dispatch(DType::Q8_0, &data, &bs, &bq, &mut out, 2, 1, 64);
         }
+
+        #[test]
+        fn oversized_b_scratch_is_accepted() {
+            let (data, mut bs, mut bq, mut out) = args();
+            bs.resize(bs.len() * 2, 0.0);
+            bq.resize(bq.len() * 2, 0);
+            gemm_preq_dispatch(DType::Q8_0, &data, &bs, &bq, &mut out, 2, 1, 64);
+        }
+    }
+
+    /// Shared host-ISA expectation matching the `q4_0` repacked plain/fused dispatchers across all
+    /// targets (`x86_64`, `aarch64`, and non-SIMD fallback builds).
+    fn expected_q4_0_repacked_supported() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            avx2_int8_available() || {
+                #[cfg(feature = "avx512")]
+                {
+                    vnni_int8_available()
+                }
+                #[cfg(not(feature = "avx512"))]
+                {
+                    false
+                }
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            crate::backend::simd::neon::k_quant_gemm_available()
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            false
+        }
     }
 
     /// Well-formed repacked-dispatcher args shared by the plain and fused
@@ -14821,6 +16010,954 @@ mod tests {
             let (packed, scales, bs, bq, mut out) = plain_args();
             gemm_preq_repacked_q4_0_rowmajor_dispatch(
                 &packed, &scales, &bs, &bq, &mut out, 1, 8, 32,
+            );
+        }
+
+        #[test]
+        fn plain_oversized_b_scratch_is_accepted() {
+            let (packed, scales, mut bs, mut bq, mut out) = plain_args();
+            bs.resize(bs.len() * 2, 0.0);
+            bq.resize(bq.len() * 2, 0);
+            gemm_preq_repacked_q4_0_rowmajor_dispatch(
+                &packed, &scales, &bs, &bq, &mut out, 1, 8, 32,
+            );
+        }
+
+        #[test]
+        fn plain_empty_m_and_n_are_accepted() {
+            let (packed, scales, bs, bq, _) = plain_args();
+            let mut empty = [];
+            let empty_bs: [f32; 0] = [];
+            let empty_bq: [i8; 0] = [];
+            let expect = expected_q4_0_repacked_supported();
+            assert_eq!(
+                gemm_preq_repacked_q4_0_rowmajor_dispatch(
+                    &packed, &scales, &empty_bs, &empty_bq, &mut empty, 0, 8, 32,
+                ),
+                expect
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_rowmajor_dispatch(&[], &[], &bs, &bq, &mut empty, 1, 0, 32),
+                expect
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_rowmajor_dispatch(
+                    &[],
+                    &[],
+                    &empty_bs,
+                    &empty_bq,
+                    &mut empty,
+                    0,
+                    0,
+                    32,
+                ),
+                expect
+            );
+        }
+    }
+
+    /// Empty-batch (`m == 0` / `n == 0`) dispatchers must uphold buffer/ISA contracts without
+    /// panicking on zero-width `chunks_mut(n)` / `par_rows_n` / `par_rows_n_work`.
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
+    mod gemm_preq_empty_batch_guards {
+        use super::*;
+        use crate::tensor::DType;
+
+        #[cfg(target_arch = "x86_64")]
+        fn expected_gemm_preq_supported(dtype: DType) -> bool {
+            let has_isa = avx2_int8_available() || {
+                #[cfg(feature = "avx512")]
+                {
+                    vnni_int8_available()
+                }
+                #[cfg(not(feature = "avx512"))]
+                {
+                    false
+                }
+            };
+            has_isa
+                && matches!(
+                    dtype,
+                    DType::Q4_0 | DType::Q8_0 | DType::Q4_1 | DType::Q4KM | DType::Q6K
+                )
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        fn expected_gemm_preq_supported(dtype: DType) -> bool {
+            match dtype {
+                DType::Q4_0 | DType::Q8_0 => true,
+                DType::Q4_1 | DType::Q4KM | DType::Q6K | DType::Q5KM => {
+                    crate::backend::simd::neon::k_quant_gemm_available()
+                }
+                _ => false,
+            }
+        }
+
+        #[test]
+        fn gemm_preq_dispatch_handles_m_zero_and_n_zero_without_panicking() {
+            let k = 256usize;
+            for dtype in [
+                DType::Q4_0,
+                DType::Q8_0,
+                DType::Q4_1,
+                DType::Q4KM,
+                DType::Q6K,
+                DType::Q5KM,
+                DType::F32,
+            ] {
+                let want = expected_gemm_preq_supported(dtype);
+                let blocks = k / dtype.block_size();
+                // Test both below and above `gemv_par_threshold()` (`256`) so both serial
+                // `out.chunks_mut(n)` and parallel `par_rows_n`/`par_rows_n_work` arms are
+                // exercised with `n == 0`.
+                for m in [8usize, 320usize] {
+                    let weights = vec![0u8; m * blocks * dtype.block_bytes()];
+                    let mut empty = [];
+                    assert_eq!(
+                        gemm_preq_dispatch(dtype, &weights, &[], &[], &mut empty, m, 0, k),
+                        want,
+                        "gemm_preq_dispatch({dtype:?}, m={m}, n=0)"
+                    );
+                }
+                let bs = vec![0.0f32; 3 * (k / 32)];
+                let bq = vec![0i8; 3 * k];
+                let mut empty = [];
+                assert_eq!(
+                    gemm_preq_dispatch(dtype, &[], &bs, &bq, &mut empty, 0, 3, k),
+                    want,
+                    "gemm_preq_dispatch({dtype:?}, m=0, n=3)"
+                );
+                assert_eq!(
+                    gemm_preq_dispatch(dtype, &[], &[], &[], &mut empty, 0, 0, k),
+                    want,
+                    "gemm_preq_dispatch({dtype:?}, m=0, n=0)"
+                );
+            }
+
+            // Length validation must still fire when `m == 0` or `n == 0`.
+            let bad_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let weights = vec![0u8; 8 * (256 / 32) * DType::Q4_0.block_bytes()];
+                let mut bad = [0.0f32; 1];
+                let _ = gemm_preq_dispatch(DType::Q4_0, &weights, &[], &[], &mut bad, 8, 0, 256);
+            }));
+            assert!(bad_out.is_err(), "non-empty out with n=0 must still panic");
+        }
+
+        #[test]
+        fn repacked_dispatchers_handle_empty_m_and_n_without_panicking() {
+            let k = 256usize;
+            let nb = k / 32;
+            let bs = vec![0.0f32; 3 * nb];
+            let bq = vec![0i8; 3 * k];
+            let x_f32 = vec![0.0f32; 3 * k];
+            let mut empty = [];
+
+            #[cfg(target_arch = "x86_64")]
+            let q4_packed_bytes = 128usize;
+            #[cfg(target_arch = "aarch64")]
+            let q4_packed_bytes = 256usize;
+
+            #[cfg(target_arch = "x86_64")]
+            let q4_cm_group_bytes = 128usize;
+            #[cfg(target_arch = "aarch64")]
+            let q4_cm_group_bytes = 512usize;
+
+            #[cfg(target_arch = "x86_64")]
+            let q4_cm_m = 256usize;
+            #[cfg(target_arch = "aarch64")]
+            let q4_cm_m = 256usize;
+
+            let expect_x86_int8 = expected_q4_0_repacked_supported();
+            #[cfg(target_arch = "aarch64")]
+            let expect_aarch64_kquant = crate::backend::simd::neon::k_quant_gemm_available();
+            #[cfg(not(target_arch = "aarch64"))]
+            let expect_aarch64_kquant = false;
+            #[cfg(target_arch = "aarch64")]
+            let expect_smmla = crate::backend::cpu_features::cpu_features().tier
+                == crate::backend::cpu_features::CpuTier::NeonI8mm;
+            #[cfg(not(target_arch = "aarch64"))]
+            let expect_smmla = false;
+            let expect_lin16 = avx512_vnni_lin16_available();
+
+            // `q4_0` column-major (`m = 16` below threshold and `m = 256` above threshold).
+            let q4_cm_group = if cfg!(target_arch = "aarch64") { 16 } else { 8 };
+            for m in [16usize, q4_cm_m] {
+                let p = vec![0u8; (m / q4_cm_group) * nb * q4_cm_group_bytes];
+                let s = vec![0.0f32; (m / q4_cm_group) * nb * q4_cm_group];
+                assert_eq!(
+                    gemm_preq_repacked_q4_0_dispatch(&p, &s, &[], &[], &mut empty, m, 0, k),
+                    expect_x86_int8
+                );
+            }
+            assert_eq!(
+                gemm_preq_repacked_q4_0_dispatch(&[], &[], &bs, &bq, &mut empty, 0, 3, k),
+                expect_x86_int8
+            );
+
+            // `q4_0` row-major.
+            let p_rm = vec![0u8; 2 * nb * q4_packed_bytes];
+            let s_rm = vec![0.0f32; 2 * nb * 8];
+            assert_eq!(
+                gemm_preq_repacked_q4_0_rowmajor_dispatch(
+                    &p_rm,
+                    &s_rm,
+                    &[],
+                    &[],
+                    &mut empty,
+                    0,
+                    16,
+                    k
+                ),
+                expect_x86_int8
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_rowmajor_dispatch(&[], &[], &bs, &bq, &mut empty, 3, 0, k),
+                expect_x86_int8
+            );
+
+            // `q4_k` column-major (`m = 8` and `m = 256`).
+            for m in [8usize, 256usize] {
+                let p4k = vec![0u8; (m / 8) * nb * q4_packed_bytes];
+                let s4k = vec![0.0f32; (m / 8) * nb * 8];
+                assert_eq!(
+                    gemm_preq_repacked_q4_k_dispatch(
+                        &p4k,
+                        &s4k,
+                        &s4k,
+                        &[],
+                        &[],
+                        &mut empty,
+                        m,
+                        0,
+                        k
+                    ),
+                    expect_x86_int8
+                );
+            }
+            assert_eq!(
+                gemm_preq_repacked_q4_k_dispatch(&[], &[], &[], &bs, &bq, &mut empty, 0, 3, k),
+                expect_x86_int8
+            );
+
+            // `q4_k` row-major, fused gate-up-silu, `q6_k` column-major & row-major (`aarch64`).
+            assert_eq!(
+                gemm_preq_repacked_q4_k_rowmajor_dispatch(
+                    &p_rm,
+                    &s_rm,
+                    &s_rm,
+                    &[],
+                    &[],
+                    &mut empty,
+                    0,
+                    16,
+                    k,
+                ),
+                expect_aarch64_kquant
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_k_rowmajor_dispatch(
+                    &[],
+                    &[],
+                    &[],
+                    &bs,
+                    &bq,
+                    &mut empty,
+                    3,
+                    0,
+                    k,
+                ),
+                expect_aarch64_kquant
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_k_gate_up_silu_dispatch(
+                    &p_rm,
+                    &s_rm,
+                    &s_rm,
+                    &p_rm,
+                    &s_rm,
+                    &s_rm,
+                    &[],
+                    &[],
+                    &mut empty,
+                    16,
+                    0,
+                    k,
+                ),
+                expect_aarch64_kquant
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_k_gate_up_silu_dispatch(
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &bs,
+                    &bq,
+                    &mut empty,
+                    0,
+                    3,
+                    k,
+                ),
+                expect_aarch64_kquant
+            );
+            let p6k = vec![0u8; 2 * (k / 16) * 128];
+            let s6k = vec![0.0f32; 2 * (k / 16) * 8];
+            assert_eq!(
+                gemm_preq_repacked_q6_k_dispatch(&p6k, &s6k, &[], &[], &mut empty, 16, 0, k),
+                expect_aarch64_kquant
+            );
+            assert_eq!(
+                gemm_preq_repacked_q6_k_dispatch(&[], &[], &bs, &bq, &mut empty, 0, 3, k),
+                expect_aarch64_kquant
+            );
+            assert_eq!(
+                gemm_preq_repacked_q6_k_rowmajor_dispatch(
+                    &p6k,
+                    &s6k,
+                    &[],
+                    &[],
+                    &mut empty,
+                    0,
+                    16,
+                    k,
+                ),
+                expect_aarch64_kquant
+            );
+            assert_eq!(
+                gemm_preq_repacked_q6_k_rowmajor_dispatch(&[], &[], &bs, &bq, &mut empty, 3, 0, k),
+                expect_aarch64_kquant
+            );
+
+            // `lin16` dispatchers (`m = 16, n = 0`, `m = 0, n = 3`, and asymmetric pair arms).
+            let p_lin16 = vec![0u8; nb * 256];
+            let s_lin16 = vec![0u16; nb * 16];
+            let mut empty_b = [];
+            let mut out_16_3 = vec![0.0f32; 16 * 3];
+            assert_eq!(
+                gemm_preq_repacked_q4_0_lin16_colmajor_dispatch(
+                    &p_lin16,
+                    &s_lin16,
+                    &[],
+                    &[],
+                    &mut empty,
+                    16,
+                    0,
+                    k,
+                ),
+                expect_lin16
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_lin16_colmajor_dispatch(
+                    &[],
+                    &[],
+                    &bs,
+                    &bq,
+                    &mut empty,
+                    0,
+                    3,
+                    k,
+                ),
+                expect_lin16
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_lin16_rowmajor_dispatch(
+                    &p_lin16,
+                    &s_lin16,
+                    &[],
+                    &[],
+                    &mut empty,
+                    0,
+                    16,
+                    k,
+                ),
+                expect_lin16
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_lin16_rowmajor_dispatch(
+                    &[],
+                    &[],
+                    &bs,
+                    &bq,
+                    &mut empty,
+                    3,
+                    0,
+                    k,
+                ),
+                expect_lin16
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_lin16_gate_up_silu_dispatch(
+                    &p_lin16,
+                    &s_lin16,
+                    &p_lin16,
+                    &s_lin16,
+                    &[],
+                    &[],
+                    &mut empty,
+                    16,
+                    0,
+                    k,
+                ),
+                expect_lin16
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_lin16_gate_up_silu_dispatch(
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &bs,
+                    &bq,
+                    &mut empty,
+                    0,
+                    3,
+                    k,
+                ),
+                expect_lin16
+            );
+            assert_eq!(
+                gemm_f32_repacked_q4_0_lin16_rowmajor_dispatch(
+                    &p_lin16,
+                    &s_lin16,
+                    &[],
+                    &mut empty,
+                    0,
+                    16,
+                    k,
+                ),
+                expect_lin16
+            );
+            assert_eq!(
+                gemm_f32_repacked_q4_0_lin16_rowmajor_dispatch(
+                    &[],
+                    &[],
+                    &x_f32,
+                    &mut empty,
+                    3,
+                    0,
+                    k,
+                ),
+                expect_lin16
+            );
+            assert_eq!(
+                gemm_f32_repacked_q4_0_lin16_pair_rowmajor_dispatch(
+                    &p_lin16,
+                    &s_lin16,
+                    &mut empty,
+                    16,
+                    &p_lin16,
+                    &s_lin16,
+                    &mut empty_b,
+                    16,
+                    &[],
+                    0,
+                    k,
+                ),
+                expect_lin16
+            );
+            assert_eq!(
+                gemm_f32_repacked_q4_0_lin16_pair_rowmajor_dispatch(
+                    &[],
+                    &[],
+                    &mut empty,
+                    0,
+                    &[],
+                    &[],
+                    &mut empty_b,
+                    0,
+                    &x_f32,
+                    3,
+                    k,
+                ),
+                expect_lin16
+            );
+            assert_eq!(
+                gemm_f32_repacked_q4_0_lin16_pair_rowmajor_dispatch(
+                    &p_lin16,
+                    &s_lin16,
+                    &mut out_16_3,
+                    16,
+                    &[],
+                    &[],
+                    &mut empty_b,
+                    0,
+                    &x_f32,
+                    3,
+                    k,
+                ),
+                expect_lin16
+            );
+            assert_eq!(
+                gemm_f32_repacked_q4_0_lin16_pair_rowmajor_dispatch(
+                    &[],
+                    &[],
+                    &mut empty,
+                    0,
+                    &p_lin16,
+                    &s_lin16,
+                    &mut out_16_3,
+                    16,
+                    &x_f32,
+                    3,
+                    k,
+                ),
+                expect_lin16
+            );
+            assert_eq!(
+                gemm_f32_repacked_q4_0_lin16_gate_up_silu_dispatch(
+                    &p_lin16,
+                    &s_lin16,
+                    &p_lin16,
+                    &s_lin16,
+                    &[],
+                    &mut empty,
+                    16,
+                    0,
+                    k,
+                ),
+                expect_lin16
+            );
+            assert_eq!(
+                gemm_f32_repacked_q4_0_lin16_gate_up_silu_dispatch(
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &x_f32,
+                    &mut empty,
+                    0,
+                    3,
+                    k,
+                ),
+                expect_lin16
+            );
+
+            // All 10 `*_smmla_*` dispatchers (`m = 16, n = 0` & `m = 0, n = 3`).
+            let p_smmla = vec![0u8; 2 * nb * 256];
+            let s_smmla = vec![0.0f32; 2 * nb * 8];
+            let mprime_smmla = vec![0.0f32; 16 * nb];
+            assert_eq!(
+                gemm_preq_repacked_q4_1_smmla_dispatch(
+                    &p_smmla,
+                    &s_smmla,
+                    &mprime_smmla,
+                    &[],
+                    &[],
+                    &mut empty,
+                    16,
+                    0,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_1_smmla_dispatch(
+                    &[],
+                    &[],
+                    &[],
+                    &bs,
+                    &bq,
+                    &mut empty,
+                    0,
+                    3,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_smmla_dispatch(
+                    &p_smmla,
+                    &s_smmla,
+                    &[],
+                    &[],
+                    &mut empty,
+                    16,
+                    0,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_smmla_dispatch(&[], &[], &bs, &bq, &mut empty, 0, 3, k,),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_smmla_rowmajor_dispatch(
+                    &p_smmla,
+                    &s_smmla,
+                    &[],
+                    &[],
+                    &mut empty,
+                    0,
+                    16,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_smmla_rowmajor_dispatch(
+                    &[],
+                    &[],
+                    &bs,
+                    &bq,
+                    &mut empty,
+                    3,
+                    0,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q8_0_smmla_rowmajor_dispatch(
+                    &p_smmla,
+                    &s_smmla,
+                    &[],
+                    &[],
+                    &mut empty,
+                    0,
+                    16,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q8_0_smmla_rowmajor_dispatch(
+                    &[],
+                    &[],
+                    &bs,
+                    &bq,
+                    &mut empty,
+                    3,
+                    0,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_smmla_gate_up_silu_dispatch(
+                    &p_smmla,
+                    &s_smmla,
+                    &p_smmla,
+                    &s_smmla,
+                    &[],
+                    &[],
+                    &mut empty,
+                    16,
+                    0,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_smmla_gate_up_silu_dispatch(
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &bs,
+                    &bq,
+                    &mut empty,
+                    0,
+                    3,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_k_smmla_dispatch(
+                    &p_smmla,
+                    &s_smmla,
+                    &s_smmla,
+                    &[],
+                    &[],
+                    &mut empty,
+                    16,
+                    0,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_k_smmla_dispatch(
+                    &[],
+                    &[],
+                    &[],
+                    &bs,
+                    &bq,
+                    &mut empty,
+                    0,
+                    3,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_k_smmla_rowmajor_dispatch(
+                    &p_smmla,
+                    &s_smmla,
+                    &s_smmla,
+                    &[],
+                    &[],
+                    &mut empty,
+                    0,
+                    16,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_k_smmla_rowmajor_dispatch(
+                    &[],
+                    &[],
+                    &[],
+                    &bs,
+                    &bq,
+                    &mut empty,
+                    3,
+                    0,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_k_smmla_gate_up_silu_dispatch(
+                    &p_smmla,
+                    &s_smmla,
+                    &s_smmla,
+                    &p_smmla,
+                    &s_smmla,
+                    &s_smmla,
+                    &[],
+                    &[],
+                    &mut empty,
+                    16,
+                    0,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_k_smmla_gate_up_silu_dispatch(
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &bs,
+                    &bq,
+                    &mut empty,
+                    0,
+                    3,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q6_k_smmla_dispatch(&p6k, &s6k, &[], &[], &mut empty, 16, 0, k,),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q6_k_smmla_dispatch(&[], &[], &bs, &bq, &mut empty, 0, 3, k,),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q6_k_smmla_rowmajor_dispatch(
+                    &p6k,
+                    &s6k,
+                    &[],
+                    &[],
+                    &mut empty,
+                    0,
+                    16,
+                    k,
+                ),
+                expect_smmla
+            );
+            assert_eq!(
+                gemm_preq_repacked_q6_k_smmla_rowmajor_dispatch(
+                    &[],
+                    &[],
+                    &bs,
+                    &bq,
+                    &mut empty,
+                    3,
+                    0,
+                    k,
+                ),
+                expect_smmla
+            );
+
+            // Negative empty-batch bounds checks: `smmla` dispatchers must reject invalid
+            // `out` (`n == 0`) and undersized `b_scales`/`b_quants` (`m == 0, n = 3`) before
+            // returning early or checking `NeonI8mm`.
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut bad = [0.0f32; 1];
+                    let _ = gemm_preq_repacked_q4_1_smmla_dispatch(
+                        &p_smmla,
+                        &s_smmla,
+                        &mprime_smmla,
+                        &[],
+                        &[],
+                        &mut bad,
+                        16,
+                        0,
+                        k,
+                    );
+                }))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut out_empty = [];
+                    let _ = gemm_preq_repacked_q4_1_smmla_dispatch(
+                        &[],
+                        &[],
+                        &[],
+                        &bs[..nb],
+                        &bq,
+                        &mut out_empty,
+                        0,
+                        3,
+                        k,
+                    );
+                }))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut bad = [0.0f32; 1];
+                    let _ = gemm_preq_repacked_q4_0_smmla_dispatch(
+                        &p_smmla,
+                        &s_smmla,
+                        &[],
+                        &[],
+                        &mut bad,
+                        16,
+                        0,
+                        k,
+                    );
+                }))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut out_empty = [];
+                    let _ = gemm_preq_repacked_q4_0_smmla_dispatch(
+                        &[],
+                        &[],
+                        &bs,
+                        &bq[..k],
+                        &mut out_empty,
+                        0,
+                        3,
+                        k,
+                    );
+                }))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut bad = [0.0f32; 1];
+                    let _ = gemm_preq_repacked_q4_0_smmla_rowmajor_dispatch(
+                        &p_smmla,
+                        &s_smmla,
+                        &[],
+                        &[],
+                        &mut bad,
+                        0,
+                        16,
+                        k,
+                    );
+                }))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut out_empty = [];
+                    let _ = gemm_preq_repacked_q4_0_smmla_rowmajor_dispatch(
+                        &[],
+                        &[],
+                        &bs[..nb],
+                        &bq,
+                        &mut out_empty,
+                        3,
+                        0,
+                        k,
+                    );
+                }))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut bad = [0.0f32; 1];
+                    let _ = gemm_preq_repacked_q8_0_smmla_rowmajor_dispatch(
+                        &p_smmla,
+                        &s_smmla,
+                        &[],
+                        &[],
+                        &mut bad,
+                        0,
+                        16,
+                        k,
+                    );
+                }))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut out_empty = [];
+                    let _ = gemm_preq_repacked_q8_0_smmla_rowmajor_dispatch(
+                        &[],
+                        &[],
+                        &bs[..nb],
+                        &bq,
+                        &mut out_empty,
+                        3,
+                        0,
+                        k,
+                    );
+                }))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut bad = [0.0f32; 1];
+                    let _ = gemm_preq_repacked_q4_0_smmla_gate_up_silu_dispatch(
+                        &p_smmla,
+                        &s_smmla,
+                        &p_smmla,
+                        &s_smmla,
+                        &[],
+                        &[],
+                        &mut bad,
+                        16,
+                        0,
+                        k,
+                    );
+                }))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut out_empty = [];
+                    let _ = gemm_preq_repacked_q4_0_smmla_gate_up_silu_dispatch(
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &bs,
+                        &bq[..k],
+                        &mut out_empty,
+                        0,
+                        3,
+                        k,
+                    );
+                }))
+                .is_err()
             );
         }
     }
@@ -14979,6 +17116,115 @@ mod tests {
             gemm_preq_repacked_q4_0_gate_up_silu_dispatch(
                 &gp, &gs, &up, &us, &bs, &bq, &mut out, 8, 1, 32,
             );
+        }
+
+        #[test]
+        fn fused_oversized_b_scratch_is_accepted() {
+            let (gp, gs, up, us, mut bs, mut bq, mut out) = fused_args();
+            bs.resize(bs.len() * 2, 0.0);
+            bq.resize(bq.len() * 2, 0);
+            gemm_preq_repacked_q4_0_gate_up_silu_dispatch(
+                &gp, &gs, &up, &us, &bs, &bq, &mut out, 8, 1, 32,
+            );
+        }
+
+        #[test]
+        fn fused_empty_m_and_n_are_accepted() {
+            let (gp, gs, up, us, bs, bq, _) = fused_args();
+            let mut empty = [];
+            let empty_bs: [f32; 0] = [];
+            let empty_bq: [i8; 0] = [];
+            let expect = expected_q4_0_repacked_supported();
+            assert_eq!(
+                gemm_preq_repacked_q4_0_gate_up_silu_dispatch(
+                    &gp, &gs, &up, &us, &empty_bs, &empty_bq, &mut empty, 8, 0, 32,
+                ),
+                expect
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_gate_up_silu_dispatch(
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &bs,
+                    &bq,
+                    &mut empty,
+                    0,
+                    1,
+                    32,
+                ),
+                expect
+            );
+            assert_eq!(
+                gemm_preq_repacked_q4_0_gate_up_silu_dispatch(
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &empty_bs,
+                    &empty_bq,
+                    &mut empty,
+                    0,
+                    0,
+                    32,
+                ),
+                expect
+            );
+        }
+    }
+
+    #[test]
+    fn gemv_quant_dispatchers_slice_oversized_buffers_without_clobbering_tail() {
+        let k = 256usize;
+        let x = vec![1.0f32; k];
+        let mut q8_s = Vec::new();
+        let mut q8_q = Vec::new();
+
+        for m in [0usize, 4usize, 300usize] {
+            let check = |name: &str,
+                         block_elems: usize,
+                         block_bytes: usize,
+                         run: &mut dyn FnMut(&[u8], &mut [f32])| {
+                let need_bytes = m * (k / block_elems) * block_bytes;
+                let a_exact = vec![0u8; need_bytes];
+                let mut a_over = vec![0u8; need_bytes + 128];
+                a_over[need_bytes..].fill(0xFF);
+                let mut y_exact = vec![123.0f32; m];
+                let mut y_over = vec![123.0f32; m + 4];
+                y_over[m..].fill(999.0f32);
+                run(&a_exact, &mut y_exact);
+                run(&a_over, &mut y_over);
+                assert_eq!(
+                    y_over[..m],
+                    y_exact[..],
+                    "{name} (m={m}): oversized outputs diverged from exact call"
+                );
+                assert_eq!(
+                    &y_over[m..],
+                    &[999.0f32; 4],
+                    "{name} (m={m}): wrote past y[..m]"
+                );
+            };
+
+            check("gemv_q4_0_f32", 32, size_of::<BlockQ4_0>(), &mut |a, y| {
+                gemv_q4_0_f32(a, &x, y, m, k, &mut q8_s, &mut q8_q);
+            });
+            check("gemv_q8_0_f32", 32, size_of::<BlockQ8_0>(), &mut |a, y| {
+                gemv_q8_0_f32(a, &x, y, m, k, &mut q8_s, &mut q8_q);
+            });
+            check("gemv_q4_1_f32", 32, size_of::<BlockQ4_1>(), &mut |a, y| {
+                gemv_q4_1_f32(a, &x, y, m, k, &mut q8_s, &mut q8_q);
+            });
+            check("gemv_q4km_f32", 256, size_of::<BlockQ4KM>(), &mut |a, y| {
+                gemv_q4km_f32(a, &x, y, m, k);
+            });
+            check("gemv_q5km_f32", 256, size_of::<BlockQ5K>(), &mut |a, y| {
+                gemv_q5km_f32(a, &x, y, m, k);
+            });
+            check("gemv_q6k_f32", 256, size_of::<BlockQ6K>(), &mut |a, y| {
+                gemv_q6k_f32(a, &x, y, m, k, &mut q8_s, &mut q8_q);
+            });
         }
     }
 
@@ -18595,6 +20841,99 @@ mod tests {
 }
 
 #[cfg(test)]
+mod bf16_le_tests {
+    use super::*;
+
+    #[test]
+    fn bf16_le_bytes_conversions_match_scalar() {
+        let mut bf_u16: Vec<u16> = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -3.5,
+            0.000123,
+            42.25,
+            -1024.5,
+            1e-4,
+            6.5,
+            -0.125,
+            19.75,
+            0.333,
+            // F16 subnormal / overflow boundary cases
+            6.097_555e-5,
+            5.960_464_5e-8,
+            -5.960_464_5e-8,
+            65504.0,
+            65520.0,
+            -65520.0,
+        ]
+        .into_iter()
+        .map(|v| half::bf16::from_f32(v).to_bits())
+        .collect();
+        // Raw BF16 subnormals, +/-Inf, qNaN, and sNaN (27 elements: 3x8 SIMD + 3 tail).
+        bf_u16.extend_from_slice(&[
+            0x0001, // smallest positive BF16 subnormal
+            0x007F, // largest positive BF16 subnormal
+            0x8001, // smallest negative BF16 subnormal
+            0x807F, // largest negative BF16 subnormal
+            0x7F80, // +Inf
+            0xFF80, // -Inf
+            0x7FC0, // +qNaN
+            0xFFC0, // -qNaN
+            0x7F81, // +sNaN
+        ]);
+        assert_eq!(bf_u16.len() % 2, 1, "exercise odd element count");
+
+        let mut src_le = Vec::with_capacity(bf_u16.len() * 2 + 1);
+        for &bits in &bf_u16 {
+            src_le.extend_from_slice(&bits.to_le_bytes());
+        }
+        // Append an odd trailing byte to verify odd byte-length slicing ignores the trailing byte.
+        src_le.push(0xAB);
+
+        let sentinel_f16 = 0xBEEFu16;
+        let sentinel_f32 = f32::from_bits(0xDEAD_BEEF);
+        let mut got_f16 = vec![sentinel_f16; bf_u16.len() + 3];
+        let mut got_f32 = vec![sentinel_f32; bf_u16.len() + 3];
+        bf16_le_bytes_to_f16_into(&src_le, &mut got_f16);
+        bf16_le_bytes_to_f32_into(&src_le, &mut got_f32);
+        for (i, &b) in bf_u16.iter().enumerate() {
+            let want_f32 = f32::from_bits((b as u32) << 16);
+            let want_f16 = crate::quant::f32_to_f16(want_f32);
+            assert_eq!(
+                got_f32[i].to_bits(),
+                want_f32.to_bits(),
+                "f32[{i}] ({b:#06x})"
+            );
+            assert_eq!(got_f16[i], want_f16, "f16[{i}] ({b:#06x})");
+        }
+        for tail in bf_u16.len()..got_f16.len() {
+            assert_eq!(got_f16[tail], sentinel_f16, "f16 tail[{tail}]");
+            assert_eq!(
+                got_f32[tail].to_bits(),
+                sentinel_f32.to_bits(),
+                "f32 tail[{tail}]"
+            );
+        }
+
+        // Shorter `dst` must limit conversion to `dst.len()`.
+        let short_n = 5;
+        let mut short_f16 = vec![0u16; short_n];
+        let mut short_f32 = vec![0.0f32; short_n];
+        bf16_le_bytes_to_f16_into(&src_le, &mut short_f16);
+        bf16_le_bytes_to_f32_into(&src_le, &mut short_f32);
+        for i in 0..short_n {
+            assert_eq!(short_f16[i], got_f16[i], "short f16[{i}]");
+            assert_eq!(
+                short_f32[i].to_bits(),
+                got_f32[i].to_bits(),
+                "short f32[{i}]"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod f16_gemv_tests {
     use super::*;
 
@@ -19214,6 +21553,951 @@ mod gemv_active_tests {
                 assert!(sc.contains(&caller));
             });
             assert_eq!(current_gemv_max_active(), 0);
+        }
+    }
+
+    #[test]
+    fn gemv_dispatch_active_q6k_allows_oversized_buffers_zero_rows_and_large_k() {
+        // Exercises oversized `y` / `data`, `m == 0` with non-empty `y`, and `k = 8448 > 8192`
+        // (`heap_buf` path in `gemm_q6_k_n1_drive_512` when AVX-512 VNNI is available).
+        let (m, k) = (5usize, 8448usize);
+        let row_bytes = (k / 256) * size_of::<BlockQ6K>();
+        let mut q6_bytes = vec![0x11u8; m * row_bytes + 64];
+        for (bi, chunk) in q6_bytes[..m * row_bytes]
+            .as_chunks_mut::<{ size_of::<BlockQ6K>() }>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let d = half::f16::from_f32(0.01 + 0.002 * (bi % 5) as f32);
+            chunk[208..210].copy_from_slice(&d.to_bits().to_le_bytes());
+        }
+        let x: Vec<f32> = (0..k).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+
+        let mut expected = vec![0.0f32; m];
+        gemv_dispatch(
+            DType::Q6K,
+            &q6_bytes[..m * row_bytes],
+            &x,
+            &mut expected,
+            m,
+            k,
+            None,
+        );
+
+        let sentinel = -999.25f32;
+        let mut got = vec![sentinel; m + 9];
+        gemv_dispatch_active(2, DType::Q6K, &q6_bytes, &x, &mut got, m, k, None);
+        for i in 0..m {
+            assert!(
+                (got[i] - expected[i]).abs() <= 1e-3 * (1.0 + expected[i].abs()),
+                "row {i}: {} vs {}",
+                got[i],
+                expected[i]
+            );
+        }
+        assert!(got[m..].iter().all(|&v| v == sentinel));
+
+        let mut zero_y = vec![sentinel; 4];
+        gemv_dispatch_active(2, DType::Q6K, &q6_bytes, &x, &mut zero_y, 0, k, None);
+        assert!(zero_y.iter().all(|&v| v == sentinel));
+    }
+
+    #[test]
+    #[should_panic(expected = "x must have k elements")]
+    fn gemv_dispatch_active_q6k_panics_on_x_len_mismatch() {
+        let (m, k) = (2usize, 256usize);
+        let q6_bytes = vec![0u8; m * size_of::<BlockQ6K>()];
+        let x = vec![0.0f32; k - 1];
+        let mut y = vec![0.0f32; m];
+        gemv_dispatch_active(1, DType::Q6K, &q6_bytes, &x, &mut y, m, k, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "y buffer too small")]
+    fn gemv_dispatch_active_q6k_panics_on_short_y() {
+        let (m, k) = (4usize, 256usize);
+        let q6_bytes = vec![0u8; m * size_of::<BlockQ6K>()];
+        let x = vec![0.0f32; k];
+        let mut y = vec![0.0f32; m - 1];
+        gemv_dispatch_active(1, DType::Q6K, &q6_bytes, &x, &mut y, m, k, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "k must be divisible by 256")]
+    fn gemv_dispatch_active_q6k_panics_on_unaligned_k() {
+        let (m, k) = (2usize, 128usize);
+        let q6_bytes = vec![0u8; m * size_of::<BlockQ6K>()];
+        let x = vec![0.0f32; k];
+        let mut y = vec![0.0f32; m];
+        gemv_dispatch_active(1, DType::Q6K, &q6_bytes, &x, &mut y, m, k, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "a_quant buffer too small")]
+    fn gemv_dispatch_active_q6k_panics_on_short_a_quant() {
+        let (m, k) = (2usize, 256usize);
+        let q6_bytes = vec![0u8; m * size_of::<BlockQ6K>() - 1];
+        let x = vec![0.0f32; k];
+        let mut y = vec![0.0f32; m];
+        gemv_dispatch_active(1, DType::Q6K, &q6_bytes, &x, &mut y, m, k, None);
+    }
+
+    #[test]
+    fn release_enforced_bounds_and_overflow_checks_reject_bad_inputs() {
+        let panic_msg = |payload: Box<dyn std::any::Any + Send>| -> String {
+            if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                String::new()
+            }
+        };
+
+        // 1. Attention f32 & f16 release bounds + usize::MAX overflow checks.
+        let q_ok = vec![0.0f32; 4];
+        let s_ok = vec![0.0f32; 2];
+        let kv_ok_f32 = vec![0.0f32; 2 * 8];
+        let kv_ok_f16 = vec![0u16; 2 * 8];
+        let mut out_ok = vec![0.0f32; 4];
+
+        let r_q = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut s = s_ok.clone();
+            attn_scores(&q_ok[..3], &kv_ok_f32, &mut s, 8, 0, 4, 1.0, 2);
+        }));
+        assert!(panic_msg(r_q.unwrap_err()).contains("q_head too small"));
+
+        let r_sc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut s = vec![0.0f32; 1];
+            attn_scores(&q_ok, &kv_ok_f32, &mut s, 8, 0, 4, 1.0, 2);
+        }));
+        assert!(panic_msg(r_sc.unwrap_err()).contains("scores too small"));
+
+        let r_kv = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut s = s_ok.clone();
+            attn_scores(&q_ok, &kv_ok_f32[..11], &mut s, 8, 4, 4, 1.0, 2);
+        }));
+        assert!(panic_msg(r_kv.unwrap_err()).contains("KV cache underflow"));
+
+        let r_ov = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut s = vec![0.0f32; 4];
+            attn_scores(&q_ok, &kv_ok_f32, &mut s, usize::MAX / 2, 0, 4, 1.0, 4);
+        }));
+        assert!(panic_msg(r_ov.unwrap_err()).contains("KV cache extent overflow"));
+
+        let r_val_out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut o = vec![0.0f32; 3];
+            attn_values(&s_ok, &kv_ok_f32, &mut o, 8, 0, 4, 2);
+        }));
+        assert!(panic_msg(r_val_out.unwrap_err()).contains("attn_out too small"));
+
+        let r_f16_under = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut s = s_ok.clone();
+            attn_scores_f16(&q_ok, &kv_ok_f16[..15], &mut s, 8, 4, 4, 1.0, 2);
+        }));
+        assert!(panic_msg(r_f16_under.unwrap_err()).contains("KV cache underflow"));
+
+        let r_f16_ov = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let s4 = vec![0.0f32; 4];
+            let mut o = out_ok.clone();
+            attn_values_f16(&s4, &kv_ok_f16, &mut o, usize::MAX / 2, 0, 4, 4);
+        }));
+        assert!(panic_msg(r_f16_ov.unwrap_err()).contains("KV cache extent overflow"));
+        let _ = s_ok.len();
+        out_ok.fill(0.0);
+
+        // 2. shortconv_causal_prefill release bounds & overflow checks.
+        let r_conv_d = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut buf = vec![0.0f32; 17 * 4];
+            let mut out = vec![0.0f32; 4];
+            shortconv_causal_prefill(
+                &[0.0; 12],
+                &[0.0; 18 * 4],
+                &mut buf,
+                &mut out,
+                None,
+                0,
+                0,
+                0,
+                1,
+                4,
+                17,
+            );
+        }));
+        assert!(panic_msg(r_conv_d.unwrap_err()).contains("exceeds max 16"));
+
+        let r_conv_ov = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut buf = vec![0.0f32; 8];
+            let mut out = vec![0.0f32; 4];
+            shortconv_causal_prefill(
+                &[0.0; 12],
+                &[0.0; 12],
+                &mut buf,
+                &mut out,
+                None,
+                0,
+                0,
+                0,
+                usize::MAX,
+                4,
+                2,
+            );
+        }));
+        assert!(panic_msg(r_conv_ov.unwrap_err()).contains("overflow"));
+
+        let r_conv_snap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut buf = vec![0.0f32; 8];
+            let mut out = vec![0.0f32; 8];
+            let mut snaps = vec![0.0f32; 7]; // needs conv_cap(1) * buf_len(8) = 8
+            shortconv_causal_prefill(
+                &[0.0; 2 * 3 * 4],
+                &[0.0; 3 * 4],
+                &mut buf,
+                &mut out,
+                Some(&mut snaps),
+                0,
+                0,
+                1,
+                2,
+                4,
+                2,
+            );
+        }));
+        assert!(panic_msg(r_conv_snap.unwrap_err()).contains("snapshots too small"));
+
+        // 3. checked_gemv_mat_bytes rejects zero/unaligned k and usize::MAX overflow on aarch64.
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(checked_gemv_mat_bytes(4, 0, 32, 18), None);
+            assert_eq!(checked_gemv_mat_bytes(4, 48, 32, 18), None);
+            assert_eq!(checked_gemv_mat_bytes(usize::MAX, 256, 32, 18), None);
+        }
+
+        // 4. Matmul / gemv_with_preq / gemv_dispatch / rmsnorm_into / flash_attention_gqa_cpu_opt
+        // release bounds + opt_range empty/stride + par_qk_rmsnorm_rope64 empty n.
+        let r_mm = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let a = vec![0.0f32; 8];
+            let b = vec![0.0f32; 8];
+            let mut c = vec![0.0f32; 3];
+            matmul_f32(&a, &b, &mut c, 2, 2, 4);
+        }));
+        assert!(panic_msg(r_mm.unwrap_err()).contains("c length mismatch"));
+
+        let r_gwp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let x = vec![0.0f32; 32];
+            let q8_s = vec![1.0f32; 1];
+            let q8_q = vec![0i8; 32];
+            let a_q = vec![0u8; 4 * size_of::<crate::quant::BlockQ4_0>()];
+            let mut y = vec![0.0f32; 3];
+            gemv_with_preq(DType::Q4_0, &a_q, &q8_s, &q8_q, &x, &mut y, 4, 32);
+        }));
+        assert!(panic_msg(r_gwp.unwrap_err()).contains("underflow"));
+
+        let r_gd = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let a_q = vec![0u8; 4 * size_of::<crate::quant::BlockQ6K>()];
+            let x = vec![0.0f32; 256];
+            let mut y = vec![0.0f32; 3];
+            gemv_dispatch(DType::Q6K, &a_q, &x, &mut y, 4, 256, None);
+        }));
+        assert!(panic_msg(r_gd.unwrap_err()).contains("too small"));
+
+        let r_rms = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut dst = vec![0.0f32; 3];
+            rmsnorm_into(&[0.0f32; 4], &mut dst, &[1.0f32; 4], 1e-5);
+        }));
+        assert!(panic_msg(r_rms.unwrap_err()).contains("dst.len()"));
+
+        let r_fa = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let q = vec![0.0f32; 4];
+            let k_c = vec![0.0f32; 4];
+            let v_c = vec![0.0f32; 8];
+            let mut o = vec![0.0f32; 4];
+            flash_attention_gqa_cpu_opt(&q, &k_c, &v_c, &mut o, 0, 1, 1, 4, 4, 0, 4, 1.0, 1, true);
+        }));
+        assert!(panic_msg(r_fa.unwrap_err()).contains("too small"));
+
+        if flash_attention_range_supported(64) {
+            flash_attention_gqa_cpu_opt_range(
+                &[],
+                &[],
+                &[],
+                &mut [],
+                0,
+                1,
+                0,
+                0,
+                64,
+                0,
+                64,
+                1.0,
+                0,
+                true,
+                0,
+                0,
+            );
+            let r_fa_range = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let q = vec![0.0f32; 4 * 64];
+                let k_c = vec![0.0f32; 4 * 64];
+                let v_c = vec![0.0f32; 4 * 64];
+                let mut o = vec![0.0f32; 4 * 64];
+                flash_attention_gqa_cpu_opt_range(
+                    &q, &k_c, &v_c, &mut o, 0, 1, 4, 5, 64, 0, 64, 1.0, 0, true, 0, 4,
+                );
+            }));
+            assert!(panic_msg(r_fa_range.unwrap_err()).contains("too small"));
+        }
+
+        let expect_avx512 = cfg!(all(target_arch = "x86_64", feature = "avx512"))
+            && crate::backend::cpu_features::cpu_features().tier
+                >= crate::backend::cpu_features::CpuTier::Avx512;
+        assert_eq!(
+            par_qk_rmsnorm_rope64(
+                &mut [],
+                &mut [],
+                &[1.0f32; 64],
+                &[1.0f32; 64],
+                &[],
+                &[],
+                1e-5,
+                1,
+                1,
+                0,
+            ),
+            expect_avx512
+        );
+        // Exercise n > 0 on par_qk_rmsnorm_rope64 and bounds checks on undersized q_mat when active.
+        let mut q_pos = vec![1.0f32; 2 * 64];
+        let mut k_pos = vec![1.0f32; 2 * 64];
+        let c_pos = vec![1.0f32; 2 * 32];
+        let s_pos = vec![0.0f32; 2 * 32];
+        assert_eq!(
+            par_qk_rmsnorm_rope64(
+                &mut q_pos,
+                &mut k_pos,
+                &[1.0f32; 64],
+                &[1.0f32; 64],
+                &c_pos,
+                &s_pos,
+                1e-5,
+                1,
+                1,
+                2,
+            ),
+            expect_avx512
+        );
+        if expect_avx512 {
+            let r_rope_q = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut q_short = vec![1.0f32; 2 * 64 - 1];
+                let mut k_ok = vec![1.0f32; 2 * 64];
+                par_qk_rmsnorm_rope64(
+                    &mut q_short,
+                    &mut k_ok,
+                    &[1.0f32; 64],
+                    &[1.0f32; 64],
+                    &c_pos,
+                    &s_pos,
+                    1e-5,
+                    1,
+                    1,
+                    2,
+                );
+            }));
+            assert!(panic_msg(r_rope_q.unwrap_err()).contains("q_mat too small"));
+        }
+
+        // 5. flash_attention_prefill_token_major_windowed, matmul_q*, R7-G5 overflow/repack/gemv,
+        // and aarch64 ViT release bounds.
+        assert!(!flash_attention_prefill_token_major_windowed(
+            &[],
+            &[],
+            &[],
+            &mut [],
+            1,
+            1,
+            1,
+            16,
+            16,
+            1.0,
+            0,
+            true,
+            Some(0),
+            1,
+        ));
+        #[cfg(all(
+            feature = "parallel",
+            not(target_arch = "wasm32"),
+            target_arch = "x86_64",
+            feature = "avx512"
+        ))]
+        if attn_tiled_enabled() && is_x86_feature_detected!("avx512f") {
+            assert!(flash_attention_prefill_token_major_windowed(
+                &[],
+                &[],
+                &[],
+                &mut [],
+                1,
+                1,
+                0,
+                16,
+                16,
+                1.0,
+                0,
+                true,
+                None,
+                1,
+            ));
+            let r_win_q = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut o = vec![0.0f32; 16];
+                flash_attention_prefill_token_major_windowed(
+                    &[0.0f32; 15],
+                    &[0.0f32; 16],
+                    &[0.0f32; 16],
+                    &mut o,
+                    1,
+                    1,
+                    1,
+                    16,
+                    16,
+                    1.0,
+                    0,
+                    true,
+                    None,
+                    1,
+                );
+            }));
+            assert!(panic_msg(r_win_q.unwrap_err()).contains("q/out too small"));
+        }
+
+        for (r, want) in [
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut c = vec![0.0f32; 1];
+                    matmul_q4_0_f32(&[0u8; 17], &[0.0f32; 32], &mut c, 1, 1, 32);
+                })),
+                "too small",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    matmul_q8_0_f32(&[0u8; 34], &[0.0f32; 32], &mut [], 1, 1, 32);
+                })),
+                "too small",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    matmul_q4km_f32(&[0u8; 144], &[0.0f32; 256], &mut [], 1, 1, 256);
+                })),
+                "too small",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut qs = Vec::new();
+                    let mut qq = Vec::new();
+                    let mut y = vec![0.0f32; 1];
+                    gemv_q4_0_f32(&[0u8; 17], &[0.0f32; 32], &mut y, 1, 32, &mut qs, &mut qq);
+                })),
+                "too small",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    transpose_matrix_f32_parallel(&[], &mut [], usize::MAX, 2, 1);
+                })),
+                "overflow",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = checked_repacked_weight_counts(
+                        "test_counts",
+                        16,
+                        8,
+                        (usize::MAX / 32) * 32,
+                        32,
+                        32,
+                        256,
+                        8,
+                    );
+                })),
+                "overflow",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    assert_f32_gemm_buffers("test_f32_gemm", 16, usize::MAX, 32, 0, 0);
+                })),
+                "overflow",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    assert_f32_gemm_buffers("test_f32_gemm", 2, 2, 4, 7, 4);
+                })),
+                "activation/output buffers wrong",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut y = [0.0f32; 1];
+                    gemv_with_preq(
+                        DType::Q4_0,
+                        &[0u8; 17],
+                        &[1.0f32; 1],
+                        &[0i8; 32],
+                        &[0.0f32; 32],
+                        &mut y,
+                        1,
+                        32,
+                    );
+                })),
+                "too small",
+            ),
+        ] {
+            let msg = panic_msg(r.unwrap_err());
+            assert!(
+                msg.contains(want) || msg.contains("underflow") || msg.contains("length mismatch"),
+                "expected `{want}` (or underflow / length mismatch) in panic: {msg}"
+            );
+        }
+
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        for (r, want) in [
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = repack_q4_0_8x8(&[], 16, (usize::MAX / 32) * 32);
+                })),
+                "overflow",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = repack_q4_k_8x8(&[], 16, (usize::MAX / 256) * 256);
+                })),
+                "overflow",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = repack_q4_0_smmla_8x8(&[], 16, (usize::MAX / 32) * 32);
+                })),
+                "overflow",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = repack_q8_0_smmla_8x8(&[], 16, (usize::MAX / 32) * 32);
+                })),
+                "overflow",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    interleave_q8_tiles(&[], &[], usize::MAX, 32, &mut [], &mut []);
+                })),
+                "overflow",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut out = Vec::new();
+                    let _ = gemm_preq_repacked_q4_0_gate_up_silu_dispatch(
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &mut out,
+                        32,
+                        1,
+                        (usize::MAX / 32) * 32,
+                    );
+                })),
+                "overflow",
+            ),
+        ] {
+            let msg = panic_msg(r.unwrap_err());
+            assert!(msg.contains(want), "expected `{want}` in panic: {msg}");
+        }
+
+        #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
+        for (r, want) in [
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = repack_q4_0_lin16(&[], 16, (usize::MAX / 32) * 32);
+                })),
+                "overflow",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    gemm_preq_repacked_q4_0_lin16_colmajor_dispatch(
+                        &[0u8; 256],
+                        &[0u16; 16],
+                        &[1.0f32; 1],
+                        &[0i8; 32],
+                        &mut [],
+                        16,
+                        1,
+                        32,
+                    );
+                })),
+                "activation/output buffers wrong",
+            ),
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    gemm_preq_repacked_q6_k_dispatch(
+                        &[0u8; 2048],
+                        &[0.0f32; 128],
+                        &[1.0f32; 8],
+                        &[0i8; 256],
+                        &mut [],
+                        8,
+                        1,
+                        256,
+                    );
+                })),
+                "activation/output buffers wrong",
+            ),
+            #[cfg(target_arch = "aarch64")]
+            (
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut out = [0.0f32; 8];
+                    gemm_preq_repacked_q6_k_dispatch(
+                        &[],
+                        &[],
+                        &[1.0f32; 8],
+                        &[0i8; 256],
+                        &mut out,
+                        8,
+                        1,
+                        256,
+                    );
+                })),
+                "repacked weights too small",
+            ),
+        ] {
+            let msg = panic_msg(r.unwrap_err());
+            assert!(msg.contains(want), "expected `{want}` in panic: {msg}");
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            for (r, want) in [
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = repack_q6_k_8x8(&[], 16, (usize::MAX / 256) * 256);
+                    })),
+                    "overflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = repack_q4_1_smmla_8x8(&[], 16, (usize::MAX / 32) * 32);
+                    })),
+                    "overflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = repack_q4_0_dec4(&[], 16, (usize::MAX / 32) * 32);
+                    })),
+                    "overflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = repack_q4_k_smmla_8x8(&[], 16, (usize::MAX / 256) * 256);
+                    })),
+                    "overflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = repack_q5_k_smmla_8x8(&[], 16, (usize::MAX / 256) * 256);
+                    })),
+                    "overflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = repack_q6_k_smmla_8x8(&[], 16, (usize::MAX / 256) * 256);
+                    })),
+                    "overflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut out = Vec::new();
+                        let _ = gemm_preq_repacked_q4_k_gate_up_silu_dispatch(
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            &mut out,
+                            32,
+                            1,
+                            (usize::MAX / 256) * 256,
+                        );
+                    })),
+                    "overflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut y = [0.0f32; 1];
+                        gemv_q4_0_with_q8(&[0u8; 17], &[1.0f32; 1], &[0i8; 32], &mut y, 1, 32);
+                    })),
+                    "underflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut y1 = [0.0f32; 1];
+                        let mut y2 = [0.0f32; 1];
+                        gemv_q4_0_fused2_with_q8(
+                            &[0u8; 17],
+                            &[0u8; 18],
+                            &[1.0f32; 1],
+                            &[0i8; 32],
+                            &mut y1,
+                            &mut y2,
+                            1,
+                            32,
+                        );
+                    })),
+                    "underflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut out = [0.0f32; 1];
+                        gemv_q4_0_gate_up_swiglu_with_q8(
+                            &[0u8; 17],
+                            &[0u8; 18],
+                            &[1.0f32; 1],
+                            &[0i8; 32],
+                            &mut out,
+                            1,
+                            32,
+                        );
+                    })),
+                    "underflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut out = [0.0f32; 1];
+                        gemv_q4k_gate_up_swiglu_with_q8(
+                            &[0u8; 143],
+                            &[0u8; 144],
+                            &[1.0f32; 8],
+                            &[0i8; 256],
+                            &mut out,
+                            1,
+                            256,
+                        );
+                    })),
+                    "underflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut out = [0.0f32; 1];
+                        gemv_q5k_gate_up_swiglu_with_q8(
+                            &[0u8; 175],
+                            &[0u8; 176],
+                            &[1.0f32; 8],
+                            &[0i8; 256],
+                            &mut out,
+                            1,
+                            256,
+                        );
+                    })),
+                    "underflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut y1 = [0.0f32; 1];
+                        let mut y2 = [0.0f32; 1];
+                        let mut y3 = [0.0f32; 1];
+                        gemv_q4_0_concat3_with_q8(
+                            &[0u8; 17],
+                            &[0u8; 18],
+                            &[0u8; 18],
+                            &[1.0f32; 1],
+                            &[0i8; 32],
+                            &mut y1,
+                            &mut y2,
+                            &mut y3,
+                            1,
+                            1,
+                            1,
+                            32,
+                        );
+                    })),
+                    "underflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut y = [0.0f32; 16];
+                        gemv_q4_0_dec4_with_q8(&[], &[1.0f32; 1], &[0i8; 32], &mut y, 16, 32);
+                    })),
+                    "underflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut out = [0.0f32; 16];
+                        gemv_q4_0_dec4_gate_up_swiglu_with_q8(
+                            &[],
+                            &[],
+                            &[1.0f32; 1],
+                            &[0i8; 32],
+                            &mut out,
+                            16,
+                            32,
+                        );
+                    })),
+                    "underflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut y1 = [0.0f32; 16];
+                        let mut y2 = [0.0f32; 16];
+                        let mut y3 = [0.0f32; 16];
+                        gemv_q4_0_dec4_concat3_with_q8(
+                            &[],
+                            &[],
+                            &[],
+                            &[1.0f32; 1],
+                            &[0i8; 32],
+                            &mut y1,
+                            &mut y2,
+                            &mut y3,
+                            16,
+                            16,
+                            16,
+                            32,
+                        );
+                    })),
+                    "underflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut y1 = [0.0f32; 1];
+                        let mut y2 = [0.0f32; 1];
+                        let mut y3 = [0.0f32; 1];
+                        gemv_q4k_concat3_with_q8(
+                            &[0u8; 143],
+                            &[0u8; 144],
+                            &[0u8; 144],
+                            &[1.0f32; 8],
+                            &[0i8; 256],
+                            &mut y1,
+                            &mut y2,
+                            &mut y3,
+                            1,
+                            1,
+                            1,
+                            256,
+                        );
+                    })),
+                    "underflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut y1 = [0.0f32; 1];
+                        let mut y2 = [0.0f32; 1];
+                        let mut y3 = [0.0f32; 1];
+                        gemv_q5k_concat3_with_q8(
+                            &[0u8; 175],
+                            &[0u8; 176],
+                            &[0u8; 176],
+                            &[1.0f32; 8],
+                            &[0i8; 256],
+                            &mut y1,
+                            &mut y2,
+                            &mut y3,
+                            1,
+                            1,
+                            1,
+                            256,
+                        );
+                    })),
+                    "underflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut kt = vec![0.0f32; 8];
+                        vit_transpose_keys(&[0.0f32; 4], &mut kt, 1, usize::MAX, 4, 0, 8);
+                    })),
+                    "overflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut out = vec![0.0f32; 8];
+                        vit_attention_chunk_neon(
+                            &[0.0f32; 8],
+                            &[0.0f32; 8],
+                            &[0.0f32; 8],
+                            &mut out,
+                            0,
+                            1,
+                            1,
+                            (usize::MAX / 8) * 8,
+                            8,
+                            0,
+                            8,
+                            1.0,
+                        );
+                    })),
+                    "overflow",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        vit_attention_chunk_neon(
+                            &[0.0f32; 8],
+                            &[],
+                            &[0.0f32; 8],
+                            &mut [],
+                            0,
+                            1,
+                            1,
+                            (usize::MAX / 8 + 1) & !7,
+                            8,
+                            0,
+                            0,
+                            1.0,
+                        );
+                    })),
+                    "invalid head_dim",
+                ),
+                (
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut out = vec![0.0f32; 8];
+                        vit_attention_chunk_neon(
+                            &[0.0f32; 8],
+                            &[0.0f32; 8],
+                            &[0.0f32; 8],
+                            &mut out,
+                            0,
+                            1,
+                            1,
+                            8,
+                            8,
+                            0,
+                            8,
+                            1.0,
+                        );
+                    })),
+                    "buffer too small",
+                ),
+            ] {
+                let msg = panic_msg(r.unwrap_err());
+                assert!(msg.contains(want), "expected `{want}` in panic: {msg}");
+            }
+            let mut smmla_y1 = [0.0f32; 8];
+            let mut smmla_y2 = [0.0f32; 8];
+            let mut smmla_y3 = [0.0f32; 8];
+            assert!(!gemv_q4_0_smmla_concat3_with_q8(
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[1.0f32; 1],
+                &[0i8; 32],
+                &mut smmla_y1,
+                &mut smmla_y2,
+                &mut smmla_y3,
+                8,
+                8,
+                8,
+                32,
+            ));
         }
     }
 }
