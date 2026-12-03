@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.6
+
+- Expand the AMD XDNA2 NPU backend to support LFM2/LFM2.5 and LFM3 models (including audio decoding and >8K to 128K context prefill/decode), with optimized IRON kernels, host KV-mirroring overlap, and auto-routing safeguards for short Conformer and ViT encoders.
+- Add WebGPU `enable subgroups;` (`subgroupAdd`) decode GEMV kernels, persistent `PipelineCache` support, `map_buffer_on_submit` readback overlap, `Features::IMMEDIATES` push constants, parallel cache-tiled stream weight repacking, and default single-pass fused gate+up Vulkan decode.
+- Optimize CPU decode and prefill: skip out-of-window keys in sliding-window decode attention, split KV keys across workers for GQA decode, and add AVX-512 windowed FlashAttention and fused Q4_0 lin16 prefill packing.
+- Fix Qualcomm Hexagon generative model loading with F16 and BF16 weights by requantizing 32-element blocks directly into the tiled Q8_0 layout on the stack without transient heap spikes.
+- Align package and native artifact versions at 0.7.6.
+
 ## 0.7.5
 
 - Add the Windows AMD XDNA2 (Strix Halo AIE2P) NPU decode backend for Llama-3.2-1B (`--features xdna`, `DevicePreference.npu`).
