@@ -2,7 +2,7 @@
 
 ## 0.7.6
 
-- Include the `cera_ffi` 0.7.6 changes: AMD XDNA2 NPU support and optimizations for LFM2/LFM3 (including >8K to 128K context and audio decoding), WebGPU subgroup decode GEMV kernels, persistent `PipelineCache`, `map_buffer_on_submit` overlap, default single-pass Vulkan decode, CPU sliding-window and GQA decode attention optimizations, and Hexagon F16/BF16 weight requantization without heap spikes.
+- Include the `cera_ffi` 0.7.6 changes: `wgpu`/WebGPU `subgroupAdd` decode GEMV kernels, native `wgpu` persistent `PipelineCache` (Vulkan), `map_buffer_on_submit` overlap, native `Features::IMMEDIATES` push constants, parallel cache-tiled stream weight repacking, default single-pass `wgpu` decode, CPU sliding-window/GQA decode and AVX-512/`Q4_0` `lin16` prefill optimizations, Hexagon F16/BF16 weight requantization without heap spikes, release-build loader and SIMD bounds hardening, and Windows AMD XDNA2 NPU updates (`cera` `--features xdna`, not bundled in prebuilt plugin binaries).
 - Align platform manifests and the dependency on `cera_ffi` at 0.7.6.
 
 ## 0.7.5
