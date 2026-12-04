@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.6
+
+- Expand the Windows AMD XDNA2 NPU backend (in `cera` builds with `--features xdna`; not bundled in prebuilt `cera_ffi_flutter` binaries) to support LFM2/LFM2.5 (including `LFM2-MoE`), causal and bidirectional LFM3 (`d1-2B`), audio decoding, `XdnaVitOps`/`XdnaAudioOps` Conformer and ViT encoder acceleration, and >8K to 128K context prefill/decode, with optimized IRON kernels, host KV-mirroring overlap, opt-in `CERA_NPU_DECODE=cpu`, and auto-routing safeguards for short Conformer and ViT encoders.
+- Add `wgpu`/WebGPU `subgroupAdd` (`enable subgroups;` on browser WebGPU) decode GEMV kernels, native `wgpu` persistent `PipelineCache` support (Vulkan), `map_buffer_on_submit` readback overlap, native `Features::IMMEDIATES` push constants, parallel cache-tiled stream weight repacking, and default single-pass fused gate+up `wgpu` decode.
+- Optimize CPU decode and prefill: skip out-of-window keys in sliding-window decode attention, split KV keys across workers for GQA decode, and add AVX-512 windowed FlashAttention and fused `Q4_0` `lin16` prefill packing.
+- Fix Qualcomm Hexagon generative model loading with F16 and BF16 weights by requantizing 32-element blocks directly into the tiled Q8_0 layout on the stack without transient heap spikes.
+- Harden release-build loader and SIMD bounds checks across backends, adding upfront GGUF metadata/rank/dtype/geometry prevalidation and coprocessor fault/rollback isolation.
+- Align package and native artifact versions at 0.7.6.
+
 ## 0.7.5
 
 - Add the Windows AMD XDNA2 (Strix Halo AIE2P) NPU decode backend for Llama-3.2-1B (`--features xdna`, `DevicePreference.npu`).
