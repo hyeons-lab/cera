@@ -8,7 +8,7 @@ complete architecture, kernel acceleration, and benchmark details.
 
 | artifact | NPU content | notes |
 |---|---|---|
-| `cera` (crates.io) | `hexagon` feature (off by default) + 5 embedded DSP skels (~4.2 MB) | `cargo package` includes `src/backend/hexagon/skels/` (no `package.include` filter) |
+| `cera` (crates.io) | `hexagon` feature (off by default), backed by `cera-hexagon-skels` (~4.8 MB raw skels) | `cera-hexagon-skels` packages `skels/libcera-htp-v*.so` and `LICENSE`, keeping `cera` under crates.io's 10 MiB limit |
 | `cera-ffi-android` AAR | hexagon on arm64-v8a + x86_64; lean on 32-bit; skels embedded in libcera_ffi.so | FFI surface identical everywhere; `hexagon_probe()` reports unavailable where off |
 | AAR `assets/NOTICE` | MIT attribution for the embedded skels | required: MIT covers binaries too |
 | `cera-ffi-jvm` / xcframework / npm / crates | unchanged (no hexagon) | host platforms have no DSP |

@@ -103,26 +103,26 @@ jobs:
         # a syntax slip would otherwise surface there instead of on the PR.
         run: |
           bash -n scripts/bench_android.sh
-          bash -n cera/src/backend/xdna/kernels/build_kernels.sh
-          bash -n cera/src/backend/xdna/kernels/build_lfm2_kernels.sh
+          bash -n cera-xdna-kernels/kernels/build_kernels.sh
+          bash -n cera-xdna-kernels/kernels/build_lfm2_kernels.sh
           bash -n tools/xdna-spike/fix_and_build.sh
           bash -n tools/xdna-spike/build_spec.sh
           bash -n tools/xdna-spike/iron/build.sh
           python3 -m py_compile \
-            cera/src/backend/xdna/kernels/iron/compile_params.py \
-            cera/src/backend/xdna/kernels/iron/gemm_bf16/gemm_bf16.py \
-            cera/src/backend/xdna/kernels/iron/q4gemv/q4gemv.py \
-            cera/src/backend/xdna/kernels/iron/q4layer/q4layer.py \
-            cera/src/backend/xdna/kernels/iron/q4layer_lfm2/q4layer_lfm2.py \
-            cera/src/backend/xdna/kernels/iron/q4layer_lfm3/q4layer_lfm3.py \
-            cera/src/backend/xdna/kernels/iron/q4prefill_layer/q4prefill_layer.py \
-            cera/src/backend/xdna/kernels/iron/q4prefill_lfm2/q4prefill_lfm2.py \
-            cera/src/backend/xdna/kernels/iron/q4prefill_lfm2_ext/q4prefill_lfm2_ext.py \
-            cera/src/backend/xdna/kernels/iron/q4prefill_lfm2_attn/q4prefill_lfm2_attn.py \
-            cera/src/backend/xdna/kernels/iron/q4prefill_lfm2_conv/q4prefill_lfm2_conv.py \
-            cera/src/backend/xdna/kernels/iron/q4prefill_lfm3/q4prefill_lfm3.py \
-            cera/src/backend/xdna/kernels/iron/q4prefill_lfm3_attn/q4prefill_lfm3_attn.py \
-            cera/src/backend/xdna/kernels/iron/q4prefill_lfm3_conv/q4prefill_lfm3_conv.py \
+            cera-xdna-kernels/kernels/iron/compile_params.py \
+            cera-xdna-kernels/kernels/iron/gemm_bf16/gemm_bf16.py \
+            cera-xdna-kernels/kernels/iron/q4gemv/q4gemv.py \
+            cera-xdna-kernels/kernels/iron/q4layer/q4layer.py \
+            cera-xdna-kernels/kernels/iron/q4layer_lfm2/q4layer_lfm2.py \
+            cera-xdna-kernels/kernels/iron/q4layer_lfm3/q4layer_lfm3.py \
+            cera-xdna-kernels/kernels/iron/q4prefill_layer/q4prefill_layer.py \
+            cera-xdna-kernels/kernels/iron/q4prefill_lfm2/q4prefill_lfm2.py \
+            cera-xdna-kernels/kernels/iron/q4prefill_lfm2_ext/q4prefill_lfm2_ext.py \
+            cera-xdna-kernels/kernels/iron/q4prefill_lfm2_attn/q4prefill_lfm2_attn.py \
+            cera-xdna-kernels/kernels/iron/q4prefill_lfm2_conv/q4prefill_lfm2_conv.py \
+            cera-xdna-kernels/kernels/iron/q4prefill_lfm3/q4prefill_lfm3.py \
+            cera-xdna-kernels/kernels/iron/q4prefill_lfm3_attn/q4prefill_lfm3_attn.py \
+            cera-xdna-kernels/kernels/iron/q4prefill_lfm3_conv/q4prefill_lfm3_conv.py \
             tools/xdna-spike/iron/q4gemv/q4gemv.py \
             tools/xdna-spike/iron/q4layer/q4layer.py
       - name: Hexagon skel list pin
@@ -133,7 +133,7 @@ jobs:
         # as no-NPU. The sets must agree exactly.
         run: |
           skel_pat='libcera-htp-v[0-9]*\.so'
-          skels=$(ls cera/src/backend/hexagon/skels/libcera-htp-v*.so | xargs -n1 basename | sort)
+          skels=$(ls cera-hexagon-skels/skels/libcera-htp-v*.so | xargs -n1 basename | sort)
           rust=$(grep -o "$skel_pat" cera/src/backend/hexagon/device.rs | sort -u)
           kt=$(grep -o "$skel_pat" cera-ffi-kotlin/cera-ffi-android/src/main/kotlin/com/hyeonslab/cera/android/HexagonNpu.kt | sort -u)
           if [ -n "$skels" ] && [ "$skels" = "$rust" ] && [ "$skels" = "$kt" ]; then
@@ -145,7 +145,7 @@ jobs:
             echo "--- HexagonNpu.kt ---"; echo "$kt"
             exit 1
           fi
-          python3 - cera/src/backend/hexagon/skels/libcera-htp-v*.so <<'PY'
+          python3 - cera-hexagon-skels/skels/libcera-htp-v*.so <<'PY'
           import os, struct, sys
 
           PT_LOAD, PT_DYNAMIC = 1, 2
@@ -204,18 +204,18 @@ jobs:
           print(f"skel SONAMEs verified ({len(paths)} files)")
           PY
           # a SONAME edited by hand passes the check above but leaves the SWIV CRC stale
-          for f in cera/src/backend/hexagon/skels/libcera-htp-v*.so; do
+          for f in cera-hexagon-skels/skels/libcera-htp-v*.so; do
             python3 -I scripts/hexagon-skels/finalize.py --check "$f" || exit 1
           done
       - name: XDNA kernel artifact SHA-256 pin
-        # Every committed `.xclbin` and `.bin` in `cera/src/backend/xdna/kernels/`
+        # Every committed `.xclbin` and `.bin` in `cera-xdna-kernels/kernels/`
         # must appear in `kernels/README.md` with its exact SHA-256, and no listed
         # file may be missing on disk.
         run: |
           python3 - <<'PY'
           import hashlib, pathlib, re, sys
 
-          kdir = pathlib.Path("cera/src/backend/xdna/kernels")
+          kdir = pathlib.Path("cera-xdna-kernels/kernels")
           readme = (kdir / "README.md").read_text(encoding="utf-8")
           table = dict(
               re.findall(r"^\|\s*`([^`]+)`\s*\|\s*`([0-9a-f]{64})`\s*\|", readme, re.M)

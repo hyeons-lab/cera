@@ -1,0 +1,15 @@
+[package]
+name = "cera-xdna-kernels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embedded AMD XDNA2 AIE2P NPU kernel binaries for the cera inference engine"
+keywords = ["llm", "inference", "xdna", "npu", "cera"]
+categories = ["science", "hardware-support"]
+exclude = [
+    "/kernels/iron/**",
+    "/kernels/*.sh",
+    "/kernels/README.md",
+]

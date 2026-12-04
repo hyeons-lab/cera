@@ -1,7 +1,7 @@
 //! Embedded Hexagon DSP skels + device probe.
 //!
-//! The `skels/` directory vendors the five `libcera-htp-vXX.so` DSP
-//! libraries (see `skels/SOURCE.md` for provenance). They are embedded
+//! The `cera-hexagon-skels` companion crate vendors the five `libcera-htp-vXX.so` DSP
+//! libraries (see `cera-hexagon-skels/skels/SOURCE.md` for provenance). They are embedded
 //! in the binary so apps ship one artifact: at runtime the engine writes
 //! the matching skel next to itself (or into an app-provided directory)
 //! where FastRPC's loader can find it.
@@ -13,14 +13,14 @@ use super::device::{HexagonArch, HexagonDevice};
 use super::sys::FastRpcDriver;
 use crate::session::CeraError;
 
-/// Embedded skel bytes per architecture (see `skels/SOURCE.md`).
+/// Embedded skel bytes per architecture (see `cera-hexagon-skels/skels/SOURCE.md`).
 pub fn embedded_skel(arch: HexagonArch) -> &'static [u8] {
     match arch {
-        HexagonArch::V73 => include_bytes!("skels/libcera-htp-v73.so"),
-        HexagonArch::V75 => include_bytes!("skels/libcera-htp-v75.so"),
-        HexagonArch::V79 => include_bytes!("skels/libcera-htp-v79.so"),
-        HexagonArch::V81 => include_bytes!("skels/libcera-htp-v81.so"),
-        HexagonArch::V85 => include_bytes!("skels/libcera-htp-v85.so"),
+        HexagonArch::V73 => cera_hexagon_skels::V73,
+        HexagonArch::V75 => cera_hexagon_skels::V75,
+        HexagonArch::V79 => cera_hexagon_skels::V79,
+        HexagonArch::V81 => cera_hexagon_skels::V81,
+        HexagonArch::V85 => cera_hexagon_skels::V85,
     }
 }
 

@@ -435,6 +435,8 @@ dependencies = [
  "bytemuck",
  "byteorder",
  "cblas-sys",
+ "cera-hexagon-skels",
+ "cera-xdna-kernels",
  "flatbuffers",
  "futures-channel",
  "getrandom 0.2.17",
@@ -516,6 +518,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cera-hexagon-skels"
+version = "0.7.6"
+
+[[package]]
 name = "cera-parity"
 version = "0.7.6"
 dependencies = [
@@ -546,6 +552,10 @@ dependencies = [
  "wasm-bindgen-test",
  "web-sys",
 ]
+
+[[package]]
+name = "cera-xdna-kernels"
+version = "0.7.6"
 
 [[package]]
 name = "cfg-if"
