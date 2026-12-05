@@ -17,9 +17,10 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-KERNELS_DIR = os.path.join(REPO_ROOT, "cera", "src", "backend", "xdna", "kernels")
+KERNELS_DIR = os.path.join(REPO_ROOT, "cera-xdna-kernels", "kernels")
 IRON_ROOT = os.path.join(KERNELS_DIR, "iron")
 KERNELS_RS = os.path.join(REPO_ROOT, "cera", "src", "backend", "xdna", "kernels.rs")
+KERNELS_ASSETS_RS = os.path.join(REPO_ROOT, "cera-xdna-kernels", "src", "lib.rs")
 BUILD_KERNELS_SH = os.path.join(KERNELS_DIR, "build_kernels.sh")
 BUILD_LFM2_SH = os.path.join(KERNELS_DIR, "build_lfm2_kernels.sh")
 
@@ -919,7 +920,7 @@ class TestXdnaCompileParams(unittest.TestCase):
     def test_shell_build_buckets_and_worker_schedule_mode_parity(self) -> None:
         sh_lfm3 = _parse_shell_bucket_vars(BUILD_KERNELS_SH)
         sh_lfm2 = _parse_shell_bucket_vars(BUILD_LFM2_SH)
-        rs_buckets = _parse_rust_bucket_keys(KERNELS_RS)
+        rs_buckets = _parse_rust_bucket_keys(KERNELS_ASSETS_RS)
 
         self.assertEqual(sh_lfm3["LFM3_ATTN_BUCKETS"], rs_buckets["Q4PREFILL_LFM3_ATTN_BUCKETS"])
         self.assertEqual(sh_lfm3["LFM3_ATTN_BUCKETS"], rs_buckets["Q4PREFILL_LFM3_FA_FIN_BUCKETS"])

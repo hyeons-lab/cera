@@ -9,6 +9,16 @@ description = "Rust-native LLM inference engine"
 readme = "README.md"
 keywords = ["llm", "inference", "gguf", "ai", "ml"]
 categories = ["science", "algorithms"]
+# Keep the published crates.io archive well under the 10 MiB (10,485,760 byte)
+# upload limit by excluding test suites, test fixtures, and example harnesses
+# while preserving all runtime sources and embedded shaders. Running cargo test
+# requires a full git checkout because #[cfg(test)] modules reference tests/
+# and src/backend/hexagon/testdata/.
+exclude = [
+    "/tests/**",
+    "/examples/**",
+    "/src/backend/hexagon/testdata/**",
+]
 
 [dependencies]
 anyhow.workspace = true
@@ -38,6 +48,8 @@ sha2 = { workspace = true, optional = true }
 # only — wider format support pulls heavier transitive deps that
 # don't pay for themselves until users demand WebP/AVIF/etc.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
+cera-hexagon-skels = { path = "../cera-hexagon-skels", version = "0.7.6", optional = true }
+cera-xdna-kernels = { path = "../cera-xdna-kernels", version = "0.7.6", optional = true }
 
 # BLAS provider: Apple Accelerate on macOS + iOS (unlocks hardware AMX coprocessor).
 # Non-Apple platforms (Linux, Android, Windows, WASM) exclusively use Cera's native SIMD kernels.
@@ -364,9 +376,9 @@ vl-preprocess = ["dep:image"]
 # coverage, not toolchain support. No-op on non-x86.
 avx512 = []
 # Qualcomm Hexagon NPU backend (Snapdragon 8 Gen 2 / SM8550+). FastRPC offload to HTP.
-hexagon = ["std-fs"]
+hexagon = ["std-fs", "dep:cera-hexagon-skels"]
 # AMD XDNA NPU backend (Ryzen AI, Strix Halo). On Windows x86_64 MSVC, build.rs
 # compiles a C ABI shim over the driver's XRT runtime and loads it at runtime;
 # other targets compile host-side repack/validation and report XDNA unavailable.
-xdna = ["std-fs"]
+xdna = ["std-fs", "dep:cera-xdna-kernels"]
 default = ["parallel", "mmap", "std-fs", "disk-cache", "vl-preprocess", "avx512"]

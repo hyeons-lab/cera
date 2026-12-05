@@ -32,7 +32,7 @@ permissions:
 jobs:
   code-review:
     name: Antigravity Code Review
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       GEMINI_MODEL: 'gemini-4-hydrogen'
     concurrency:
@@ -102,7 +102,7 @@ jobs:
           prompt: |
             # REVIEW TARGET
             You are reviewing Pull Request #${{ inputs.pull_number || github.event.issue.number || github.event.pull_request.number || 'current branch' }}.
-            Before beginning your analysis, inspect the changes using `gh pr diff ${{ inputs.pull_number || github.event.issue.number || github.event.pull_request.number }}` or `git diff origin/main...HEAD`.
+            Before beginning your analysis, inspect the changes using `git diff -M --stat origin/main...HEAD` first and `git diff -M origin/main...HEAD` (filtering to non-binary paths when large) instead of `gh pr diff`, which fails with HTTP 406 on PRs touching more than 300 files.
 
             # EFFORT LEVEL: ${{ steps.review_config.outputs.effort }}
             Apply the "${{ steps.review_config.outputs.effort }}" review depth:

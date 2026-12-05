@@ -7,8 +7,8 @@
 # npm, Maven Central) carry the SAME version:
 #   - Cargo.toml  [workspace.package].version  (inherited by all crates via
 #     version.workspace = true)
-#   - each dependent crate's internal `cera = { ..., version = "X.Y.Z", ... }`
-#     path-dep pin (cera-cli, cera-ffi, cera-wasm, cera-parity)
+#   - each dependent crate's internal `cera*` path-dep pin
+#     (cera, cera-cli, cera-ffi, cera-wasm, cera-parity)
 #   - cera_ffi/pubspec.yaml  version:  (build name; any "+build" suffix after
 #     the version is preserved)
 #   - cera-ffi-kotlin/gradle.properties  VERSION_NAME  (the Maven Central
@@ -51,8 +51,8 @@ VERSION_FILE="$ROOT/VERSION"
 CARGO_TOML="$ROOT/Cargo.toml"
 PUBSPEC="$ROOT/cera_ffi/pubspec.yaml"
 GRADLE_PROPS="$ROOT/cera-ffi-kotlin/gradle.properties"
-# Dependent crates carrying an internal `cera` path-dep pin.
-PIN_CRATES=(cera-cli cera-ffi cera-wasm cera-parity)
+# Dependent crates carrying an internal `cera*` path-dep pin.
+PIN_CRATES=(cera cera-cli cera-ffi cera-wasm cera-parity)
 
 # Flutter plugin platform manifests, plus the user-visible version literals that
 # are not manifests (the web worker's startup banner and the example app's

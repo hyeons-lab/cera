@@ -1,4 +1,4 @@
-# Fused Q4 transformer-layer design for cera/src/backend/xdna/kernels (cera XDNA backend).
+# Fused Q4 transformer-layer design for cera-xdna-kernels/kernels (cera XDNA backend).
 #
 # One NPU run executes a full Llama-3.2-1B transformer layer under a single
 # xclbin, because switching xclbins between GEMVs costs ~800 us (see

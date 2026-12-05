@@ -193,7 +193,7 @@ file's SWIV CRC and lists the SONAME inside.
 # in a llama.cpp checkout of upstream e95426f16 with the series from patches/ applied
 # (CERA is this repository's root):
 git checkout e95426f16
-for p in "$CERA"/cera/src/backend/hexagon/skels/patches/*.patch; do git apply "$p"; done
+for p in "$CERA"/cera-hexagon-skels/skels/patches/*.patch; do git apply "$p"; done
 # Docker toolchain image
 # ghcr.io/snapdragon-toolchain/arm64-android:v0.7 (Hexagon SDK 6.6.0.0, Tools 19.0.07):
 cp docs/backend/snapdragon/CMakeUserPresets.json .
@@ -223,7 +223,7 @@ which the SWIV CRC covers, so the CRC is recomputed in the same step:
 
 ```bash
 for v in 73 75 79 81 85; do
-  python3 scripts/hexagon-skels/finalize.py libggml-htp-v$v.so cera/src/backend/hexagon/skels/libcera-htp-v$v.so
+  python3 scripts/hexagon-skels/finalize.py libggml-htp-v$v.so cera-hexagon-skels/skels/libcera-htp-v$v.so
 done
 ```
 

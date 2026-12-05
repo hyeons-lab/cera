@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Turn a freshly built llama.cpp DSP skel into the file cera bundles.
 
-    finalize.py libggml-htp-v79.so cera/src/backend/hexagon/skels/libcera-htp-v79.so
-    finalize.py --check cera/src/backend/hexagon/skels/libcera-htp-v79.so
+    finalize.py libggml-htp-v79.so cera-hexagon-skels/skels/libcera-htp-v79.so
+    finalize.py --check cera-hexagon-skels/skels/libcera-htp-v79.so
 
 llama.cpp ships the same skel names as cera, so an app embedding both would have one overwrite the
 other in ADSP_LIBRARY_PATH. The bundled files are therefore renamed `libcera-htp-vNN.so` and the

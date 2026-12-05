@@ -1,4 +1,4 @@
-# Q4_0-style GEMV design for cera/src/backend/xdna/kernels (Phase 0b kernel spike).
+# Q4_0-style GEMV design for cera-xdna-kernels/kernels (Phase 0b kernel spike).
 #
 # One worker per (column, shim channel) pair, 16 on npu2. Each worker owns
 # M/16 output rows and gets one linear stream from DDR on its own shim channel:

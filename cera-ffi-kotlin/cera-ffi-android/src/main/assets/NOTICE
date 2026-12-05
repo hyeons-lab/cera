@@ -6,7 +6,7 @@ This library embeds prebuilt Qualcomm Hexagon DSP worker libraries
 `libcera-htp-v81.so`, `libcera-htp-v85.so`, inside libcera_ffi.so). They are compiled from
 llama.cpp sources plus seven patches (a fix to the Q8 activation quantizer and the
 Conv1D, ConvTranspose1D and additional unary operations; in the cera repository under
-`cera/src/backend/hexagon/skels/patches/`):
+`cera-hexagon-skels/skels/patches/`):
 
   Copyright (c) 2023-2026 The ggml authors
   License: MIT (full text below)

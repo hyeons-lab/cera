@@ -47,7 +47,7 @@ on:
         required: true
         default: true
       crates:
-        description: 'crates.io (cera, cera-ffi, cera-cli, cera-wasm, cera-client)'
+        description: 'crates.io (cera-hexagon-skels, cera-xdna-kernels, cera, cera-ffi, cera-cli, cera-wasm, cera-client)'
         type: boolean
         default: true
       cli:
@@ -162,6 +162,7 @@ jobs:
       - name: Verify workspace compiles
         run: |
           cargo check --workspace
+          cargo check -p cera --features hexagon,xdna
           cargo check -p cera --no-default-features --all-targets
           cargo check -p cera-wasm
 
@@ -170,21 +171,43 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
-          # Topological order: `cera` (no internal deps) first, then downstream
-          # crates (`cera-ffi`, `cera-cli`, `cera-wasm` depending on `cera`, and
-          # `cera-client` with no internal deps). `cera-parity` is publish=false
-          # (internal cross-language parity harness) and is excluded.
+          # Topological order: asset crates (`cera-hexagon-skels`, `cera-xdna-kernels`)
+          # first, then `cera`, then downstream crates (`cera-ffi`, `cera-cli`,
+          # `cera-wasm` depending on `cera`, and `cera-client` with no internal deps).
+          # `cera-parity` is publish=false (internal cross-language parity harness)
+          # and is excluded.
 
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             echo "=== DRY RUN: packaging only, no upload ==="
-            cargo package -p cera
-            # Downstream crates depend on `cera = "0.1.x"`, which is not on the
-            # index during a dry run; point the dep back at the local path and
-            # skip the verify build's registry resolution.
+            rm -rf target/package
+            for c in cera-hexagon-skels cera-xdna-kernels; do
+              echo "--- packaging $c ---"
+              cargo package -p "$c"
+            done
+            echo "--- packaging cera ---"
+            cargo package -p cera \
+              --config "patch.crates-io.cera-hexagon-skels.path='cera-hexagon-skels'" \
+              --config "patch.crates-io.cera-xdna-kernels.path='cera-xdna-kernels'"
+            # Downstream crates depend on `cera = "0.x.y"`, which may not yet be on
+            # the index during a dry run; point the internal workspace deps back at
+            # local paths and skip the verify build's registry resolution.
             for c in cera-ffi cera-cli cera-wasm cera-client; do
               echo "--- packaging $c ---"
               cargo package -p "$c" --no-verify \
-                --config "patch.crates-io.cera.path='cera'"
+                --config "patch.crates-io.cera.path='cera'" \
+                --config "patch.crates-io.cera-hexagon-skels.path='cera-hexagon-skels'" \
+                --config "patch.crates-io.cera-xdna-kernels.path='cera-xdna-kernels'"
+            done
+            # Enforce crates.io's 10 MiB (10,485,760 byte) upload ceiling in dry
+            # runs so oversized packages fail before a real release dispatch.
+            max_bytes=10485760
+            for pkg in target/package/*.crate; do
+              bytes=$(wc -c < "$pkg" | tr -d ' ')
+              echo "  $(basename "$pkg"): ${bytes} bytes (limit ${max_bytes})"
+              if [ "$bytes" -gt "$max_bytes" ]; then
+                echo "::error::$(basename "$pkg") is ${bytes} bytes, exceeding crates.io's ${max_bytes}-byte limit" >&2
+                exit 1
+              fi
             done
             echo "All crates packaged successfully (dry run)."
             exit 0
@@ -269,7 +292,7 @@ jobs:
             return 0
           }
 
-          for c in cera cera-ffi cera-cli cera-wasm cera-client; do
+          for c in cera-hexagon-skels cera-xdna-kernels cera cera-ffi cera-cli cera-wasm cera-client; do
             publish_one "$c" || exit 1
           done
           echo "All crates published (or already present)."

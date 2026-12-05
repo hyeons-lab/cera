@@ -1,0 +1,14 @@
+[package]
+name = "cera-hexagon-skels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embedded Qualcomm Hexagon DSP skeleton libraries for the cera inference engine"
+keywords = ["llm", "inference", "hexagon", "npu", "cera"]
+categories = ["science", "hardware-support"]
+exclude = [
+    "/skels/patches/**",
+    "/skels/SOURCE.md",
+]
