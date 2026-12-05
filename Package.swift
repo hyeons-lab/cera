@@ -81,8 +81,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "CeraFFI",
-            url: "https://github.com/hyeons-lab/cera/releases/download/vRELEASE_VERSION/CeraFFI.xcframework.zip",
-            checksum: "RELEASE_CHECKSUM"
+            url: "https://github.com/hyeons-lab/cera/releases/download/v0.7.6/CeraFFI.xcframework.zip",
+            checksum: "96987f1b6e1e15791b25908a588b07193705be84e67dfa7fb7b17dcf90d726b4"
         ),
         .target(
             name: "Cera",
