@@ -1303,7 +1303,7 @@ Other models, no cap, same phone:
 ```bash
 # Cera CLI
 cargo ndk -t arm64-v8a build --release -p cera-cli --features gpu,hexagon
-# push: cera -> $CERA_DIR/cera, cera/src/backend/hexagon/skels/ -> $CERA_DIR/skels/
+# push: cera -> $CERA_DIR/cera, cera-hexagon-skels/skels/ -> $CERA_DIR/skels/
 # push: a llama.cpp Snapdragon build -> $LLAMA_DIR (bin/ and lib/)
 SERIAL=<adb-serial> python3 scripts/bench_android_vl.py out sweep
 SERIAL=<adb-serial> python3 scripts/bench_android_vl.py out matrix ff ff 8

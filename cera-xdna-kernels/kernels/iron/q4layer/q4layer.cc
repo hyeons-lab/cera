@@ -1,4 +1,4 @@
-// Fused-layer Q4 kernel for AIE2P (cera/src/backend/xdna/kernels, cera XDNA backend).
+// Fused-layer Q4 kernel for AIE2P (cera-xdna-kernels/kernels, cera XDNA backend).
 //
 // One worker runs a whole transformer layer's stages back to back in a single
 // NPU run: each stage's f32 activation slot is quantized on the core

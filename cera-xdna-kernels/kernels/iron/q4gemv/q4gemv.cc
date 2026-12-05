@@ -1,4 +1,4 @@
-// Q4_0-style GEMV tile kernel for AIE2P (cera/src/backend/xdna/kernels, cera XDNA backend).
+// Q4_0-style GEMV tile kernel for AIE2P (cera-xdna-kernels/kernels, cera XDNA backend).
 //
 // y[n] = sum_b (sum_{k in block b} W[n][k] * x[k]) * dw[n][b] * dx[b]
 //

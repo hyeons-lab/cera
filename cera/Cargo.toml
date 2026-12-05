@@ -11,7 +11,9 @@ keywords = ["llm", "inference", "gguf", "ai", "ml"]
 categories = ["science", "algorithms"]
 # Keep the published crates.io archive well under the 10 MiB (10,485,760 byte)
 # upload limit by excluding test suites, test fixtures, and example harnesses
-# while preserving all runtime sources and embedded shaders.
+# while preserving all runtime sources and embedded shaders. Running cargo test
+# requires a full git checkout because #[cfg(test)] modules reference tests/
+# and src/backend/hexagon/testdata/.
 exclude = [
     "/tests/**",
     "/examples/**",
