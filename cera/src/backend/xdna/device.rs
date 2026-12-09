@@ -221,6 +221,7 @@ fn xrt_smi_executable() -> Option<std::path::PathBuf> {
     xrt_smi_executable_from_root(std::env::var_os("SystemRoot").as_deref())
 }
 
+#[cfg(any(windows, test))]
 fn build_xrt_smi_pmode_args(bdf: &str, mode: XdnaPowerMode) -> Vec<String> {
     let clean_bdf = bdf.trim().trim_start_matches('[').trim_end_matches(']');
     if !clean_bdf.is_empty() {
@@ -296,6 +297,7 @@ fn run_command_with_timeout(
 }
 
 /// Apply `mode` for `bdf` through an injected `(ok, status_str, stdout, stderr)` command runner.
+#[cfg(any(windows, test))]
 fn apply_npu_power_mode_with<F>(bdf: &str, mode: XdnaPowerMode, run: F) -> Result<(), String>
 where
     F: FnOnce(&[String]) -> Result<(bool, String, String, String), String>,
@@ -316,6 +318,7 @@ where
 }
 
 /// Apply `mode` if `(bdf, mode)` differs from `cache`, updating `cache` afterwards.
+#[cfg(any(windows, test))]
 fn apply_cached_npu_power_mode_with<F>(
     cache: &mut Option<(String, XdnaPowerMode)>,
     bdf: &str,
@@ -427,6 +430,7 @@ pub fn parse_xrt_smi_diagnostics(output: &str, self_pid: u32) -> Option<String> 
 }
 
 /// Probe host XRT state through an injected `(ok, status_str, stdout, stderr)` command runner.
+#[cfg(any(windows, test))]
 fn diagnose_npu_environment_with<F>(self_pid: u32, run: F) -> Option<String>
 where
     F: FnOnce(&[&str]) -> Result<(bool, String, String, String), String>,
