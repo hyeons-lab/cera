@@ -3904,18 +3904,24 @@ impl Session {
         };
         if let Some(sd) = spec_opt
             && greedy
-            && !ban_audio_control
             && self.audio_decoder.is_none()
             && self.model.supports_all_logits()
             && self.model.config().is_causal
             && self.model.is_causal_for(&self.state)
             && !self.state.is_compressed()
         {
+            let ban_ids = ban_audio_control.then_some([
+                ctrl.audio_start,
+                ctrl.audio_end,
+                ctrl.text_end,
+                ctrl.mixed_start,
+            ]);
             return self.generate_greedy_spec(
                 opts,
                 sink,
                 sd,
                 logits,
+                ban_ids,
                 prompt_eval_tokens,
                 prompt_eval_ms,
                 decode_start,
@@ -4563,6 +4569,7 @@ impl Session {
         sink: &mut S,
         sd: SpecDecode,
         mut next_logits: Vec<f32>,
+        ban_ids: Option<[u32; 4]>,
         prompt_eval_tokens: u32,
         prompt_eval_ms: u32,
         decode_start: Instant,
@@ -4589,6 +4596,7 @@ impl Session {
         let mut stopped_token = None;
         let mut began_step = false;
         let mut rewinds_proven = true;
+        let mut banned_logits: Vec<f32> = Vec::new();
 
         // Emit one token to the stream: buffer it, flush on the count/time
         // threshold. Returns nothing — stop/budget decisions stay in the loop.
@@ -4612,6 +4620,10 @@ impl Session {
         let is_stop =
             |tok: u32| honor_stop && (eos == Some(tok) || opts.stop_tokens.contains(&tok));
 
+        let mut effective_k = sd.k;
+        let mut consecutive_rejects: u32 = 0;
+        let mut spec_cooldown: u32 = 0;
+
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 finish = FinishReason::Cancelled;
@@ -4633,7 +4645,12 @@ impl Session {
             // batched verify forward can still flip a near-tie elsewhere — see
             // `crate::spec`.)
             began_step = true;
-            let t = argmax(&next_logits);
+            let t = if let Some(ids) = ban_ids {
+                ban_control_ids(&next_logits, ids, &mut banned_logits);
+                argmax(&banned_logits)
+            } else {
+                argmax(&next_logits)
+            };
             if is_stop(t) {
                 finish = FinishReason::Stop;
                 stopped_token = Some(t);
@@ -4668,17 +4685,55 @@ impl Session {
             // `max_seq_len`. Room after `t` is `max_seq_len - current_pos - 1`
             // (>= 0 since the loop-top guard ensured `current_pos < max_seq_len`).
             // An empty draft (no n-gram match, or no room) means a plain step.
+            let npu_hint = if self.drafter.is_none() {
+                self.model.spec_verify_hint(self.current_pos)
+            } else {
+                None
+            };
             let room = self.max_seq_len.saturating_sub(self.current_pos + 1);
+            let gen_room = (opts.max_tokens as usize).saturating_sub(generated as usize);
+            let max_draft = room.min(gen_room);
             let mut draft = if let Some(drafter) = &mut self.drafter {
                 drafter.draft(&self.token_history, sd.k)
+            } else if let Some((min_draft, _)) = npu_hint {
+                if spec_cooldown > 0 {
+                    spec_cooldown -= 1;
+                    Vec::new()
+                } else {
+                    let effective_ngram = if self.current_pos >= 4096 {
+                        sd.ngram.max(3)
+                    } else {
+                        sd.ngram
+                    };
+                    crate::spec::prompt_lookup_draft_fixed_batch(
+                        &self.token_history,
+                        effective_ngram,
+                        effective_k,
+                        min_draft,
+                    )
+                }
             } else {
                 crate::spec::prompt_lookup_draft(&self.token_history, sd.ngram, sd.k)
             };
-            if draft.len() > room {
+            if npu_hint.is_some() {
+                if draft.len() > max_draft {
+                    draft.truncate(max_draft);
+                }
+            } else if draft.len() > room {
                 draft.truncate(room);
             }
             if let Some(bad_idx) = draft.iter().position(|&id| (id as usize) >= vocab) {
                 draft.truncate(bad_idx);
+            }
+            if let Some(ids) = ban_ids
+                && let Some(ban_idx) = draft.iter().position(|id| ids.contains(id))
+            {
+                draft.truncate(ban_idx);
+            }
+            if let Some((min_draft, _)) = npu_hint
+                && draft.len() < min_draft
+            {
+                draft.clear();
             }
             if draft.is_empty() {
                 next_logits = self.model.forward(&[t], self.current_pos, &mut self.state);
@@ -4696,12 +4751,14 @@ impl Session {
             let old = self.current_pos;
             stats.rounds += 1;
             stats.drafted += draft.len();
+            let ban_slice: &[u32] = ban_ids.as_ref().map_or(&[], |ids| &ids[..]);
             let vr = match crate::spec::verify_draft_observed(
                 self.model.as_ref(),
                 &mut self.state,
                 t,
                 &draft,
                 vocab,
+                ban_slice,
                 &mut rewinds_proven,
             ) {
                 Ok(vr) => match self.check_decode_error() {
@@ -4789,6 +4846,27 @@ impl Session {
             // Every accepted draft was emitted; `follow_logits` predicts the
             // next position (the bonus token, or the correction at a mismatch).
             next_logits = vr.follow_logits;
+            if let Some((_, k_cap)) = npu_hint {
+                if vr.accepted.is_empty() {
+                    consecutive_rejects = consecutive_rejects.saturating_add(1);
+                    effective_k = sd.k;
+                    if old >= 4096 {
+                        spec_cooldown = 4u32 << (consecutive_rejects - 1).min(2);
+                    } else if old >= 2048 {
+                        spec_cooldown = 2u32 << (consecutive_rejects - 1).min(2);
+                    } else if consecutive_rejects >= 2 {
+                        spec_cooldown = 2u32 << (consecutive_rejects - 2).min(2);
+                    }
+                } else {
+                    consecutive_rejects = 0;
+                    spec_cooldown = 0;
+                    if vr.accepted.len() == draft.len() {
+                        effective_k = effective_k.saturating_mul(2).min(k_cap.max(sd.k));
+                    } else {
+                        effective_k = sd.k;
+                    }
+                }
+            }
         }
 
         if !pending.is_empty() {
@@ -7081,6 +7159,534 @@ mod tests {
             *ctl_emb_model.recorded_emb_chunk_lens.lock().unwrap(),
             vec![1, 1, 1]
         );
+    }
+
+    #[test]
+    fn spec_engages_with_mixed_start_tokenizer_and_bans_control_tokens() {
+        struct MixedStartBanModel {
+            config: crate::model::ModelConfig,
+            batch_lens: std::sync::Mutex<Vec<usize>>,
+            plain_forwards: std::sync::atomic::AtomicUsize,
+        }
+        impl crate::model::Model for MixedStartBanModel {
+            fn config(&self) -> &crate::model::ModelConfig {
+                &self.config
+            }
+            fn supports_all_logits(&self) -> bool {
+                true
+            }
+            fn forward(
+                &self,
+                tokens: &[u32],
+                _pos: usize,
+                state: &mut crate::kv_cache::InferenceState,
+            ) -> Vec<f32> {
+                self.plain_forwards.fetch_add(1, Ordering::Relaxed);
+                state.seq_len += tokens.len();
+                let mut logits = vec![0.0; self.config.vocab_size];
+                logits[131] = 10.0;
+                logits[42] = 5.0;
+                logits
+            }
+            fn forward_prefill(
+                &self,
+                tokens: &[u32],
+                _pos: usize,
+                state: &mut crate::kv_cache::InferenceState,
+            ) -> Vec<f32> {
+                state.seq_len += tokens.len();
+                let mut logits = vec![0.0; self.config.vocab_size];
+                logits[131] = 10.0;
+                logits[42] = 5.0;
+                logits
+            }
+            fn forward_prefill_logits_all(
+                &self,
+                tokens: &[u32],
+                _pos: usize,
+                state: &mut crate::kv_cache::InferenceState,
+            ) -> Vec<f32> {
+                self.batch_lens.lock().unwrap().push(tokens.len());
+                state.seq_len += tokens.len();
+                let v = self.config.vocab_size;
+                let mut out = vec![0.0; tokens.len() * v];
+                for j in 0..tokens.len() {
+                    out[j * v + 131] = 10.0;
+                    out[j * v + 42] = 5.0;
+                }
+                out
+            }
+        }
+
+        let mut config = mock_config();
+        config.vocab_size = 200;
+        let model = Arc::new(MixedStartBanModel {
+            config,
+            batch_lens: std::sync::Mutex::new(Vec::new()),
+            plain_forwards: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let tokenizer = Arc::new(
+            BpeTokenizer::empty_for_test().with_special_token_for_test("<|mixed_start|>", 131),
+        );
+        let mut session = Session::new(
+            model.clone(),
+            tokenizer,
+            ModalityCapabilities::text_only(),
+            SessionConfig::default(),
+        )
+        .unwrap();
+        session.append_tokens(&[1, 2, 3]).unwrap();
+        session.attach_drafter(&CannedDrafter {
+            script: vec![vec![131, 42], vec![42, 131, 42], vec![42, 42]],
+            calls: 0,
+        });
+        let mut sink = RecordingSink::default();
+        let summary = session.generate(&spec_opts(6, 3), &mut sink).unwrap();
+        assert_eq!(summary.tokens_generated, 6);
+        assert_eq!(sink.tokens, vec![42; 6]);
+        assert!(!sink.tokens.contains(&131));
+        assert_eq!(
+            model.batch_lens.lock().unwrap().as_slice(),
+            &[2, 3],
+            "expected Step 0 [131, 42] -> plain, Step 1 [42, 131, 42] -> truncated prefix len 2, Step 2 [42, 42] -> len 3"
+        );
+        assert_eq!(
+            model.plain_forwards.load(Ordering::Relaxed),
+            1,
+            "expected only Step 0 ([131, 42] truncated at index 0) to run a plain forward"
+        );
+    }
+
+    #[test]
+    fn npu_spec_hint_filters_short_drafts_ramps_k_and_applies_cooldown() {
+        use std::sync::Mutex;
+
+        struct HintSpecModel {
+            config: crate::model::ModelConfig,
+            min_draft: usize,
+            k_cap: usize,
+            // Next token predicted after any single-token or verify step.
+            predict_next: Box<dyn Fn(usize) -> u32 + Send + Sync>,
+            batch_lens: Mutex<Vec<usize>>,
+            plain_forwards: std::sync::atomic::AtomicUsize,
+        }
+
+        impl crate::model::Model for HintSpecModel {
+            fn config(&self) -> &crate::model::ModelConfig {
+                &self.config
+            }
+            fn supports_all_logits(&self) -> bool {
+                true
+            }
+            fn spec_verify_hint(&self, _pos: usize) -> Option<(usize, usize)> {
+                Some((self.min_draft, self.k_cap))
+            }
+            fn forward(
+                &self,
+                tokens: &[u32],
+                pos: usize,
+                state: &mut crate::kv_cache::InferenceState,
+            ) -> Vec<f32> {
+                self.plain_forwards.fetch_add(1, Ordering::Relaxed);
+                state.seq_len += tokens.len();
+                let mut logits = vec![0.0; self.config.vocab_size];
+                logits[(self.predict_next)(pos + tokens.len()) as usize] = 10.0;
+                logits
+            }
+            fn forward_prefill(
+                &self,
+                tokens: &[u32],
+                pos: usize,
+                state: &mut crate::kv_cache::InferenceState,
+            ) -> Vec<f32> {
+                state.seq_len += tokens.len();
+                let mut logits = vec![0.0; self.config.vocab_size];
+                logits[(self.predict_next)(pos + tokens.len()) as usize] = 10.0;
+                logits
+            }
+            fn forward_prefill_logits_all(
+                &self,
+                tokens: &[u32],
+                pos: usize,
+                state: &mut crate::kv_cache::InferenceState,
+            ) -> Vec<f32> {
+                self.batch_lens.lock().unwrap().push(tokens.len());
+                state.seq_len += tokens.len();
+                let v = self.config.vocab_size;
+                let mut out = vec![0.0; tokens.len() * v];
+                for j in 0..tokens.len() {
+                    let nxt = (self.predict_next)(pos + j + 1) as usize;
+                    out[j * v + nxt] = 10.0;
+                }
+                out
+            }
+        }
+
+        // (a) Short draft (< min_draft) skips verify batch and runs plain forward.
+        let mut cfg = mock_config();
+        cfg.vocab_size = 64;
+        let short_model = Arc::new(HintSpecModel {
+            config: cfg.clone(),
+            min_draft: 3,
+            k_cap: 8,
+            predict_next: Box::new(|pos| if pos == 4 { 9 } else { 12 }),
+            batch_lens: Mutex::new(Vec::new()),
+            plain_forwards: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let tok = Arc::new(BpeTokenizer::empty_for_test());
+        let mut s1 = Session::new(
+            short_model.clone(),
+            tok.clone(),
+            ModalityCapabilities::text_only(),
+            SessionConfig::default(),
+        )
+        .unwrap();
+        // Prompt `[5, 8, 9, 8]` + emitted `9` gives tail `[8, 9]` matching index 1..3 followed
+        // by `[8, 9]` (len 2 < min_draft 3) -> filtered out, so all forwards run plain.
+        s1.append_tokens(&[5, 8, 9, 8]).unwrap();
+        let mut sink1 = RecordingSink::default();
+        let _ = s1.generate(&spec_opts(3, 4), &mut sink1).unwrap();
+        assert!(short_model.batch_lens.lock().unwrap().is_empty());
+        assert!(short_model.plain_forwards.load(Ordering::Relaxed) >= 2);
+
+        // (b) 100%-acceptance streak ramps k from 2 -> 4 -> 8 (capped at k_cap=8).
+        let ramp_model = Arc::new(HintSpecModel {
+            config: cfg.clone(),
+            min_draft: 2,
+            k_cap: 8,
+            predict_next: Box::new(|pos| (pos % 12 + 10) as u32),
+            batch_lens: Mutex::new(Vec::new()),
+            plain_forwards: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut s2 = Session::new(
+            ramp_model.clone(),
+            tok.clone(),
+            ModalityCapabilities::text_only(),
+            SessionConfig::default(),
+        )
+        .unwrap();
+        // Period-12 cycle gives >= 12 trailing tokens at the unique earlier match so `k` up to 8 isn't cycle-capped.
+        let repeat_prompt: Vec<u32> = (0..14).map(|i| (i % 12 + 10) as u32).collect();
+        s2.append_tokens(&repeat_prompt).unwrap();
+        let mut sink2 = RecordingSink::default();
+        let _ = s2.generate(&spec_opts(20, 2), &mut sink2).unwrap();
+        let lens = ramp_model.batch_lens.lock().unwrap().clone();
+        assert!(
+            lens.windows(3).any(|w| w == [3, 5, 9]) || lens.starts_with(&[3, 5, 9]),
+            "expected effective_k ramp 2->4->8 (batches 3->5->9), got {lens:?}"
+        );
+
+        // (c) Consecutive 0-accept rounds trigger cooldown plain forwards before re-probing,
+        // and `pos >= 2048` / `pos >= 4096` hint ramp thresholds match `pos`.
+        // Use a strictly increasing generated stream `101 + (pos - base)` paired with pre-seeded
+        // `[99, 100+s, 101+s, 200, 201]` anchors so each step matches ONLY its own unique 2-gram
+        // and generated tokens never form self-matching repeats.
+        let mut cfg2 = mock_config();
+        cfg2.vocab_size = 256;
+        let rej_prompt_base = 10 * 5usize + 1;
+        let mut rej_prompt = Vec::with_capacity(rej_prompt_base);
+        for s in 0..10u32 {
+            rej_prompt.extend_from_slice(&[99, 100 + s, 101 + s, 200, 201]);
+        }
+        rej_prompt.push(100);
+        assert_eq!(rej_prompt.len(), rej_prompt_base);
+        let rej_model = Arc::new(HintSpecModel {
+            config: cfg2.clone(),
+            min_draft: 2,
+            k_cap: 8,
+            // Predicts `101 + (pos - rej_prompt_base)` so every step emits `101 + s`, keeping
+            // `[100 + s, 101 + s]` valid every step while always rejecting `[200, 201]`.
+            predict_next: Box::new(move |pos| (101 + pos.saturating_sub(rej_prompt_base)) as u32),
+            batch_lens: Mutex::new(Vec::new()),
+            plain_forwards: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut s3 = Session::new(
+            rej_model.clone(),
+            tok.clone(),
+            ModalityCapabilities::text_only(),
+            SessionConfig::default(),
+        )
+        .unwrap();
+        s3.append_tokens(&rej_prompt).unwrap();
+        let mut sink3 = RecordingSink::default();
+        let _ = s3.generate(&spec_opts(10, 2), &mut sink3).unwrap();
+        // Token 1 (t=101): reject 1 (cooldown=0) -> verify #1
+        // Token 2 (t=102): reject 2 (cooldown=2) -> verify #2
+        // Tokens 3, 4: 2 plain forwards (cooldown 2 -> 0)
+        // Token 5 (t=105): verify #3 (reject 3, cooldown=4)
+        // Tokens 6, 7, 8, 9: 4 plain forwards (cooldown 4 -> 0; deleting cooldown=4 triggers verify #4 on token 8)
+        // Token 10 (generated == max_tokens): final forward_greedy (+1 plain forward)
+        assert_eq!(rej_model.batch_lens.lock().unwrap().as_slice(), &[3, 3, 3]);
+        assert_eq!(rej_model.plain_forwards.load(Ordering::Relaxed), 7);
+
+        // (d) Verify `spec_verify_hint(pos)` thresholds, `effective_ngram`, and high-pos cooldown.
+        struct PosThresholdModel {
+            config: crate::model::ModelConfig,
+            next_tok_base: Option<usize>,
+            seen_pos: Mutex<Vec<usize>>,
+            verify_positions: Mutex<Vec<usize>>,
+            plain_forwards: std::sync::atomic::AtomicUsize,
+            batch_lens: Mutex<Vec<usize>>,
+        }
+        impl crate::model::Model for PosThresholdModel {
+            fn config(&self) -> &crate::model::ModelConfig {
+                &self.config
+            }
+            fn supports_all_logits(&self) -> bool {
+                true
+            }
+            fn spec_verify_hint(&self, pos: usize) -> Option<(usize, usize)> {
+                self.seen_pos.lock().unwrap().push(pos);
+                let min_draft = if pos >= 4096 {
+                    6
+                } else if pos >= 2048 {
+                    4
+                } else {
+                    2
+                };
+                Some((min_draft, 8))
+            }
+            fn forward(
+                &self,
+                tokens: &[u32],
+                pos: usize,
+                state: &mut crate::kv_cache::InferenceState,
+            ) -> Vec<f32> {
+                self.plain_forwards.fetch_add(1, Ordering::Relaxed);
+                state.seq_len += tokens.len();
+                let mut logits = vec![0.0; self.config.vocab_size];
+                if let Some(base) = self.next_tok_base {
+                    let nxt = 101 + (pos + tokens.len()).saturating_sub(base);
+                    logits[nxt] = 10.0;
+                } else {
+                    // Emit distinct non-repeating tokens (25..29) so plain forwards never create a
+                    // `[P, P]` repeating cycle after a suppressed step.
+                    logits[25 + (pos % 5)] = 10.0;
+                }
+                logits
+            }
+            fn forward_prefill(
+                &self,
+                tokens: &[u32],
+                pos: usize,
+                state: &mut crate::kv_cache::InferenceState,
+            ) -> Vec<f32> {
+                state.seq_len += tokens.len();
+                let mut logits = vec![0.0; self.config.vocab_size];
+                let nxt = self
+                    .next_tok_base
+                    .map_or(10, |base| 101 + (pos + tokens.len()).saturating_sub(base));
+                logits[nxt] = 10.0;
+                logits
+            }
+            fn forward_prefill_logits_all(
+                &self,
+                tokens: &[u32],
+                pos: usize,
+                state: &mut crate::kv_cache::InferenceState,
+            ) -> Vec<f32> {
+                self.verify_positions.lock().unwrap().push(pos);
+                self.batch_lens.lock().unwrap().push(tokens.len());
+                state.seq_len += tokens.len();
+                let v = self.config.vocab_size;
+                let mut out = vec![0.0; tokens.len() * v];
+                for j in 0..tokens.len() {
+                    let nxt = self
+                        .next_tok_base
+                        .map_or(10, |base| 101 + (pos + j + 1).saturating_sub(base));
+                    out[j * v + nxt] = 10.0;
+                }
+                out
+            }
+        }
+        let mut cfg_pos = cfg2.clone();
+        cfg_pos.max_seq_len = 8192;
+
+        // d1: At pos=2048 (min_draft=4), a 3-token match suppresses verification while a 4-token match verifies + triggers cooldown.
+        let run_threshold_probe = |prompt: &[u32],
+                                   max_toks: u32,
+                                   next_tok_base: Option<usize>|
+         -> (Vec<usize>, Vec<usize>, Vec<usize>, usize) {
+            let m = Arc::new(PosThresholdModel {
+                config: cfg_pos.clone(),
+                next_tok_base,
+                seen_pos: Mutex::new(Vec::new()),
+                verify_positions: Mutex::new(Vec::new()),
+                plain_forwards: std::sync::atomic::AtomicUsize::new(0),
+                batch_lens: Mutex::new(Vec::new()),
+            });
+            let mut sess = Session::new(
+                m.clone(),
+                tok.clone(),
+                ModalityCapabilities::text_only(),
+                SessionConfig::default(),
+            )
+            .unwrap();
+            sess.append_tokens(prompt).unwrap();
+            let mut sink = RecordingSink::default();
+            let _ = sess.generate(&spec_opts(max_toks, 8), &mut sink).unwrap();
+            let seen = m.seen_pos.lock().unwrap().clone();
+            let verify_pos = m.verify_positions.lock().unwrap().clone();
+            let batches = m.batch_lens.lock().unwrap().clone();
+            let plain = m.plain_forwards.load(Ordering::Relaxed);
+            (seen, verify_pos, batches, plain)
+        };
+
+        let fill_neutral =
+            |n: usize| -> Vec<u32> { (0..n).map(|i| 30 + (i % 20) as u32).collect() };
+
+        // Low position (< 2048, min_draft=2): `[11, 10, 20, 11]` + emitted `10` gives avail=3 (`[20, 11, 10]`) -> verifies (len 4).
+        let p_low = [30u32, 31, 11, 10, 20, 11];
+        let (_, _, b_low, _) = run_threshold_probe(&p_low, 10, None);
+        assert_eq!(b_low.first().copied(), Some(4), "b_low={b_low:?}");
+
+        // Prompt length 2048 puts step 0 cleanly at pos=2048 (min_draft=4): `[11, 10, 20, 11]` + emitted `10`
+        // leaves avail=3 (< min_draft=4), so with gen_room=9 all steps stay plain forward without verify.
+        let mut p_2048_suppressed = fill_neutral(2044);
+        p_2048_suppressed.extend_from_slice(&[11, 10, 20, 11]);
+        assert_eq!(p_2048_suppressed.len(), 2048);
+        let (seen_2048_sup, _, b_2048_sup, _) = run_threshold_probe(&p_2048_suppressed, 10, None);
+        assert!(seen_2048_sup.contains(&2048), "seen={seen_2048_sup:?}");
+        assert!(
+            b_2048_sup.is_empty(),
+            "3-token match must be suppressed at pos >= 2048 (min_draft=4), got {b_2048_sup:?}"
+        );
+
+        // At pos=2048 with unique per-step 2-grams `[100+s, 101+s] -> [200, 201, 202, 203]` (avail=4):
+        // Step 0 (`pos=2048`, t=101) verifies len=9 and rejects (`old >= 2048 -> cooldown=2`), skipping
+        // 2049..=2050 and re-verifying at `2051` (reject 2 -> cooldown=4 -> skipping 2052..=2055) before
+        // re-verifying at `2056` while `gen_room = 13 - 9 = 4 >= min_draft=4`.
+        let mut anchors_2048 = Vec::new();
+        for s in 0..13u32 {
+            anchors_2048.extend_from_slice(&[99, 100 + s, 101 + s, 200, 201, 202, 203]);
+        }
+        anchors_2048.push(100);
+        let mut p_2048_ok = fill_neutral(2048 - anchors_2048.len());
+        p_2048_ok.extend_from_slice(&anchors_2048);
+        assert_eq!(p_2048_ok.len(), 2048);
+        let (seen_2048_ok, vpos_2048_ok, b_2048_ok, plain_2048_ok) =
+            run_threshold_probe(&p_2048_ok, 13, Some(2048));
+        assert!(seen_2048_ok.contains(&2048));
+        assert_eq!(
+            vpos_2048_ok,
+            vec![2048, 2051, 2056],
+            "expected cooldown=2 (skip 2049..=2050) then reject-2 cooldown=4 (skip 2052..=2055) -> verify at 2056"
+        );
+        assert_eq!(b_2048_ok, vec![9, 9, 5]);
+        assert_eq!(plain_2048_ok, 10);
+
+        // d2: At pos >= 4096 (effective_ngram=3, min_draft=6):
+        // Matching ONLY a 2-gram `[58, 11, 10, ...]` + matching a 3-gram of avail=5 (`[12, 11, 10, 20, 21, 12, 11]` + `10`)
+        // both suppress verification at pos=4096 even with gen_room=9 (`max_toks=10`).
+        let mut p_4096_sup = fill_neutral(4080);
+        p_4096_sup.extend_from_slice(&[58, 11, 10, 20, 21, 22, 23, 24, 25]);
+        p_4096_sup.extend_from_slice(&[12, 11, 10, 20, 21, 12, 11]);
+        assert_eq!(p_4096_sup.len(), 4096);
+        let (seen_4096_sup, _, b_4096_sup, _) = run_threshold_probe(&p_4096_sup, 10, None);
+        assert!(seen_4096_sup.contains(&4096), "seen={seen_4096_sup:?}");
+        assert!(
+            b_4096_sup.is_empty(),
+            "2-gram match & 5-token 3-gram must suppress at pos >= 4096 (ngram>=3, min_draft=6), got {b_4096_sup:?}"
+        );
+
+        // Matching unique 3-grams `[100+s, 101+s, 102+s] -> [200..205]` (avail=6) at pos >= 4096!
+        // `prefill(4096)` at `next_tok_base = 4095` predicts `102`, completing `[100, 101, 102]`.
+        // Step 0 (`pos=4096`) verifies len=9 and rejects (`old >= 4096 -> cooldown=4`), skipping
+        // 4097..=4100, re-verifying at `4101` (`cooldown=8`, skipping 4102..=4109), and re-verifying
+        // at `4110` while `gen_room = 21 - 15 = 6 >= min_draft=6`.
+        let mut anchors_4096 = Vec::new();
+        for s in 0..20u32 {
+            anchors_4096.extend_from_slice(&[
+                99,
+                100 + s,
+                101 + s,
+                102 + s,
+                200,
+                201,
+                202,
+                203,
+                204,
+                205,
+            ]);
+        }
+        anchors_4096.extend_from_slice(&[100, 101]);
+        let mut p_4096_ok = fill_neutral(4096 - anchors_4096.len());
+        p_4096_ok.extend_from_slice(&anchors_4096);
+        assert_eq!(p_4096_ok.len(), 4096);
+        let (seen_4096_ok, vpos_4096_ok, b_4096_ok, plain_4096_ok) =
+            run_threshold_probe(&p_4096_ok, 21, Some(4095));
+        assert!(seen_4096_ok.contains(&4096));
+        assert_eq!(
+            vpos_4096_ok,
+            vec![4096, 4101, 4110],
+            "expected cooldown=4 (skip 4097..=4100) then reject-2 cooldown=8 (skip 4102..=4109) -> verify at 4110"
+        );
+        assert_eq!(b_4096_ok, vec![9, 9, 7]);
+        assert_eq!(plain_4096_ok, 18);
+
+        // (e) State-machine recovery & reset branches below 2048 (`gen_room >= 4` at final probe):
+        // (e1) Reject -> Accept -> Reject -> immediate Reject verify: proves accept resets
+        //      `consecutive_rejects = 0` & full reject resets ramped `effective_k` (4 -> 2).
+        let e1_prompt: Vec<u32> = vec![
+            99, 100, 101, 200, 201, 99, 101, 102, 103, 104, 99, 104, 105, 210, 211, 212, 213, 99,
+            105, 106, 220, 221, 222, 223, 100,
+        ];
+        let e1_base = e1_prompt.len();
+        let e1_model = Arc::new(HintSpecModel {
+            config: cfg2.clone(),
+            min_draft: 2,
+            k_cap: 8,
+            predict_next: Box::new(move |pos| (101 + pos.saturating_sub(e1_base)) as u32),
+            batch_lens: Mutex::new(Vec::new()),
+            plain_forwards: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut s_e1 = Session::new(
+            e1_model.clone(),
+            tok.clone(),
+            ModalityCapabilities::text_only(),
+            SessionConfig::default(),
+        )
+        .unwrap();
+        s_e1.append_tokens(&e1_prompt).unwrap();
+        let mut sink_e1 = RecordingSink::default();
+        let _ = s_e1.generate(&spec_opts(10, 2), &mut sink_e1).unwrap();
+        assert_eq!(
+            e1_model.batch_lens.lock().unwrap().as_slice(),
+            &[3, 3, 5, 3],
+            "expected reject(len 3) -> accept(len 3, k 2->4) -> reject(len 5, k 4->2, cr=1) -> immediate verify(len 3)"
+        );
+        assert_eq!(e1_model.plain_forwards.load(Ordering::Relaxed), 4);
+
+        // (e2) Ramp k (2->4) -> Partial accept (1/4) -> verify next batch drops back to len 3 (`1 + sd.k`).
+        let e2_prompt: Vec<u32> = vec![
+            99, 100, 101, 102, 103, 99, 103, 104, 105, 210, 211, 212, 99, 105, 106, 220, 221, 222,
+            223, 100,
+        ];
+        let e2_base = e2_prompt.len();
+        let e2_model = Arc::new(HintSpecModel {
+            config: cfg2,
+            min_draft: 2,
+            k_cap: 8,
+            predict_next: Box::new(move |pos| (101 + pos.saturating_sub(e2_base)) as u32),
+            batch_lens: Mutex::new(Vec::new()),
+            plain_forwards: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut s_e2 = Session::new(
+            e2_model.clone(),
+            tok,
+            ModalityCapabilities::text_only(),
+            SessionConfig::default(),
+        )
+        .unwrap();
+        s_e2.append_tokens(&e2_prompt).unwrap();
+        let mut sink_e2 = RecordingSink::default();
+        let _ = s_e2.generate(&spec_opts(10, 2), &mut sink_e2).unwrap();
+        assert_eq!(
+            e2_model.batch_lens.lock().unwrap().as_slice(),
+            &[3, 5, 3],
+            "expected accept(len 3, k 2->4) -> partial accept 1/4(len 5, k 4->2) -> verify(len 3)"
+        );
+        assert_eq!(e2_model.plain_forwards.load(Ordering::Relaxed), 4);
     }
 }
 

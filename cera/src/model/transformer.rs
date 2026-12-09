@@ -890,9 +890,9 @@ pub(crate) fn gemv_active_with_scratch(
 }
 
 /// GEMV with pre-quantized Q8_0 input (skips re-quantizing x for each weight
-/// matrix). For Q4_0/Q8_0/Q6K weights the integer dot-product path is used;
-/// other dtypes fall back to the f32 path.
-#[cfg(target_arch = "aarch64")]
+/// matrix). On x86_64, dispatches `Repacked::Q40Lin16` weights to the AVX-512 VNNI
+/// `n=1` ZMM kernel before falling back to `cpu::gemv_with_preq`.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) fn gemv_preq(
     gguf: &GgufFile,
     wref: &WeightRef,
@@ -901,10 +901,27 @@ pub(crate) fn gemv_preq(
     q8q: &[i8],
     y: &mut [f32],
 ) {
+    #[cfg(target_arch = "aarch64")]
     if let Some(dec4) = wref.dec4_bytes()
         && y.len() >= wref.m
     {
         cpu::gemv_q4_0_dec4_with_q8(dec4, q8s, q8q, y, wref.m, wref.k);
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", not(has_blas)))]
+    if let Some(rp) = &wref.repacked
+        && let Repacked::Q40Lin16 { packed, scales_f16 } = &rp.kind
+        && y.len() >= wref.m
+        && cpu::gemv_preq_repacked_q4_0_lin16_dispatch(
+            packed,
+            scales_f16,
+            q8s,
+            q8q,
+            &mut y[..wref.m],
+            wref.m,
+            wref.k,
+        )
+    {
         return;
     }
     #[cfg(not(has_blas))]
@@ -942,7 +959,7 @@ pub(crate) fn gemv_preq_argmax(
 }
 
 /// Quantize `x` to Q8_0 into the provided scratch buffers without borrowing the whole InferenceState.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) fn quantize_to_scratch_bufs(
     x: &[f32],
     q8_scales: &mut Vec<f32>,
@@ -958,13 +975,16 @@ pub(crate) fn quantize_to_scratch_bufs(
     let nb = x.len() / 32;
     q8_scales.resize(nb, 0.0);
     q8_quants.resize(x.len(), 0);
+    #[cfg(target_arch = "aarch64")]
     unsafe {
         crate::backend::simd::neon::quantize_f32_to_q8_0_neon(x, q8_scales, q8_quants);
     }
+    #[cfg(target_arch = "x86_64")]
+    cpu::quantize_f32_to_q8_0_into(x, q8_scales, q8_quants);
 }
 
 /// Quantize `x` to Q8_0 into the state's reusable scratch buffers.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 pub(crate) fn quantize_to_scratch(x: &[f32], state: &mut InferenceState) {
     quantize_to_scratch_bufs(
         x,
@@ -1589,6 +1609,19 @@ pub(crate) fn gemm_preq_rowmajor(
     debug_assert_eq!(wref.k, k, "gemm_preq_rowmajor: weight k mismatch");
     let (b_scales, b_quants) = slice_preq_inputs("gemm_preq_rowmajor", b_scales, b_quants, n, k);
     if try_repacked_gemm_rowmajor(wref, b_scales, b_quants, out, n, m, k) {
+        return true;
+    }
+    if wref.dtype == DType::Q6K
+        && cpu::gemm_preq_q6_k_rowmajor_dispatch(
+            weight_data(gguf, wref),
+            b_scales,
+            b_quants,
+            out,
+            n,
+            m,
+            k,
+        )
+    {
         return true;
     }
     // Naive (non-repacked) fallback: standard-layout dispatch into a column
@@ -3430,15 +3463,15 @@ pub(crate) fn forward_attn_block(
             {
                 quantize_to_scratch_bufs(
                     &state.scratch.attn_out[..q_dim],
-                    &mut state.scratch.q8_scales,
-                    &mut state.scratch.q8_quants,
+                    &mut state.scratch.q8_scales_down,
+                    &mut state.scratch.q8_quants_down,
                 );
                 gemv_preq(
                     gguf,
                     weights.attn_output,
                     &state.scratch.attn_out[..q_dim],
-                    &state.scratch.q8_scales,
-                    &state.scratch.q8_quants,
+                    &state.scratch.q8_scales_down,
+                    &state.scratch.q8_quants_down,
                     &mut state.scratch.out[..hidden_size],
                 );
                 true
@@ -3503,8 +3536,9 @@ pub enum FfnActivation {
 }
 
 /// Run one gated FFN block (SwiGLU or GeGLU) for a single token: `ffn_input` is the already
-/// RMSNorm'd (and, on aarch64, pre-quantized) hidden state. Writes the result
-/// into `state.scratch.out[..hidden_size]`.
+/// RMSNorm'd hidden state. When `prequantized_in_scratch` is `true`, the caller has already
+/// quantized `ffn_input` into `state.scratch.q8_scales`/`q8_quants`; when `false`, this helper
+/// quantizes `ffn_input` unconditionally before dispatching. Writes into `state.scratch.out[..hidden_size]`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_ffn_block(
     gguf: &GgufFile,
@@ -3515,9 +3549,26 @@ pub(crate) fn forward_ffn_block(
     intermediate_size: usize,
     ffn_input: &[f32],
     activation: FfnActivation,
+    prequantized_in_scratch: bool,
     state: &mut InferenceState,
 ) {
     let lora = state.lora.clone();
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if hidden_size.is_multiple_of(32) {
+        if !prequantized_in_scratch {
+            quantize_to_scratch(ffn_input, state);
+        } else {
+            assert!(
+                state.scratch.q8_scales.len() >= hidden_size / 32
+                    && state.scratch.q8_quants.len() >= hidden_size,
+                "forward_ffn_block: prequantized scratch buffers too small for hidden_size={hidden_size}"
+            );
+        }
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = prequantized_in_scratch;
 
     #[cfg(target_arch = "aarch64")]
     let mut fused_swiglu_done = activation == FfnActivation::Swiglu
@@ -3532,8 +3583,81 @@ pub(crate) fn forward_ffn_block(
             || (weights.ffn_gate.dtype == DType::Q8_0 && weights.ffn_up.dtype == DType::Q8_0)
             || (weights.ffn_gate.dtype == DType::Q4KM && weights.ffn_up.dtype == DType::Q4KM)
             || (weights.ffn_gate.dtype == DType::Q5KM && weights.ffn_up.dtype == DType::Q5KM));
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let mut fused_swiglu_done = false;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let fused_swiglu_done = false;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(not(has_blas))]
+        if activation == FfnActivation::Swiglu
+            && lora.is_none()
+            && extras.gate_bias.is_none()
+            && extras.up_bias.is_none()
+            && weights.ffn_gate.m == intermediate_size
+            && weights.ffn_up.m == intermediate_size
+            && weights.ffn_gate.k == hidden_size
+            && weights.ffn_up.k == hidden_size
+            && let (Some(g_rp), Some(u_rp)) = (&weights.ffn_gate.repacked, &weights.ffn_up.repacked)
+            && let (
+                Repacked::Q40Lin16 {
+                    packed: gp,
+                    scales_f16: gs,
+                },
+                Repacked::Q40Lin16 {
+                    packed: up,
+                    scales_f16: us,
+                },
+            ) = (&g_rp.kind, &u_rp.kind)
+        {
+            fused_swiglu_done = cpu::gemv_preq_repacked_q4_0_lin16_gate_up_silu_dispatch(
+                gp,
+                gs,
+                up,
+                us,
+                &state.scratch.q8_scales,
+                &state.scratch.q8_quants,
+                &mut state.scratch.gate[..intermediate_size],
+                intermediate_size,
+                hidden_size,
+            );
+        }
+        if !fused_swiglu_done {
+            gemv_preq(
+                gguf,
+                weights.ffn_gate,
+                ffn_input,
+                &state.scratch.q8_scales,
+                &state.scratch.q8_quants,
+                &mut state.scratch.gate[..intermediate_size],
+            );
+            gemv_preq(
+                gguf,
+                weights.ffn_up,
+                ffn_input,
+                &state.scratch.q8_scales,
+                &state.scratch.q8_quants,
+                &mut state.scratch.up[..intermediate_size],
+            );
+        }
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        gemv(
+            gguf,
+            weights.ffn_gate,
+            ffn_input,
+            &mut state.scratch.gate[..intermediate_size],
+        );
+        gemv(
+            gguf,
+            weights.ffn_up,
+            ffn_input,
+            &mut state.scratch.up[..intermediate_size],
+        );
+    }
     #[cfg(target_arch = "aarch64")]
     {
         if fused_swiglu_done && weights.ffn_gate.dtype == DType::Q8_0 {
@@ -3642,22 +3766,6 @@ pub(crate) fn forward_ffn_block(
         }
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        gemv(
-            gguf,
-            weights.ffn_gate,
-            ffn_input,
-            &mut state.scratch.gate[..intermediate_size],
-        );
-        gemv(
-            gguf,
-            weights.ffn_up,
-            ffn_input,
-            &mut state.scratch.up[..intermediate_size],
-        );
-    }
-
     if !fused_swiglu_done {
         if let Some(b) = extras.gate_bias {
             let len = intermediate_size.min(b.len());
@@ -3706,29 +3814,26 @@ pub(crate) fn forward_ffn_block(
     }
 
     let used_preq = {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         {
             if !matches!(
                 weights.ffn_down.dtype,
                 DType::F32 | DType::F16 | DType::BF16
             ) && intermediate_size.is_multiple_of(32)
             {
-                let nb = intermediate_size / 32;
-                state.scratch.q8_scales.resize(nb, 0.0);
-                state.scratch.q8_quants.resize(intermediate_size, 0);
-                unsafe {
-                    crate::backend::simd::neon::quantize_f32_to_q8_0_neon(
-                        &state.scratch.gate[..intermediate_size],
-                        &mut state.scratch.q8_scales,
-                        &mut state.scratch.q8_quants,
-                    );
-                }
+                // Quantize the intermediate SwiGLU activation into dedicated down buffers so
+                // `state.scratch.q8_scales`/`q8_quants` keep their `hidden_size` sizing.
+                quantize_to_scratch_bufs(
+                    &state.scratch.gate[..intermediate_size],
+                    &mut state.scratch.q8_scales_down,
+                    &mut state.scratch.q8_quants_down,
+                );
                 gemv_preq(
                     gguf,
                     weights.ffn_down,
                     &state.scratch.gate[..intermediate_size],
-                    &state.scratch.q8_scales,
-                    &state.scratch.q8_quants,
+                    &state.scratch.q8_scales_down,
+                    &state.scratch.q8_quants_down,
                     &mut state.scratch.out[..hidden_size],
                 );
                 true
@@ -3736,7 +3841,7 @@ pub(crate) fn forward_ffn_block(
                 false
             }
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             false
         }
@@ -5053,5 +5158,109 @@ mod repack_flag_tests {
             err_i32.contains("unsupported") || err_i32.contains("row dequant"),
             "{err_i32}"
         );
+    }
+
+    #[test]
+    fn forward_ffn_block_unprequantized_ignores_stale_scratch() {
+        let hs = 64usize;
+        let inter = 32usize;
+        let gate_w: Vec<f32> = (0..inter * hs)
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+            .collect();
+        let up_w: Vec<f32> = (0..inter * hs)
+            .map(|i| ((i % 5) as f32 - 2.0) * 0.1)
+            .collect();
+        let down_w: Vec<f32> = (0..hs * inter)
+            .map(|i| ((i % 9) as f32 - 4.0) * 0.05)
+            .collect();
+        let build_q4 = |w: &[f32], m: usize, k: usize| {
+            let mut bytes = Vec::with_capacity(m * (k / 32) * 18);
+            for row in 0..m {
+                for b in 0..(k / 32) {
+                    bytes.extend_from_slice(&half::f16::from_f32(0.1).to_le_bytes());
+                    for j in 0..16 {
+                        let v0 = ((w[row * k + b * 32 + j] * 10.0).round() as i32 + 8).clamp(0, 15)
+                            as u8;
+                        let v1 = ((w[row * k + b * 32 + 16 + j] * 10.0).round() as i32 + 8)
+                            .clamp(0, 15) as u8;
+                        bytes.push(v0 | (v1 << 4));
+                    }
+                }
+            }
+            bytes
+        };
+        let g_bytes = build_q4(&gate_w, inter, hs);
+        let u_bytes = build_q4(&up_w, inter, hs);
+        let d_bytes = build_q4(&down_w, hs, inter);
+        let gguf = crate::gguf::GgufBuilder::new()
+            .tensor("g", &[hs, inter], 2, g_bytes)
+            .tensor("u", &[hs, inter], 2, u_bytes)
+            .tensor("d", &[inter, hs], 2, d_bytes)
+            .build();
+        let w_gate = resolve_weight(&gguf, "g").unwrap();
+        let w_up = resolve_weight(&gguf, "u").unwrap();
+        let w_down = resolve_weight(&gguf, "d").unwrap();
+        let weights = FfnWeights {
+            ffn_gate: &w_gate,
+            ffn_up: &w_up,
+            ffn_down: &w_down,
+        };
+        let cfg = crate::model::ModelConfig {
+            architecture: "llama".into(),
+            n_layers: 1,
+            hidden_size: hs,
+            intermediate_size: inter,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 32,
+            vocab_size: 8,
+            max_seq_len: 8,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            block_types: Vec::new(),
+            conv_kernel_size: None,
+            ssm: None,
+            kv_heads_per_layer: vec![2],
+            scalars: crate::model::ScalarMultipliers::default(),
+            moe: None,
+            is_causal: true,
+            class_labels: Vec::new(),
+        };
+        let x: Vec<f32> = (0..hs).map(|i| ((i % 11) as f32 - 5.0) * 0.2).collect();
+
+        let mut st_clean = InferenceState::from_config(&cfg).unwrap();
+        forward_ffn_block(
+            &gguf,
+            0,
+            &weights,
+            &FfnExtras::default(),
+            hs,
+            inter,
+            &x,
+            FfnActivation::Swiglu,
+            false,
+            &mut st_clean,
+        );
+        let clean_out = st_clean.scratch.out[..hs].to_vec();
+
+        // Populate stale full-length Q8 buffers (len >= hs) and confirm prequantized=false
+        // ignores the stale buffers rather than trusting length-only checks.
+        let mut st_stale = InferenceState::from_config(&cfg).unwrap();
+        st_stale.scratch.q8_scales = vec![99.0f32; hs / 32];
+        st_stale.scratch.q8_quants = vec![127i8; hs];
+        forward_ffn_block(
+            &gguf,
+            0,
+            &weights,
+            &FfnExtras::default(),
+            hs,
+            inter,
+            &x,
+            FfnActivation::Swiglu,
+            false,
+            &mut st_stale,
+        );
+        assert_eq!(st_stale.scratch.out[..hs], clean_out);
+        assert!(st_stale.scratch.q8_scales.len() >= hs / 32);
     }
 }

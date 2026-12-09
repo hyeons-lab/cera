@@ -227,9 +227,21 @@ thread_local! {
 ///
 /// Read once per process — this sits in the verification hot path.
 #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
+fn lm_head_gemm_disabled_from_lookup(lookup: impl FnOnce(&str) -> Option<String>) -> bool {
+    lookup("CERA_LM_HEAD_NO_GEMM").as_deref() == Some("1")
+}
+
+#[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
 fn lm_head_gemm_disabled() -> bool {
-    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DISABLED.get_or_init(|| std::env::var("CERA_LM_HEAD_NO_GEMM").as_deref() == Ok("1"))
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *DISABLED.get_or_init(|| lm_head_gemm_disabled_from_lookup(|k| std::env::var(k).ok()))
+    }
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", has_blas))]
@@ -2121,6 +2133,10 @@ impl LlamaModel {
             // Attention pre-norm.
             let normed_in = match self.norm_order {
                 NormOrder::PreNorm => {
+                    if state.scratch.q8_scales.len() < nb || state.scratch.q8_quants.len() < hs {
+                        state.scratch.q8_scales.resize(nb, 0.0);
+                        state.scratch.q8_quants.resize(hs, 0);
+                    }
                     cpu::rmsnorm_and_quantize_q8_0(
                         hidden,
                         &self.attn_norm_weights[i],
@@ -2132,8 +2148,10 @@ impl LlamaModel {
                     &normed[..]
                 }
                 NormOrder::PostNorm => {
-                    #[cfg(target_arch = "aarch64")]
-                    transformer::quantize_to_scratch(hidden, state);
+                    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                    if hs.is_multiple_of(32) {
+                        transformer::quantize_to_scratch(hidden, state);
+                    }
                     &hidden[..]
                 }
             };
@@ -2183,6 +2201,10 @@ impl LlamaModel {
             // FFN pre-norm.
             let ffn_in = match self.norm_order {
                 NormOrder::PreNorm => {
+                    if state.scratch.q8_scales.len() < nb || state.scratch.q8_quants.len() < hs {
+                        state.scratch.q8_scales.resize(nb, 0.0);
+                        state.scratch.q8_quants.resize(hs, 0);
+                    }
                     cpu::rmsnorm_and_quantize_q8_0(
                         hidden,
                         &self.ffn_norm_weights[i],
@@ -2194,8 +2216,10 @@ impl LlamaModel {
                     &ffn_input[..]
                 }
                 NormOrder::PostNorm => {
-                    #[cfg(target_arch = "aarch64")]
-                    transformer::quantize_to_scratch(hidden, state);
+                    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                    if hs.is_multiple_of(32) {
+                        transformer::quantize_to_scratch(hidden, state);
+                    }
                     &hidden[..]
                 }
             };
@@ -2220,6 +2244,7 @@ impl LlamaModel {
                 cfg.intermediate_size,
                 ffn_in,
                 self.activation,
+                true,
                 state,
             );
 
@@ -6077,5 +6102,228 @@ mod tests {
         assert_eq!(logits.len(), 8);
         assert!(logits.iter().all(|v| v.is_finite()));
         assert_eq!(st.seq_len, 1);
+    }
+
+    #[test]
+    fn multilayer_prenorm_q4_0_with_intermediate_smaller_than_hidden_runs_without_shrink_bug() {
+        let hs = 64usize;
+        let inter = 32usize;
+        let kv_dim = 64usize;
+        let q4_zeros = |m: usize, k: usize| vec![1u8; m * (k / 32) * 18];
+        let mut builder = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "llama")
+            .kv_u32("llama.block_count", 2)
+            .kv_u32("llama.embedding_length", hs as u32)
+            .kv_u32("llama.feed_forward_length", inter as u32)
+            .kv_u32("llama.attention.head_count", 2)
+            .kv_u32("llama.attention.head_count_kv", 2)
+            .kv_u32("llama.attention.key_length", 32)
+            .kv_u32("llama.attention.value_length", 32)
+            .kv_u32("llama.context_length", 16)
+            .kv_u32("llama.vocab_size", 8)
+            .kv_f32("llama.attention.layer_norm_rms_epsilon", 1e-5)
+            .kv_f32("llama.rope.freq_base", 10_000.0)
+            .tensor_f32("token_embd.weight", &[hs, 8], &vec![0.02; hs * 8])
+            .tensor_f32("output_norm.weight", &[hs], &vec![1.0; hs]);
+        for l in 0..2 {
+            builder = builder
+                .tensor_f32(format!("blk.{l}.attn_norm.weight"), &[hs], &vec![1.0; hs])
+                .tensor_f32(format!("blk.{l}.ffn_norm.weight"), &[hs], &vec![1.0; hs])
+                .tensor(
+                    format!("blk.{l}.attn_q.weight"),
+                    &[hs, hs],
+                    2,
+                    q4_zeros(hs, hs),
+                )
+                .tensor(
+                    format!("blk.{l}.attn_k.weight"),
+                    &[hs, kv_dim],
+                    2,
+                    q4_zeros(kv_dim, hs),
+                )
+                .tensor(
+                    format!("blk.{l}.attn_v.weight"),
+                    &[hs, kv_dim],
+                    2,
+                    q4_zeros(kv_dim, hs),
+                )
+                .tensor(
+                    format!("blk.{l}.attn_output.weight"),
+                    &[hs, hs],
+                    2,
+                    q4_zeros(hs, hs),
+                )
+                .tensor(
+                    format!("blk.{l}.ffn_gate.weight"),
+                    &[hs, inter],
+                    2,
+                    q4_zeros(inter, hs),
+                )
+                .tensor(
+                    format!("blk.{l}.ffn_up.weight"),
+                    &[hs, inter],
+                    2,
+                    q4_zeros(inter, hs),
+                )
+                .tensor(
+                    format!("blk.{l}.ffn_down.weight"),
+                    &[inter, hs],
+                    2,
+                    q4_zeros(hs, inter),
+                );
+        }
+        let gguf = builder.build();
+        let model = LlamaModel::from_gguf_with_id(gguf, 16, "q4-inter-lt-hs".into()).unwrap();
+        let mut st = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+        let logits = model.forward(&[1], 0, &mut st);
+        assert_eq!(logits.len(), 8);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        assert!(st.scratch.q8_scales.len() >= hs / 32);
+        assert!(st.scratch.q8_quants.len() >= hs);
+    }
+
+    #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
+    #[test]
+    fn lm_head_gemm_disabled_from_lookup_only_matches_one() {
+        assert!(!super::lm_head_gemm_disabled_from_lookup(|_| None));
+        assert!(!super::lm_head_gemm_disabled_from_lookup(|_| Some(
+            "0".into()
+        )));
+        assert!(!super::lm_head_gemm_disabled_from_lookup(|_| Some(
+            "true".into()
+        )));
+        assert!(super::lm_head_gemm_disabled_from_lookup(|_| Some(
+            "1".into()
+        )));
+    }
+
+    #[test]
+    fn postnorm_f32_rejects_unaligned_and_runs_aligned_hidden_size() {
+        let make_olmo = |hs: usize, inter: usize, layers: usize, quantize_q4: bool| {
+            let kv_dim = hs;
+            let vocab = 8usize;
+            let embd: Vec<f32> = (0..hs * vocab)
+                .map(|i| ((i * 7 + 3) % 19) as f32 * 0.05 - 0.45)
+                .collect();
+            let norm_vec = |len: usize, seed: usize| -> Vec<f32> {
+                (0..len)
+                    .map(|i| 0.8 + ((i + seed * 3) % 7) as f32 * 0.05)
+                    .collect()
+            };
+            let add_proj = |mut b: crate::gguf::GgufBuilder,
+                            name: &str,
+                            dims: &[usize],
+                            seed: usize|
+             -> crate::gguf::GgufBuilder {
+                let n: usize = dims.iter().product();
+                let raw: Vec<f32> = (0..n)
+                    .map(|i| ((i * 11 + seed * 5 + 1) % 23) as f32 * 0.02 - 0.22)
+                    .collect();
+                if quantize_q4 {
+                    let mut q4 =
+                        vec![0u8; crate::convert::TargetQuant::compute_tensor_bytes(2, raw.len())];
+                    crate::convert::quantize_tensor_data(&raw, 2, &mut q4).unwrap();
+                    b = b.tensor(name, dims, 2, q4);
+                } else {
+                    b = b.tensor_f32(name, dims, &raw);
+                }
+                b
+            };
+            let mut b = crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "olmo2")
+                .kv_u32("olmo2.block_count", layers as u32)
+                .kv_u32("olmo2.embedding_length", hs as u32)
+                .kv_u32("olmo2.feed_forward_length", inter as u32)
+                .kv_u32("olmo2.attention.head_count", 2)
+                .kv_u32("olmo2.attention.head_count_kv", 2)
+                .kv_u32("olmo2.attention.key_length", (hs / 2) as u32)
+                .kv_u32("olmo2.attention.value_length", (hs / 2) as u32)
+                .kv_u32("olmo2.context_length", 16)
+                .kv_u32("olmo2.vocab_size", vocab as u32)
+                .kv_f32("olmo2.attention.layer_norm_rms_epsilon", 1e-5)
+                .kv_f32("olmo2.rope.freq_base", 10_000.0)
+                .tensor_f32("token_embd.weight", &[hs, vocab], &embd)
+                .tensor_f32("output_norm.weight", &[hs], &norm_vec(hs, 99));
+            for l in 0..layers {
+                let s = l * 10;
+                b = add_proj(b, &format!("blk.{l}.attn_q.weight"), &[hs, hs], s + 1);
+                b = add_proj(b, &format!("blk.{l}.attn_k.weight"), &[hs, kv_dim], s + 2);
+                b = add_proj(b, &format!("blk.{l}.attn_v.weight"), &[hs, kv_dim], s + 3);
+                b = add_proj(b, &format!("blk.{l}.attn_output.weight"), &[hs, hs], s + 4);
+                b = b
+                    .tensor_f32(
+                        format!("blk.{l}.attn_q_norm.weight"),
+                        &[hs],
+                        &norm_vec(hs, s + 5),
+                    )
+                    .tensor_f32(
+                        format!("blk.{l}.attn_k_norm.weight"),
+                        &[kv_dim],
+                        &norm_vec(kv_dim, s + 6),
+                    )
+                    .tensor_f32(
+                        format!("blk.{l}.post_attention_norm.weight"),
+                        &[hs],
+                        &norm_vec(hs, s + 7),
+                    );
+                b = add_proj(b, &format!("blk.{l}.ffn_gate.weight"), &[hs, inter], s + 8);
+                b = add_proj(b, &format!("blk.{l}.ffn_up.weight"), &[hs, inter], s + 9);
+                b = add_proj(b, &format!("blk.{l}.ffn_down.weight"), &[inter, hs], s + 10);
+                b = b.tensor_f32(
+                    format!("blk.{l}.post_ffw_norm.weight"),
+                    &[hs],
+                    &norm_vec(hs, s + 11),
+                );
+            }
+            b.build()
+        };
+        let err = match LlamaModel::from_gguf_with_id(
+            make_olmo(16, 16, 1, false),
+            16,
+            "postnorm-16".into(),
+        ) {
+            Ok(_) => panic!("expected unaligned hidden_size rejection"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("not a multiple of 32"), "{err}");
+
+        // Exercise 2-layer Q4_0 PostNorm decode (inter != hs) so both PostNorm Q8_0
+        // scratch quantize_to_scratch sites are active and compared against prefill GEMM.
+        let model =
+            LlamaModel::from_gguf_with_id(make_olmo(32, 64, 2, true), 16, "postnorm-32-q4".into())
+                .unwrap();
+        let mut st = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+        let d0 = model.forward(&[1], 0, &mut st);
+        let d1 = model.forward(&[2], 1, &mut st);
+        assert_eq!(st.seq_len, 2);
+
+        let mut ref_st = crate::kv_cache::InferenceState::from_config(model.config()).unwrap();
+        let pre = model.forward_prefill_logits_all(&[1, 2], 0, &mut ref_st);
+        let vocab = model.config().vocab_size;
+        assert_eq!(pre.len(), 2 * vocab);
+
+        for (step, (dec, ref_logits)) in [(&d0[..], &pre[..vocab]), (&d1[..], &pre[vocab..])]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(dec.len(), vocab);
+            assert!(dec.iter().all(|v| v.is_finite()));
+            let min = dec.iter().copied().fold(f32::INFINITY, f32::min);
+            let max = dec.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                max - min > 1e-3,
+                "step={step}: degenerate logits spread={}",
+                max - min
+            );
+            let max_abs_diff = dec
+                .iter()
+                .zip(ref_logits.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_abs_diff < 1e-2,
+                "step={step}: PostNorm decode vs prefill mismatch={max_abs_diff}"
+            );
+        }
     }
 }

@@ -600,6 +600,30 @@ fn parse_profile_decode_value(raw: &str) -> Result<bool, &str> {
     Err(v)
 }
 
+/// Shared boolean env-var lookup seam: accepts `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no`,
+/// warning on unrecognized non-empty values and defaulting to `false`.
+#[doc(hidden)]
+pub fn parse_bool_env_from_lookup(
+    var_name: &str,
+    lookup: impl FnOnce(&str) -> Option<String>,
+) -> bool {
+    let Some(raw) = lookup(var_name) else {
+        return false;
+    };
+    match parse_profile_decode_value(&raw) {
+        Ok(enabled) => enabled,
+        Err(v) => {
+            tracing::warn!(
+                "ignoring unrecognized {var_name}={v:?}; expected 1/true/on/yes or 0/false/off/no"
+            );
+            eprintln!(
+                "cera: ignoring unrecognized {var_name}={v:?}; expected 1/true/on/yes or 0/false/off/no"
+            );
+            false
+        }
+    }
+}
+
 /// Pure lookup seam for `CERA_PROFILE_DECODE`, shared by the CPU LFM2 and AMD XDNA decode paths.
 ///
 /// Accepts `1`, `true`, `on`, `yes` as enabled and `0`, `false`, `off`, `no` (plus empty or unset)
@@ -608,28 +632,15 @@ fn parse_profile_decode_value(raw: &str) -> Result<bool, &str> {
 pub(crate) fn profile_decode_enabled_from_lookup(
     lookup: impl FnOnce(&str) -> Option<String>,
 ) -> bool {
-    let Some(raw) = lookup("CERA_PROFILE_DECODE") else {
-        return false;
-    };
-    match parse_profile_decode_value(&raw) {
-        Ok(enabled) => enabled,
-        Err(v) => {
-            tracing::warn!(
-                "ignoring unrecognized CERA_PROFILE_DECODE={v:?}; expected 1/true/on/yes or 0/false/off/no"
-            );
-            eprintln!(
-                "cera: ignoring unrecognized CERA_PROFILE_DECODE={v:?}; expected 1/true/on/yes or 0/false/off/no"
-            );
-            false
-        }
-    }
+    parse_bool_env_from_lookup("CERA_PROFILE_DECODE", lookup)
 }
 
 /// Whether `CERA_PROFILE_DECODE` enables per-step decode timing output, cached once per process.
 ///
 /// Always `false` under `cfg(test)` so an ambient shell variable never perturbs test output or
-/// golden runs; unit tests exercise [`profile_decode_enabled_from_lookup`] directly.
-pub(crate) fn profile_decode_enabled() -> bool {
+/// golden runs; unit tests exercise `profile_decode_enabled_from_lookup` directly.
+#[doc(hidden)]
+pub fn profile_decode_enabled() -> bool {
     #[cfg(test)]
     {
         false

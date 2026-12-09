@@ -766,7 +766,7 @@ impl DSparkDraftModel {
                 attn_output: &layer.attn_output,
             };
 
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             transformer::quantize_to_scratch(normed, state);
 
             forward_attn_block(
@@ -793,7 +793,7 @@ impl DSparkDraftModel {
                 ffn_down: &layer.ffn_down,
             };
 
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             transformer::quantize_to_scratch(normed, state);
 
             forward_ffn_block(
@@ -805,6 +805,7 @@ impl DSparkDraftModel {
                 self.config.intermediate_size,
                 normed,
                 transformer::FfnActivation::Swiglu,
+                true,
                 state,
             );
 

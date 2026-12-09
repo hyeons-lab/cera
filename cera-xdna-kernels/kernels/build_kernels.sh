@@ -143,6 +143,10 @@ python3 "$DST/iron/q4layer_lfm3/q4layer_lfm3.py" --dev npu2 \
   --layer-mode=3 --kv-chunks=256 \
   --xclbin-path="$OUT/tmp_lfm3_dec_m3.xclbin" --insts-path="$OUT/insts_lfm3_dec_fa_part_c256.bin"
 rm -rf "$OUT/tmp_lfm3_dec_m3.prj" "$OUT/tmp_lfm3_dec_m3.xclbin"
+python3 "$DST/iron/q4layer_lfm3/q4layer_lfm3.py" --dev npu2 \
+  --layer-mode=5 --kv-chunks=32 \
+  --xclbin-path="$OUT/tmp_lfm3_dec_h64k.xclbin" --insts-path="$OUT/insts_lfm3_dec_head_64k.bin"
+rm -rf "$OUT/tmp_lfm3_dec_h64k.prj" "$OUT/tmp_lfm3_dec_h64k.xclbin"
 for c in $LFM3_DEC_ATTN_BUCKETS; do
   python3 "$DST/iron/q4layer_lfm3/q4layer_lfm3.py" --dev npu2 \
     --layer-mode=1 --kv-chunks="$c" \
@@ -187,6 +191,7 @@ cp "$OUT/q4layer_lfm3.xclbin" "$HERE/q4layer_lfm3.xclbin"
 cp "$OUT/insts_lfm3_dec_conv.bin" "$HERE/insts_lfm3_dec_conv.bin"
 cp "$OUT/insts_lfm3_dec_phase_a.bin" "$HERE/insts_lfm3_dec_phase_a.bin"
 cp "$OUT/insts_lfm3_dec_fa_part_c256.bin" "$HERE/insts_lfm3_dec_fa_part_c256.bin"
+cp "$OUT/insts_lfm3_dec_head_64k.bin" "$HERE/insts_lfm3_dec_head_64k.bin"
 ls -lh "$HERE"/*.bin "$HERE"/*.xclbin
 python3 "$HERE/iron/gemm_bf16/gemm_bf16.py" --dev npu2 --k-chunks=1 \
   --xclbin-path="$HERE/gemm_bf16.xclbin" --insts-path="$HERE/insts_gemm_bf16_k1.bin"

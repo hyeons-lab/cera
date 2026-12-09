@@ -1426,6 +1426,17 @@ impl BpeTokenizer {
         t.chat_template = Some(template.to_string());
         t
     }
+
+    /// Inserts a special token entry for tests.
+    pub fn with_special_token_for_test(mut self, token: &str, id: u32) -> Self {
+        self.special_tokens.insert(token.to_string(), id);
+        let len = (id as usize) + 1;
+        if self.vocab.len() < len {
+            self.vocab.resize_with(len, Vec::new);
+        }
+        self.vocab[id as usize] = token.as_bytes().to_vec();
+        self
+    }
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────

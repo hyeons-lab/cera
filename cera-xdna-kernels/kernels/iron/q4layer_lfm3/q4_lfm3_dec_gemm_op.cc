@@ -12,7 +12,8 @@ extern "C" void q4_lfm3_dec_gemm_op(
       aie::broadcast<int16, 32>(0x4b40).template cast_to<bfloat16>();
   const aie::accum<accfloat, 64> magic_f(aie::concat(magic_v, magic_v));
   const aie::accum<acc32, 64> magic_i = magic_f.template cast_to<acc32>();
-  aie::accum<accfloat, 16> facc = aie::zeros<accfloat, 16>();
+  aie::accum<accfloat, 16> facc0 = aie::zeros<accfloat, 16>();
+  aie::accum<accfloat, 16> facc1 = aie::zeros<accfloat, 16>();
   using mmul_t = aie::mmul<4, 16, 16, int8, int4>;
   aie::vector<int8, 64> a0 = aie::zeros<int8, 64>();
   aie::vector<int8, 64> a1 = aie::zeros<int8, 64>();
@@ -27,7 +28,7 @@ extern "C" void q4_lfm3_dec_gemm_op(
   for (int kh = 0; kh < 2; ++kh) {
     const uint8_t *__restrict bp = whalf;
     const bfloat16 *__restrict pws = (const bfloat16 *)(whalf + 32 * 256);
-    for (int c_idx = 0; c_idx < 16; ++c_idx) chess_prepare_for_pipelining {
+    for (int c_idx = 0; c_idx < 16; ++c_idx) chess_prepare_for_pipelining chess_loop_count(16) {
       const int8_t *__restrict xp = (const int8_t *)x_blk;
       const bfloat16 *__restrict xdp = (const bfloat16 *)(x_blk + 64);
 
@@ -57,8 +58,8 @@ extern "C" void q4_lfm3_dec_gemm_op(
       aie::vector<bfloat16, 16> r1 = vf1.template to_vector<bfloat16>().template extract<16>(0);
       aie::vector<bfloat16, 16> sc0 = aie::mul(ws0, aie::broadcast<bfloat16, 16>(xdp[0])).template to_vector<bfloat16>();
       aie::vector<bfloat16, 16> sc1 = aie::mul(ws1, aie::broadcast<bfloat16, 16>(xdp[1])).template to_vector<bfloat16>();
-      facc = aie::mac(facc, r0, sc0);
-      facc = aie::mac(facc, r1, sc1);
+      facc0 = aie::mac(facc0, r0, sc0);
+      facc1 = aie::mac(facc1, r1, sc1);
 
       x_blk += 80;
       bp += 512;
@@ -67,7 +68,7 @@ extern "C" void q4_lfm3_dec_gemm_op(
     whalf += 9216;
   }
 
-  aie::vector<float, 16> fv = facc.template to_vector<float>();
+  aie::vector<float, 16> fv = aie::add(facc0.template to_vector<float>(), facc1.template to_vector<float>());
   float *__restrict dst =
       (dst_sel == 0) ? &g_dec.y_gemm[out_idx][0] :
       (dst_sel == 1) ? ((g_slot == 0) ? &g_dec.ffn_gate[out_idx][0] : &g_dec.ffn_gates_hi[g_slot - 1][out_idx][0]) :

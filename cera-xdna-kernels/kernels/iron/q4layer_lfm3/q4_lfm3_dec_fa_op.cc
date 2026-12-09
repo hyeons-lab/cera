@@ -25,7 +25,7 @@ __attribute__((always_inline)) static inline float fa_max32() {
   return fv;
 }
 
-__attribute__((noinline)) static float fa_qk_tail(
+__attribute__((noinline, minsize)) static float fa_qk_tail(
     const bfloat16 *__restrict k_base,
     int32_t t0,
     int32_t t1) {
@@ -85,7 +85,7 @@ __attribute__((noinline)) static float fa_qk_chunk(
   return fa_max32();
 }
 
-__attribute__((noinline)) static float dec_fa_exp2_32(
+__attribute__((noinline, minsize)) static float dec_fa_exp2_32(
     float m_val,
     bfloat16 *p_bf) {
   aie::vector<float, 16> vm = aie::broadcast<float, 16>(m_val);
@@ -116,7 +116,7 @@ __attribute__((noinline)) static float dec_fa_exp2_32(
   return aie::reduce_add(aie::add(ef.template extract<16>(0), ef.template extract<16>(1)));
 }
 
-__attribute__((noinline)) static void fa_v_tail(
+__attribute__((noinline, minsize)) static void fa_v_tail(
     const bfloat16 *__restrict v_base,
     const bfloat16 *__restrict p_bf,
     int32_t t0,
@@ -174,7 +174,7 @@ __attribute__((noinline)) static void fa_v_128(
 }
 }  // namespace
 
-extern "C" void q4_lfm3_dec_fa_op(
+extern "C" __attribute__((minsize)) void q4_lfm3_dec_fa_op(
     const uint8_t *__restrict w_pkt,
     int32_t row,
     int32_t chunk_idx,
@@ -184,13 +184,23 @@ extern "C" void q4_lfm3_dec_fa_op(
 
   const int32_t is_cur_kv = mode & 1;
   const int32_t is_first = (mode >> 1) & 1;
+  const int32_t is_v_half = (mode >> 2) & 1;
+  int32_t *__restrict sv_meta = reinterpret_cast<int32_t *>(g_dec.scores + 16);
+
+  if (!is_cur_kv && is_v_half) {
+    if (sv_meta[0]) return;
+    const bfloat16 *__restrict v_base = (const bfloat16 *)w_pkt;
+    bfloat16 *p_bf = reinterpret_cast<bfloat16 *>(g_dec.scores);
+    fa_v_128(v_base, p_bf, sv_meta[1], sv_meta[2], sv_meta[3]);
+    return;
+  }
 
   if (is_first) dec_reset_fa_state();
 
   int32_t t0 = 0;
   int32_t t1 = 1;
   const bfloat16 *__restrict k_base;
-  const bfloat16 *__restrict v_base;
+  const bfloat16 *__restrict v_base = nullptr;
   if (is_cur_kv) {
     k_base = (const bfloat16 *)(w_pkt + 128 * 4);
     v_base = (const bfloat16 *)(w_pkt + 192 * 4);
@@ -204,9 +214,11 @@ extern "C" void q4_lfm3_dec_fa_op(
     t0 = (lo > t_base) ? (lo - t_base) : 0;
     const int32_t avail = n_past - t_base;
     t1 = (avail < KV_CHUNK_T) ? avail : KV_CHUNK_T;
-    if (t0 >= t1) return;
+    if (t0 >= t1) {
+      sv_meta[0] = 1;
+      return;
+    }
     k_base = (const bfloat16 *)w_pkt;
-    v_base = (const bfloat16 *)(w_pkt + 2304 * 4);
   }
 
   float m_chk = fa_qk_chunk(k_base, t0, t1);
@@ -228,7 +240,14 @@ extern "C" void q4_lfm3_dec_fa_op(
   float sum_p = dec_fa_exp2_32(new_m, p_bf);
 
   if (need_scale) dec_scale_o(alpha);
-  fa_v_128(v_base, p_bf, t0, t1, has_prev);
+  if (is_cur_kv) {
+    fa_v_128(v_base, p_bf, t0, t1, has_prev);
+  } else {
+    sv_meta[0] = 0;
+    sv_meta[1] = t0;
+    sv_meta[2] = t1;
+    sv_meta[3] = has_prev;
+  }
 
   g_dec.row_l = aie::add(
       dec_fmul_16(aie::broadcast<float, 16>(g_dec.row_l), aie::broadcast<float, 16>(alpha)),

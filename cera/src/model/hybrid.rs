@@ -915,7 +915,7 @@ impl HybridModel {
             ffn_input.copy_from_slice(hidden);
             cpu::rmsnorm(&mut ffn_input, &self.ffn_norm_weights[i], cfg.rms_norm_eps);
 
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             transformer::quantize_to_scratch(&ffn_input, state);
 
             let refs = &self.layer_refs[i];
@@ -933,6 +933,7 @@ impl HybridModel {
                 cfg.intermediate_size,
                 &ffn_input,
                 transformer::FfnActivation::Swiglu,
+                true,
                 state,
             );
 

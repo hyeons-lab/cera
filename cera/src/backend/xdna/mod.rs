@@ -18,4 +18,6 @@ pub mod kernels;
 pub mod repack;
 pub mod sys;
 
-pub use device::{XdnaDevice, probe};
+pub use device::{
+    XdnaDevice, XdnaPowerMode, diagnose_npu_environment, probe, set_configured_power_mode,
+};

@@ -59,14 +59,23 @@ impl Drafter for PromptLookupDrafter {
 /// drafted token is verified against the target's own logits and rejected on
 /// mismatch. A poor draft only lowers the acceptance rate.
 pub fn prompt_lookup_draft(tokens: &[u32], ngram: usize, k: usize) -> Vec<u32> {
+    prompt_lookup_draft_min(tokens, ngram, k, 1)
+}
+
+/// Like [`prompt_lookup_draft`], but skips any earlier match that leaves fewer
+/// than `min_len` trailing tokens in `tokens`, and returns empty when `k < min_len`.
+/// Useful on fixed-batch NPU backends where very short verify batches cost more
+/// than sequential `B=1` decode.
+pub fn prompt_lookup_draft_min(tokens: &[u32], ngram: usize, k: usize, min_len: usize) -> Vec<u32> {
     let n = tokens.len();
-    if ngram == 0 || k == 0 || n <= ngram {
+    let min_len = min_len.max(1);
+    if ngram == 0 || k < min_len || n < ngram + min_len {
         return Vec::new();
     }
     let pattern = &tokens[n - ngram..];
     // Scan earlier start positions, most recent first, for a match of the last
-    // `ngram` tokens. The freshest match gives the most relevant continuation.
-    for start in (0..n - ngram).rev() {
+    // `ngram` tokens that has at least `min_len` following tokens.
+    for start in (0..=n - ngram - min_len).rev() {
         if &tokens[start..start + ngram] == pattern {
             let follow = start + ngram;
             let end = (follow + k).min(n);
@@ -74,6 +83,46 @@ pub fn prompt_lookup_draft(tokens: &[u32], ngram: usize, k: usize) -> Vec<u32> {
         }
     }
     Vec::new()
+}
+
+/// Prompt-lookup variant for fixed-batch NPU verifiers: prefers any earlier match
+/// with at least `k` trailing tokens over a short tail match, and extends verified
+/// short repeating cycles (`[P, P]` with `period <= 8`) up to `k` tokens so a
+/// repeating decode loop doesn't stall in tiny `n=3` verify rounds.
+pub fn prompt_lookup_draft_fixed_batch(
+    tokens: &[u32],
+    ngram: usize,
+    k: usize,
+    min_len: usize,
+) -> Vec<u32> {
+    let n = tokens.len();
+    let min_len = min_len.max(1);
+    if ngram == 0 || k < min_len || n < ngram + min_len {
+        return Vec::new();
+    }
+    let pattern = &tokens[n - ngram..];
+    let mut first_short: Option<usize> = None;
+    for start in (0..=n - ngram - min_len).rev() {
+        if &tokens[start..start + ngram] == pattern {
+            let follow = start + ngram;
+            let avail = n - follow;
+            if avail >= k {
+                return tokens[follow..follow + k].to_vec();
+            }
+            if first_short.is_none() {
+                first_short = Some(start);
+            }
+        }
+    }
+    let Some(start) = first_short else {
+        return Vec::new();
+    };
+    let follow = start + ngram;
+    let period = n - follow;
+    if period <= 8 && start >= period && tokens[start - period..start] == tokens[start..n - ngram] {
+        return (0..k).map(|idx| tokens[follow + (idx % period)]).collect();
+    }
+    tokens[follow..n].to_vec()
 }
 
 /// Acceptance statistics for a speculative-decoding run (diagnostics / bench).
@@ -133,7 +182,7 @@ pub fn verify_draft(
     draft: &[u32],
     vocab: usize,
 ) -> VerifyResult {
-    verify_draft_inner(model, state, guaranteed, draft, vocab, None)
+    verify_draft_inner(model, state, guaranteed, draft, vocab, &[], None)
         .expect("standalone verify_draft never checks decode errors")
 }
 
@@ -145,9 +194,37 @@ pub(crate) fn verify_draft_observed(
     guaranteed: u32,
     draft: &[u32],
     vocab: usize,
+    banned_tokens: &[u32],
     rewinds_proven: &mut bool,
 ) -> Result<VerifyResult, crate::session::CeraError> {
-    verify_draft_inner(model, state, guaranteed, draft, vocab, Some(rewinds_proven))
+    verify_draft_inner(
+        model,
+        state,
+        guaranteed,
+        draft,
+        vocab,
+        banned_tokens,
+        Some(rewinds_proven),
+    )
+}
+
+pub(crate) fn argmax_with_ban(row: &mut [f32], banned: &[u32]) -> u32 {
+    if banned.is_empty() {
+        return crate::sampler::argmax(row);
+    }
+    let mut saved: Vec<(usize, f32)> = Vec::with_capacity(banned.len());
+    for &id in banned {
+        let idx = id as usize;
+        if let Some(&orig) = row.get(idx) {
+            saved.push((idx, orig));
+            row[idx] = f32::NEG_INFINITY;
+        }
+    }
+    let best = crate::sampler::argmax(row);
+    for &(idx, orig) in saved.iter().rev() {
+        row[idx] = orig;
+    }
+    best
 }
 
 fn verify_draft_inner(
@@ -156,46 +233,70 @@ fn verify_draft_inner(
     guaranteed: u32,
     draft: &[u32],
     vocab: usize,
+    banned_tokens: &[u32],
     mut rewinds_proven: Option<&mut bool>,
 ) -> Result<VerifyResult, crate::session::CeraError> {
-    use crate::sampler::argmax;
-
     let check_faults = rewinds_proven.is_some();
     let old = state.seq_len;
     let mut batch = Vec::with_capacity(1 + draft.len());
     batch.push(guaranteed);
     batch.extend_from_slice(draft);
-    let all = model.forward_prefill_logits_all(&batch, old, state);
-    // Drain verify forward faults before validating logit shape or rewinding
-    // KV: a failed chunk-0 prefill can return without advancing `state.seq_len`,
-    // so calling `truncate_kv(..., old + 1 + m)` first would panic past `seq_len`.
-    if check_faults && let Some(err) = model.take_decode_error() {
-        return Err(err);
-    }
-    // A real assert, not `debug_assert`: everything below slices `all` by
-    // `j * vocab`, so a backend returning the wrong row count would otherwise
-    // surface in release as an out-of-range slice panic several lines away, or —
-    // worse, if it returned *more* than expected — as silently reading the wrong
-    // row and accepting a draft token the target never predicted. This is once
-    // per verification round, not per token.
-    assert_eq!(
-        all.len(),
-        batch.len() * vocab,
-        "forward_prefill_logits_all returned {} logits for {} positions x vocab {vocab}; \
-         the row-major [n x vocab] contract is what lets `verify_draft` index row j",
-        all.len(),
-        batch.len()
-    );
-
-    // Row j predicts the token at position old+j+1, i.e. the token that should
-    // follow batch[j]. Accept draft[j] while it equals that argmax.
-    let mut accepted = Vec::new();
-    for (j, &q) in draft.iter().enumerate() {
-        if argmax(&all[j * vocab..(j + 1) * vocab]) != q {
-            break;
+    let (accepted, follow_logits) = if let Some(res) =
+        model.verify_draft_tokens(guaranteed, draft, old, banned_tokens, state)
+    {
+        if check_faults && let Some(err) = model.take_decode_error() {
+            return Err(err);
         }
-        accepted.push(q);
-    }
+        assert_eq!(
+            res.1.len(),
+            vocab,
+            "verify_draft_tokens returned {} follow_logits for vocab {vocab}",
+            res.1.len()
+        );
+        assert!(
+            res.0.len() <= draft.len(),
+            "verify_draft_tokens accepted {} tokens > draft len {}",
+            res.0.len(),
+            draft.len()
+        );
+        res
+    } else {
+        let mut all = model.forward_prefill_logits_all(&batch, old, state);
+        // Drain verify forward faults before validating logit shape or rewinding
+        // KV: a failed chunk-0 prefill can return without advancing `state.seq_len`,
+        // so calling `truncate_kv(..., old + 1 + m)` first would panic past `seq_len`.
+        if check_faults && let Some(err) = model.take_decode_error() {
+            return Err(err);
+        }
+        // A real assert, not `debug_assert`: everything below slices `all` by
+        // `j * vocab`, so a backend returning the wrong row count would otherwise
+        // surface in release as an out-of-range slice panic several lines away, or
+        // worse, if it returned *more* than expected, as silently reading the wrong
+        // row and accepting a draft token the target never predicted. This is once
+        // per verification round, not per token.
+        assert_eq!(
+            all.len(),
+            batch.len() * vocab,
+            "forward_prefill_logits_all returned {} logits for {} positions x vocab {vocab}; \
+             the row-major [n x vocab] contract is what lets `verify_draft` index row j",
+            all.len(),
+            batch.len()
+        );
+
+        // Row j predicts the token at position old+j+1, i.e. the token that should
+        // follow batch[j]. Accept draft[j] while it equals that argmax.
+        let mut accepted = Vec::new();
+        for (j, &q) in draft.iter().enumerate() {
+            if argmax_with_ban(&mut all[j * vocab..(j + 1) * vocab], banned_tokens) != q {
+                break;
+            }
+            accepted.push(q);
+        }
+        let m = accepted.len();
+        // Row m holds the logits for the position after the last kept token.
+        let follow_logits = all[m * vocab..(m + 1) * vocab].to_vec();
+        (accepted, follow_logits)
+    };
     let m = accepted.len();
     // Keep the guaranteed token + m accepted drafts; drop the rejected tail.
     // Through the model, not `state.truncate_to`: see `Model::truncate_kv`.
@@ -209,8 +310,6 @@ fn verify_draft_inner(
     if let Some(proven) = rewinds_proven {
         *proven &= state.seq_len == old + 1 + m;
     }
-    // Row m holds the logits for the position after the last kept token.
-    let follow_logits = all[m * vocab..(m + 1) * vocab].to_vec();
     Ok(VerifyResult {
         accepted,
         follow_logits,
@@ -728,6 +827,325 @@ mod tests {
                 .unwrap_or("");
             assert!(msg.contains("causal attention"), "unexpected panic: {msg}");
             assert_eq!(state.seq_len, 0);
+        }
+
+        #[test]
+        fn verify_draft_observed_respects_banned_tokens_and_preserves_follow_logits() {
+            struct BannedLogitsModel(ModelConfig);
+            impl Model for BannedLogitsModel {
+                fn config(&self) -> &ModelConfig {
+                    &self.0
+                }
+                fn supports_all_logits(&self) -> bool {
+                    true
+                }
+                fn forward(
+                    &self,
+                    tokens: &[u32],
+                    _pos: usize,
+                    state: &mut InferenceState,
+                ) -> Vec<f32> {
+                    state.seq_len += tokens.len();
+                    vec![0.0; self.0.vocab_size]
+                }
+                fn forward_prefill_logits_all(
+                    &self,
+                    tokens: &[u32],
+                    _pos: usize,
+                    state: &mut InferenceState,
+                ) -> Vec<f32> {
+                    state.seq_len += tokens.len();
+                    let v = self.0.vocab_size;
+                    let mut out = vec![0.0f32; tokens.len() * v];
+                    // Row 0 prefers banned token 5 (10.0) over valid token 3 (4.0).
+                    out[5] = 10.0;
+                    out[3] = 4.0;
+                    // Row 1 (follow_logits) prefers banned token 5 (9.0) over token 2 (3.0).
+                    out[v + 5] = 9.0;
+                    out[v + 2] = 3.0;
+                    out
+                }
+                fn check_kv_rewind(
+                    &self,
+                    state: &InferenceState,
+                    len: usize,
+                ) -> Result<(), crate::kv_cache::KvRewindError> {
+                    if len <= state.seq_len {
+                        Ok(())
+                    } else {
+                        Err(crate::kv_cache::KvRewindError::BackendUnsupported)
+                    }
+                }
+            }
+            let model = BannedLogitsModel(dense_config());
+            let mut state = InferenceState::from_config(model.config()).unwrap();
+            let vocab = model.config().vocab_size;
+
+            // Draft `[5]` must be rejected when token 5 is banned (even though it has logit 10.0),
+            // leaving `follow_logits` unmodified at row 0.
+            let mut proven = true;
+            let vr_rej =
+                verify_draft_observed(&model, &mut state, 1, &[5], vocab, &[5, 5], &mut proven)
+                    .unwrap();
+            assert!(proven);
+            assert!(vr_rej.accepted.is_empty());
+            assert_eq!(state.seq_len, 1);
+            assert_eq!(vr_rej.follow_logits[5], 10.0);
+            assert_eq!(vr_rej.follow_logits[3], 4.0);
+
+            // Draft `[3]` matches the unbanned argmax (4.0) at row 0, and `follow_logits` (row 1)
+            // keeps raw logit 9.0 on banned token 5 so callers see the original distribution.
+            let vr_acc =
+                verify_draft_observed(&model, &mut state, 1, &[3], vocab, &[5, 5], &mut proven)
+                    .unwrap();
+            assert!(proven);
+            assert_eq!(vr_acc.accepted, vec![3]);
+            assert_eq!(state.seq_len, 3);
+            assert_eq!(vr_acc.follow_logits[5], 9.0);
+            assert_eq!(vr_acc.follow_logits[2], 3.0);
+        }
+
+        #[test]
+        fn prompt_lookup_draft_min_skips_short_tail_match_for_longer_earlier_match() {
+            // Trailing 2-gram `[8, 8]` appears twice earlier:
+            // - index 6..8 (`[8, 8]` followed by only `[8]`, len 1 < min_len 2)
+            // - index 0..2 (`[8, 8]` followed by `[10, 11, 12, ...]`, len >= min_len 2)
+            let tokens = [8, 8, 10, 11, 12, 5, 8, 8, 8];
+            assert_eq!(prompt_lookup_draft(&tokens, 2, 4), vec![8]);
+            assert_eq!(
+                prompt_lookup_draft_min(&tokens, 2, 4, 2),
+                vec![10, 11, 12, 5]
+            );
+            assert_eq!(prompt_lookup_draft_min(&tokens, 2, 2, 2), vec![10, 11]);
+            assert!(prompt_lookup_draft_min(&tokens, 2, 1, 2).is_empty());
+            assert!(prompt_lookup_draft_min(&[5, 8, 8, 8], 2, 4, 2).is_empty());
+        }
+
+        #[test]
+        fn prompt_lookup_draft_fixed_batch_prefers_full_match_and_extends_verified_cycles() {
+            // 1) Short tail match `< k` precedes earlier full `>= k` match -> return earlier `k` tokens.
+            let full = [8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 99, 98, 8, 9];
+            assert_eq!(prompt_lookup_draft(&full, 2, 6), vec![99, 98, 8, 9]);
+            assert_eq!(
+                prompt_lookup_draft_fixed_batch(&full, 2, 6, 2),
+                vec![10, 11, 12, 13, 14, 15]
+            );
+
+            // 2) Verified short repeating cycle `[A, B, A, B, A, B]` -> extend cyclically to `k`.
+            let cyc = [7, 1, 2, 1, 2, 1, 2];
+            assert_eq!(
+                prompt_lookup_draft_fixed_batch(&cyc, 2, 6, 2),
+                vec![1, 2, 1, 2, 1, 2]
+            );
+
+            // 3) Single non-periodic short match -> return non-extended slice without bogus cycle.
+            let non_cyc = [1, 2, 3, 4, 8, 9, 55, 56, 8, 9];
+            assert_eq!(
+                prompt_lookup_draft_fixed_batch(&non_cyc, 2, 6, 2),
+                vec![55, 56, 8, 9]
+            );
+        }
+
+        #[test]
+        fn verify_draft_tokens_hook_short_circuits_all_logits_when_supported() {
+            struct TwoStageStub {
+                inner: CyclingStub,
+                all_logits_calls: std::sync::Mutex<usize>,
+            }
+
+            impl Model for TwoStageStub {
+                fn config(&self) -> &ModelConfig {
+                    self.inner.config()
+                }
+
+                fn forward(
+                    &self,
+                    tokens: &[u32],
+                    pos: usize,
+                    state: &mut InferenceState,
+                ) -> Vec<f32> {
+                    self.inner.forward(tokens, pos, state)
+                }
+
+                fn forward_prefill_logits_all(
+                    &self,
+                    tokens: &[u32],
+                    start_pos: usize,
+                    state: &mut InferenceState,
+                ) -> Vec<f32> {
+                    *self.all_logits_calls.lock().unwrap() += 1;
+                    self.inner
+                        .forward_prefill_logits_all(tokens, start_pos, state)
+                }
+
+                fn verify_draft_tokens(
+                    &self,
+                    guaranteed: u32,
+                    draft: &[u32],
+                    start_pos: usize,
+                    banned_tokens: &[u32],
+                    state: &mut InferenceState,
+                ) -> Option<(Vec<u32>, Vec<f32>)> {
+                    let mut batch = Vec::with_capacity(1 + draft.len());
+                    batch.push(guaranteed);
+                    batch.extend_from_slice(draft);
+                    let mut all = self
+                        .inner
+                        .forward_prefill_logits_all(&batch, start_pos, state);
+                    let vocab = self.config().vocab_size;
+                    let mut accepted = Vec::new();
+                    for (j, &q) in draft.iter().enumerate() {
+                        if argmax_with_ban(&mut all[j * vocab..(j + 1) * vocab], banned_tokens) != q
+                        {
+                            break;
+                        }
+                        accepted.push(q);
+                    }
+                    let m = accepted.len();
+                    Some((accepted, all[m * vocab..(m + 1) * vocab].to_vec()))
+                }
+
+                fn supports_all_logits(&self) -> bool {
+                    true
+                }
+
+                fn check_kv_rewind(
+                    &self,
+                    state: &InferenceState,
+                    len: usize,
+                ) -> Result<(), crate::kv_cache::KvRewindError> {
+                    if len <= state.seq_len {
+                        Ok(())
+                    } else {
+                        Err(crate::kv_cache::KvRewindError::BackendUnsupported)
+                    }
+                }
+
+                fn truncate_kv(&self, state: &mut InferenceState, len: usize) {
+                    self.inner.truncate_kv(state, len);
+                }
+            }
+
+            let stub = TwoStageStub {
+                inner: CyclingStub::new(),
+                all_logits_calls: std::sync::Mutex::new(0),
+            };
+            let mut state = InferenceState::from_config(stub.config()).unwrap();
+            let mut proven = true;
+
+            // Guaranteed 0 -> CyclingStub predicts [1, 2, 3, 4, 5, 6]; draft [1, 2, 99, 4, 5, 6] accepts [1, 2].
+            let vr = verify_draft_observed(
+                &stub,
+                &mut state,
+                0,
+                &[1, 2, 99, 4, 5, 6],
+                VOCAB as usize,
+                &[],
+                &mut proven,
+            )
+            .unwrap();
+            assert_eq!(vr.accepted, vec![1, 2]);
+            assert_eq!(state.seq_len, 3);
+            assert_eq!(crate::sampler::argmax(&vr.follow_logits), 3);
+            assert_eq!(*stub.all_logits_calls.lock().unwrap(), 0);
+            assert!(proven);
+
+            // Non-empty banned_tokens blocks predicted token 5 (even though it matches draft[1]),
+            // proving banned_tokens forwarding into the verify_draft_tokens hook.
+            let vr_banned = verify_draft_observed(
+                &stub,
+                &mut state,
+                3,
+                &[4, 5, 6],
+                VOCAB as usize,
+                &[5],
+                &mut proven,
+            )
+            .unwrap();
+            assert_eq!(vr_banned.accepted, vec![4]);
+            assert_eq!(state.seq_len, 5);
+            assert_eq!(crate::sampler::argmax(&vr_banned.follow_logits), 5);
+            let mut ban_logits = vr_banned.follow_logits.clone();
+            assert_ne!(argmax_with_ban(&mut ban_logits, &[5]), 5);
+            assert!(proven);
+            assert!(stub.take_decode_error().is_none());
+
+            // Full accept across 6 tokens -> CyclingStub from 5 predicts [6, 7, 0, 1, 2, 3], follow argmax = 4.
+            let vr_all = verify_draft_observed(
+                &stub,
+                &mut state,
+                5,
+                &[6, 7, 0, 1, 2, 3],
+                VOCAB as usize,
+                &[],
+                &mut proven,
+            )
+            .unwrap();
+            assert_eq!(vr_all.accepted, vec![6, 7, 0, 1, 2, 3]);
+            assert_eq!(state.seq_len, 12);
+            assert_eq!(crate::sampler::argmax(&vr_all.follow_logits), 4);
+            assert_eq!(*stub.all_logits_calls.lock().unwrap(), 0);
+            assert!(proven);
+
+            // Verify sticky decode fault is drained when hook returns an early-truncated result.
+            struct FaultyHookStub {
+                inner: CyclingStub,
+                err: std::sync::Mutex<Option<String>>,
+            }
+            impl Model for FaultyHookStub {
+                fn config(&self) -> &ModelConfig {
+                    self.inner.config()
+                }
+                fn forward(&self, t: &[u32], p: usize, s: &mut InferenceState) -> Vec<f32> {
+                    self.inner.forward(t, p, s)
+                }
+                fn forward_prefill(&self, t: &[u32], p: usize, s: &mut InferenceState) -> Vec<f32> {
+                    self.inner.forward_prefill(t, p, s)
+                }
+                fn supports_all_logits(&self) -> bool {
+                    true
+                }
+                fn verify_draft_tokens(
+                    &self,
+                    _: u32,
+                    _: &[u32],
+                    _: usize,
+                    _: &[u32],
+                    _: &mut InferenceState,
+                ) -> Option<(Vec<u32>, Vec<f32>)> {
+                    *self.err.lock().unwrap() = Some("injected verify fault".into());
+                    // Intentionally return invalid lengths so draining `take_decode_error()`
+                    // after shape assertions would panic instead of returning `Backend`.
+                    Some((vec![0; 10], vec![]))
+                }
+                fn take_decode_error(&self) -> Option<crate::CeraError> {
+                    self.err
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .map(crate::CeraError::Backend)
+                }
+            }
+            let faulty = FaultyHookStub {
+                inner: CyclingStub::new(),
+                err: std::sync::Mutex::new(None),
+            };
+            let mut st_f = InferenceState::from_config(faulty.config()).unwrap();
+            let mut proven_f = true;
+            let Err(err) = verify_draft_observed(
+                &faulty,
+                &mut st_f,
+                0,
+                &[1, 2],
+                VOCAB as usize,
+                &[],
+                &mut proven_f,
+            ) else {
+                panic!("expected injected verify fault");
+            };
+            assert!(err.to_string().contains("injected verify fault"), "{err}");
+            assert!(proven_f);
+            assert!(faulty.take_decode_error().is_none());
         }
     }
 }
