@@ -3247,7 +3247,40 @@ pub(crate) fn forward_attn_block(
             }
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if hidden.len().is_multiple_of(32) {
+            gemv_preq(
+                gguf,
+                weights.attn_q,
+                hidden,
+                &state.scratch.q8_scales,
+                &state.scratch.q8_quants,
+                q,
+            );
+            gemv_preq(
+                gguf,
+                weights.attn_k,
+                hidden,
+                &state.scratch.q8_scales,
+                &state.scratch.q8_quants,
+                k,
+            );
+            gemv_preq(
+                gguf,
+                weights.attn_v,
+                hidden,
+                &state.scratch.q8_scales,
+                &state.scratch.q8_quants,
+                v,
+            );
+        } else {
+            gemv(gguf, weights.attn_q, hidden, q);
+            gemv(gguf, weights.attn_k, hidden, k);
+            gemv(gguf, weights.attn_v, hidden, v);
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         gemv(gguf, weights.attn_q, hidden, q);
         gemv(gguf, weights.attn_k, hidden, k);

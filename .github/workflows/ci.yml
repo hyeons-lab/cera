@@ -343,8 +343,8 @@ jobs:
           # shellcheck disable=SC2086
           COUNT=$(cargo test -p cera --features xdna --lib -- --list $FILTERS \
                   | grep -c ': test$' || true)
-          if [ "$COUNT" -ne 225 ]; then
-            echo "::error::expected 225 xdna-gated lib tests, found $COUNT" >&2
+          if [ "$COUNT" -ne 226 ]; then
+            echo "::error::expected 226 xdna-gated lib tests, found $COUNT" >&2
             exit 1
           fi
           # shellcheck disable=SC2086
@@ -381,8 +381,8 @@ jobs:
           # shellcheck disable=SC2086
           COUNT=$(cargo test -p cera --features xdna --lib -- --list $FILTERS \
                   | grep -c ': test$' || true)
-          if [ "$COUNT" -ne 225 ]; then
-            echo "::error::expected 225 xdna-gated lib tests on Windows, found $COUNT" >&2
+          if [ "$COUNT" -ne 226 ]; then
+            echo "::error::expected 226 xdna-gated lib tests on Windows, found $COUNT" >&2
             exit 1
           fi
           # shellcheck disable=SC2086

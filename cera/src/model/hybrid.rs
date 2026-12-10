@@ -858,8 +858,10 @@ impl HybridModel {
             normed.copy_from_slice(hidden);
             cpu::rmsnorm(&mut normed, &self.attn_norm_weights[i], cfg.rms_norm_eps);
 
-            #[cfg(target_arch = "aarch64")]
-            transformer::quantize_to_scratch(&normed, state);
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            if hs.is_multiple_of(32) {
+                transformer::quantize_to_scratch(&normed, state);
+            }
 
             let bt = cfg.block_types[i];
             match bt {
@@ -889,8 +891,10 @@ impl HybridModel {
 
                     // Re-quantize normed into scratch buffers since forward_attn_block
                     // clobbers state.scratch.q8_scales and q8_quants during attention projection
-                    #[cfg(target_arch = "aarch64")]
-                    transformer::quantize_to_scratch(&normed, state);
+                    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                    if hs.is_multiple_of(32) {
+                        transformer::quantize_to_scratch(&normed, state);
+                    }
 
                     // Mamba-2 writes to state.scratch.ssm_branch_out[..hs]
                     let mut ssm_out = std::mem::take(&mut state.scratch.ssm_branch_out);
@@ -915,8 +919,12 @@ impl HybridModel {
             ffn_input.copy_from_slice(hidden);
             cpu::rmsnorm(&mut ffn_input, &self.ffn_norm_weights[i], cfg.rms_norm_eps);
 
+            let ffn_preq =
+                cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) && hs.is_multiple_of(32);
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            transformer::quantize_to_scratch(&ffn_input, state);
+            if hs.is_multiple_of(32) {
+                transformer::quantize_to_scratch(&ffn_input, state);
+            }
 
             let refs = &self.layer_refs[i];
             let ffn_weights = FfnWeights {
@@ -933,7 +941,7 @@ impl HybridModel {
                 cfg.intermediate_size,
                 &ffn_input,
                 transformer::FfnActivation::Swiglu,
-                true,
+                ffn_preq,
                 state,
             );
 
@@ -965,15 +973,24 @@ impl HybridModel {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            transformer::quantize_to_scratch(hidden, state);
-            transformer::gemv_preq(
-                &self.gguf,
-                out_ref,
-                hidden,
-                &state.scratch.q8_scales,
-                &state.scratch.q8_quants,
-                &mut state.scratch.logits[..rows],
-            );
+            if hidden.len().is_multiple_of(32) {
+                transformer::quantize_to_scratch(hidden, state);
+                transformer::gemv_preq(
+                    &self.gguf,
+                    out_ref,
+                    hidden,
+                    &state.scratch.q8_scales,
+                    &state.scratch.q8_quants,
+                    &mut state.scratch.logits[..rows],
+                );
+            } else {
+                transformer::gemv(
+                    &self.gguf,
+                    out_ref,
+                    hidden,
+                    &mut state.scratch.logits[..rows],
+                );
+            }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
@@ -1433,5 +1450,63 @@ mod tests {
             "oob prefill",
         );
         assert_eq!(st.seq_len, 0);
+    }
+
+    #[test]
+    fn hybrid_rejects_unaligned_and_runs_aligned_decode() {
+        let make_hybrid = |hs: usize, inter: usize, nh: u32, nkv: i32, hd: u32| {
+            let vocab = 8usize;
+            GgufBuilder::new()
+                .kv_str("general.architecture", "hybrid")
+                .kv_u32("hybrid.block_count", 1)
+                .kv_u32("hybrid.embedding_length", hs as u32)
+                .kv_u32("hybrid.feed_forward_length", inter as u32)
+                .kv_u32("hybrid.attention.head_count", nh)
+                .kv_i32_array("hybrid.attention.head_count_kv", vec![nkv])
+                .kv_u32("hybrid.attention.key_length", hd)
+                .kv_u32("hybrid.vocab_size", vocab as u32)
+                .kv_u32("hybrid.context_length", 16)
+                .kv_f32("hybrid.rope.freq_base", 10_000.0)
+                .kv_f32("hybrid.attention.layer_norm_rms_epsilon", 1e-5)
+                .tensor_f32("token_embd.weight", &[hs, vocab], &vec![0.02; hs * vocab])
+                .tensor_f32("output_norm.weight", &[hs], &vec![1.0; hs])
+                .tensor_f32("blk.0.attn_norm.weight", &[hs], &vec![1.0; hs])
+                .tensor_f32("blk.0.ffn_norm.weight", &[hs], &vec![1.0; hs])
+                .tensor_f32("blk.0.attn_q.weight", &[hs, hs], &vec![0.01; hs * hs])
+                .tensor_f32("blk.0.attn_k.weight", &[hs, hs], &vec![0.01; hs * hs])
+                .tensor_f32("blk.0.attn_v.weight", &[hs, hs], &vec![0.01; hs * hs])
+                .tensor_f32("blk.0.attn_output.weight", &[hs, hs], &vec![0.01; hs * hs])
+                .tensor_f32(
+                    "blk.0.ffn_gate.weight",
+                    &[hs, inter],
+                    &vec![0.01; hs * inter],
+                )
+                .tensor_f32("blk.0.ffn_up.weight", &[hs, inter], &vec![0.01; hs * inter])
+                .tensor_f32(
+                    "blk.0.ffn_down.weight",
+                    &[inter, hs],
+                    &vec![0.01; inter * hs],
+                )
+                .build()
+        };
+
+        let Err(err) = HybridModel::from_gguf(make_hybrid(48, 48, 3, 3, 16), 16) else {
+            panic!("expected unaligned Hybrid hidden_size rejection");
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("multiple of 32"), "{msg}");
+
+        let model = HybridModel::from_gguf(make_hybrid(64, 64, 4, 4, 16), 16)
+            .expect("load aligned F32 HybridModel");
+        let vocab = model.config().vocab_size;
+        let mut st = InferenceState::from_config(model.config()).unwrap();
+        let l0 = model.forward(&[0], 0, &mut st);
+        assert_eq!(l0.len(), vocab);
+        assert!(l0.iter().all(|v| v.is_finite()));
+        assert_eq!(st.seq_len, 1);
+        let l1 = model.forward(&[1], 1, &mut st);
+        assert_eq!(l1.len(), vocab);
+        assert!(l1.iter().all(|v| v.is_finite()));
+        assert_eq!(st.seq_len, 2);
     }
 }

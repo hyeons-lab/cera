@@ -13049,4 +13049,94 @@ mod tests {
             assert!(model.take_decode_error().is_none());
         });
     }
+
+    #[test]
+    fn lfm2_npu_head_decode_spec_verify_truncate_npu_head_roundtrip() {
+        with_shim(FakeConfig::default(), || {
+            let vocab = 64usize;
+            let model = XdnaLfm2Model::from_gguf_with_id_and_npu_head(
+                tiny_lfm2_gguf_with_ctx_vocab_and_embd(
+                    256,
+                    vocab as u32,
+                    vocab,
+                    Some(make_diagonal_q4_0_embd(vocab)),
+                ),
+                256,
+                "lfm2-npu-head-spec-roundtrip".into(),
+                true,
+            )
+            .expect("load LFM2 with NPU head");
+            assert!(model.lock_npu().head_bo_w.is_some());
+            assert!(model.lock_npu().kernels.dec_head.is_some());
+
+            let mut state =
+                InferenceState::from_config_capped(model.config(), &KvCompression::F16, 256)
+                    .unwrap();
+
+            // 1) Prefill prompt (32 tokens) -> initializes NPU prefill/decode buffers with conv_kv_in_kvo=false.
+            let _ = model.forward_prefill(&[1u32; 32], 0, &mut state);
+            assert_eq!(state.seq_len, 32);
+
+            // 2) B=1 NPU decode with StepReadback::Logits (`use_npu_head == true`, Mode 8 NPU LM head).
+            let b1_logits_a = model.forward(&[2], 32, &mut state);
+            assert_eq!(b1_logits_a.len(), vocab);
+            assert_eq!(state.seq_len, 33);
+            {
+                let g = model.lock_npu();
+                assert!(g.prefill.as_ref().is_some_and(|p| !p.conv_kv_in_kvo));
+                assert!(g.decode.as_ref().is_some_and(|d| d.conv_kv_in_kvo));
+            }
+
+            // 3) Batched `verify_draft_tokens` (7 tokens -> prefill path keeps `pre.conv_kv_in_kvo = true`),
+            // seeding distinct hidden rows in pre.bo_yn so draft[0..2] accept and draft[2] rejects,
+            // exercising `try_truncate_kv` inside `verify_draft_observed`.
+            let row_targets = [5usize, 11, 17, 23, 29, 35, 41];
+            let mut pre_rows = vec![0.0f32; row_targets.len() * LFM2_H];
+            for (r, &tok_idx) in row_targets.iter().enumerate() {
+                pre_rows[r * LFM2_H + tok_idx * 32..r * LFM2_H + (tok_idx + 1) * 32].fill(1.0);
+            }
+            {
+                let mut g = model.lock_npu();
+                let pre = g.prefill.as_mut().unwrap();
+                write_le_f32_slice(pre.bo_yn.as_mut_slice(), 0, &pre_rows);
+            }
+            let draft = [5u32, 11, 63, 23, 29, 35];
+            let mut proven = true;
+            let vr = crate::spec::verify_draft_observed(
+                &model,
+                &mut state,
+                2,
+                &draft,
+                vocab,
+                &[],
+                &mut proven,
+            )
+            .unwrap();
+            assert!(proven);
+            assert_eq!(vr.accepted, vec![5, 11]);
+            assert_eq!(argmax_idx(&vr.follow_logits), 17);
+            assert_eq!(state.seq_len, 36);
+            assert!(
+                model
+                    .lock_npu()
+                    .prefill
+                    .as_ref()
+                    .is_some_and(|p| p.conv_kv_in_kvo),
+                "verify_draft_tokens must keep lazy conv state in pre.layer_bo_kvo"
+            );
+
+            // 4) Subsequent B=1 NPU decode (`StepReadback::Logits`) must flush lazy prefill conv state,
+            // sync CPU truncated state cleanly, and advance seq_len without error.
+            let b1_logits_b = model.forward(&[3], 36, &mut state);
+            assert_eq!(b1_logits_b.len(), vocab);
+            assert_eq!(state.seq_len, 37);
+            {
+                let g = model.lock_npu();
+                assert!(g.prefill.as_ref().is_some_and(|p| !p.conv_kv_in_kvo));
+                assert_eq!(g.synced_len, 37);
+                assert!(g.pending_kv.as_ref().is_some());
+            }
+            assert!(model.take_decode_error().is_none());
+        });
+    }
 }

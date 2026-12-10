@@ -22165,6 +22165,64 @@ pub(crate) mod avx512_vnni {
         }
     }
 
+    /// Single-token (`n = 1`) inner strip worker for lin16 gate+up+SiLU with AVX-512 attributes.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")]
+    unsafe fn lin16_gate_up_n1_sr(
+        pg_row: *const u8,
+        pu_row: *const u8,
+        sg_row: *const u16,
+        su_row: *const u16,
+        x_ptr: *const N1Q8Block,
+        nb: usize,
+        out_ptr: *mut f32,
+    ) {
+        unsafe {
+            let mask = _mm512_set1_epi32(0x0F0F_0F0Fu32 as i32);
+            let mut gfacc = _mm512_setzero_ps();
+            let mut ufacc = _mm512_setzero_ps();
+            for block in 0..nb {
+                let xb = &*x_ptr.add(block);
+                let mut gacc = _mm512_setzero_si512();
+                let mut uacc = _mm512_setzero_si512();
+                let pg_blk = pg_row.add(block * 256);
+                let pu_blk = pu_row.add(block * 256);
+                for p in 0..4usize {
+                    let graw = _mm512_loadu_si512(pg_blk.add(p * 64) as *const __m512i);
+                    let uraw = _mm512_loadu_si512(pu_blk.add(p * 64) as *const __m512i);
+                    let va0 = _mm512_set1_epi32(xb.q0[p]);
+                    let va1 = _mm512_set1_epi32(xb.q1[p]);
+                    let gw0 = _mm512_and_si512(graw, mask);
+                    let gw1 = _mm512_and_si512(_mm512_srli_epi32::<4>(graw), mask);
+                    let uw0 = _mm512_and_si512(uraw, mask);
+                    let uw1 = _mm512_and_si512(_mm512_srli_epi32::<4>(uraw), mask);
+                    gacc = _mm512_dpbusd_epi32(gacc, gw0, va0);
+                    uacc = _mm512_dpbusd_epi32(uacc, uw0, va0);
+                    gacc = _mm512_dpbusd_epi32(gacc, gw1, va1);
+                    uacc = _mm512_dpbusd_epi32(uacc, uw1, va1);
+                }
+                let dg =
+                    _mm512_cvtph_ps(_mm256_loadu_si256(sg_row.add(block * 16) as *const __m256i));
+                let du =
+                    _mm512_cvtph_ps(_mm256_loadu_si256(su_row.add(block * 16) as *const __m256i));
+                let vsx8 = _mm512_set1_epi32(xb.sx8);
+                let vxs = _mm512_set1_ps(xb.xs);
+                gfacc = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_sub_epi32(gacc, vsx8)),
+                    _mm512_mul_ps(dg, vxs),
+                    gfacc,
+                );
+                ufacc = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_sub_epi32(uacc, vsx8)),
+                    _mm512_mul_ps(du, vxs),
+                    ufacc,
+                );
+            }
+            let res = _mm512_mul_ps(fast_silu_ps(gfacc), ufacc);
+            _mm512_storeu_ps(out_ptr, res);
+        }
+    }
+
     /// Single-token (`n = 1`) fused gate+up+SiLU (`silu(gate @ x) * (up @ x)`) over
     /// lin16-repacked Q4_0 weights using pre-quantized Q8_0 activations on the decode pool.
     #[allow(clippy::too_many_arguments)]
@@ -22210,53 +22268,15 @@ pub(crate) mod avx512_vnni {
 
         let handle = |(sr, out_chunk): (usize, &mut [f32])| unsafe {
             debug_assert_eq!(out_chunk.len(), 16);
-            let mask = _mm512_set1_epi32(0x0F0F_0F0Fu32 as i32);
-            let pg_row = (pg_addr as *const u8).add(sr * nb * 256);
-            let pu_row = (pu_addr as *const u8).add(sr * nb * 256);
-            let sg_row = (sg_addr as *const u16).add(sr * nb * 16);
-            let su_row = (su_addr as *const u16).add(sr * nb * 16);
-            let x_ptr = x_addr as *const N1Q8Block;
-            let mut gfacc = _mm512_setzero_ps();
-            let mut ufacc = _mm512_setzero_ps();
-            for block in 0..nb {
-                let xb = &*x_ptr.add(block);
-                let mut gacc = _mm512_setzero_si512();
-                let mut uacc = _mm512_setzero_si512();
-                let pg_blk = pg_row.add(block * 256);
-                let pu_blk = pu_row.add(block * 256);
-                for p in 0..4usize {
-                    let graw = _mm512_loadu_si512(pg_blk.add(p * 64) as *const __m512i);
-                    let uraw = _mm512_loadu_si512(pu_blk.add(p * 64) as *const __m512i);
-                    let va0 = _mm512_set1_epi32(xb.q0[p]);
-                    let va1 = _mm512_set1_epi32(xb.q1[p]);
-                    let gw0 = _mm512_and_si512(graw, mask);
-                    let gw1 = _mm512_and_si512(_mm512_srli_epi32::<4>(graw), mask);
-                    let uw0 = _mm512_and_si512(uraw, mask);
-                    let uw1 = _mm512_and_si512(_mm512_srli_epi32::<4>(uraw), mask);
-                    gacc = _mm512_dpbusd_epi32(gacc, gw0, va0);
-                    uacc = _mm512_dpbusd_epi32(uacc, uw0, va0);
-                    gacc = _mm512_dpbusd_epi32(gacc, gw1, va1);
-                    uacc = _mm512_dpbusd_epi32(uacc, uw1, va1);
-                }
-                let dg =
-                    _mm512_cvtph_ps(_mm256_loadu_si256(sg_row.add(block * 16) as *const __m256i));
-                let du =
-                    _mm512_cvtph_ps(_mm256_loadu_si256(su_row.add(block * 16) as *const __m256i));
-                let vsx8 = _mm512_set1_epi32(xb.sx8);
-                let vxs = _mm512_set1_ps(xb.xs);
-                gfacc = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(_mm512_sub_epi32(gacc, vsx8)),
-                    _mm512_mul_ps(dg, vxs),
-                    gfacc,
-                );
-                ufacc = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(_mm512_sub_epi32(uacc, vsx8)),
-                    _mm512_mul_ps(du, vxs),
-                    ufacc,
-                );
-            }
-            let res = _mm512_mul_ps(fast_silu_ps(gfacc), ufacc);
-            _mm512_storeu_ps(out_chunk.as_mut_ptr(), res);
+            lin16_gate_up_n1_sr(
+                (pg_addr as *const u8).add(sr * nb * 256),
+                (pu_addr as *const u8).add(sr * nb * 256),
+                (sg_addr as *const u16).add(sr * nb * 16),
+                (su_addr as *const u16).add(sr * nb * 16),
+                x_addr as *const N1Q8Block,
+                nb,
+                out_chunk.as_mut_ptr(),
+            );
         };
 
         if m >= crate::backend::cpu::gemv_par_threshold() {
@@ -22272,11 +22292,11 @@ pub(crate) mod avx512_vnni {
     /// AVX-512 fused per-head Q/K RMSNorm + precomputed-table NEOX RoPE for a single token.
     ///
     /// Fast-paths `head_dim == 64` (`half_dim == 32`) entirely in ZMM registers.
-    /// Caller guarantees `q.len() == n_heads * head_dim`, `k.len() == n_kv_heads * head_dim`,
-    /// `q_norm.len() == head_dim`, `k_norm.len() == head_dim`, `cos_sin.len() == head_dim`
-    /// (packed as `[cos[0..half_dim], sin[0..half_dim]]`), and `head_dim == 64`.
+    /// Caller guarantees `q.len() >= n_heads * head_dim`, `k.len() >= n_kv_heads * head_dim`,
+    /// `q_norm.len() == head_dim`, `k_norm.len() == head_dim`, `cos_row.len() == 32`,
+    /// `sin_row.len() == 32`, and `head_dim == 64`.
     #[allow(clippy::too_many_arguments)]
-    #[target_feature(enable = "avx512f,avx512vl,avx2,fma")]
+    #[target_feature(enable = "avx512f,avx2,fma")]
     pub unsafe fn qk_rmsnorm_rope64_avx512(
         q: &mut [f32],
         k: &mut [f32],
@@ -22289,6 +22309,8 @@ pub(crate) mod avx512_vnni {
         n_kv_heads: usize,
     ) {
         unsafe {
+            debug_assert!(q.len() >= n_heads * 64);
+            debug_assert!(k.len() >= n_kv_heads * 64);
             debug_assert_eq!(q_norm.len(), 64);
             debug_assert_eq!(k_norm.len(), 64);
             debug_assert_eq!(cos_row.len(), 32);
@@ -23718,6 +23740,88 @@ pub(crate) mod avx512_vnni {
                     "k[{i}] {} vs {}",
                     k_vec[i],
                     k_ref[i]
+                );
+            }
+        }
+
+        #[test]
+        fn gemv_q4_0_lin16_gate_up_silu_q8_zmm_parallel_and_large_k_matches_reference() {
+            if !require_simd_or_skip(
+                "avx512vnni+f16c",
+                is_x86_feature_detected!("avx512f")
+                    && is_x86_feature_detected!("avx512bw")
+                    && is_x86_feature_detected!("avx512vl")
+                    && is_x86_feature_detected!("avx512vnni")
+                    && is_x86_feature_detected!("f16c")
+                    && is_x86_feature_detected!("fma"),
+            ) {
+                return;
+            }
+            // m >= gemv_par_threshold() (256) exercises par_rows_n_chunked_decode worker boundary,
+            // and k = 8224 (nb = 257 > 256) exercises heap-allocated x_blocks.
+            let m = 256usize;
+            let k = 8224usize;
+            let nb = k / 32;
+            let make_q4_valid = |salt: u8| -> Vec<u8> {
+                let mut raw = vec![0u8; m * nb * 18];
+                for blk in 0..m * nb {
+                    let d_bits = half::f16::from_f32(0.02 * ((blk % 5 + 1) as f32)).to_le_bytes();
+                    raw[blk * 18] = d_bits[0];
+                    raw[blk * 18 + 1] = d_bits[1];
+                    for q in 2..18 {
+                        raw[blk * 18 + q] = (blk as u8)
+                            .wrapping_mul(13)
+                            .wrapping_add(q as u8)
+                            .wrapping_add(salt);
+                    }
+                }
+                raw
+            };
+            let g_raw = make_q4_valid(3);
+            let u_raw = make_q4_valid(11);
+            let (gp16, gs16) = crate::backend::cpu::repack_q4_0_lin16(&g_raw, m, k);
+            let (up16, us16) = crate::backend::cpu::repack_q4_0_lin16(&u_raw, m, k);
+
+            let x: Vec<f32> = (0..k)
+                .map(|i| (((i * 19) % 37) as f32 - 18.0) * 0.05)
+                .collect();
+            let mut x_scales = vec![0.0f32; nb];
+            let mut x_quants = vec![0i8; k];
+            crate::backend::cpu::quantize_f32_to_q8_0_into(&x, &mut x_scales, &mut x_quants);
+
+            let mut ref_out = vec![0.0f32; m];
+            let mut gemv_out = vec![0.0f32; m];
+            unsafe {
+                gemm_q4_0_lin16_gate_up_silu_rowmajor_zmm(
+                    &gp16,
+                    &gs16,
+                    &up16,
+                    &us16,
+                    &x_scales,
+                    &x_quants,
+                    &mut ref_out,
+                    1,
+                    m,
+                    k,
+                );
+                gemv_q4_0_lin16_gate_up_silu_q8_zmm(
+                    &gp16,
+                    &gs16,
+                    &up16,
+                    &us16,
+                    &x_scales,
+                    &x_quants,
+                    &mut gemv_out,
+                    m,
+                    k,
+                );
+            }
+            for r in 0..m {
+                assert!(
+                    (gemv_out[r] - ref_out[r]).abs() <= 1e-3 * ref_out[r].abs().max(1.0),
+                    "parallel lin16 gate_up_silu mismatch at row {r}: {} vs {}",
+                    gemv_out[r],
+                    ref_out[r]
                 );
             }
         }

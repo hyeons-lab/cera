@@ -767,7 +767,9 @@ impl DSparkDraftModel {
             };
 
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            transformer::quantize_to_scratch(normed, state);
+            if hs.is_multiple_of(32) {
+                transformer::quantize_to_scratch(normed, state);
+            }
 
             forward_attn_block(
                 &self.gguf,
@@ -793,8 +795,12 @@ impl DSparkDraftModel {
                 ffn_down: &layer.ffn_down,
             };
 
+            let ffn_preq =
+                cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) && hs.is_multiple_of(32);
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            transformer::quantize_to_scratch(normed, state);
+            if hs.is_multiple_of(32) {
+                transformer::quantize_to_scratch(normed, state);
+            }
 
             forward_ffn_block(
                 &self.gguf,
@@ -805,7 +811,7 @@ impl DSparkDraftModel {
                 self.config.intermediate_size,
                 normed,
                 transformer::FfnActivation::Swiglu,
-                true,
+                ffn_preq,
                 state,
             );
 
@@ -1991,5 +1997,88 @@ mod tests {
             err_out.contains("base model head vocab size"),
             "unexpected error: {err_out}"
         );
+    }
+
+    #[test]
+    fn dspark_rejects_unaligned_and_runs_aligned_decode() {
+        let make_dspark = |hs: usize, inter: usize, nh: usize, nkv: usize, hd: usize| {
+            let vocab = 8usize;
+            let embd_vals: Vec<f32> = (0..vocab * hs)
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.05)
+                .collect();
+            let base_gguf = Arc::new(
+                crate::gguf::GgufBuilder::new()
+                    .tensor_f32("token_embd.weight", &[hs, vocab], &embd_vals)
+                    .build(),
+            );
+            let base_resolved =
+                transformer::resolve_weight(&base_gguf, "token_embd.weight").unwrap();
+            let draft_gguf = Arc::new(
+                crate::gguf::GgufBuilder::new()
+                    .kv_str("general.architecture", "dflash")
+                    .kv_u32("dflash.block_count", 1)
+                    .kv_u32("dflash.embedding_length", hs as u32)
+                    .kv_u32("dflash.feed_forward_length", inter as u32)
+                    .kv_u32("dflash.attention.head_count", nh as u32)
+                    .kv_u32("dflash.attention.head_count_kv", nkv as u32)
+                    .kv_u32("dflash.attention.key_length", hd as u32)
+                    .kv_u32("dflash.block_size", 4)
+                    .kv_u32("dflash.markov_rank", 2)
+                    .kv_u32("dflash.vocab_size", vocab as u32)
+                    .tensor_f32("output_norm.weight", &[hs], &vec![1.0; hs])
+                    .tensor_f32("blk.0.attn_norm.weight", &[hs], &vec![1.0; hs])
+                    .tensor_f32(
+                        "blk.0.attn_q.weight",
+                        &[hs, nh * hd],
+                        &vec![0.02; hs * nh * hd],
+                    )
+                    .tensor_f32(
+                        "blk.0.attn_k.weight",
+                        &[hs, nkv * hd],
+                        &vec![0.02; hs * nkv * hd],
+                    )
+                    .tensor_f32(
+                        "blk.0.attn_v.weight",
+                        &[hs, nkv * hd],
+                        &vec![0.02; hs * nkv * hd],
+                    )
+                    .tensor_f32(
+                        "blk.0.attn_output.weight",
+                        &[nh * hd, hs],
+                        &vec![0.02; nh * hd * hs],
+                    )
+                    .tensor_f32("blk.0.ffn_norm.weight", &[hs], &vec![1.0; hs])
+                    .tensor_f32(
+                        "blk.0.ffn_gate.weight",
+                        &[hs, inter],
+                        &vec![0.02; hs * inter],
+                    )
+                    .tensor_f32("blk.0.ffn_up.weight", &[hs, inter], &vec![0.02; hs * inter])
+                    .tensor_f32(
+                        "blk.0.ffn_down.weight",
+                        &[inter, hs],
+                        &vec![0.02; inter * hs],
+                    )
+                    .build(),
+            );
+            (draft_gguf, base_gguf, base_resolved, vocab)
+        };
+
+        let (bad_draft, bad_base, bad_res, _) = make_dspark(48, 48, 3, 3, 16);
+        let Err(err) = DSparkDraftModel::from_gguf(bad_draft, bad_base, bad_res, None) else {
+            panic!("expected unaligned DSpark hidden_size rejection");
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("divisible by 32"), "{msg}");
+
+        let (ok_draft, ok_base, ok_res, vocab) = make_dspark(64, 64, 2, 1, 32);
+        let model = Arc::new(
+            DSparkDraftModel::from_gguf(ok_draft, ok_base, ok_res, None)
+                .expect("load aligned F32 DSparkDraftModel"),
+        );
+        let mut drafter = DSparkSessionDrafter::new(model);
+        let drafted = drafter.draft(&[0, 1], 2);
+        assert_eq!(drafted.len(), 2);
+        assert!(drafted.iter().all(|&tok| (tok as usize) < vocab));
     }
 }
