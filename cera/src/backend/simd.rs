@@ -2754,6 +2754,33 @@ pub(crate) mod neon {
                     bi += 2;
                 }
 
+                if bi < blocks_per_row {
+                    let b0 = &*(a_row0.add(bi * size_of::<BlockQ4_0>()) as *const BlockQ4_0);
+                    let b1 = &*(a_row1.add(bi * size_of::<BlockQ4_0>()) as *const BlockQ4_0);
+
+                    let y_lo = vld1q_s8(ptrs.xq().add(bi * 32));
+                    let y_hi = vld1q_s8(ptrs.xq().add(bi * 32 + 16));
+                    let xs = *ptrs.xs().add(bi);
+
+                    let v0 = vld1q_u8(b0.qs.as_ptr());
+                    let v1 = vld1q_u8(b1.qs.as_ptr());
+
+                    let v0_lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v0, mask_lo)), offset_8);
+                    let v0_hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(v0)), offset_8);
+                    let v1_lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v1, mask_lo)), offset_8);
+                    let v1_hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(v1)), offset_8);
+
+                    let z = vdupq_n_s32(0);
+                    let p0 = vdotq_s32(vdotq_s32(z, v0_lo, y_lo), v0_hi, y_hi);
+                    let p1 = vdotq_s32(vdotq_s32(z, v1_lo, y_lo), v1_hi, y_hi);
+
+                    let d0 = crate::quant::f16_to_f32(b0.d) * xs;
+                    let d1 = crate::quant::f16_to_f32(b1.d) * xs;
+
+                    sum0_even = vmlaq_n_f32(sum0_even, vcvtq_f32_s32(p0), d0);
+                    sum1_even = vmlaq_n_f32(sum1_even, vcvtq_f32_s32(p1), d1);
+                }
+
                 *y_out0 = vaddvq_f32(sum0_even) + vaddvq_f32(sum0_odd);
                 *y_out1 = vaddvq_f32(sum1_even) + vaddvq_f32(sum1_odd);
                 r += 2;
@@ -11667,6 +11694,71 @@ pub(crate) mod neon {
                     y1_ref[i],
                     y2_ref[i]
                 );
+            }
+        }
+
+        #[test]
+        fn q4_0_concat3_matches_separate_gemv() {
+            if !require_simd_or_skip("dotprod", cpu_features().dotprod) {
+                return;
+            }
+            let mut st = 0x5eed_cafeu64;
+            for &(m1, m2, m3, k) in &[
+                (4usize, 4usize, 4usize, 32usize),
+                (5, 3, 7, 96),
+                (5, 3, 7, 128),
+            ] {
+                let nb = k / 32;
+                let mut random_blocks = |m: usize| {
+                    let blocks: Vec<BlockQ4_0> = (0..m * nb)
+                        .map(|_| {
+                            let mut qs = [0u8; 16];
+                            for b in qs.iter_mut() {
+                                *b = (lcg(&mut st) * 127.0) as i32 as u8;
+                            }
+                            BlockQ4_0 {
+                                d: crate::quant::f32_to_f16(0.03 + lcg(&mut st).abs() * 0.1),
+                                qs,
+                            }
+                        })
+                        .collect();
+                    blocks_to_bytes(&blocks)
+                };
+                let a1_bytes = random_blocks(m1);
+                let a2_bytes = random_blocks(m2);
+                let a3_bytes = random_blocks(m3);
+                let x: Vec<f32> = (0..k).map(|_| lcg(&mut st)).collect();
+                let (xs, xq) = quantize_col(&x);
+
+                let mut y1 = vec![0.0f32; m1];
+                let mut y2 = vec![0.0f32; m2];
+                let mut y3 = vec![0.0f32; m3];
+                unsafe {
+                    gemv_q4_0_q8_0_concat3_neon(
+                        &a1_bytes, &a2_bytes, &a3_bytes, &xs, &xq, &mut y1, &mut y2, &mut y3, m1,
+                        m2, m3, k,
+                    );
+                }
+
+                let mut ref1 = vec![0.0f32; m1];
+                let mut ref2 = vec![0.0f32; m2];
+                let mut ref3 = vec![0.0f32; m3];
+                unsafe {
+                    gemv_q4_0_q8_0_neon_dotprod(&a1_bytes, &xs, &xq, &mut ref1, m1, k);
+                    gemv_q4_0_q8_0_neon_dotprod(&a2_bytes, &xs, &xq, &mut ref2, m2, k);
+                    gemv_q4_0_q8_0_neon_dotprod(&a3_bytes, &xs, &xq, &mut ref3, m3, k);
+                }
+
+                for (name, got, want) in
+                    [("y1", &y1, &ref1), ("y2", &y2, &ref2), ("y3", &y3, &ref3)]
+                {
+                    for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                        assert!(
+                            (g - w).abs() < 1e-4,
+                            "k={k} {name}[{i}]: got {g} vs ref {w}"
+                        );
+                    }
+                }
             }
         }
 
