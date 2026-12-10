@@ -6315,14 +6315,39 @@ mod tests {
                 "step={step}: degenerate logits spread={}",
                 max - min
             );
+            let dot: f64 = dec
+                .iter()
+                .zip(ref_logits.iter())
+                .map(|(&a, &b)| (a as f64) * (b as f64))
+                .sum();
+            let nd: f64 = dec
+                .iter()
+                .map(|&a| (a as f64) * (a as f64))
+                .sum::<f64>()
+                .sqrt();
+            let nr: f64 = ref_logits
+                .iter()
+                .map(|&a| (a as f64) * (a as f64))
+                .sum::<f64>()
+                .sqrt();
+            let cos = dot / (nd * nr);
             let max_abs_diff = dec
                 .iter()
                 .zip(ref_logits.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
+            // Under `has_blas` (`cargo test --workspace` on macOS), batched prefill runs
+            // unquantized F32 SGEMM while decode quantizes activations to Q8_0 (`cos ~0.999`,
+            // `max_abs ~0.05` across two synthetic PostNorm Q4_0 layers); non-BLAS paths
+            // quantize activations to Q8_0 in both phases and stay within `1e-2`.
+            let (min_cos, max_err) = if cfg!(has_blas) {
+                (0.995_f64, 0.1_f32)
+            } else {
+                (0.9999_f64, 1e-2_f32)
+            };
             assert!(
-                max_abs_diff < 1e-2,
-                "step={step}: PostNorm decode vs prefill mismatch={max_abs_diff}"
+                cos >= min_cos && max_abs_diff < max_err,
+                "step={step}: PostNorm decode vs prefill mismatch={max_abs_diff} cos={cos:.6}"
             );
         }
     }
