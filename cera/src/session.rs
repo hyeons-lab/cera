@@ -7688,17 +7688,23 @@ mod tests {
         );
         assert_eq!(e2_model.plain_forwards.load(Ordering::Relaxed), 4);
 
-        // (e3) When draft.len() < effective_k (short cycle tail), full acceptance of the short draft
-        // must NOT double effective_k past effective_k -> next round caps at effective_k (4), not 8.
-        let mut e3_prompt = vec![99u32, 100, 101, 102, 200]; // earlier match gives 2-token draft [101, 102]
-        e3_prompt.extend_from_slice(&[99, 102, 103, 104, 105, 106, 107, 108, 109, 201]); // later match gives >=6 tokens for second verify
-        e3_prompt.extend_from_slice(&[99, 100]);
+        // (e3) When draft.len() < effective_k (short non-periodic match), full acceptance of the short
+        // draft must NOT double effective_k past effective_k -> next round caps at effective_k (4), not 8.
+        let e3_prompt: Vec<u32> = vec![
+            101, 104, 105, 106, 107, 108, 109, 110, 111, 200, 88, 71, 101, 102, 71,
+        ];
         let e3_base = e3_prompt.len();
         let e3_model = Arc::new(HintSpecModel {
             config: cfg2,
             min_draft: 2,
             k_cap: 8,
-            predict_next: Box::new(move |pos| (101 + pos.saturating_sub(e3_base)) as u32),
+            predict_next: Box::new(move |pos| match pos.saturating_sub(e3_base) {
+                0 => 101,
+                1 => 102,
+                2 => 71,
+                3 => 101,
+                delta => (100 + delta) as u32,
+            }),
             batch_lens: Mutex::new(Vec::new()),
             plain_forwards: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -7714,8 +7720,8 @@ mod tests {
         let _ = s_e3.generate(&spec_opts(10, 4), &mut sink_e3).unwrap();
         assert_eq!(
             e3_model.batch_lens.lock().unwrap().as_slice(),
-            &[3, 5],
-            "accepting a 2-token short draft when effective_k=4 must NOT double k to 8; second batch must stay len 5 (1+4)"
+            &[4, 5],
+            "accepting a 3-token short draft when effective_k=4 must NOT double k to 8; second batch must stay len 5 (1+4)"
         );
     }
 }
