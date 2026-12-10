@@ -5860,7 +5860,7 @@ impl Model for XdnaLfm2Model {
     }
 
     fn spec_verify_hint(&self, pos: usize) -> Option<(usize, usize)> {
-        if self.cpu_decode {
+        if self.cpu_decode || !self.cpu.config().is_causal {
             return None;
         }
         let min_draft = if pos < 2048 {
@@ -12513,6 +12513,80 @@ mod tests {
         assert!(
             events.iter().any(|e| matches!(e, Event::RunListExecute(_))),
             "expected recorded RunListExecute events"
+        );
+    }
+
+    #[test]
+    fn lfm2_unaligned_verify_truncate_verify_clears_conv_kv_in_kvo() {
+        let (conv_kv_bo_handle, events) = with_shim(FakeConfig::default(), || {
+            let gguf = tiny_lfm2_gguf_with_ctx(256);
+            let npu_model =
+                XdnaLfm2Model::from_gguf_with_id(gguf, 256, "lfm2-trunc-conv-clear".into())
+                    .expect("load LFM2");
+            let vocab = npu_model.config().vocab_size;
+            let mut state =
+                InferenceState::from_config_capped(npu_model.config(), &KvCompression::F16, 256)
+                    .unwrap();
+
+            // 1) Aligned prefill advances seq_len=32 with conv_kv_in_kvo=false.
+            let _ = npu_model.forward_prefill(&[1u32; 32], 0, &mut state);
+            assert_eq!(state.seq_len, 32);
+            let conv_kv_bo_handle = {
+                let guard = npu_model.lock_npu();
+                assert!(!guard.prefill.as_ref().unwrap().conv_kv_in_kvo);
+                guard.layer_kv_blocks[0][0].test_handle()
+            };
+
+            // 2) First unaligned verify leaves conv state lazily in pre.layer_bo_kvo (`conv_kv_in_kvo=true`).
+            let batch1 = [2u32, 3, 4, 5, 6, 7, 8];
+            let all1 = npu_model.forward_prefill_logits_all(&batch1, 32, &mut state);
+            assert_eq!(all1.len(), batch1.len() * vocab);
+            assert_eq!(state.seq_len, 39);
+            assert!(
+                npu_model
+                    .lock_npu()
+                    .prefill
+                    .as_ref()
+                    .unwrap()
+                    .conv_kv_in_kvo,
+                "first unaligned verify must leave conv_kv_in_kvo = true"
+            );
+
+            // 3) Truncate back to pos=35; next unaligned verify triggers `sync_cpu_state_to_npu`,
+            // which syncs CPU conv state into `layer_kv_blocks[0][0]` and resets `conv_kv_in_kvo=false`.
+            npu_model.try_truncate_kv(&mut state, 35).unwrap();
+            assert_eq!(state.seq_len, 35);
+
+            let batch2 = [9u32, 10, 11, 12, 13, 14, 15];
+            let all2 = npu_model.forward_prefill_logits_all(&batch2, 35, &mut state);
+            assert_eq!(all2.len(), batch2.len() * vocab);
+            assert_eq!(state.seq_len, 42);
+            assert!(npu_model.take_decode_error().is_none());
+            // Non-vacuous: had sync_cpu_state_to_npu not reset conv_kv_in_kvo to false before batch2,
+            // batch2 would have toggled true -> false instead of false -> true.
+            assert!(
+                npu_model
+                    .lock_npu()
+                    .prefill
+                    .as_ref()
+                    .unwrap()
+                    .conv_kv_in_kvo,
+                "post-truncate unaligned verify must start from conv_kv_in_kvo=false and end at true"
+            );
+            conv_kv_bo_handle
+        });
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::BoSyncRange {
+                    handle,
+                    to_device: true,
+                    offset: 0,
+                    size,
+                    ..
+                } if *handle == conv_kv_bo_handle && *size == LFM2_KVO_BYTES
+            )),
+            "expected sync_cpu_state_to_npu to sync conv bo_kv on post-truncate verify"
         );
     }
 

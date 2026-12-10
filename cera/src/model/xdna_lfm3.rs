@@ -1340,8 +1340,12 @@ impl XdnaLfm3Model {
     ) -> Result<Self> {
         preflight_xdna_lfm3(&gguf, context_size)
             .context("unsupported or invalid LFM3 GGUF for XDNA")?;
-        let cpu = LfmModel::from_gguf_with_id(gguf, context_size, model_id)
-            .context("failed to load CPU LFM3 weights for XDNA")?;
+        let cpu = if allow_cpu_decode {
+            LfmModel::from_gguf_with_id(gguf, context_size, model_id)
+        } else {
+            LfmModel::from_gguf_with_id_no_repack(gguf, context_size, model_id)
+        }
+        .context("failed to load CPU LFM3 weights for XDNA")?;
         validate_xdna_lfm3_cpu(&cpu).context("unsupported LFM3 model for XDNA")?;
 
         let cfg = cpu.config();
@@ -6618,7 +6622,7 @@ impl Model for XdnaLfm3Model {
     }
 
     fn spec_verify_hint(&self, pos: usize) -> Option<(usize, usize)> {
-        if self.cpu_decode {
+        if self.cpu_decode || !self.cpu.config().is_causal {
             return None;
         }
         let min_draft = if pos < 2048 {
@@ -12668,6 +12672,141 @@ mod tests {
                 } if *handle == kv_bo_handle && *offset == want_chunk1_off
             )),
             "expected KV BoSyncRange at chunk 1 offset {want_chunk1_off}"
+        );
+    }
+
+    #[test]
+    fn lfm3_spec_verify_hint_is_none_for_bidirectional_and_cpu_decode() {
+        with_shim(FakeConfig::default(), || {
+            let causal = XdnaLfm3Model::from_gguf_with_id(
+                tiny_lfm3_gguf(true),
+                256,
+                "lfm3-hint-causal".into(),
+            )
+            .expect("load causal LFM3");
+            assert_eq!(causal.spec_verify_hint(0), Some((2, 24)));
+            assert_eq!(causal.spec_verify_hint(2048), Some((3, 24)));
+            assert_eq!(causal.spec_verify_hint(4096), Some((4, 24)));
+
+            let bidir = XdnaLfm3Model::from_gguf_with_id(
+                tiny_lfm3_gguf(false),
+                256,
+                "lfm3-hint-bidir".into(),
+            )
+            .expect("load bidirectional LFM3");
+            assert_eq!(bidir.spec_verify_hint(0), None);
+            assert_eq!(bidir.spec_verify_hint(4096), None);
+
+            let cpu_dec = XdnaLfm3Model::from_gguf_with_id_and_opts(
+                tiny_lfm3_gguf(true),
+                256,
+                "lfm3-hint-cpudec".into(),
+                true,
+                true,
+            )
+            .expect("load cpu_decode LFM3");
+            assert_eq!(cpu_dec.spec_verify_hint(0), None);
+        });
+    }
+
+    #[test]
+    fn lfm3_unaligned_spec_verify_at_16k_boundary_runs_multi_block_step() {
+        let ((kv_blk1_handle, sentinel_off), events) = with_shim(FakeConfig::default(), || {
+            let gguf = tiny_lfm3_gguf_with_ctx(true, 32768);
+            let npu_model =
+                XdnaLfm3Model::from_gguf_with_id(gguf, 16512, "lfm3-16k-boundary".into())
+                    .expect("load LFM3 at 16512");
+            let vocab = npu_model.config().vocab_size;
+            let mut state =
+                InferenceState::from_config_capped(npu_model.config(), &KvCompression::F16, 16512)
+                    .unwrap();
+
+            // pos0 = 16360 satisfies 16353..=16383: needed_past = 512 -> num_full = 2, rem = 0,
+            // and !pos0.is_multiple_of(8192), routing through `run_prefill_ext_multi_block_step`.
+            let pos0 = 16360usize;
+            if let LayerState::Attention {
+                key_cache_f16,
+                value_cache_f16,
+                ..
+            } = &mut state.layers[1]
+            {
+                key_cache_f16.resize(pos0 * LFM3_KV_DIM, 0);
+                value_cache_f16.resize(pos0 * LFM3_KV_DIM, 0);
+                // Seed chunk 511 slots 0..8 (pos 16352..16360, blk=1, loc=255) so we verify
+                // sync_cpu_state_to_npu populates block 1 and save_attn_prefill_kvo_to_bo_kv
+                // appends pos 16360..16368 at slots 8..16 without clobbering slots 0..8.
+                for t in 16352..16360 {
+                    for kvh in 0..LFM3_N_KV_HEADS {
+                        for d in [0usize, 15, LFM3_HEAD_DIM - 1] {
+                            let idx = t * LFM3_KV_DIM + kvh * LFM3_HEAD_DIM + d;
+                            key_cache_f16[idx] = crate::quant::f32_to_f16(3.5 + kvh as f32 * 0.25);
+                            value_cache_f16[idx] =
+                                crate::quant::f32_to_f16(-4.5 - kvh as f32 * 0.25);
+                        }
+                    }
+                }
+            }
+            if let LayerState::Conv { buffer, .. } = &mut state.layers[0] {
+                buffer.resize(CONV_TAPS_STORED * LFM3_H, 0.25);
+            }
+            state.seq_len = pos0;
+
+            let batch = [1u32, 2, 3, 4, 5, 6, 7, 8];
+            let all_logits = npu_model.forward_prefill_logits_all(&batch, pos0, &mut state);
+            assert_eq!(all_logits.len(), batch.len() * vocab);
+            assert_eq!(state.seq_len, pos0 + batch.len());
+            assert!(npu_model.take_decode_error().is_none());
+
+            let (kv_blk1_handle, sentinel_off) = {
+                let guard = npu_model.lock_npu();
+                assert!(guard.layer_kv_blocks[1].len() >= 2);
+                let yb = guard.prefill.as_ref().unwrap().layer_bo_y[1].as_slice();
+                let off = (LFM3_PREFILL_SLOT_NORM_2 + 2048 + 8) * 4;
+                let kv_start = i32::from_le_bytes(yb[off..off + 4].try_into().unwrap());
+                assert_eq!(kv_start, LFM3_MAX_KV_CHUNKS as i32);
+
+                let blk1 = &guard.layer_kv_blocks[1][1];
+                let kb = blk1.as_slice();
+                let chk255_base = 255 * TILE_BYTES;
+                for slot in 0..8usize {
+                    let k_off = chk255_base + slot * LFM3_HEAD_DIM * 2;
+                    let v_off = k_off + ATTN_KV_CHUNK_V_OFFSET;
+                    assert_eq!(
+                        crate::quant::bf16_to_f32(u16::from_le_bytes([kb[k_off], kb[k_off + 1]])),
+                        3.5
+                    );
+                    assert_eq!(
+                        crate::quant::bf16_to_f32(u16::from_le_bytes([kb[v_off], kb[v_off + 1]])),
+                        -4.5
+                    );
+                }
+                let sentinel_off = chk255_base + 8 * LFM3_HEAD_DIM * 2;
+                (blk1.test_handle(), sentinel_off)
+            };
+            (kv_blk1_handle, sentinel_off)
+        });
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::BoSyncRange {
+                    to_device: true,
+                    offset,
+                    ..
+                } if *offset == PREFILL_NORM2_PARAMS_BYTE_OFF
+            )),
+            "expected PREFILL_NORM2_PARAMS_BYTE_OFF sync inside run_prefill_ext_multi_block_step"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::BoSyncRange {
+                    handle,
+                    to_device: true,
+                    offset,
+                    ..
+                } if *handle == kv_blk1_handle && *offset == sentinel_off
+            )),
+            "expected unaligned 16K verify write at blk=1 loc=255 slot=8 (offset {sentinel_off})"
         );
     }
 

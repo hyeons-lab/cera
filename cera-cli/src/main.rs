@@ -558,7 +558,7 @@ enum Command {
         #[arg(long = "spec-k", default_value_t = 6, value_name = "K")]
         spec_k: usize,
 
-        /// AMD XDNA NPU power mode (`default`, `powersaver`, `balanced`, `performance`, `turbo`).
+        /// AMD XDNA NPU power mode, Windows only (`default`, `powersaver`, `balanced`, `performance`, `turbo`).
         #[arg(long = "npu-pmode", value_name = "MODE")]
         npu_pmode: Option<String>,
     },
@@ -741,7 +741,7 @@ enum Command {
         #[arg(long = "spec-k", default_value_t = 6, value_name = "K")]
         spec_k: usize,
 
-        /// AMD XDNA NPU power mode (`default`, `powersaver`, `balanced`, `performance`, `turbo`).
+        /// AMD XDNA NPU power mode, Windows only (`default`, `powersaver`, `balanced`, `performance`, `turbo`).
         #[arg(long = "npu-pmode", value_name = "MODE")]
         npu_pmode: Option<String>,
     },
@@ -1136,7 +1136,7 @@ enum Command {
         #[arg(short = 'd', long = "draft-model", value_name = "PATH")]
         draft_model: Option<String>,
 
-        /// AMD XDNA NPU power mode (`default`, `powersaver`, `balanced`, `performance`, `turbo`).
+        /// AMD XDNA NPU power mode, Windows only (`default`, `powersaver`, `balanced`, `performance`, `turbo`).
         #[arg(long = "npu-pmode", value_name = "MODE")]
         npu_pmode: Option<String>,
     },

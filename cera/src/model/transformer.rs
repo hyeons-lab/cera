@@ -3454,7 +3454,7 @@ pub(crate) fn forward_attn_block(
 
     // Output projection: attn_out (n_heads * head_dim) -> out (hidden_size).
     let used_preq = {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         {
             if !matches!(
                 weights.attn_output.dtype,
@@ -3479,7 +3479,7 @@ pub(crate) fn forward_attn_block(
                 false
             }
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             false
         }

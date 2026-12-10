@@ -453,34 +453,42 @@ pub(crate) fn npu_lm_head_enabled() -> bool {
     }
 }
 
-fn npu_lm_head_enabled_from_lookup(lookup: impl FnOnce(&str) -> Option<String>) -> bool {
-    let Some(raw) = lookup("CERA_NPU_LM_HEAD") else {
-        return true;
-    };
+fn parse_npu_lm_head_value(raw: &str) -> (bool, bool) {
     let v = raw.trim();
     if v.is_empty()
         || v == "1"
         || v.eq_ignore_ascii_case("true")
         || v.eq_ignore_ascii_case("on")
         || v.eq_ignore_ascii_case("yes")
+        || v.eq_ignore_ascii_case("npu")
     {
-        true
+        (true, true)
     } else if v == "0"
         || v.eq_ignore_ascii_case("false")
         || v.eq_ignore_ascii_case("off")
         || v.eq_ignore_ascii_case("no")
         || v.eq_ignore_ascii_case("cpu")
     {
-        false
+        (false, true)
     } else {
+        (true, false)
+    }
+}
+
+fn npu_lm_head_enabled_from_lookup(lookup: impl FnOnce(&str) -> Option<String>) -> bool {
+    let Some(raw) = lookup("CERA_NPU_LM_HEAD") else {
+        return true;
+    };
+    let (enabled, recognized) = parse_npu_lm_head_value(&raw);
+    if !recognized {
         tracing::warn!(
-            "ignoring unrecognized CERA_NPU_LM_HEAD={raw:?}; expected 1/true/on/yes or 0/false/off/no/cpu"
+            "ignoring unrecognized CERA_NPU_LM_HEAD={raw:?}; expected 1/true/on/yes/npu or 0/false/off/no/cpu"
         );
         eprintln!(
-            "cera::xdna: ignoring unrecognized CERA_NPU_LM_HEAD={raw:?}; expected 1/true/on/yes or 0/false/off/no/cpu"
+            "cera::xdna: ignoring unrecognized CERA_NPU_LM_HEAD={raw:?}; expected 1/true/on/yes/npu or 0/false/off/no/cpu"
         );
-        true
     }
+    enabled
 }
 
 /// Truncation and rollback outcome returned by `PendingHybridCpuKv::discard_for_truncate`.
@@ -3489,27 +3497,6 @@ mod tests {
             );
         }
         assert!(!npu_decode_on_cpu());
-    }
-
-    #[test]
-    fn npu_lm_head_enabled_from_lookup_disables_only_for_cpu_zero_or_false() {
-        assert!(npu_lm_head_enabled_from_lookup(|_| None));
-        for v in ["cpu", " CPU ", "Cpu", "0", " 0 ", "false", "FALSE", "False"] {
-            assert!(
-                !npu_lm_head_enabled_from_lookup(|k| {
-                    assert_eq!(k, "CERA_NPU_LM_HEAD");
-                    Some(v.to_string())
-                }),
-                "{v:?} must disable NPU LM head"
-            );
-        }
-        for v in ["", "  ", "npu", "1", "true", "on"] {
-            assert!(
-                npu_lm_head_enabled_from_lookup(|_| Some(v.to_string())),
-                "{v:?} must keep NPU LM head enabled"
-            );
-        }
-        assert!(npu_lm_head_enabled());
     }
 
     #[test]
@@ -6732,20 +6719,43 @@ mod tests {
 
     #[test]
     fn npu_lm_head_enabled_from_lookup_parses_all_variants() {
-        assert!(npu_lm_head_enabled_from_lookup(|_| None));
-        assert!(npu_lm_head_enabled_from_lookup(|_| Some("".into())));
-        for on in ["1", "true", "ON", "yes"] {
+        assert!(npu_lm_head_enabled());
+        assert!(npu_lm_head_enabled_from_lookup(|k| {
+            assert_eq!(k, "CERA_NPU_LM_HEAD");
+            None
+        }));
+        for on in ["", "  ", "1", "true", "on", "ON", "yes", "npu", " NPU "] {
+            assert_eq!(
+                parse_npu_lm_head_value(on),
+                (true, true),
+                "{on:?} should parse as recognized enable"
+            );
             assert!(
                 npu_lm_head_enabled_from_lookup(|_| Some(on.into())),
-                "{on} should enable"
+                "{on:?} should enable"
             );
         }
-        for off in ["0", "false", "off", "NO", "cpu", " CPU "] {
+        for off in [
+            "0", " 0 ", "false", "FALSE", "False", "off", "NO", "cpu", " CPU ",
+        ] {
+            assert_eq!(
+                parse_npu_lm_head_value(off),
+                (false, true),
+                "{off:?} should parse as recognized disable"
+            );
             assert!(
-                !npu_lm_head_enabled_from_lookup(|_| Some(off.into())),
-                "{off} should disable"
+                !npu_lm_head_enabled_from_lookup(|k| {
+                    assert_eq!(k, "CERA_NPU_LM_HEAD");
+                    Some(off.into())
+                }),
+                "{off:?} should disable"
             );
         }
+        assert_eq!(
+            parse_npu_lm_head_value("typo"),
+            (true, false),
+            "unrecognized value should report recognized=false with enabled fallback"
+        );
         assert!(npu_lm_head_enabled_from_lookup(|_| Some("typo".into())));
     }
 }

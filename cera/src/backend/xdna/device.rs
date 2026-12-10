@@ -83,6 +83,9 @@ static CONFIGURED_PMODE: Mutex<Option<XdnaPowerMode>> = Mutex::new(None);
 /// Last `(bdf, mode)` attempted via `xrt-smi configure` to prevent concurrent or repeated spawns.
 #[cfg(windows)]
 static APPLIED_PMODE: Mutex<Option<(String, XdnaPowerMode)>> = Mutex::new(None);
+/// Ensures a non-Windows power-mode notice is emitted once per process.
+#[cfg(not(windows))]
+static WARNED_UNSUPPORTED_PMODE: std::sync::Once = std::sync::Once::new();
 /// Ensures an invalid `CERA_XDNA_PMODE` value warns once per process.
 static WARNED_INVALID_ENV_PMODE: Mutex<bool> = Mutex::new(false);
 
@@ -539,25 +542,36 @@ impl XdnaDevice {
             shim,
             _power_vote: power_vote,
         };
-        #[cfg(windows)]
-        {
-            let is_fake = {
-                #[cfg(test)]
-                {
-                    crate::backend::xdna::sys::fake::active_shim().is_some()
-                }
-                #[cfg(not(test))]
-                {
-                    false
-                }
-            };
-            if !is_fake {
-                let mut guard = APPLIED_PMODE.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(mode) = configured_power_mode() {
-                    let bdf = dev.bdf().unwrap_or_default();
-                    apply_cached_npu_power_mode_with(&mut guard, &bdf, mode, apply_npu_power_mode);
-                }
+        let is_fake = {
+            #[cfg(test)]
+            {
+                crate::backend::xdna::sys::fake::active_shim().is_some()
             }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        #[cfg(windows)]
+        if !is_fake {
+            let mut guard = APPLIED_PMODE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(mode) = configured_power_mode() {
+                let bdf = dev.bdf().unwrap_or_default();
+                apply_cached_npu_power_mode_with(&mut guard, &bdf, mode, apply_npu_power_mode);
+            }
+        }
+        #[cfg(not(windows))]
+        if !is_fake && let Some(mode) = configured_power_mode() {
+            WARNED_UNSUPPORTED_PMODE.call_once(|| {
+                tracing::warn!(
+                    "cera::xdna: ignoring NPU power mode `{}`: `--npu-pmode` / `CERA_XDNA_PMODE` is only supported on Windows",
+                    mode.as_str()
+                );
+                eprintln!(
+                    "cera::xdna: warning: ignoring NPU power mode `{}`: `--npu-pmode` / `CERA_XDNA_PMODE` is only supported on Windows",
+                    mode.as_str()
+                );
+            });
         }
         Ok(dev)
     }

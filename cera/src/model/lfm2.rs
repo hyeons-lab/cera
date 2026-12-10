@@ -4708,29 +4708,38 @@ impl LfmModel {
         }
 
         // Output projection
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        {
-            transformer::quantize_to_scratch_bufs(
-                &state.scratch.attn_out[..q_dim],
-                &mut state.scratch.q8_scales,
-                &mut state.scratch.q8_quants,
-            );
-            self.gemv_preq(
-                refs.attn_output.as_ref().unwrap(),
-                &state.scratch.attn_out[..q_dim],
-                &state.scratch.q8_scales,
-                &state.scratch.q8_quants,
-                &mut state.scratch.out[..cfg.hidden_size],
-            );
-        }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
+        let attn_out_ref = refs.attn_output.as_ref().unwrap();
+        let used_preq = {
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            {
+                if !matches!(attn_out_ref.dtype, DType::F32 | DType::F16 | DType::BF16)
+                    && q_dim.is_multiple_of(32)
+                {
+                    transformer::quantize_to_scratch_bufs(
+                        &state.scratch.attn_out[..q_dim],
+                        &mut state.scratch.q8_scales_down,
+                        &mut state.scratch.q8_quants_down,
+                    );
+                    self.gemv_preq(
+                        attn_out_ref,
+                        &state.scratch.attn_out[..q_dim],
+                        &state.scratch.q8_scales_down,
+                        &state.scratch.q8_quants_down,
+                        &mut state.scratch.out[..cfg.hidden_size],
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                false
+            }
+        };
+        if !used_preq {
             let out = &mut state.scratch.out[..cfg.hidden_size];
-            self.gemv(
-                refs.attn_output.as_ref().unwrap(),
-                &state.scratch.attn_out[..q_dim],
-                out,
-            );
+            self.gemv(attn_out_ref, &state.scratch.attn_out[..q_dim], out);
         }
         // LoRA on the output projection (input = the attention output).
         if let Some(lora) = &lora
