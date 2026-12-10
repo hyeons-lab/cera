@@ -54,24 +54,30 @@ __attribute__((noinline)) static float fa_qk_chunk(
   }
   aie::vector<bfloat16, 32> q0 = aie::load_v<32>(g_dec.q_bf16 + 0);
   aie::vector<bfloat16, 32> q1 = aie::load_v<32>(g_dec.q_bf16 + 32);
-  for (int kb = 0; kb < 16; ++kb) chess_prepare_for_pipelining chess_loop_count(16) {
-    const bfloat16 *__restrict kp = k_base + kb * 2 * HEAD_DIM;
+  for (int kb = 0; kb < 8; ++kb) chess_prepare_for_pipelining chess_loop_count(8) {
+    const bfloat16 *__restrict kp = k_base + kb * 4 * HEAD_DIM;
     aie::accum<accfloat, 32> a0 = aie::mul(q0, aie::load_v<32>(kp + 0));
     a0 = aie::mac(a0, q1, aie::load_v<32>(kp + 32));
     aie::accum<accfloat, 32> a1 = aie::mul(q0, aie::load_v<32>(kp + 64));
     a1 = aie::mac(a1, q1, aie::load_v<32>(kp + 96));
+    aie::accum<accfloat, 32> a2 = aie::mul(q0, aie::load_v<32>(kp + 128));
+    a2 = aie::mac(a2, q1, aie::load_v<32>(kp + 160));
+    aie::accum<accfloat, 32> a3 = aie::mul(q0, aie::load_v<32>(kp + 192));
+    a3 = aie::mac(a3, q1, aie::load_v<32>(kp + 224));
     auto [e0, o0] = aie::interleave_unzip(a0.template to_vector<float>(), a1.template to_vector<float>(), 1);
-    aie::vector<float, 32> s = aie::add(e0, o0);
-    auto [e1, o1] = aie::interleave_unzip(s, s, 1);
-    s = aie::add(e1, o1);
-    auto [e2, o2] = aie::interleave_unzip(s, s, 1);
-    s = aie::add(e2, o2);
+    auto [e1, o1] = aie::interleave_unzip(a2.template to_vector<float>(), a3.template to_vector<float>(), 1);
+    auto [e2, o2] = aie::interleave_unzip(aie::add(e0, o0), aie::add(e1, o1), 1);
+    aie::vector<float, 32> s = aie::add(e2, o2);
     auto [e3, o3] = aie::interleave_unzip(s, s, 1);
     s = aie::add(e3, o3);
     auto [e4, o4] = aie::interleave_unzip(s, s, 1);
     s = aie::add(e4, o4);
-    g_dec.scores[kb * 2 + 0] = s.get(0);
-    g_dec.scores[kb * 2 + 1] = s.get(1);
+    auto [e5, o5] = aie::interleave_unzip(s, s, 1);
+    s = aie::add(e5, o5);
+    g_dec.scores[kb * 4 + 0] = s.get(0);
+    g_dec.scores[kb * 4 + 1] = s.get(1);
+    g_dec.scores[kb * 4 + 2] = s.get(2);
+    g_dec.scores[kb * 4 + 3] = s.get(3);
   }
   return fa_max32();
 }

@@ -441,6 +441,141 @@ pub fn pack_f32_stage(
     pack_f32_stage_with_chunk_k(dst, src, rows, cols, CHUNK_K)
 }
 
+/// Parallel Q4_0 / MSE repack of a `[valid_rows x 2048]` LM-head weight matrix
+/// (`valid_rows <= n_blocks * 2048`) into the column-major `1024`-K tile layout
+/// consumed by `q4layer_lfm2` Mode 8 and `q4layer_lfm3` Mode 5 so `yn_buf[0..valid_rows]`
+/// yields contiguous row-major logits without host permutation.
+pub fn pack_lfm_head_weights(
+    dst: &mut [u8],
+    gguf: &crate::gguf::GgufFile,
+    wref: &crate::model::WeightRef,
+    n_blocks: usize,
+) -> Result<(), String> {
+    use crate::model::transformer;
+    use crate::tensor::DType;
+
+    const N_COLS: usize = 8;
+    const H: usize = 2048;
+    const TILE_BYTES: usize = 4608 * 4;
+    const Q4_ROW_BYTES: usize = (H / QBLK) * 18;
+
+    if n_blocks == 0 {
+        return Err("pack_lfm_head_weights requires n_blocks > 0".to_string());
+    }
+    if wref.k != H {
+        return Err(format!(
+            "pack_lfm_head_weights requires k={H}, got {}",
+            wref.k
+        ));
+    }
+    let padded_rows = n_blocks
+        .checked_mul(N_COLS * 256)
+        .ok_or_else(|| "pack_lfm_head_weights padded row count overflow".to_string())?;
+    if wref.m == 0 || wref.m > padded_rows {
+        return Err(format!(
+            "pack_lfm_head_weights expects 1..={padded_rows} rows, got {}",
+            wref.m
+        ));
+    }
+    let col_bytes = n_blocks
+        .checked_mul(16 * TILE_BYTES)
+        .ok_or_else(|| "pack_lfm_head_weights column byte size overflow".to_string())?;
+    let total_bytes = N_COLS
+        .checked_mul(col_bytes)
+        .ok_or_else(|| "pack_lfm_head_weights total byte size overflow".to_string())?;
+    if dst.len() < total_bytes {
+        return Err(format!(
+            "pack_lfm_head_weights buffer too small: need {total_bytes}, have {}",
+            dst.len()
+        ));
+    }
+    if !transformer::supports_row_dequant(wref.dtype) {
+        return Err(format!(
+            "pack_lfm_head_weights unsupported weight dtype {:?}",
+            wref.dtype
+        ));
+    }
+    let blk = wref.dtype.block_size();
+    if blk == 0 || !wref.k.is_multiple_of(blk) {
+        return Err(format!(
+            "pack_lfm_head_weights k={} misaligned for {:?}",
+            wref.k, wref.dtype
+        ));
+    }
+    let src_row_bytes = (wref.k / blk)
+        .checked_mul(wref.dtype.block_bytes())
+        .ok_or_else(|| "pack_lfm_head_weights source row byte overflow".to_string())?;
+    let need_src = wref
+        .m
+        .checked_mul(src_row_bytes)
+        .ok_or_else(|| "pack_lfm_head_weights source byte overflow".to_string())?;
+    let raw = transformer::weight_data(gguf, wref);
+    if raw.len() < need_src {
+        return Err(format!(
+            "pack_lfm_head_weights {:?} tensor too small: need {need_src}, have {}",
+            wref.dtype,
+            raw.len()
+        ));
+    }
+
+    let col_errs: Vec<Result<(), String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = dst[..total_bytes]
+            .chunks_mut(col_bytes)
+            .enumerate()
+            .map(|(c, col_dst)| {
+                s.spawn(move || -> Result<(), String> {
+                    let mut f32_tile = vec![0.0f32; ROWS * H];
+                    let q4_src = (wref.dtype == DType::Q4_0).then_some(raw);
+                    for b in 0..n_blocks {
+                        let block_row0 = (c * n_blocks + b) * 256;
+                        for p in 0..4 {
+                            for r in 0..4 {
+                                let row0 = block_row0 + r * 64 + p * ROWS;
+                                let tile_idx = b * 16 + (p * 4 + r);
+                                let tile_dst = &mut col_dst
+                                    [tile_idx * TILE_BYTES..(tile_idx + 1) * TILE_BYTES];
+                                if row0 >= wref.m {
+                                    tile_dst.fill(0);
+                                } else if let Some(q4_bytes) = q4_src
+                                    && row0 + ROWS <= wref.m
+                                {
+                                    let row_slice = &q4_bytes
+                                        [row0 * Q4_ROW_BYTES..(row0 + ROWS) * Q4_ROW_BYTES];
+                                    pack_q4_0_stage_k1024(tile_dst, row_slice, ROWS, H)?;
+                                } else {
+                                    f32_tile.fill(0.0);
+                                    let n_valid = (wref.m - row0).min(ROWS);
+                                    for rr in 0..n_valid {
+                                        transformer::dequantize_row_into(
+                                            gguf,
+                                            wref,
+                                            row0 + rr,
+                                            &mut f32_tile[rr * H..(rr + 1) * H],
+                                        );
+                                    }
+                                    pack_f32_mse_stage_k1024(tile_dst, &f32_tile, ROWS, H)?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| "pack_lfm_head_weights worker thread panicked".to_string())?
+            })
+            .collect()
+    });
+    for res in col_errs {
+        res?;
+    }
+    Ok(())
+}
+
 /// Number of AIE2P workers across which every stage's row tiles are partitioned.
 const WORKERS: usize = 16;
 
@@ -1097,5 +1232,249 @@ mod tests {
         // Non-finite amax preserves `mx / -8.0` like F32Source.
         assert_eq!(read_scale(2), f32::NEG_INFINITY);
         assert_eq!(read_scale(3), f32::INFINITY);
+    }
+
+    #[test]
+    fn pack_lfm_head_weights_places_tiles_and_masks_tail() {
+        use crate::gguf::GgufBuilder;
+        use crate::model::transformer;
+
+        const N_BLOCKS: usize = 1;
+        const COLS: usize = 2048;
+        const ROWS_VALID: usize = 2037; // Non-multiple of 16 across final tile of col 7.
+        const TILE_BYTES: usize = 4608 * 4;
+
+        let mut weights = vec![0.0f32; ROWS_VALID * COLS];
+        for r in 0..ROWS_VALID {
+            for k in 0..32 {
+                // Distinct signed magnitude on a single active slot in the first 32 cols so MSE
+                // Q4_0 packing preserves `1.0 + r * 0.01` accurately when dequantized.
+                if k == (r % 32) {
+                    weights[r * COLS + k] = 1.0 + (r as f32) * 0.01;
+                }
+            }
+        }
+        let gguf = GgufBuilder::new()
+            .tensor_f32("token_embd.weight", &[COLS, ROWS_VALID], &weights)
+            .build();
+        let wref = transformer::resolve_weight(&gguf, "token_embd.weight").expect("resolve");
+
+        let mut dst = vec![0xAAu8; N_BLOCKS * 128 * TILE_BYTES];
+        pack_lfm_head_weights(&mut dst, &gguf, &wref, N_BLOCKS).expect("pack");
+
+        let dequant_elem = |tile: &[u8], row_in_tile: usize, col: usize| -> f32 {
+            let kh = col / 1024;
+            let k_in_half = col % 1024;
+            let lb = k_in_half / 32;
+            let k_in_blk = k_in_half % 32;
+            let h = k_in_blk / 16;
+            let kk = k_in_blk % 16;
+            let tp = kh * (32 * 288);
+            let bp = tp + lb * 256 + h * 128;
+            let e = kk * ROWS + row_in_tile;
+            let byte = tile[bp + e / 2];
+            let nib = if e.is_multiple_of(2) {
+                byte & 0xF
+            } else {
+                byte >> 4
+            };
+            let q = if nib >= 8 { nib as i8 - 16 } else { nib as i8 } as f32;
+            let sp = tp + 32 * 256 + lb * ROWS * 2 + row_in_tile * 2;
+            let scale = f32::from_bits((u16::from_le_bytes([tile[sp], tile[sp + 1]]) as u32) << 16);
+            q * scale
+        };
+
+        // Check representative rows across k in 0..32 (k >= 1024 half is verified below).
+        for &(row, c, r, p) in &[
+            (0usize, 0usize, 0usize, 0usize),
+            (64, 0, 1, 0),
+            (128, 0, 2, 0),
+            (192, 0, 3, 0),
+            (256, 1, 0, 0),
+            (2032, 7, 3, 3),
+        ] {
+            let tile_idx = (c * N_BLOCKS) * 16 + (p * 4 + r);
+            let tile = &dst[tile_idx * TILE_BYTES..(tile_idx + 1) * TILE_BYTES];
+            let k = row % 32;
+            let got = dequant_elem(tile, row % ROWS, k);
+            let want = weights[row * COLS + k];
+            assert!(
+                (got - want).abs() <= want.abs() * 0.1 + 1e-3,
+                "row={row} (c={c}, r={r}, p={p}): got={got} want={want}"
+            );
+        }
+
+        // Tail rows >= ROWS_VALID inside final tile of col 7 must be zeroed.
+        let last_tile_idx = 7 * N_BLOCKS * 16 + 15;
+        let last_tile = &dst[last_tile_idx * TILE_BYTES..(last_tile_idx + 1) * TILE_BYTES];
+        for row_in_tile in (ROWS_VALID - 2032)..ROWS {
+            for k in 0..32 {
+                assert_eq!(dequant_elem(last_tile, row_in_tile, k), 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn pack_lfm_head_weights_q4_0_fast_path_multiblock_and_validation_errors() {
+        use crate::gguf::GgufBuilder;
+        use crate::model::transformer;
+        use crate::tensor::DType;
+
+        const N_BLOCKS: usize = 2;
+        const COLS: usize = 2048;
+        const ROWS_VALID: usize = 260;
+        const TILE_BYTES: usize = 4608 * 4;
+        const Q4_ROW_BYTES: usize = (COLS / 32) * 18;
+
+        // Build valid Q4_0 tensor exercising Q4_0 fast path across both k < 1024 and k >= 1024 halves,
+        // multiblock col 0 (b=0 full fast path + b=1 partial MSE tail rows 256..260), and zero tail.
+        let mut q4 = vec![0u8; ROWS_VALID * Q4_ROW_BYTES];
+        for r in 0..ROWS_VALID {
+            for b in 0..(COLS / 32) {
+                let off = r * Q4_ROW_BYTES + b * 18;
+                let scale = half::f16::from_f32(0.05 + ((b % 5) as f32) * 0.01);
+                q4[off..off + 2].copy_from_slice(&scale.to_le_bytes());
+                let pat = if b < 32 { 0x9Au8 } else { 0x7Bu8 };
+                for i in 0..16 {
+                    q4[off + 2 + i] = pat;
+                }
+            }
+        }
+        let gguf_q4 = GgufBuilder::new()
+            .tensor("token_embd.weight", &[COLS, ROWS_VALID], 2, q4)
+            .build();
+        let w_q4 = transformer::resolve_weight(&gguf_q4, "token_embd.weight").unwrap();
+        let mut dst = vec![0x55u8; N_BLOCKS * 8 * 16 * TILE_BYTES];
+        pack_lfm_head_weights(&mut dst, &gguf_q4, &w_q4, N_BLOCKS).expect("Q4_0 multiblock");
+
+        let dequant_q4_elem = |tile: &[u8], row_in_tile: usize, col: usize| -> f32 {
+            let kh = col / 1024;
+            let k_in_half = col % 1024;
+            let lb = k_in_half / 32;
+            let k_in_blk = k_in_half % 32;
+            let h = k_in_blk / 16;
+            let kk = k_in_blk % 16;
+            let tp = kh * (32 * 288);
+            let bp = tp + lb * 256 + h * 128;
+            let e = kk * ROWS + row_in_tile;
+            let byte = tile[bp + e / 2];
+            let nib = if e.is_multiple_of(2) {
+                byte & 0xF
+            } else {
+                byte >> 4
+            };
+            let q = if nib >= 8 { nib as i8 - 16 } else { nib as i8 } as f32;
+            let sp = tp + 32 * 256 + lb * ROWS * 2 + row_in_tile * 2;
+            let scale = f32::from_bits((u16::from_le_bytes([tile[sp], tile[sp + 1]]) as u32) << 16);
+            q * scale
+        };
+
+        // Block 0 (col 0, tile_idx=0): exact Q4_0 nibbles & bf16 scales for both k < 1024 and k >= 1024.
+        let blk0_tile = &dst[..TILE_BYTES];
+        for row_in_tile in [0usize, 7, 15] {
+            for &(b, kk, want_q) in &[
+                (0usize, 0usize, 2.0f32),
+                (0, 16, 1.0),
+                (31, 5, 2.0),
+                (32, 0, 3.0),
+                (32, 16, -1.0),
+                (63, 19, -1.0),
+            ] {
+                let want_scale =
+                    f32::from_bits((f32_to_bf16(0.05 + ((b % 5) as f32) * 0.01) as u32) << 16);
+                let got = dequant_q4_elem(blk0_tile, row_in_tile, b * 32 + kk);
+                let want = want_q * want_scale;
+                assert!(
+                    (got - want).abs() <= 1e-6,
+                    "blk0 row={row_in_tile} col={}: got={got} want={want}",
+                    b * 32 + kk
+                );
+            }
+        }
+
+        // Col 0 block 1 (tile_idx=16): rows 256..260 take MSE partial tail path; rows 260..272 are zeroed.
+        let blk1_tile_idx = 16usize;
+        let blk1_tile = &dst[blk1_tile_idx * TILE_BYTES..(blk1_tile_idx + 1) * TILE_BYTES];
+        for row_in_tile in 0..4 {
+            for &(b, kk, want_q) in &[(1usize, 0usize, 2.0f32), (33, 16, -1.0)] {
+                let want_scale = half::f16::from_f32(0.05 + ((b % 5) as f32) * 0.01).to_f32();
+                let want = want_q * want_scale;
+                let got = dequant_q4_elem(blk1_tile, row_in_tile, b * 32 + kk);
+                assert!(
+                    (got - want).abs() <= want.abs() * 0.25 + 5e-3,
+                    "blk1 tail row={} col={}: got={got} want={want}",
+                    256 + row_in_tile,
+                    b * 32 + kk
+                );
+            }
+        }
+        for row_in_tile in 4..ROWS {
+            for col in [0usize, 16, 1024, 1040, 2032] {
+                assert_eq!(dequant_q4_elem(blk1_tile, row_in_tile, col), 0.0);
+            }
+        }
+
+        // Unused block 0 col 7 must be zeroed.
+        let col7_blk0 = 7 * N_BLOCKS * 16 * TILE_BYTES;
+        assert!(
+            dst[col7_blk0..col7_blk0 + TILE_BYTES]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // Parameter validation errors: n_blocks==0, wref.k!=2048, wref.m==0 / >padded_rows, undersized dst.
+        let err_nb = pack_lfm_head_weights(&mut dst, &gguf_q4, &w_q4, 0).unwrap_err();
+        assert!(err_nb.contains("n_blocks > 0"), "{err_nb}");
+
+        let mut w_bad_k = w_q4.clone();
+        w_bad_k.k = 1024;
+        let err_k = pack_lfm_head_weights(&mut dst, &gguf_q4, &w_bad_k, N_BLOCKS).unwrap_err();
+        assert!(err_k.contains("requires k=2048"), "{err_k}");
+
+        let mut w_zero_m = w_q4.clone();
+        w_zero_m.m = 0;
+        let err_m0 = pack_lfm_head_weights(&mut dst, &gguf_q4, &w_zero_m, N_BLOCKS).unwrap_err();
+        assert!(err_m0.contains("expects 1..="), "{err_m0}");
+
+        let mut w_big_m = w_q4.clone();
+        w_big_m.m = N_BLOCKS * 8 * 256 + 1;
+        let err_m_big = pack_lfm_head_weights(&mut dst, &gguf_q4, &w_big_m, N_BLOCKS).unwrap_err();
+        assert!(err_m_big.contains("expects 1..="), "{err_m_big}");
+
+        let err_dst = pack_lfm_head_weights(&mut dst[..16], &gguf_q4, &w_q4, N_BLOCKS).unwrap_err();
+        assert!(err_dst.contains("buffer too small"), "{err_dst}");
+
+        // Unsupported dtype (I32) must fail upfront cleanly instead of panicking on worker threads.
+        let gguf_i32 = GgufBuilder::new()
+            .tensor(
+                "token_embd.weight",
+                &[COLS, 16],
+                26,
+                vec![0u8; 16 * COLS * 4],
+            )
+            .build();
+        let w_i32 = crate::model::WeightRef::new(
+            gguf_i32.tensors.get("token_embd.weight").unwrap().offset,
+            16 * COLS * 4,
+            DType::I32,
+            16,
+            COLS,
+        );
+        let err_dtype = pack_lfm_head_weights(&mut dst, &gguf_i32, &w_i32, 1).unwrap_err();
+        assert!(err_dtype.contains("unsupported"), "{err_dtype}");
+
+        // Truncated F32 WeightRef size must fail upfront cleanly before dequantize_row_into.
+        let gguf_short = GgufBuilder::new()
+            .tensor(
+                "token_embd.weight",
+                &[COLS, 16],
+                0,
+                vec![0u8; 16 * COLS * 4],
+            )
+            .build();
+        let mut w_short = transformer::resolve_weight(&gguf_short, "token_embd.weight").unwrap();
+        w_short.m = 32; // Claims 32 rows, tensor only holds 16.
+        let err_short = pack_lfm_head_weights(&mut dst, &gguf_short, &w_short, 1).unwrap_err();
+        assert!(err_short.contains("too small"), "{err_short}");
     }
 }

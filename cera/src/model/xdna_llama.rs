@@ -437,6 +437,60 @@ fn npu_decode_on_cpu_from_lookup(lookup: impl FnOnce(&str) -> Option<String>) ->
     false
 }
 
+/// Whether the NPU Q4 LM head is enabled for LFM2/LFM3 decode (`CERA_NPU_LM_HEAD` defaults to
+/// enabled; set to `cpu`, `0`, `false`, `off`, or `no` to keep host Q6_K/CPU logits projection).
+///
+/// Always `true` under `cfg(test)` so an ambient shell variable never reroutes tests; unit tests
+/// exercise `npu_lm_head_enabled_from_lookup` directly.
+pub(crate) fn npu_lm_head_enabled() -> bool {
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(not(test))]
+    {
+        npu_lm_head_enabled_from_lookup(|k| std::env::var(k).ok())
+    }
+}
+
+fn parse_npu_lm_head_value(raw: &str) -> (bool, bool) {
+    let v = raw.trim();
+    if v.is_empty()
+        || v == "1"
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("yes")
+        || v.eq_ignore_ascii_case("npu")
+    {
+        (true, true)
+    } else if v == "0"
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("no")
+        || v.eq_ignore_ascii_case("cpu")
+    {
+        (false, true)
+    } else {
+        (true, false)
+    }
+}
+
+fn npu_lm_head_enabled_from_lookup(lookup: impl FnOnce(&str) -> Option<String>) -> bool {
+    let Some(raw) = lookup("CERA_NPU_LM_HEAD") else {
+        return true;
+    };
+    let (enabled, recognized) = parse_npu_lm_head_value(&raw);
+    if !recognized {
+        tracing::warn!(
+            "ignoring unrecognized CERA_NPU_LM_HEAD={raw:?}; expected 1/true/on/yes/npu or 0/false/off/no/cpu"
+        );
+        eprintln!(
+            "cera::xdna: ignoring unrecognized CERA_NPU_LM_HEAD={raw:?}; expected 1/true/on/yes/npu or 0/false/off/no/cpu"
+        );
+    }
+    enabled
+}
+
 /// Truncation and rollback outcome returned by `PendingHybridCpuKv::discard_for_truncate`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PendingTruncateOutcome {
@@ -6661,5 +6715,47 @@ mod tests {
             stderr.contains("cera::xdna: shift_kv called on model where KV shift is unsupported"),
             "stderr missing xdna_llama shift_kv warning: {stderr:?}"
         );
+    }
+
+    #[test]
+    fn npu_lm_head_enabled_from_lookup_parses_all_variants() {
+        assert!(npu_lm_head_enabled());
+        assert!(npu_lm_head_enabled_from_lookup(|k| {
+            assert_eq!(k, "CERA_NPU_LM_HEAD");
+            None
+        }));
+        for on in ["", "  ", "1", "true", "on", "ON", "yes", "npu", " NPU "] {
+            assert_eq!(
+                parse_npu_lm_head_value(on),
+                (true, true),
+                "{on:?} should parse as recognized enable"
+            );
+            assert!(
+                npu_lm_head_enabled_from_lookup(|_| Some(on.into())),
+                "{on:?} should enable"
+            );
+        }
+        for off in [
+            "0", " 0 ", "false", "FALSE", "False", "off", "NO", "cpu", " CPU ",
+        ] {
+            assert_eq!(
+                parse_npu_lm_head_value(off),
+                (false, true),
+                "{off:?} should parse as recognized disable"
+            );
+            assert!(
+                !npu_lm_head_enabled_from_lookup(|k| {
+                    assert_eq!(k, "CERA_NPU_LM_HEAD");
+                    Some(off.into())
+                }),
+                "{off:?} should disable"
+            );
+        }
+        assert_eq!(
+            parse_npu_lm_head_value("typo"),
+            (true, false),
+            "unrecognized value should report recognized=false with enabled fallback"
+        );
+        assert!(npu_lm_head_enabled_from_lookup(|_| Some("typo".into())));
     }
 }

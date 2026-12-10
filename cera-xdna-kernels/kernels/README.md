@@ -31,13 +31,14 @@ LFM2/LFM2.5-1.2B, and LFM3-1.7B / d1-2B prefill and decode:
   `B=32` `q4prefill_lfm3_conv` / `q4prefill_lfm3_attn` sources remain in `iron/`.)
 - `q4layer_lfm3`: fused `B=1` LFM3 decode layer (`CHUNK_K=1024`) covering
   ShortConv Mode 0 (`insts_lfm3_dec_conv.bin`), causal/SWA Mode 1
-  (`insts_lfm3_dec_attn_c0..c511.bin`), and >8K paged Modes 2–4
+  (`insts_lfm3_dec_attn_c0..c511.bin`), >8K paged Modes 2-4
   (`insts_lfm3_dec_phase_a.bin`, `insts_lfm3_dec_fa_part_c256.bin`,
-  `insts_lfm3_dec_fa_fin_c0..c255.bin`) sharing `q4layer_lfm3.xclbin`
+  `insts_lfm3_dec_fa_fin_c0..c255.bin`), and 64K Q4_0 LM-head Mode 5
+  (`insts_lfm3_dec_head_64k.bin`) sharing `q4layer_lfm3.xclbin`
   (single `SLOT_NORM_0` parameter+RoPE packet, merged `Q+K+V+ATTN_GATE`
   broadcasts, packed 4-chunk `FFN_DOWN` activations, and overlaid `DecState`).
 - `q4prefill_lfm2` / `q4layer_lfm2`: unified LFM2/LFM2.5 prefill (`B=64`,
-  Modes 0/1/5/6) and decode (`B=1`, Modes 0–7) kernels covering ShortConv,
+  Modes 0/1/5/6) and decode (`B=1`, Modes 0-8, including 64K LM-head `insts_lfm2_dec_head_64k.bin`) kernels covering ShortConv,
   SWA/causal attention, and (in `q4layer_lfm2` and `q4prefill_lfm2_ext`) >32K
   paged online-softmax modes (`q4prefill_lfm2.xclbin` + `insts_lfm2_pre_*.bin`,
   `q4layer_lfm2.xclbin` + `insts_lfm2_dec_*.bin` with merged `SLOT_NORM_0`
@@ -64,7 +65,7 @@ full copyright lines and license texts are in `NOTICE.md` (see
 `build_kernels.sh` / `build_lfm2_kernels.sh` (WSL2, pinned mlir-aie v1.4.3 + Peano
 22.0.0.2026090701); refresh the hashes below in the same commit as any artifact change. Instruction binaries are deterministic: their hashes must match this table after a rebuild. The `.xclbin` files embed build metadata and are not bit-deterministic, so their hashes are provenance for the committed files only; the drift check for them is a rebuild plus a passing `xdna_layer_probe` / `xdna_probe` run.
 
-| Artifact | SHA-256 |
+| File | SHA-256 |
 |---|---|
 | `gemm_bf16.xclbin` | `c0a004456a93d232b29c8a5644e3b1c5fe28d7186ebc2658376d7249e9fcca2b` |
 | `insts_gemm_bf16_k1.bin` | `bbe0a11ce4d5e50c888b759f43e36dfd1b1785f3489687eece82d9ff814ed613` |
@@ -184,6 +185,7 @@ full copyright lines and license texts are in `NOTICE.md` (see
 | `insts_lfm2_dec_fa_fin_no_ffn_c8.bin` | `65c54aefa48f67603f4ee74be9334f5ae1fe3434594ac0498904c0133a9de8d4` |
 | `insts_lfm2_dec_fa_fin_no_ffn_c96.bin` | `133852abc7dd10016fa936b979134079df3537b7515a5ca076e0ee8fa53abb4b` |
 | `insts_lfm2_dec_fa_part_c512.bin` | `d206fe8f1a9e2b711e22aa0dac11145b378c0ac9518ddfe0bdf827330c5f521d` |
+| `insts_lfm2_dec_head_64k.bin` | `009a7eb9fb7d3ef28a0278bb4a687fc533d4d87af1d82bf0a8081b88c1a354a9` |
 | `insts_lfm2_dec_phase_a.bin` | `c1063346375cdc374988b0a96291e525c16716162dd42e6a1fe645bffa841800` |
 | `insts_lfm2_pre_attn_c0.bin` | `9dc68719a5a29720901527f2847b1131c4a279d2796dcaa5be1a61dda1507e51` |
 | `insts_lfm2_pre_attn_c1.bin` | `585925504b7506fca30243d77e45da9e7fdae7f28e24d7e91165765809e4bd5b` |
@@ -297,10 +299,10 @@ full copyright lines and license texts are in `NOTICE.md` (see
 | `insts_lfm2_pre_attn_no_ffn_c96.bin` | `fc080e37149b181ac134b59519f79fef8e6fab7ab032501a39be6db766a4225c` |
 | `insts_lfm2_pre_attn_no_ffn_c960.bin` | `a7e5faed0e577d788cfde954ce4730890208ce15d24ab176eaa752b5a184bea6` |
 | `insts_lfm2_pre_attn_no_ffn_c992.bin` | `9faa63c2b8a9441d97af24f0fee8917cba5eb9328ded76a42a3df85e939ed50b` |
-| `insts_lfm2_pre_conv.bin` | `35a02f0cd597c17f978948204b0f9904f719bc7559036a1b62a9b48747155919` |
-| `insts_lfm2_pre_conv_no_ffn.bin` | `152577304d7f85b90dd7a8a57344e9f2165143947d4ca732f1081be54a22d50a` |
-| `insts_lfm2_pre_ext_conv.bin` | `68f89580ecfb72347abc4a774050fdbc74c7fd16028f760c1598f96554a934fb` |
-| `insts_lfm2_pre_ext_conv_no_ffn.bin` | `69ecf560e31a1c75d48f063601bde54919096236096165c64850a96449a18ad6` |
+| `insts_lfm2_pre_conv.bin` | `306ec80d56f94049f1d34455e9ddc2193d9026febf063770ae847a0e580a889a` |
+| `insts_lfm2_pre_conv_no_ffn.bin` | `c75ad058d2d6dca0952f002df4ac72ac06a0a1c8b4e8bfd97c2878e65746d04f` |
+| `insts_lfm2_pre_ext_conv.bin` | `4416821ad7d68e1f1334a4399ff6a88ddb9344548ad203e37a568f0423ca108e` |
+| `insts_lfm2_pre_ext_conv_no_ffn.bin` | `511366a8ca466fd445edbbe40da2af8404091f925fdb4e43112061ade95a705e` |
 | `insts_lfm2_pre_fa_fin_c0.bin` | `6ed5847bb2cd77683631f388dd8598dd3a9131964b184684c3bc948586575c4d` |
 | `insts_lfm2_pre_fa_fin_c1.bin` | `364d20a2d5c36179abc11691d2d292a5d623ab59f9125af9c70c74d1d725ebf5` |
 | `insts_lfm2_pre_fa_fin_c1023.bin` | `49e43a3d344592cecbb38dc81a27c3729f99a36de144eb377448e6e672eb83bb` |
@@ -354,48 +356,49 @@ full copyright lines and license texts are in `NOTICE.md` (see
 | `insts_lfm2_pre_fa_part0_c1024.bin` | `aff32588fcf708125e340d87ad33cec0b2dffcf6f802c68954395eaacae843a8` |
 | `insts_lfm2_pre_fa_part_c1024.bin` | `de1536de4b7d3f06ec3d848c54a2bff90ceaf51dc0286d055edf518f91614c2d` |
 | `insts_lfm2_pre_phase_a.bin` | `3c9d4a3c1f6f0da2d05ed45605379ee79910264a36cd44a8bf3cd1d98a2969fb` |
-| `insts_lfm3_dec_attn_c0.bin` | `dcb48858fa6694a800cc800857f7b4b54f3104619bc992f55fbd55a32f880510` |
-| `insts_lfm3_dec_attn_c1.bin` | `0b1fabd681ce5ee386828cd69dacade039d1cebdb004a88ed2448ab54fd410ea` |
-| `insts_lfm3_dec_attn_c12.bin` | `079c3e66594faf84aa2ab796b754abfb379b307d3c72773513d333aa9b1943f8` |
-| `insts_lfm3_dec_attn_c128.bin` | `0a07d357d1de40b5ad229842841d59c767b4c0aade6e25e7cdabe7545eb984c6` |
-| `insts_lfm3_dec_attn_c136.bin` | `8080cbc607e7f30bc1a7d9a3fe0aba39e0932e121474ac3658ca14cc218f94c8` |
-| `insts_lfm3_dec_attn_c16.bin` | `86294c5ea29f6ea5b4304ca04626753d1a040d9775639440006bd661d32f4976` |
-| `insts_lfm3_dec_attn_c160.bin` | `39eea424674d62e1ed85f5f7e49c362e34547565d296b11538870ad8d661acab` |
-| `insts_lfm3_dec_attn_c192.bin` | `5871ba624d8731342e521244a4f62c6ee2183c723948051321d63a5a8197cac5` |
-| `insts_lfm3_dec_attn_c2.bin` | `9567bbca0c84b1c7145a3a6b61f1365679abedbdb5c03b480fc5dc7e2c766458` |
-| `insts_lfm3_dec_attn_c24.bin` | `607df4c6e188384f337f8fd6a8ff96c1f9d4989c9af843c9fa4221e8cd767b87` |
-| `insts_lfm3_dec_attn_c255.bin` | `46d5e9bb03203e8281872c51437b1e0b3c0b303dee675ccaccb310fbf1933b31` |
-| `insts_lfm3_dec_attn_c256.bin` | `8e1eee89ef95cc8b17d75a171fd1fe2b8a9403c8dd4f63969d34b60aaeedd448` |
-| `insts_lfm3_dec_attn_c264.bin` | `b5b7791951d19404c4d635f1bd0ce625a228aa9d9e368a7bba92ccb03f1cd798` |
-| `insts_lfm3_dec_attn_c288.bin` | `ec0ad9fd2c9699883d83047f25c6404829c2dd4a7c5ee8136e6ba02571c8f295` |
-| `insts_lfm3_dec_attn_c32.bin` | `7ae7f49154045aa46f5f009fa52210f8f1fe47824b6f6a1dcec42e2de97d2440` |
-| `insts_lfm3_dec_attn_c320.bin` | `1542cf759e8aead639d397225c09cbabe509d0ee52039b7aba11a3ea1e3a1fd0` |
-| `insts_lfm3_dec_attn_c384.bin` | `ecd631e9f0304778c201afcc61e16ad354e2a6ba2faae85fcac9292dd54044ab` |
-| `insts_lfm3_dec_attn_c4.bin` | `1220b58567ac64897f0d5735b99211d187db2a33cc25325a40260ebdb65797de` |
-| `insts_lfm3_dec_attn_c448.bin` | `fd8375de02b5690adf184b832d9f885194a1541598bd92f90a85be7a5e776602` |
-| `insts_lfm3_dec_attn_c48.bin` | `aa8548f6360f457b4ee1b36b2c4a5e5712e0295e3daea3ca845a4a8f4575a213` |
-| `insts_lfm3_dec_attn_c511.bin` | `fa9d6a1a295a39da192b0788fca34dcb637876d8cae51b36e10cf22968ad6758` |
-| `insts_lfm3_dec_attn_c64.bin` | `7c9384f945d67e13e69ddd37750096ea244a5d3c3aba385191f5e5a633b19ca7` |
-| `insts_lfm3_dec_attn_c8.bin` | `c15e32ceb203dd7d9ca7b7b28c315f18692c9b90b9aa8c82d72bd094ef82977a` |
-| `insts_lfm3_dec_attn_c96.bin` | `97f83970e1f7bf4642658ed51d40f13256988a34055ee19c34a8db4392c4d8a1` |
-| `insts_lfm3_dec_conv.bin` | `48eaf6d3ba87b874c9062d890481f8a7a10b089d4bb642028d149b7a6f927537` |
-| `insts_lfm3_dec_fa_fin_c0.bin` | `8067bacadb10a7000add6c45e2599ea27a819ffb4fe1b29357f25acbc538f7f5` |
-| `insts_lfm3_dec_fa_fin_c1.bin` | `1e1e60eadfc78a46c241473664e8041b4ed8cb45239430be753f8856d63fa262` |
-| `insts_lfm3_dec_fa_fin_c12.bin` | `a0640b4c1cf8b3e97ee4054043870847e4ca5af90f9b36ba3559f7c4e43812bd` |
-| `insts_lfm3_dec_fa_fin_c128.bin` | `62d8c55ba64cfcd841635add8dfabd0cdea635681d2e76f537043d87b7f7ece0` |
-| `insts_lfm3_dec_fa_fin_c16.bin` | `9e6d13d7048a978057d1b5f5f1847f3d203f1ff97428eec7bcaf9c28b4049701` |
-| `insts_lfm3_dec_fa_fin_c192.bin` | `e185f69cc1df3bf48f7a3a95e32884896f8448b3bd6a9f3f58170ba2122c16e1` |
-| `insts_lfm3_dec_fa_fin_c2.bin` | `a91158625db7d26df92f5f16bbdf3ecd60e1ea65a887dc7932eb7b783dce1299` |
-| `insts_lfm3_dec_fa_fin_c24.bin` | `d583135aa67930d84cf6f15b1633a23977414bbe9415078ccdb2c20032b1390c` |
-| `insts_lfm3_dec_fa_fin_c255.bin` | `f3b8a25770f2fc796e42620f8f988e2547f4f1e9ee8a88abf1fbd76e2f65b2db` |
-| `insts_lfm3_dec_fa_fin_c32.bin` | `5e6fe2914d153b3d4fedc84951ea4255c6fa7f982bc7833823028a5bb340aec1` |
-| `insts_lfm3_dec_fa_fin_c4.bin` | `abd6aa7bbd0cc74b54740e4e4cf7674e0d37ccc139dac48e1550f316f664cedd` |
-| `insts_lfm3_dec_fa_fin_c48.bin` | `cae9ea2168739c8ae14e21a78bb4a4f32ab75aaa70afe393d0947b090f3663d1` |
-| `insts_lfm3_dec_fa_fin_c64.bin` | `e8d79bdd4ab2a766da21da5ec506ff244088eaf4b6d2e874b3a4a9334e328cb2` |
-| `insts_lfm3_dec_fa_fin_c8.bin` | `25abee92989f4ce2a9c75195333a44898117e47011f1472b06bf127db42cbdaf` |
-| `insts_lfm3_dec_fa_fin_c96.bin` | `f6623f5746a10100cfb287ec28c9db86fe67f608e19545a76def0de52eb5bc03` |
-| `insts_lfm3_dec_fa_part_c256.bin` | `54cb6c416be9bd72e82a8d85be00d3624bea69ce2c39ba879e7dd70b605e079e` |
-| `insts_lfm3_dec_phase_a.bin` | `877995d95618f97c6818397bac41a184bcc7b547adc4f5783dd87bd30b5d0353` |
+| `insts_lfm3_dec_attn_c0.bin` | `faf622877654813eb13289759b971d271f0fb05560b6991466a5f6a702bb79a5` |
+| `insts_lfm3_dec_attn_c1.bin` | `38a2890106950dc57ebc085552cab83c9a6f41fc0871f2e9183d4d60b41dc517` |
+| `insts_lfm3_dec_attn_c12.bin` | `266607bef48416dbf5813db92fc9b73db52b5027f67ef3abda4e55b8446d9590` |
+| `insts_lfm3_dec_attn_c128.bin` | `c0216a9fb29e256a7f251af033e4db65b9f46615f5b9b057e010e77ec2e7c5b8` |
+| `insts_lfm3_dec_attn_c136.bin` | `9da2d35e517f85b69e5f80800121ef8ce6fc19e7d78d2122ccda4121d5bb0a0d` |
+| `insts_lfm3_dec_attn_c16.bin` | `d60e9eecef8f559c6c09bdc11d5ab0833d559ad1865be425611fabe65fa5ca3e` |
+| `insts_lfm3_dec_attn_c160.bin` | `a49316177294e76159ae3bd6a4817c822c05e7ae4f41406e34ed84c7950cc9cd` |
+| `insts_lfm3_dec_attn_c192.bin` | `2af03692acbe124090af6701d45306d373561ff099b2d1ed7ab53bbff44e406d` |
+| `insts_lfm3_dec_attn_c2.bin` | `f524a8683b3ea7f77e8a7b2cf058b5a76d3125481787352170f635c59b224b65` |
+| `insts_lfm3_dec_attn_c24.bin` | `db1239ca1f65747b3ccb76ca7080e295f41c54d43314e1d03eefe04e16df7748` |
+| `insts_lfm3_dec_attn_c255.bin` | `9cd777603e722b49e1e459b35e3e71527ed3f1167d258736b85eb3686e468208` |
+| `insts_lfm3_dec_attn_c256.bin` | `9f59acfe516fbdf65ded07a0658686de619dc0f3b8e51254311b1133012be760` |
+| `insts_lfm3_dec_attn_c264.bin` | `837603e3cb1c73b45fa472ed534c2bc4327c4c857a544cdd87aa9c0226b4b5b4` |
+| `insts_lfm3_dec_attn_c288.bin` | `083c778193681e2af674c6df77f183b4270a78b53205db65d1a9d35df575385d` |
+| `insts_lfm3_dec_attn_c32.bin` | `e369300c4eed94e018184a3263e8253a54d380f85390def8f967ce9fa747baf2` |
+| `insts_lfm3_dec_attn_c320.bin` | `d066bc4d76664289b63b3bbd1d53d0d35b3dbda0b86be0eb350ccc524108775b` |
+| `insts_lfm3_dec_attn_c384.bin` | `6c6f26e2851332f3f57e5327272a1ecb20e752b539c2dfe7573f9ac2e5038a35` |
+| `insts_lfm3_dec_attn_c4.bin` | `99d5978ad0024e25c702520414e8b7704b6efb8d3b8f1e240bbad336b5260419` |
+| `insts_lfm3_dec_attn_c448.bin` | `c35191b6622b1dab4864efbb98a53a13cafa0e2c6b5b70d9b0922e2983d2a3f1` |
+| `insts_lfm3_dec_attn_c48.bin` | `4731d94b8c066346f808b0a80523f3d1555f77f9c053265af62f48f02cbe8a43` |
+| `insts_lfm3_dec_attn_c511.bin` | `2c68847ecf0e8ab06646b749a7e10c47b8a10d896a852d538ef3464e4b5ef945` |
+| `insts_lfm3_dec_attn_c64.bin` | `7b88550b4d770bd1f594e0298ecc4627f39329b2b625cc6e15406f33222f9bec` |
+| `insts_lfm3_dec_attn_c8.bin` | `0c5ae2f879d052aea5f1b85dde2d7a95d09bbfddbf0e7ccb69339c3a9f833cc4` |
+| `insts_lfm3_dec_attn_c96.bin` | `73459f3732a76a1a1426ae1bf7d97f12d59e5c1252cab0c1cd8d2de038986cd6` |
+| `insts_lfm3_dec_conv.bin` | `1ca3277386dab36cb7e8e259c32e60fc2d273638fb6c9745a9d2ee654ae52b9a` |
+| `insts_lfm3_dec_fa_fin_c0.bin` | `f07cad16ba433b1d31d474955a13071d295cfbc0f1f09c24310fbcb059d77958` |
+| `insts_lfm3_dec_fa_fin_c1.bin` | `5b5ac91ba65903250fafbaf0c1e6e8d74deda07b9cd2fb3c3b827a0265c5d0ec` |
+| `insts_lfm3_dec_fa_fin_c12.bin` | `35918117f4c067b54385d6ea029fe7e565cbfb31ec193d7d1342b77c3ea02ba1` |
+| `insts_lfm3_dec_fa_fin_c128.bin` | `ea35a72442cb904a53e6b0c05c444ba4af9983281d48dd30d641ea91adcf04f1` |
+| `insts_lfm3_dec_fa_fin_c16.bin` | `0d6edae1bcedcf7f87bcb97c063fa89d6c0b8c37a993d649af17a09f0d75babf` |
+| `insts_lfm3_dec_fa_fin_c192.bin` | `91086ba943188bbd228f97337603d918cf33b8f890d88e4444fd0ea6400749eb` |
+| `insts_lfm3_dec_fa_fin_c2.bin` | `ca069459fb51ae8feb29b631f2f793bf19a5302e15006a47c7c2d09b50bff85b` |
+| `insts_lfm3_dec_fa_fin_c24.bin` | `239e01c65d3aa917c2b0bc8b22737a318ff260815405e9b6ab99e89dd319b11c` |
+| `insts_lfm3_dec_fa_fin_c255.bin` | `e0d715cd639fe6c37d339d5b0d3d72fb1fcd40b29f67e91e7f9fff825bbba87d` |
+| `insts_lfm3_dec_fa_fin_c32.bin` | `2a99fed3e464eb43c9131c3206fe337fe55010840969809f0f0777e0b5f06ecb` |
+| `insts_lfm3_dec_fa_fin_c4.bin` | `26b5995fb7ca05807dc9a2d2b6561c3ac2a0d9991e816ec9451e7415ab79a1f1` |
+| `insts_lfm3_dec_fa_fin_c48.bin` | `32500c4449b25bfeae720704f6ecbf0aee071bdbc3ddc05fc5cfdec66bfe5cc9` |
+| `insts_lfm3_dec_fa_fin_c64.bin` | `6501e26325e80a1a2d5f791d9ebd27cc25868b55ae92f39a0aa856d0fb6d9313` |
+| `insts_lfm3_dec_fa_fin_c8.bin` | `f252e320c6b25c6006d487e508aab20928cca95f4f6fa4e40450123b4f13d64c` |
+| `insts_lfm3_dec_fa_fin_c96.bin` | `a323c620473839c54059fc6eb37387a3677edc0d1183b155c35ac369d0441f43` |
+| `insts_lfm3_dec_fa_part_c256.bin` | `cd76d724deeb8d7f7f52469d4ebdfe00a60962bd85f3f14389587ef32783476f` |
+| `insts_lfm3_dec_head_64k.bin` | `7dae229fdab2224f10f5386a6706422336fc74bab13006e6057f193be3d27dc2` |
+| `insts_lfm3_dec_phase_a.bin` | `b39b7b591de71629fbc1d619f4790508b8a45579e3fe1165c55f91ef95e56478` |
 | `insts_lfm3_pre_attn_c0.bin` | `1d526009b01dc91beba2cd67368da99eb7c2e8e3afd9ccdf39de5c8a5e3b1a6b` |
 | `insts_lfm3_pre_attn_c1.bin` | `2a188a28bf294f77953218a73c8a55a34612a08ec60116346dfac3c5bf553c01` |
 | `insts_lfm3_pre_attn_c12.bin` | `ea8f08d62a0c4c097c853d99205401bc0ed7bbd512b78ea45defe1e7d6fab095` |
@@ -426,7 +429,7 @@ full copyright lines and license texts are in `NOTICE.md` (see
 | `insts_lfm3_pre_bidir_b_c64.bin` | `d5f4649191d28ce520ea138cfe4aa10bf50a446fb73f9bb0c54137919063fa1d` |
 | `insts_lfm3_pre_bidir_b_c8.bin` | `f75042f12f21eff47e7f060120e6d9cc2e69a7210a7252fe3241a1e3cce45751` |
 | `insts_lfm3_pre_bidir_b_c96.bin` | `9bd1fed9a3aa49413f97624183e4774cef0842186700b7440de4d7015a582056` |
-| `insts_lfm3_pre_conv.bin` | `edd961f66dcca35b522c6ba2da8300ed669b663a091f5039958ea25727ca9919` |
+| `insts_lfm3_pre_conv.bin` | `a092ead5ba8890c4de636e02b646ec8204a6cdc87dffab4927a80ece77d859e9` |
 | `insts_lfm3_pre_fa_fin_c0.bin` | `212077a2eabca35be352822533c187f1f12bc822de12c7d3f0a1cf93cb3ccffd` |
 | `insts_lfm3_pre_fa_fin_c1.bin` | `87ec27387ff4bfac3ced842662a067065e354cfc7d227b0fa42171079abacdf6` |
 | `insts_lfm3_pre_fa_fin_c12.bin` | `d6a74addbf5d8e5b4e0723f851a9dcd2769a9dcc08344fad85b34f74f5afd48c` |
@@ -469,14 +472,9 @@ full copyright lines and license texts are in `NOTICE.md` (see
 | `insts_q4prefill_layer_c8.bin` | `06f0fc7aa5ba11e0d88da3d6114a338ba8779ccd6559bc0ff226f70f75633fb5` |
 | `q4head.xclbin` | `21613018d422e10c21072d7580041162b2658c053f371bbf7fafae8cdeddea05` |
 | `q4layer.xclbin` | `21613018d422e10c21072d7580041162b2658c053f371bbf7fafae8cdeddea05` |
-| `q4layer_lfm2.xclbin` | `defa70af1a37e089d77575515a6306e8360447843062ccfc3a270d78750e74f6` |
-| `q4layer_lfm3.xclbin` | `7771cf38da8e8affba51dfca356ec87ca4b924a9dd0d096b2dc33230b1f4b905` |
+| `q4layer_lfm2.xclbin` | `30c4332d105122413a31601a5263cb473f27ae01fdd9a037eef1694491fe6176` |
+| `q4layer_lfm3.xclbin` | `e1b3ba80c49fec860ffb2e627fa8bb08f9fd1ef1c4331428398e062d92c32711` |
 | `q4prefill_layer.xclbin` | `f5430e023ddc61af7b64aa2686a717a9ac7a21694ab3e352e617b2fa3bd24051` |
 | `q4prefill_lfm2.xclbin` | `56c54db77c245fe4e4297e6300a2ed83ffac09da0ba57d4e6a828614f786938d` |
 | `q4prefill_lfm2_ext.xclbin` | `b2f198c62dca1e68afd2f4b85ea7913b230fde289e1a55b3a72653f1b49f1693` |
 | `q4prefill_lfm3.xclbin` | `6a1bdf6e34d67cef91ea238bc91beb3560196f78edb98c22e6defeae94978385` |
-
-Weight and activation formats are the decision record's
-(`docs/XDNA_PHASE0_RESULTS.md` section 4): signed int4 weights (Q4_0's
-`q - 8`), one bf16 scale per 32-weight block per row, blocks-then-scales
-tile layout, Q8_0-style int8 activations quantized on the core.

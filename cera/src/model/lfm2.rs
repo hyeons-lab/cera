@@ -14,7 +14,7 @@ use crate::model::{BlockType, Model, ModelConfig, ScalarMultipliers};
 // directly too, but they now ask `transformer::batched_gemm_supports`, which takes
 // the dtype as a parameter — so on x86_64 + `blas` this import became unused. Gate
 // it to where it is actually referenced.
-#[cfg(any(target_arch = "aarch64", feature = "xdna"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", feature = "xdna"))]
 use crate::tensor::DType;
 use crate::time::{Duration, Instant};
 use crate::turboquant;
@@ -440,6 +440,11 @@ pub struct LfmModel {
     /// (a checkpoint converted with an explicit `lm_head` does, even when it equals
     /// the embedding); otherwise the tied embedding.
     logits_ref: WeightRef,
+    /// Lazily repacked copy of `logits_ref` for batched verify projections on
+    /// models loaded with `RepackScope::None` (e.g. XDNA NPU models). Zero cost
+    /// when batched logit projection is never called.
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
+    logits_repacked: std::sync::OnceLock<WeightRef>,
     layer_refs: Vec<LayerWeightRefs>,
     /// `Some` only for the `lfm3` architecture.
     lfm3: Option<Lfm3Extras>,
@@ -1563,6 +1568,8 @@ impl LfmModel {
             conv_weights_transposed,
             embd_ref,
             logits_ref,
+            #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
+            logits_repacked: std::sync::OnceLock::new(),
             layer_refs,
             lfm3,
             model_id,
@@ -1967,6 +1974,7 @@ impl LfmModel {
         moe: &MoeFfnRefs,
         hidden_size: usize,
         ffn_input: &[f32],
+        prequantized_in_scratch: bool,
         state: &mut InferenceState,
     ) {
         let ff = moe.expert_ff_len;
@@ -1975,6 +1983,21 @@ impl LfmModel {
         // it mutably. Same shape as `transformer::forward_ffn_block`.
         let lora = state.lora.clone();
         self.route_experts(layer, moe, lora.as_deref(), ffn_input, state);
+
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        if hidden_size.is_multiple_of(32) {
+            if !prequantized_in_scratch {
+                Self::quantize_to_scratch(ffn_input, state);
+            } else {
+                assert!(
+                    state.scratch.q8_scales.len() >= hidden_size / 32
+                        && state.scratch.q8_quants.len() >= hidden_size,
+                    "forward_moe_ffn: prequantized scratch buffers too small for hidden_size={hidden_size}"
+                );
+            }
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let _ = prequantized_in_scratch;
 
         state.scratch.moe_expert_out.resize(hidden_size, 0.0);
         state.scratch.out[..hidden_size].fill(0.0);
@@ -2007,7 +2030,29 @@ impl LfmModel {
                         false
                     }
                 }
-                #[cfg(not(target_arch = "aarch64"))]
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if hidden_size.is_multiple_of(32) {
+                        self.gemv_preq(
+                            &moe.gate[expert],
+                            ffn_input,
+                            &state.scratch.q8_scales,
+                            &state.scratch.q8_quants,
+                            &mut state.scratch.gate[..ff],
+                        );
+                        self.gemv_preq(
+                            &moe.up[expert],
+                            ffn_input,
+                            &state.scratch.q8_scales,
+                            &state.scratch.q8_quants,
+                            &mut state.scratch.up[..ff],
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 {
                     false
                 }
@@ -2085,7 +2130,31 @@ impl LfmModel {
                         false
                     }
                 }
-                #[cfg(not(target_arch = "aarch64"))]
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if !matches!(
+                        moe.down[expert].dtype,
+                        DType::F32 | DType::F16 | DType::BF16
+                    ) && ff.is_multiple_of(32)
+                    {
+                        transformer::quantize_to_scratch_bufs(
+                            &state.scratch.gate[..ff],
+                            &mut state.scratch.q8_scales_down,
+                            &mut state.scratch.q8_quants_down,
+                        );
+                        self.gemv_preq(
+                            &moe.down[expert],
+                            &state.scratch.gate[..ff],
+                            &state.scratch.q8_scales_down,
+                            &state.scratch.q8_quants_down,
+                            &mut state.scratch.moe_expert_out[..hidden_size],
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 {
                     false
                 }
@@ -2152,10 +2221,10 @@ impl LfmModel {
             for j in 0..n {
                 (0..hs).for_each(|i| col[i] = ffn_input[j * hs + i]);
 
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                 Self::quantize_to_scratch(col, state);
 
-                self.forward_moe_ffn(layer, moe, hs, col, state);
+                self.forward_moe_ffn(layer, moe, hs, col, true, state);
 
                 (0..hs).for_each(|i| ffn_out[j * hs + i] = state.scratch.out[i]);
             }
@@ -2574,7 +2643,7 @@ impl LfmModel {
     }
 
     /// GEMV with pre-quantized Q8_0 input (shared `transformer::gemv_preq`).
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn gemv_preq(&self, wref: &WeightRef, x_f32: &[f32], q8s: &[f32], q8q: &[i8], y: &mut [f32]) {
         transformer::gemv_preq(&self.gguf, wref, x_f32, q8s, q8q, y);
     }
@@ -2586,7 +2655,7 @@ impl LfmModel {
 
     /// Quantize x to Q8_0 into scratch buffers (shared
     /// `transformer::quantize_to_scratch`).
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn quantize_to_scratch(x: &[f32], state: &mut InferenceState) {
         transformer::quantize_to_scratch(x, state);
     }
@@ -2877,10 +2946,13 @@ impl LfmModel {
                     cfg.intermediate_size,
                     &ffn_input[..hs],
                     transformer::FfnActivation::Swiglu,
+                    true,
                     state,
                 );
             }
-            FfnRefs::Moe(moe) => self.forward_moe_ffn(layer, moe, hs, &ffn_input[..hs], state),
+            FfnRefs::Moe(moe) => {
+                self.forward_moe_ffn(layer, moe, hs, &ffn_input[..hs], true, state)
+            }
         }
         if let Some(norm_w) = self.xdna_lfm3_post_ffn_norm(layer) {
             cpu::rmsnorm(&mut state.scratch.out[..hs], norm_w, cfg.rms_norm_eps);
@@ -3949,7 +4021,7 @@ impl LfmModel {
 
         // in_proj: hidden → 3*hidden (uses pre-quantized Q8_0 data when available)
         let proj = &mut state.scratch.conv_proj[..3 * hidden_size];
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         self.gemv_preq(
             in_proj,
             hidden,
@@ -3957,7 +4029,7 @@ impl LfmModel {
             &state.scratch.q8_quants,
             proj,
         );
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         self.gemv(in_proj, hidden, proj);
 
         // LoRA on the conv in_proj — `proj += scale·B·(A·hidden)`, applied to the
@@ -4079,7 +4151,7 @@ impl LfmModel {
         }
 
         // out_proj: hidden → hidden, write result into out_buf
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         {
             transformer::quantize_to_scratch_bufs(
                 conv_scratch,
@@ -4094,7 +4166,7 @@ impl LfmModel {
                 &mut state.scratch.out[..hidden_size],
             );
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         self.gemv(
             out_proj,
             conv_scratch,
@@ -4299,7 +4371,31 @@ impl LfmModel {
                 }
             }
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.gemv_preq(
+                refs.attn_q.as_ref().unwrap(),
+                hidden,
+                &state.scratch.q8_scales,
+                &state.scratch.q8_quants,
+                q,
+            );
+            self.gemv_preq(
+                refs.attn_k.as_ref().unwrap(),
+                hidden,
+                &state.scratch.q8_scales,
+                &state.scratch.q8_quants,
+                k,
+            );
+            self.gemv_preq(
+                refs.attn_v.as_ref().unwrap(),
+                hidden,
+                &state.scratch.q8_scales,
+                &state.scratch.q8_quants,
+                v,
+            );
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             self.gemv(refs.attn_q.as_ref().unwrap(), hidden, q);
             self.gemv(refs.attn_k.as_ref().unwrap(), hidden, k);
@@ -4320,7 +4416,7 @@ impl LfmModel {
         let mut gate_buf = [0.0f32; MAX_LFM3_HEADS];
         let gate = lfm3_attn.map(|a| {
             let gate = &mut gate_buf[..cfg.n_heads];
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             self.gemv_preq(
                 &a.gate,
                 hidden,
@@ -4328,7 +4424,7 @@ impl LfmModel {
                 &state.scratch.q8_quants,
                 gate,
             );
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             self.gemv(&a.gate, hidden, gate);
             cpu::sigmoid_inplace(gate);
             Self::dump_node("model.layers.{}.self_attn.gate", layer, gate);
@@ -4612,29 +4708,38 @@ impl LfmModel {
         }
 
         // Output projection
-        #[cfg(target_arch = "aarch64")]
-        {
-            transformer::quantize_to_scratch_bufs(
-                &state.scratch.attn_out[..q_dim],
-                &mut state.scratch.q8_scales,
-                &mut state.scratch.q8_quants,
-            );
-            self.gemv_preq(
-                refs.attn_output.as_ref().unwrap(),
-                &state.scratch.attn_out[..q_dim],
-                &state.scratch.q8_scales,
-                &state.scratch.q8_quants,
-                &mut state.scratch.out[..cfg.hidden_size],
-            );
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
+        let attn_out_ref = refs.attn_output.as_ref().unwrap();
+        let used_preq = {
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            {
+                if !matches!(attn_out_ref.dtype, DType::F32 | DType::F16 | DType::BF16)
+                    && q_dim.is_multiple_of(32)
+                {
+                    transformer::quantize_to_scratch_bufs(
+                        &state.scratch.attn_out[..q_dim],
+                        &mut state.scratch.q8_scales_down,
+                        &mut state.scratch.q8_quants_down,
+                    );
+                    self.gemv_preq(
+                        attn_out_ref,
+                        &state.scratch.attn_out[..q_dim],
+                        &state.scratch.q8_scales_down,
+                        &state.scratch.q8_quants_down,
+                        &mut state.scratch.out[..cfg.hidden_size],
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                false
+            }
+        };
+        if !used_preq {
             let out = &mut state.scratch.out[..cfg.hidden_size];
-            self.gemv(
-                refs.attn_output.as_ref().unwrap(),
-                &state.scratch.attn_out[..q_dim],
-                out,
-            );
+            self.gemv(attn_out_ref, &state.scratch.attn_out[..q_dim], out);
         }
         // LoRA on the output projection (input = the attention output).
         if let Some(lora) = &lora
@@ -5209,10 +5314,11 @@ impl LfmModel {
                         cfg.intermediate_size,
                         &ffn_input,
                         transformer::FfnActivation::Swiglu,
+                        true,
                         state,
                     );
                 }
-                FfnRefs::Moe(moe) => self.forward_moe_ffn(i, moe, hs, &ffn_input, state),
+                FfnRefs::Moe(moe) => self.forward_moe_ffn(i, moe, hs, &ffn_input, true, state),
             }
             if let Some(t) = t3 {
                 t_ffn += t.elapsed();
@@ -7527,7 +7633,7 @@ impl LfmModel {
                     self.ensure_layer_decode_scratch(state);
                     for j in 0..n {
                         col.copy_from_slice(&normed[j * hs..(j + 1) * hs]);
-                        #[cfg(target_arch = "aarch64")]
+                        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                         Self::quantize_to_scratch(col, state);
 
                         if is_conv {
@@ -7791,6 +7897,24 @@ impl LfmModel {
         self.project_logits_to_scratch(&last_hidden, state).to_vec()
     }
 
+    #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
+    fn batched_logits_ref(&self) -> &WeightRef {
+        if self.logits_ref.repacked.is_some() {
+            &self.logits_ref
+        } else {
+            self.logits_repacked.get_or_init(|| {
+                WeightRef::new(
+                    self.logits_ref.start,
+                    self.logits_ref.size,
+                    self.logits_ref.dtype,
+                    self.logits_ref.m,
+                    self.logits_ref.k,
+                )
+                .with_repack_if(&self.gguf, true)
+            })
+        }
+    }
+
     /// Batched projection of post-RMSnorm row-major activations `[n × hs]`
     /// against `token_embd.weight`, yielding row-major `[n × vocab_size]` logits.
     /// Returns `None` if the embedding weight dtype isn't supported by batched
@@ -7805,28 +7929,177 @@ impl LfmModel {
             return None;
         }
 
-        let mut b_scales = vec![0.0f32; n * (hs / 32)];
-        let mut b_quants = vec![0i8; n * hs];
+        let b_scales_len = n
+            .checked_mul(hs / 32)
+            .expect("project_logits_batched: b_scales size overflow");
+        let b_quants_len = n
+            .checked_mul(hs)
+            .expect("project_logits_batched: b_quants size overflow");
+        let mut b_scales = vec![0.0f32; b_scales_len];
+        let mut b_quants = vec![0i8; b_quants_len];
         transformer::quantize_rows(normed_hidden, hs, n, &mut b_scales, &mut b_quants);
 
-        let rows = self.logits_ref.m;
-        let mut out = vec![0.0f32; rows * n];
-        if !transformer::gemm_preq(
-            &self.gguf,
-            &self.logits_ref,
-            &b_scales,
-            &b_quants,
-            &mut out,
-            rows,
-            n,
-            hs,
+        let wref = self.batched_logits_ref();
+        let rows = wref.m;
+        let logits_len = n
+            .checked_mul(vocab)
+            .expect("project_logits_batched: logits size overflow");
+        if rows == vocab {
+            let mut logits = vec![0.0f32; logits_len];
+            if !transformer::gemm_preq_rowmajor(
+                &self.gguf,
+                wref,
+                &b_scales,
+                &b_quants,
+                &mut logits,
+                n,
+                rows,
+                hs,
+            ) {
+                return None;
+            }
+            return Some(logits);
+        }
+
+        let out_len = n
+            .checked_mul(rows)
+            .expect("project_logits_batched: out size overflow");
+        let mut out = vec![0.0f32; out_len];
+        if !transformer::gemm_preq_rowmajor(
+            &self.gguf, wref, &b_scales, &b_quants, &mut out, n, rows, hs,
         ) {
             return None;
         }
 
-        let mut logits = vec![0.0f32; n * vocab];
-        transformer::gemm_out_to_rows(&out, rows, n, vocab, &mut logits);
+        let mut logits = vec![0.0f32; logits_len];
+        for j in 0..n {
+            logits[j * vocab..(j + 1) * vocab].copy_from_slice(&out[j * rows..j * rows + vocab]);
+        }
         Some(logits)
+    }
+
+    /// Apply final RMSNorm in place across `n` hidden rows and project logits for every position.
+    pub(crate) fn project_all_logits_from_hidden(
+        &self,
+        hidden: &mut [f32],
+        n: usize,
+        state: &mut InferenceState,
+    ) -> Vec<f32> {
+        if n == 0 {
+            assert!(
+                hidden.is_empty(),
+                "project_all_logits_from_hidden: non-empty hidden for n=0"
+            );
+            return Vec::new();
+        }
+        let cfg = &self.config;
+        let hs = cfg.hidden_size;
+        let vocab = cfg.vocab_size;
+        let expected_hidden = n
+            .checked_mul(hs)
+            .expect("project_all_logits_from_hidden: hidden size overflow");
+        assert_eq!(
+            hidden.len(),
+            expected_hidden,
+            "project_all_logits_from_hidden: hidden length mismatch"
+        );
+        for j in 0..n {
+            cpu::rmsnorm(
+                &mut hidden[j * hs..(j + 1) * hs],
+                &self.output_norm_weight,
+                cfg.rms_norm_eps,
+            );
+        }
+
+        #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
+        if let Some(logits) = self.project_logits_batched(hidden, n) {
+            return logits;
+        }
+
+        let all_logits_len = n
+            .checked_mul(vocab)
+            .expect("project_all_logits_from_hidden: logits size overflow");
+        let mut all_logits = vec![0.0f32; all_logits_len];
+        for j in 0..n {
+            let tok_h = &hidden[j * hs..(j + 1) * hs];
+            let proj = self.project_logits_to_scratch(tok_h, state);
+            all_logits[j * vocab..(j + 1) * vocab].copy_from_slice(proj);
+        }
+        all_logits
+    }
+
+    /// Two-stage speculative verification from pre-computed `[1 + draft.len(), hidden_size]`
+    /// layer outputs: projects the first 4 rows first and exits early on any mismatch
+    /// before projecting rows `4..1 + draft.len()`.
+    #[cfg(feature = "xdna")]
+    pub(crate) fn verify_draft_from_all_hidden(
+        &self,
+        all_hidden: &mut [f32],
+        draft: &[u32],
+        banned_tokens: &[u32],
+        state: &mut InferenceState,
+        profile_label: Option<&str>,
+    ) -> (Vec<u32>, Vec<f32>) {
+        const STAGE1: usize = 4;
+        let cfg = &self.config;
+        let hs = cfg.hidden_size;
+        let vocab = cfg.vocab_size;
+        let total = 1 + draft.len();
+        let expected_hidden = total
+            .checked_mul(hs)
+            .expect("verify_draft_from_all_hidden: hidden size overflow");
+        assert_eq!(
+            all_hidden.len(),
+            expected_hidden,
+            "verify_draft_from_all_hidden: all_hidden length mismatch"
+        );
+        let stage1 = STAGE1.min(draft.len());
+        let stage1_elems = stage1 * hs;
+        let t0 = profile_label.map(|_| crate::time::Instant::now());
+
+        let mut stage1_logits =
+            self.project_all_logits_from_hidden(&mut all_hidden[..stage1_elems], stage1, state);
+        for (j, &q) in draft[..stage1].iter().enumerate() {
+            let row = &mut stage1_logits[j * vocab..(j + 1) * vocab];
+            if crate::spec::argmax_with_ban(row, banned_tokens) != q {
+                if let (Some(label), Some(t)) = (profile_label, t0) {
+                    eprintln!(
+                        "{label} spec_head n={total} stage1={stage1} early_exit@{j} head={:.0}us",
+                        t.elapsed().as_secs_f64() * 1e6
+                    );
+                }
+                return (draft[..j].to_vec(), row.to_vec());
+            }
+        }
+
+        let rem = total - stage1;
+        let mut stage2_logits =
+            self.project_all_logits_from_hidden(&mut all_hidden[stage1_elems..], rem, state);
+        for (idx, &q) in draft[stage1..].iter().enumerate() {
+            let row = &mut stage2_logits[idx * vocab..(idx + 1) * vocab];
+            if crate::spec::argmax_with_ban(row, banned_tokens) != q {
+                if let (Some(label), Some(t)) = (profile_label, t0) {
+                    eprintln!(
+                        "{label} spec_head n={total} stage2={rem} reject@{} head={:.0}us",
+                        stage1 + idx,
+                        t.elapsed().as_secs_f64() * 1e6
+                    );
+                }
+                return (draft[..stage1 + idx].to_vec(), row.to_vec());
+            }
+        }
+
+        let follow_idx = draft.len() - stage1;
+        if let (Some(label), Some(t)) = (profile_label, t0) {
+            eprintln!(
+                "{label} spec_head n={total} stage2={rem} accept_all head={:.0}us",
+                t.elapsed().as_secs_f64() * 1e6
+            );
+        }
+        (
+            draft.to_vec(),
+            stage2_logits[follow_idx * vocab..(follow_idx + 1) * vocab].to_vec(),
+        )
     }
 
     /// Run the prefill layer loop and project logits for ALL n tokens.
@@ -7837,30 +8110,8 @@ impl LfmModel {
         start_pos: usize,
         state: &mut InferenceState,
     ) -> Vec<f32> {
-        let cfg = &self.config;
-        let hs = cfg.hidden_size;
         self.prefill_layers_loop(&mut hidden, n, start_pos, state);
-
-        for j in 0..n {
-            cpu::rmsnorm(
-                &mut hidden[j * hs..(j + 1) * hs],
-                &self.output_norm_weight,
-                cfg.rms_norm_eps,
-            );
-        }
-
-        #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
-        if let Some(logits) = self.project_logits_batched(&hidden, n) {
-            return logits;
-        }
-
-        let mut all_logits = vec![0.0f32; n * cfg.vocab_size];
-        for j in 0..n {
-            let tok_h = &hidden[j * hs..(j + 1) * hs];
-            let proj = self.project_logits_to_scratch(tok_h, state);
-            all_logits[j * cfg.vocab_size..(j + 1) * cfg.vocab_size].copy_from_slice(proj);
-        }
-        all_logits
+        self.project_all_logits_from_hidden(&mut hidden, n, state)
     }
 
     /// Validate that `state` matches `self.config` (layer count, variants,
@@ -9305,9 +9556,9 @@ mod moe_prefill_identity_tests {
             let mut want = vec![0.0f32; n * hs];
             (0..n).for_each(|j| {
                 col.copy_from_slice(&ffn_input[j * hs..(j + 1) * hs]);
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                 LfmModel::quantize_to_scratch(&col, &mut state);
-                model.forward_moe_ffn(layer, moe, hs, &col, &mut state);
+                model.forward_moe_ffn(layer, moe, hs, &col, true, &mut state);
                 want[j * hs..(j + 1) * hs].copy_from_slice(&state.scratch.out[..hs]);
             });
 
@@ -10541,9 +10792,9 @@ pub(crate) mod bidirectional_float_tests {
                     }
                     dec_state.scratch.moe_selected = sel;
                 } else {
-                    #[cfg(target_arch = "aarch64")]
+                    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                     LfmModel::quantize_to_scratch(x, &mut dec_state);
-                    model.forward_moe_ffn(1, moe, MOE_HS, x, &mut dec_state);
+                    model.forward_moe_ffn(1, moe, MOE_HS, x, true, &mut dec_state);
                 }
                 want[j * MOE_HS..(j + 1) * MOE_HS]
                     .copy_from_slice(&dec_state.scratch.out[..MOE_HS]);
@@ -10962,6 +11213,121 @@ mod padded_vocab_tests {
         let model = tiny_padded_vocab_lfm2_model(8, 16);
         let mut state = InferenceState::from_config(model.config()).unwrap();
         let _ = model.forward_embedding(&[8], 0, &mut state);
+    }
+
+    #[test]
+    fn no_repack_batched_logits_lazily_repacks_and_matches_per_row() {
+        const HS: usize = 32;
+        const INTER: usize = 64;
+
+        for (logical_vocab, rows) in [(32usize, 32usize), (24usize, 32usize)] {
+            let n_blocks = rows * (HS / 32);
+            let mut embd_q4 = Vec::with_capacity(n_blocks * 18);
+            for b in 0..n_blocks {
+                let scale = half::f16::from_f32(0.05 + ((b % 7) as f32) * 0.01);
+                embd_q4.extend_from_slice(&scale.to_le_bytes());
+                for j in 0..16 {
+                    let lo = ((b * 3 + j) % 15) as u8;
+                    let hi = ((b * 5 + j + 2) % 15) as u8;
+                    embd_q4.push(lo | (hi << 4));
+                }
+            }
+
+            let b = crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "lfm2")
+                .kv_u32("lfm2.block_count", 1)
+                .kv_u32("lfm2.embedding_length", HS as u32)
+                .kv_u32("lfm2.feed_forward_length", INTER as u32)
+                .kv_u32("lfm2.attention.head_count", 4)
+                .kv_i32_array("lfm2.attention.head_count_kv", vec![0])
+                .kv_u32("lfm2.shortconv.l_cache", 3)
+                .kv_f32("lfm2.attention.layer_norm_rms_epsilon", 1e-5)
+                .kv_f32("lfm2.rope.freq_base", 10_000.0)
+                .kv_u32("lfm2.context_length", 32)
+                .kv_u32("lfm2.vocab_size", logical_vocab as u32)
+                .tensor("token_embd.weight", &[HS, rows], 2, embd_q4)
+                .tensor_f32("token_embd_norm.weight", &[HS], &[1.0f32; HS])
+                .tensor_f32("blk.0.attn_norm.weight", &[HS], &[1.0f32; HS])
+                .tensor_f32("blk.0.ffn_norm.weight", &[HS], &[1.0f32; HS])
+                .tensor_f32(
+                    "blk.0.shortconv.in_proj.weight",
+                    &[HS, 3 * HS],
+                    &vec![0.01f32; 3 * HS * HS],
+                )
+                .tensor_f32(
+                    "blk.0.shortconv.out_proj.weight",
+                    &[HS, HS],
+                    &vec![0.01f32; HS * HS],
+                )
+                .tensor_f32(
+                    "blk.0.shortconv.conv.weight",
+                    &[3, HS],
+                    &vec![0.1f32; 3 * HS],
+                )
+                .tensor_f32(
+                    "blk.0.ffn_gate.weight",
+                    &[HS, INTER],
+                    &vec![0.01f32; HS * INTER],
+                )
+                .tensor_f32(
+                    "blk.0.ffn_up.weight",
+                    &[HS, INTER],
+                    &vec![0.01f32; HS * INTER],
+                )
+                .tensor_f32(
+                    "blk.0.ffn_down.weight",
+                    &[INTER, HS],
+                    &vec![0.01f32; INTER * HS],
+                );
+
+            let model = LfmModel::from_gguf_no_repack(b.build(), 32).unwrap();
+            #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
+            assert!(
+                model.logits_repacked.get().is_none(),
+                "logits_repacked must stay unpopulated until batched projection runs"
+            );
+
+            let n = 4usize;
+            let raw_hidden: Vec<f32> = (0..n * HS)
+                .map(|i| ((i * 11) % 23) as f32 * 0.05 - 0.55)
+                .collect();
+
+            let mut ref_state = InferenceState::from_config(model.config()).unwrap();
+            let mut ref_logits = Vec::with_capacity(n * logical_vocab);
+            for j in 0..n {
+                let mut h = raw_hidden[j * HS..(j + 1) * HS].to_vec();
+                cpu::rmsnorm(&mut h, &model.output_norm_weight, model.config.rms_norm_eps);
+                ref_logits.extend_from_slice(model.project_logits_to_scratch(&h, &mut ref_state));
+            }
+
+            let mut batched_hidden = raw_hidden.clone();
+            let mut batched_state = InferenceState::from_config(model.config()).unwrap();
+            let batched_logits =
+                model.project_all_logits_from_hidden(&mut batched_hidden, n, &mut batched_state);
+            assert_eq!(batched_logits.len(), n * logical_vocab);
+
+            #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
+            if transformer::batched_gemm_supports(model.logits_ref.dtype, HS) {
+                assert!(
+                    model.logits_repacked.get().is_some(),
+                    "logits_repacked must populate on batched projection"
+                );
+            }
+
+            for j in 0..n {
+                let a = &ref_logits[j * logical_vocab..(j + 1) * logical_vocab];
+                let b = &batched_logits[j * logical_vocab..(j + 1) * logical_vocab];
+                let max_diff = a
+                    .iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 0.05,
+                    "row {j} (vocab={logical_vocab}, rows={rows}) max_diff={max_diff} exceeded 0.05"
+                );
+            }
+        }
     }
 
     fn panic_msg(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -11571,9 +11937,9 @@ mod padded_vocab_tests {
             }
 
             let mut st_got = InferenceState::from_config(model.config()).unwrap();
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             LfmModel::quantize_to_scratch(&x, &mut st_got);
-            model.forward_moe_ffn(0, moe, HS_K, &x, &mut st_got);
+            model.forward_moe_ffn(0, moe, HS_K, &x, true, &mut st_got);
 
             for i in 0..HS_K {
                 let diff = (st_got.scratch.out[i] - st_ref.scratch.out[i]).abs();
@@ -12379,5 +12745,93 @@ mod padded_vocab_tests {
         ));
         let got_lora = model.forward_prefill(&tokens, 0, &mut st_lora);
         assert_eq!(got_lora, want);
+    }
+
+    #[cfg(feature = "xdna")]
+    #[test]
+    fn xdna_verify_draft_from_all_hidden_covers_stages_bans_and_length_assert() {
+        let model = tiny_padded_vocab_lfm2_model(16, 16);
+        let cfg = model.config();
+        let hs = cfg.hidden_size;
+        let vocab = cfg.vocab_size;
+        let mut state = InferenceState::from_config(cfg).unwrap();
+
+        let make_hidden = |rows: usize, seed: f32| -> Vec<f32> {
+            (0..rows * hs)
+                .map(|idx| ((idx % 13) as f32 - 6.0) * 0.1 + seed)
+                .collect()
+        };
+
+        // 1. Compute reference argmax predictions for 6 rows via `project_all_logits_from_hidden`.
+        let mut ref_hidden = make_hidden(6, 0.25);
+        let ref_logits = model.project_all_logits_from_hidden(&mut ref_hidden, 6, &mut state);
+        let top_toks: Vec<u32> = (0..6)
+            .map(|r| crate::sampler::argmax(&ref_logits[r * vocab..(r + 1) * vocab]))
+            .collect();
+
+        // 2. Accept all 5 draft tokens when every row matches predicted argmax.
+        let mut h_accept = make_hidden(6, 0.25);
+        let (acc_all, follow_all) = model.verify_draft_from_all_hidden(
+            &mut h_accept,
+            &top_toks[..5],
+            &[],
+            &mut state,
+            Some("test-lfm2"),
+        );
+        assert_eq!(acc_all, top_toks[..5]);
+        assert_eq!(follow_all, ref_logits[5 * vocab..6 * vocab]);
+
+        // 3. Stage-2 reject at index 4 (past STAGE1=4): draft[4] disagrees -> accepts first 4.
+        let mut bad_stage2 = top_toks[..5].to_vec();
+        bad_stage2[4] = (bad_stage2[4] + 1) % vocab as u32;
+        let mut h_stage2 = make_hidden(6, 0.25);
+        let (acc_s2, follow_s2) =
+            model.verify_draft_from_all_hidden(&mut h_stage2, &bad_stage2, &[], &mut state, None);
+        assert_eq!(acc_s2, top_toks[..4]);
+        assert_eq!(follow_s2, ref_logits[4 * vocab..5 * vocab]);
+
+        // 4. Banned token at row 0 flips argmax_with_ban away from draft[0] -> early exit @0,
+        // leaving unconsumed rows (row 4..6) un-normed.
+        let mut h_ban = make_hidden(6, 0.25);
+        let h_ban_orig_tail = h_ban[4 * hs..].to_vec();
+        let (acc_ban, follow_ban) = model.verify_draft_from_all_hidden(
+            &mut h_ban,
+            &top_toks[..5],
+            &[top_toks[0]],
+            &mut state,
+            None,
+        );
+        assert!(acc_ban.is_empty());
+        assert_eq!(follow_ban, ref_logits[..vocab]);
+        assert_eq!(
+            h_ban[4 * hs..],
+            h_ban_orig_tail,
+            "rows >= n_rows_done must stay untouched after early stage-1 rejection"
+        );
+        let mut banned_row = follow_ban.clone();
+        assert_ne!(
+            crate::spec::argmax_with_ban(&mut banned_row, &[top_toks[0]]),
+            top_toks[0]
+        );
+
+        // 4b. Single-stage short draft (`draft.len() <= 4`) exercises STAGE1-only path.
+        let mut h_short = make_hidden(4, 0.25);
+        let (acc_short, follow_short) =
+            model.verify_draft_from_all_hidden(&mut h_short, &top_toks[..3], &[], &mut state, None);
+        assert_eq!(acc_short, top_toks[..3]);
+        assert_eq!(follow_short, ref_logits[3 * vocab..4 * vocab]);
+
+        // 5. Release-enforced length assertion rejects mismatched `all_hidden` slice.
+        let bad_len = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut h_bad = vec![0.0f32; 7 * hs];
+            let _ = model.verify_draft_from_all_hidden(
+                &mut h_bad,
+                &top_toks[..5],
+                &[],
+                &mut state,
+                None,
+            );
+        }));
+        assert!(bad_len.is_err());
     }
 }

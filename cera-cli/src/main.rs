@@ -557,6 +557,10 @@ enum Command {
         /// Speculative decoding proposal length (default: 6).
         #[arg(long = "spec-k", default_value_t = 6, value_name = "K")]
         spec_k: usize,
+
+        /// AMD XDNA NPU power mode, Windows only (`default`, `powersaver`, `balanced`, `performance`, `turbo`).
+        #[arg(long = "npu-pmode", value_name = "MODE")]
+        npu_pmode: Option<String>,
     },
 
     /// Inspect a GGUF model file.
@@ -736,6 +740,10 @@ enum Command {
         /// Speculative decoding proposal length (default: 6).
         #[arg(long = "spec-k", default_value_t = 6, value_name = "K")]
         spec_k: usize,
+
+        /// AMD XDNA NPU power mode, Windows only (`default`, `powersaver`, `balanced`, `performance`, `turbo`).
+        #[arg(long = "npu-pmode", value_name = "MODE")]
+        npu_pmode: Option<String>,
     },
 
     /// Extract hidden-state embeddings for a prompt.
@@ -1127,6 +1135,10 @@ enum Command {
         /// Path to a draft model GGUF for speculative decoding (e.g. DSpark draft sidecar).
         #[arg(short = 'd', long = "draft-model", value_name = "PATH")]
         draft_model: Option<String>,
+
+        /// AMD XDNA NPU power mode, Windows only (`default`, `powersaver`, `balanced`, `performance`, `turbo`).
+        #[arg(long = "npu-pmode", value_name = "MODE")]
+        npu_pmode: Option<String>,
     },
 
     /// Microbenchmark Q4_0 GEMV kernels (`fast` raw vs `stream` resident).
@@ -1993,6 +2005,34 @@ fn pick_bundle_interactively(no_tui: bool) -> Result<Option<(String, String)>> {
     };
     eprintln!("Selected {} ({quant})", display_bundle_id(&id));
     Ok(Some((id, quant)))
+}
+
+#[cfg(feature = "xdna")]
+fn xdna_diag_requested_from_lookup(lookup: impl FnOnce(&str) -> Option<String>) -> bool {
+    cera::backend::cpu_features::parse_bool_env_from_lookup("CERA_XDNA_DIAG", lookup)
+}
+
+fn apply_cli_npu_pmode(npu_pmode: Option<&str>) -> Result<()> {
+    let Some(raw) = npu_pmode else {
+        return Ok(());
+    };
+    #[cfg(feature = "xdna")]
+    {
+        let mode = cera::backend::xdna::XdnaPowerMode::parse_str(raw)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        cera::backend::xdna::set_configured_power_mode(mode);
+        Ok(())
+    }
+    #[cfg(not(feature = "xdna"))]
+    {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" | "powersaver" | "balanced" | "performance" | "turbo" => {}
+            other => anyhow::bail!(
+                "unknown NPU power mode `{other}` (expected: default, powersaver, balanced, performance, turbo)"
+            ),
+        }
+        anyhow::bail!("--npu-pmode requires a build with the `xdna` feature");
+    }
 }
 
 fn load_engine_from_spec(
@@ -3796,7 +3836,9 @@ fn main() -> Result<()> {
             spec_ngram,
             draft_model,
             spec_k,
+            npu_pmode,
         } => {
+            apply_cli_npu_pmode(npu_pmode.as_deref())?;
             // Compile the grammar (if any) up front so a malformed GBNF fails fast,
             // before the engine loads ~1 GB of weights. `--json` uses a bundled grammar;
             // `--grammar` takes an inline string or `@path` to a file.
@@ -5724,8 +5766,10 @@ fn main() -> Result<()> {
             spec_ngram,
             draft_model,
             spec_k,
+            npu_pmode,
         } => {
             use std::io::BufRead;
+            apply_cli_npu_pmode(npu_pmode.as_deref())?;
 
             // With no model source at all, offer the catalog rather than
             // refusing outright: the alternative is an error telling the user
@@ -6552,7 +6596,9 @@ fn main() -> Result<()> {
             spec_ngram,
             spec_k,
             draft_model,
+            npu_pmode,
         } => {
+            apply_cli_npu_pmode(npu_pmode.as_deref())?;
             anyhow::ensure!(runs >= 1, "--runs must be >= 1");
             if let Some(n) = prompt_tokens {
                 anyhow::ensure!(n >= 1, "--prompt-tokens must be >= 1");
@@ -6640,6 +6686,15 @@ fn main() -> Result<()> {
                 engine.model().config().n_layers,
                 engine.model().config().hidden_size
             );
+            #[cfg(feature = "xdna")]
+            if (engine.backend_name() == "xdna"
+                || xdna_diag_requested_from_lookup(|k| std::env::var(k).ok())
+                || (cera::backend::cpu_features::profile_decode_enabled()
+                    && !device.eq_ignore_ascii_case("cpu")))
+                && let Some(diag) = cera::backend::xdna::diagnose_npu_environment()
+            {
+                eprintln!("{diag}");
+            }
             eprintln!(
                 "Prompt tokens: {} | max_tokens: {} | warmup: {} | runs: {}",
                 tokens.len(),
@@ -7511,6 +7566,55 @@ mod tests {
                 Cli::try_parse_from(both).is_err(),
                 "expected `{sub} --spec --no-spec` to conflict"
             );
+        }
+    }
+
+    #[test]
+    fn npu_pmode_flag_parses_on_run_chat_bench() {
+        for (sub, rest) in [
+            ("run", &["-p", "hi"][..]),
+            ("chat", &[][..]),
+            ("bench", &[][..]),
+        ] {
+            let mut args = vec!["cera", sub, "-m", "/tmp/m.gguf", "--npu-pmode", "turbo"];
+            args.extend_from_slice(rest);
+            let parsed = Cli::try_parse_from(args).expect("parse --npu-pmode");
+            let mode = match parsed.command {
+                Command::Run { npu_pmode, .. }
+                | Command::Chat { npu_pmode, .. }
+                | Command::Bench { npu_pmode, .. } => npu_pmode,
+                _ => panic!("unexpected command"),
+            };
+            assert_eq!(mode.as_deref(), Some("turbo"), "{sub}");
+        }
+    }
+
+    #[test]
+    fn apply_cli_npu_pmode_validates_and_handles_unset() {
+        super::apply_cli_npu_pmode(None).expect("None pmode must succeed on any build");
+        let bad = super::apply_cli_npu_pmode(Some("overdrive")).unwrap_err();
+        assert!(bad.to_string().contains("unknown NPU power mode"), "{bad}");
+        let res = super::apply_cli_npu_pmode(Some("turbo"));
+        #[cfg(feature = "xdna")]
+        {
+            res.expect("turbo pmode must succeed with xdna feature");
+            cera::backend::xdna::set_configured_power_mode(None);
+        }
+        #[cfg(not(feature = "xdna"))]
+        {
+            let msg = res.unwrap_err().to_string();
+            assert!(msg.contains("xdna"), "{msg}");
+        }
+        #[cfg(feature = "xdna")]
+        {
+            assert!(!super::xdna_diag_requested_from_lookup(|_| None));
+            assert!(super::xdna_diag_requested_from_lookup(|_| Some("1".into())));
+            assert!(super::xdna_diag_requested_from_lookup(|_| Some(
+                "true".into()
+            )));
+            assert!(!super::xdna_diag_requested_from_lookup(|_| Some(
+                "off".into()
+            )));
         }
     }
 

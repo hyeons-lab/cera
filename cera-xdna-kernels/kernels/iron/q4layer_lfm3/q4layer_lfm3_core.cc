@@ -279,6 +279,7 @@ __attribute__((noinline)) static void q4_dec_silu_mul_step(int32_t g_slot) {
 extern "C" {
 
 void q4_lfm3_dec_w_op_impl(const float *__restrict w_pkt, int32_t op, int32_t a0, int32_t a1, int32_t a2) {
+  aie::tile::current().set_rounding(aie::rounding_mode::conv_even);
   if (op == 0) {
     copy_f32_16(g_dec.norm_w, w_pkt + a0 * 64, 64);
     copy_f32_16(g_dec.post_norm_w, w_pkt + 2048 + a0 * 64, 64);
@@ -330,6 +331,7 @@ __attribute__((noinline)) static void drain_q8_y_out(float *__restrict y_out) {
 }
 
 void q4_lfm3_dec_y_op(float *__restrict y_out, int32_t op, int32_t arg) {
+  aie::tile::current().set_rounding(aie::rounding_mode::conv_even);
   if (op == 10) {
     aie::vector<float, 16> zf = aie::zeros<float, 16>();
 #pragma clang loop unroll(disable)

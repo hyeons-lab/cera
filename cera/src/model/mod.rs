@@ -657,6 +657,34 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Optional speculative-verification cost hint for backends whose batched
+    /// verify forward runs a fixed-size tile (e.g. XDNA2 NPU `B=64` prefill).
+    /// Returns `(min_draft_len, adaptive_k_cap)` for the current `pos`:
+    /// - `min_draft_len`: skip batched prompt-lookup verification when fewer than
+    ///   this many draft tokens are proposed (fall back to plain `B=1` decode).
+    /// - `adaptive_k_cap`: upper bound for doubling speculation depth on
+    ///   100%-acceptance streaks where larger batches add negligible latency.
+    fn spec_verify_hint(&self, _pos: usize) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// Optional two-stage speculative verify path (`[guaranteed, draft...]`).
+    /// When `Some((accepted, follow_logits))` is returned, callers skip
+    /// [`Self::forward_prefill_logits_all`] and still invoke
+    /// [`Self::check_kv_rewind`] and [`Self::truncate_kv`] up to `old + 1 + accepted.len()`.
+    /// Default `None` falls back to projecting all rows at once.
+    fn verify_draft_tokens(
+        &self,
+        guaranteed: u32,
+        draft: &[u32],
+        start_pos: usize,
+        banned_tokens: &[u32],
+        state: &mut InferenceState,
+    ) -> Option<(Vec<u32>, Vec<f32>)> {
+        let _ = (guaranteed, draft, start_pos, banned_tokens, state);
+        None
+    }
+
     /// Rewind this model's KV state to the first `len` positions, discarding
     /// everything after.
     ///

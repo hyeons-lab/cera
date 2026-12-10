@@ -537,6 +537,7 @@ pub(crate) mod fake {
         pub(crate) fail_open: bool,
         pub(crate) fail_kernel_load: bool,
         pub(crate) fail_bo_map: bool,
+        pub(crate) fail_bo_sync_from_device_call: Option<usize>,
         pub(crate) run_wait_state: Option<i32>,
         pub(crate) fail_run_wait_after: Option<usize>,
         pub(crate) fail_runlist_wait: bool,
@@ -549,6 +550,7 @@ pub(crate) mod fake {
         next_bo_handle: usize,
         run_wait_calls: usize,
         runlist_wait_calls: usize,
+        bo_sync_from_device_calls: usize,
         events: Vec<Event>,
         backing: std::collections::HashMap<usize, Box<[u8]>>,
     }
@@ -561,6 +563,7 @@ pub(crate) mod fake {
             next_bo_handle: 1,
             run_wait_calls: 0,
             runlist_wait_calls: 0,
+            bo_sync_from_device_calls: 0,
             events: Vec::new(),
             backing: std::collections::HashMap::new(),
         });
@@ -738,6 +741,13 @@ pub(crate) mod fake {
                 write_err(err, err_len, "buffer sync range invalid");
                 return -1;
             }
+            if to_dev == 0 {
+                st.bo_sync_from_device_calls += 1;
+                if st.cfg.fail_bo_sync_from_device_call == Some(st.bo_sync_from_device_calls) {
+                    write_err(err, err_len, "injected bo_sync_range from-device fault");
+                    return -1;
+                }
+            }
             st.events.push(Event::BoSyncRange {
                 handle: h,
                 to_device: to_dev != 0,
@@ -904,6 +914,7 @@ pub(crate) mod fake {
             }
             st.run_wait_calls = 0;
             st.runlist_wait_calls = 0;
+            st.bo_sync_from_device_calls = 0;
             st.events.clear();
         });
         struct Guard;

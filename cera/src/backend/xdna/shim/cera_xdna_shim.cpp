@@ -226,36 +226,11 @@ CERA_XDNA_API int cera_xdna_kernel_load(cera_xdna_device* d, const void* xclbin,
       }
       if (!hw) {
         k->dev.register_xclbin(x);
-        // Vote for high-throughput, low-latency NPU DPM clocks via XRT QoS
-        // (analogous to Hexagon's FASTRPC_CONTROL_LATENCY), falling back to a
-        // lighter QoS hint or default shared context if resource limits reject it.
-        xrt::hw_context ctx;
-        bool created = false;
-        static constexpr uint32_t kQosProfiles[][4] = {
-            // {gops, dma_bandwidth (GB/s), fps, latency}
-            {50000u, 256u, 1000u, 1u},
-            {50000u, 128u, 1000u, 1u},
-            {40000u, 55u, 100u, 10u},
-            {8000u, 55u, 100u, 10u},
-            {1000u, 55u, 100u, 10u},
-        };
-        for (const auto& p : kQosProfiles) {
-          try {
-            xrt::hw_context::cfg_param_type qos{
-                {"gops", p[0]},
-                {"dma_bandwidth", p[1]},
-                {"fps", p[2]},
-                {"latency", p[3]},
-            };
-            ctx = xrt::hw_context(k->dev, x_uuid, qos);
-            created = true;
-            break;
-          } catch (...) {
-          }
-        }
-        if (!created) {
-          ctx = xrt::hw_context(k->dev, x_uuid);
-        }
+        // Windows XRT accepts only Low (0x100) and Normal (0x200) priority values, rejecting
+        // higher tiers (0x300, 0x400) as invalid priority values. Standalone gops QoS is
+        // accepted but showed no DPM clock boost or throughput gain over default across
+        // pp=896 benchmarks (mean 37.8-38.9 vs 36.3-41.1 tok/s). Use default context directly.
+        xrt::hw_context ctx(k->dev, x_uuid);
         xrt::kernel kern(ctx, name);
         hw = std::make_shared<cached_hw_ctx>(cached_hw_ctx{x_uuid, name, std::move(ctx), std::move(kern)});
         if (static_cast<bool>(x_uuid)) {

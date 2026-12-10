@@ -8,6 +8,7 @@
 #   5 = ShortConv without FFN (ends at CONV_OUT + residual -> yn_buf)
 #   6 = GQA without FFN (ends at O + residual -> yn_buf)
 #   7 = Attn FA Final without FFN (ends at O + residual -> yn_buf)
+#   8 = LM head (vocab_padded = kv_chunks * 2048 -> yn_buf[vocab_padded])
 
 import argparse
 import sys
@@ -100,7 +101,7 @@ KV_TOTAL = MAX_KV_CHUNKS * N_KV_HEADS * KV_CHUNK_F32
 KV_OUT_TOTAL = 8 * W_ELEMS
 
 
-VALID_MODES = (0, 1, 2, 3, 4, 5, 6, 7)
+VALID_MODES = (0, 1, 2, 3, 4, 5, 6, 7, 8)
 
 
 def _validate_compile_params(layer_mode: int, kv_chunks: int) -> None:
@@ -108,7 +109,7 @@ def _validate_compile_params(layer_mode: int, kv_chunks: int) -> None:
         layer_mode,
         kv_chunks,
         valid_modes=VALID_MODES,
-        nonzero_kv_modes=(3,),
+        nonzero_kv_modes=(3, 8),
         max_kv_chunks=MAX_KV_PKTS,
     )
 
@@ -127,9 +128,11 @@ def q4layer_lfm2(
     here = Path(__file__).resolve().parent
     cxx_inc = cxx_header_path()
 
-    w_ty = np.ndarray[(W_TOTAL,), np.dtype[np.float32]]
+    head_w_total = kv_chunks * 128 * W_ELEMS
+    head_yn_total = kv_chunks * 2048
+    w_ty = np.ndarray[(head_w_total if layer_mode == 8 else W_TOTAL,), np.dtype[np.float32]]
     y_ty = np.ndarray[(ACT_TOTAL,), np.dtype[np.float32]]
-    yn_ty = np.ndarray[(2048,), np.dtype[np.float32]]
+    yn_ty = np.ndarray[(head_yn_total if layer_mode == 8 else 2048,), np.dtype[np.float32]]
     kv_ty = np.ndarray[(KV_TOTAL,), np.dtype[np.float32]]
     kvo_ty = np.ndarray[(KV_OUT_TOTAL,), np.dtype[np.float32]]
 
@@ -141,9 +144,9 @@ def q4layer_lfm2(
 
     common_flags = ["-I", str(here), "-I", str(cxx_inc)]
     gemm_flags = common_flags + ["-O3"]
-    core_flags = common_flags + ["-O2", "-fno-unroll-loops"]
     oz_flags = common_flags + ["-Oz", "-fno-unroll-loops"]
-    fa_flags = common_flags + ["-O2", "-fno-unroll-loops", "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16=1"]
+    core_flags = oz_flags
+    fa_flags = common_flags + ["-Os", "-fno-unroll-loops", "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16=1"]
     q4_gemm_fn = ExternalFunction(
         "q4_lfm2_dec_gemm_op",
         source_file=str(here / "q4_lfm2_dec_gemm_op.cc"),
@@ -205,9 +208,10 @@ def q4layer_lfm2(
     M5 = 32
     M6 = 64
     M7 = 128
+    M8 = 256
     M05 = M0 | M5
     M01 = M0 | M1
-    M012 = M0 | M1 | M2 | M5 | M6
+    M012 = M0 | M1 | M2 | M5 | M6 | M8
     M12 = M1 | M2 | M6
     M34 = M3 | M4 | M7
     M47 = M4 | M7
@@ -282,6 +286,7 @@ def q4layer_lfm2(
             emit_gemm(4, 1, 1, 2 | (1 << 2) | (g_slot << 4), M014)
 
         emit_gemm(4, 4, 0b0010, 2 | (2 << 2), M014) # FFN_DOWN (packed 4XQ + 4 k-chunks, drain op=11 res+y -> yn)
+        emit_gemm(4, 1, 0b0010, 2, M8)            # Mode 8: LM head block (2048->2048, drain op=1 -> yn)
         return np.array(rows, dtype=np.int32).reshape(-1)
 
     sample_sched = build_worker_sched(0, 0)
@@ -379,44 +384,50 @@ def q4layer_lfm2(
                                 y_drain_arg = arith.select(drain_q8, g_slot, i32_0)
                                 n_outer = arith.select(pt_outer, idx2, arith.index_cast(idx_ty, a0))
                                 n_inner = arith.select(pt_outer, arith.index_cast(idx_ty, a0), idx2)
+                                a1_idx = arith.index_cast(idx_ty, a1)
                                 packed_xq = arith.cmpi(arith.CmpIPredicate.sgt, a1, i32_1)
                                 xq_a1 = arith.select(packed_xq, i32_1, i32_0)
+                                is_m8 = arith.cmpi(arith.CmpIPredicate.eq, lmode, i32_8)
+                                n_blks = arith.select(is_m8, arith.index_cast(idx_ty, kv_ch), idx1)
                                 with if_(load_x, hasElse=False):
                                     xp = w_fifo.acquire(1)
                                     q4_w_fn(xp, i32_5, i32_0, xq_a1, i32_0)
                                     w_fifo.release(1)
                                 g_slot_shift = arith.shli(g_slot, i32_5)
-                                for gh in range_(n_ghalf):
-                                    is_gh0 = arith.cmpi(arith.CmpIPredicate.eq, gh, idx0)
-                                    is_gh1 = arith.cmpi(arith.CmpIPredicate.eq, gh, idx1)
-                                    gh_bcx = arith.select(is_gh0, i32_1, arith.select(is_gh1, i32_2, i32_0))
-                                    gh_dst = arith.select(is_bcx, gh_bcx, dst_gate)
-                                    dst_shift = arith.shli(gh_dst, i32_1)
-                                    for oi in range_(n_outer):
-                                        for ii in range_(n_inner):
-                                            cur_pt = arith.select(pt_outer, i32(oi), i32(ii))
-                                            cur_p = arith.select(pt_outer, i32(ii), i32(oi))
-                                            for kc in range_(a1):
-                                                is_sub = arith.cmpi(arith.CmpIPredicate.ne, kc, idx0)
-                                                add_bit = arith.select(is_sub, i32_1, i32_0)
-                                                x_slot = arith.shli(i32(kc), i32_3)
-                                                gflags = arith.ori(
-                                                    add_bit, arith.ori(dst_shift, arith.ori(x_slot, g_slot_shift))
-                                                )
-                                                pt_ok = arith.cmpi(arith.CmpIPredicate.eq, cur_pt, half_r)
-                                                for h2 in range_(idx2):
-                                                    wp = w_fifo.acquire(1)
-                                                    is_mine = arith.andi(
-                                                        pt_ok,
-                                                        arith.cmpi(arith.CmpIPredicate.eq, i32(h2), my_h2),
+                                match_pt = arith.select(is_m8, my_h2, half_r)
+                                match_h2 = arith.select(is_m8, half_r, my_h2)
+                                for _ in range_(n_blks):
+                                    for gh in range_(n_ghalf):
+                                        is_gh0 = arith.cmpi(arith.CmpIPredicate.eq, gh, idx0)
+                                        is_gh1 = arith.cmpi(arith.CmpIPredicate.eq, gh, idx1)
+                                        gh_bcx = arith.select(is_gh0, i32_1, arith.select(is_gh1, i32_2, i32_0))
+                                        gh_dst = arith.select(is_bcx, gh_bcx, dst_gate)
+                                        dst_shift = arith.shli(gh_dst, i32_1)
+                                        for oi in range_(n_outer):
+                                            for ii in range_(n_inner):
+                                                cur_pt = arith.select(pt_outer, i32(oi), i32(ii))
+                                                cur_p = arith.select(pt_outer, i32(ii), i32(oi))
+                                                for kc in range_(a1_idx):
+                                                    is_sub = arith.cmpi(arith.CmpIPredicate.ne, kc, idx0)
+                                                    add_bit = arith.select(is_sub, i32_1, i32_0)
+                                                    x_slot = arith.shli(i32(kc), i32_3)
+                                                    gflags = arith.ori(
+                                                        add_bit, arith.ori(dst_shift, arith.ori(x_slot, g_slot_shift))
                                                     )
-                                                    with if_(is_mine, hasElse=False):
-                                                        q4_gemm_fn(wp, cur_p, gflags)
-                                                    w_fifo.release(1)
-                                with if_(do_drain, hasElse=False):
-                                    yp = y_fifo.acquire(1)
-                                    q4_y_fn(yp, y_drain_op, y_drain_arg)
-                                    y_fifo.release(1)
+                                                    pt_ok = arith.cmpi(arith.CmpIPredicate.eq, cur_pt, match_pt)
+                                                    for h2 in range_(idx2):
+                                                        wp = w_fifo.acquire(1)
+                                                        is_mine = arith.andi(
+                                                            pt_ok,
+                                                            arith.cmpi(arith.CmpIPredicate.eq, i32(h2), match_h2),
+                                                        )
+                                                        with if_(is_mine, hasElse=False):
+                                                            q4_gemm_fn(wp, cur_p, gflags)
+                                                        w_fifo.release(1)
+                                    with if_(do_drain, hasElse=False):
+                                        yp = y_fifo.acquire(1)
+                                        q4_y_fn(yp, y_drain_op, y_drain_arg)
+                                        y_fifo.release(1)
                             with else_(if_g):
                                 for kc in range_(kv_ch):
                                     is_f = arith.cmpi(arith.CmpIPredicate.eq, kc, idx0)
@@ -545,17 +556,48 @@ def q4layer_lfm2(
             drain_strided(out_slot, tg_b, wait=True, dst_buf=dst_buf, dst_tdims=dst_tdims)
             tg_b.finish()
 
-        # Peeled step 0 (+ initial RMSNorm+Q8 in Modes 0, 1, 2, 5, 6)
+        # Peeled step 0 (+ initial RMSNorm+Q8 in Modes 0, 1, 2, 5, 6, 8)
         tg0_slot = (
             SLOT_NORM_1 if layer_mode == 3
             else (SLOT_ROPE_PKT if layer_mode in (4, 7) else SLOT_NORM_0)
         )
         tg0 = TaskGroup()
-        fill_bcast(y_buf, [ACT_TOTAL], tg0_slot, tg0, wait=(layer_mode not in (0, 1, 2, 5, 6)))
-        if layer_mode in (0, 1, 2, 5, 6):
+        fill_bcast(y_buf, [ACT_TOTAL], tg0_slot, tg0, wait=(layer_mode not in (0, 1, 2, 5, 6, 8)))
+        if layer_mode in (0, 1, 2, 5, 6, 8):
             fill_bcast(y_buf, [ACT_TOTAL], SLOT_HIDDEN_IN, tg0, wait=True)
             drain_linear(y_buf, [ACT_TOTAL], SLOT_XQ, tg0)
         tg0.finish()
+
+        if layer_mode == 8:
+            # 16 blocks * 16 pkts (<= 64 4D outer wrap), broadcast W_L3L2[c] -> W_L2L1[c]
+            for b0 in range(0, kv_chunks, 16):
+                cnt = min(16, kv_chunks - b0)
+                tg_h = TaskGroup()
+                if b0 == 0:
+                    fill_bcast(y_buf, [ACT_TOTAL], SLOT_XQ, tg_h)
+                fill_w_tap(
+                    w_buf,
+                    [head_w_total],
+                    [(c * kv_chunks + b0) * 16 * W_ELEMS for c in range(N_COLS)],
+                    [cnt, 16, 18, 256],
+                    [16 * W_ELEMS, W_ELEMS, 256, 1],
+                    tg_h,
+                    wait=False,
+                )
+                for c in range(N_COLS):
+                    yc_h[c].drain(
+                        yn_buf,
+                        tap=TensorAccessPattern(
+                            tensor_dims=[head_yn_total],
+                            offset=(c * kv_chunks + b0) * 256,
+                            sizes=[cnt, 256],
+                            strides=[256, 1],
+                        ),
+                        wait=True,
+                        group=tg_h,
+                    )
+                tg_h.finish()
+            return
 
         if layer_mode in (0, 5):
             # Merged Conv: XQ + fused B/C/X + W_CONV_WT + kv_buf -> Conv + Q8 -> SLOT_XQ + conv_state[0..1]

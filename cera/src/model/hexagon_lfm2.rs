@@ -3619,7 +3619,17 @@ impl Model for HexagonLfmModel {
     fn acquire_session(&self) -> Result<Option<ModelSessionLease>, CeraError> {
         let lease = self.session_gate.try_acquire()?;
         let mut device = self.lock_device();
-        self.reset_recurrent_state(&mut device)?;
+        // An encoder trunk (no LM head: a d1 or decision model) needs no reset here: every
+        // encoder pass puts in place what it reads (`restore_encoder_state`), and its callers
+        // open a session per request, so zeroing the whole KV and state buffer on the CPU
+        // (about 190 MiB at a 16k context) cost every request and dropped the resident prefix.
+        // A torn state, or a batch still in flight, is still reset.
+        let encoder_only = !self.lm_head.is_planned();
+        let intact = !self.state_torn.load(Ordering::SeqCst)
+            && device.queue_session().outstanding_batches() == 0;
+        if !(encoder_only && intact) {
+            self.reset_recurrent_state(&mut device)?;
+        }
         self.clear_decode_templates();
         self.current_seq_len.store(0, Ordering::SeqCst);
         let _ = take_fault(&self.decode_error);

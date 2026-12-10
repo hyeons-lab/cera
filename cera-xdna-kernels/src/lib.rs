@@ -390,6 +390,9 @@ pub const Q4LAYER_LFM3_PHASE_A_INSTS: &[u8] =
 /// Mode-3 (FA partial) decode instruction stream over one full `256`-chunk KV block.
 pub const Q4LAYER_LFM3_FA_PART_C256_INSTS: &[u8] =
     include_bytes!("../kernels/insts_lfm3_dec_fa_part_c256.bin");
+/// Mode-5 (64K Q4_0 LM head) decode instruction stream for [`Q4LAYER_LFM3_XCLBIN`].
+pub const Q4LAYER_LFM3_HEAD_64K_INSTS: &[u8] =
+    include_bytes!("../kernels/insts_lfm3_dec_head_64k.bin");
 /// Mode-4 (FA final + O + FFN) decode instruction stream with `0` past KV chunks in final block.
 pub const Q4LAYER_LFM3_FA_FIN_INSTS_C0: &[u8] =
     include_bytes!("../kernels/insts_lfm3_dec_fa_fin_c0.bin");
@@ -977,6 +980,9 @@ pub const Q4LAYER_LFM2_PHASE_A_INSTS: &[u8] =
 /// Mode-3 (FA partial over one full `512`-packet / `1024`-chunk KV block) instruction stream for [`Q4LAYER_LFM2_XCLBIN`].
 pub const Q4LAYER_LFM2_FA_PART_C512_INSTS: &[u8] =
     include_bytes!("../kernels/insts_lfm2_dec_fa_part_c512.bin");
+/// Mode-8 (64K-padded `2048`-dim LM head) decode instruction stream for [`Q4LAYER_LFM2_XCLBIN`].
+pub const Q4LAYER_LFM2_HEAD_64K_INSTS: &[u8] =
+    include_bytes!("../kernels/insts_lfm2_dec_head_64k.bin");
 /// Mode-4 (FA final + O + FFN) decode instruction stream with `0` past KV chunks in final block.
 pub const Q4LAYER_LFM2_FA_FIN_INSTS_C0: &[u8] =
     include_bytes!("../kernels/insts_lfm2_dec_fa_fin_c0.bin");

@@ -1126,6 +1126,55 @@ fn real_lfm2_gguf_runs_both_passes_at_full_size_on_the_fake_device() {
     }
 }
 
+/// An encoder trunk keeps its KV and state buffer on session open while the state is intact:
+/// its callers open a session per request, and every encoder pass puts in place what it reads,
+/// so the pass after a kept buffer of garbage gives a fresh model's rows. A torn state is still
+/// reset on open, as a generative model's always is.
+#[test]
+fn an_intact_encoder_trunk_keeps_its_state_buffer_on_session_open() {
+    let fill = |m: &HexagonLfmModel, byte: u8| unsafe {
+        std::ptr::write_bytes(m.kv_state_buf.as_mut_ptr(), byte, m.kv_state_buf.size());
+    };
+    let all = |m: &HexagonLfmModel, byte: u8| unsafe {
+        std::slice::from_raw_parts(m.kv_state_buf.as_ptr(), m.kv_state_buf.size())
+            .iter()
+            .all(|&b| b == byte)
+    };
+    let tokens = [3, 1, 4, 1, 5];
+
+    let mut fresh = build_encoder(4);
+    fresh.lm_head = HexagonWeight::unplanned(HS);
+    let mut fresh_state = text_state(&fresh);
+    let want = fresh
+        .encode_rows(EncoderInput::Tokens(&tokens), None, &mut fresh_state)
+        .unwrap();
+
+    let mut model = build_encoder(4);
+    model.lm_head = HexagonWeight::unplanned(HS);
+    fill(&model, 0xAB);
+    let lease = model.acquire_session().unwrap().expect("session lease");
+    assert!(
+        all(&model, 0xAB),
+        "an intact encoder trunk's buffer is not zeroed"
+    );
+    let mut state = text_state(&model);
+    let got = model
+        .encode_rows(EncoderInput::Tokens(&tokens), None, &mut state)
+        .unwrap();
+    assert_eq!(
+        got, want,
+        "a pass over a kept buffer reads only what it wrote"
+    );
+    drop(lease);
+
+    model.state_torn.store(true, Ordering::SeqCst);
+    fill(&model, 0xAB);
+    let lease = model.acquire_session().unwrap().expect("session lease");
+    assert!(all(&model, 0), "a torn state is reset");
+    assert!(!model.state_torn.load(Ordering::SeqCst));
+    drop(lease);
+}
+
 /// A decision model is loaded without its LM head: the encoder pass does not need it, and
 /// the causal paths that would read it refuse with a typed error instead of dispatching a
 /// weight that was never uploaded.

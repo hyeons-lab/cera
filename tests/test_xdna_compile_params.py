@@ -229,9 +229,12 @@ def _make_mock_modules() -> tuple[dict[str, types.ModuleType], list[dict[str, ob
             self.events: list[tuple[str, int]] = []
             self.max_group_ops = 0
             self.ungrouped_ops = 0
+            self.max_4d_outer = 0
 
         def _record(self, op: str, tap: _FakeTap, group) -> None:
             self.events.append((op, math.prod(tap.sizes)))
+            if len(tap.sizes) >= 4:
+                self.max_4d_outer = max(self.max_4d_outer, tap.sizes[0])
             if group is None:
                 self.ungrouped_ops += 1
             else:
@@ -451,16 +454,16 @@ def _check_seq_vs_sched_balance(
     assert len(workers) == 32
 
     if subdir == "q4layer_lfm3":
-        # w0p_h[8], w1p_h[8], yc_h[8]
+        # wp_h[8], yc_h[8], kvp_h[4]
         fifos = (
-            [fifo_cls(f"w0_{c}", "w0") for c in range(8)]
-            + [fifo_cls(f"w1_{c}", "w1") for c in range(8)]
+            [fifo_cls(f"w_{c}", "w") for c in range(8)]
             + [fifo_cls(f"y_{c}", "y") for c in range(8)]
+            + [fifo_cls(f"kv_{kvh}", "kv") for kvh in range(4)]
         )
         rt.seq_fn(*([object()] * 6), *fifos)
-        w0_fills = [sum(n for ev, n in fifos[c].events if ev == "fill") for c in range(8)]
-        w1_fills = [sum(n for ev, n in fifos[8 + c].events if ev == "fill") for c in range(8)]
-        y_drains = [sum(n for ev, n in fifos[16 + c].events if ev == "drain") for c in range(8)]
+        w_fills = [sum(n for ev, n in fifos[c].events if ev == "fill") for c in range(8)]
+        y_drains = [sum(n for ev, n in fifos[8 + c].events if ev == "drain") for c in range(8)]
+        kv_fills = [sum(n for ev, n in fifos[16 + kvh].events if ev == "fill") for kvh in range(4)]
     elif subdir == "q4layer_lfm2":
         fifos = (
             [fifo_cls(f"w_{c}", "w") for c in range(8)]
@@ -496,6 +499,11 @@ def _check_seq_vs_sched_balance(
             4,
             f"{subdir} mode={mode} kv={kv_chunks} fifo={fifo.name} queued {fifo.max_group_ops} ops in one TaskGroup (>4)",
         )
+        tc.assertLessEqual(
+            fifo.max_4d_outer,
+            64,
+            f"{subdir} mode={mode} kv={kv_chunks} fifo={fifo.name} emitted 4D TAP outer size {fifo.max_4d_outer} (>64)",
+        )
 
     w_elems = mod.W_ELEMS  # type: ignore[attr-defined]
     y_core_elems = mod.Y_CORE_ELEMS  # type: ignore[attr-defined]
@@ -504,7 +512,11 @@ def _check_seq_vs_sched_balance(
 
     for w in workers:
         c, r = w.tile.col, w.tile.row - 2
-        sched_buf = w.fn_args[2 if subdir in {"q4layer_lfm3"} else 3]
+        if subdir == "q4layer_lfm3":
+            sched_idx = 3 if r < 2 else 2
+        else:
+            sched_idx = 3
+        sched_buf = w.fn_args[sched_idx]
         steps = _decode_sched(subdir, sched_buf.initial_value)
         for step in steps:
             mk = step[6]
@@ -518,6 +530,7 @@ def _check_seq_vs_sched_balance(
         if subdir == "q4layer_lfm3":
             w_pkts = 1  # peeled wp0
             y_pkts = 0
+            kv_blks = 0
             for kind, cnt, _op, a0, a1, _a2, _mk in active_steps:
                 if kind == 0:
                     w_pkts += cnt
@@ -528,17 +541,21 @@ def _check_seq_vs_sched_balance(
                     mode_sel = _op >> 2
                     n_ghalf = 3 if mode_sel == 2 else 1
                     do_drain = (_a2 & 2) != 0
+                    n_blks = kv_chunks if mode == 5 else 1
                     if load_x:
                         w_pkts += 1
-                    w_pkts += n_ghalf * a0 * 2 * a1
+                    w_pkts += n_blks * n_ghalf * a0 * 4 * a1
                     if do_drain:
-                        y_pkts += 1
+                        y_pkts += n_blks
                 elif kind == 3 and r < 2:
-                    w_pkts += kv_chunks + (1 if mode in (1, 4) else 0)
-            if r == 0:
-                tc.assertEqual(w0_fills[c], w_pkts * w_elems, f"{subdir} m={mode} k={kv_chunks} c={c} r={r} w0")
-            elif r == 2:
-                tc.assertEqual(w1_fills[c], w_pkts * w_elems, f"{subdir} m={mode} k={kv_chunks} c={c} r={r} w1")
+                    kv_blks += kv_chunks * 2 + (1 if mode in (1, 4) else 0)
+            tc.assertEqual(w_fills[c], w_pkts * w_elems, f"{subdir} m={mode} k={kv_chunks} c={c} r={r} w")
+            if r < 2:
+                tc.assertEqual(
+                    kv_fills[c // 2],
+                    kv_blks * 2048,
+                    f"{subdir} m={mode} k={kv_chunks} c={c} r={r} kv",
+                )
             if r == 0:
                 tc.assertEqual(y_drains[c], y_pkts * 4 * y_core_elems, f"{subdir} m={mode} k={kv_chunks} c={c} y")
         elif subdir == "q4layer_lfm2":
@@ -555,11 +572,12 @@ def _check_seq_vs_sched_balance(
                     mode_sel = op >> 2
                     n_ghalf = 3 if mode_sel == 2 else 1
                     do_drain = (a2 & 2) != 0
+                    n_blks = kv_chunks if mode == 8 else 1
                     if load_x:
                         w_pkts += 1
-                    w_pkts += n_ghalf * a0 * 4 * a1
+                    w_pkts += n_blks * n_ghalf * a0 * 4 * a1
                     if do_drain:
-                        y_pkts += 1
+                        y_pkts += n_blks
                 elif kind == 3:
                     kv_blks += kv_chunks * 4 + (1 if mode != 3 else 0)
             tc.assertEqual(w_fills[c], w_pkts * w_elems, f"{subdir} m={mode} k={kv_chunks} c={c} r={r} w")
@@ -601,38 +619,42 @@ def _check_seq_vs_sched_balance(
 
 class TestXdnaCompileParams(unittest.TestCase):
     def test_decode_scripts_valid_and_invalid_compile_params(self) -> None:
-        valid_lfm2 = (0, 1, 2, 3, 4, 5, 6, 7)
+        valid_lfm2 = (0, 1, 2, 3, 4, 5, 6, 7, 8)
         for mode in valid_lfm2:
             for chunks in (1, 256, 512):
-                validate_compile_params(mode, chunks, valid_modes=valid_lfm2, nonzero_kv_modes=(3,), max_kv_chunks=512)
-            if mode != 3:
-                validate_compile_params(mode, 0, valid_modes=valid_lfm2, nonzero_kv_modes=(3,), max_kv_chunks=512)
+                validate_compile_params(mode, chunks, valid_modes=valid_lfm2, nonzero_kv_modes=(3, 8), max_kv_chunks=512)
+            if mode not in (3, 8):
+                validate_compile_params(mode, 0, valid_modes=valid_lfm2, nonzero_kv_modes=(3, 8), max_kv_chunks=512)
+        with self.assertRaisesRegex(ValueError, "layer_mode=8 requires kv_chunks >= 1"):
+            validate_compile_params(8, 0, valid_modes=valid_lfm2, nonzero_kv_modes=(3, 8), max_kv_chunks=512)
         with self.assertRaisesRegex(ValueError, "kv_chunks"):
-            validate_compile_params(1, 513, valid_modes=valid_lfm2, nonzero_kv_modes=(3,), max_kv_chunks=512)
+            validate_compile_params(1, 513, valid_modes=valid_lfm2, nonzero_kv_modes=(3, 8), max_kv_chunks=512)
 
-        valid_lfm3 = (0, 1, 2, 3, 4)
+        valid_lfm3 = (0, 1, 2, 3, 4, 5)
         for mode in valid_lfm3:
             mode_max = 512 if mode == 1 else 256
             for chunks in (1, 128, mode_max):
-                validate_compile_params(mode, chunks, valid_modes=valid_lfm3, nonzero_kv_modes=(3,), max_kv_chunks=mode_max)
-            if mode != 3:
-                validate_compile_params(mode, 0, valid_modes=valid_lfm3, nonzero_kv_modes=(3,), max_kv_chunks=mode_max)
+                validate_compile_params(mode, chunks, valid_modes=valid_lfm3, nonzero_kv_modes=(3, 5), max_kv_chunks=mode_max)
+            if mode not in (3, 5):
+                validate_compile_params(mode, 0, valid_modes=valid_lfm3, nonzero_kv_modes=(3, 5), max_kv_chunks=mode_max)
 
         with self.assertRaisesRegex(ValueError, "layer_mode=3 requires kv_chunks >= 1"):
-            validate_compile_params(3, 0, valid_modes=valid_lfm3, nonzero_kv_modes=(3,))
+            validate_compile_params(3, 0, valid_modes=valid_lfm3, nonzero_kv_modes=(3, 5))
+        with self.assertRaisesRegex(ValueError, "layer_mode=5 requires kv_chunks >= 1"):
+            validate_compile_params(5, 0, valid_modes=valid_lfm3, nonzero_kv_modes=(3, 5))
 
         with self.assertRaisesRegex(ValueError, r"out of range 0\.\.=4"):
-            validate_compile_params(1, 5, valid_modes=valid_lfm3, nonzero_kv_modes=(3,), max_kv_chunks=4)
+            validate_compile_params(1, 5, valid_modes=valid_lfm3, nonzero_kv_modes=(3, 5), max_kv_chunks=4)
 
-        for bad_mode in (-1, 5, 99, True, False, "1"):
+        for bad_mode in (-1, 6, 99, True, False, "1"):
             with self.assertRaisesRegex(ValueError, "unsupported layer_mode"):
-                validate_compile_params(bad_mode, 1, valid_modes=valid_lfm3, nonzero_kv_modes=(3,))  # type: ignore[arg-type]
+                validate_compile_params(bad_mode, 1, valid_modes=valid_lfm3, nonzero_kv_modes=(3, 5))  # type: ignore[arg-type]
 
         for bad_chunks in (-1, 257, True, False, "4"):
             with self.assertRaisesRegex(ValueError, "kv_chunks"):
-                validate_compile_params(4, bad_chunks, valid_modes=valid_lfm3, nonzero_kv_modes=(3,))  # type: ignore[arg-type]
+                validate_compile_params(4, bad_chunks, valid_modes=valid_lfm3, nonzero_kv_modes=(3, 5))  # type: ignore[arg-type]
         with self.assertRaisesRegex(ValueError, "kv_chunks"):
-            validate_compile_params(1, 513, valid_modes=valid_lfm3, nonzero_kv_modes=(3,), max_kv_chunks=512)
+            validate_compile_params(1, 513, valid_modes=valid_lfm3, nonzero_kv_modes=(3, 5), max_kv_chunks=512)
 
     def test_prefill_scripts_valid_and_invalid_compile_params(self) -> None:
         valid_lfm2 = (0, 1, 5, 6)
@@ -724,9 +746,9 @@ class TestXdnaCompileParams(unittest.TestCase):
             _inspect_generator_wiring(
                 lfm2_dec,
                 "q4layer_lfm2",
-                (0, 1, 2, 3, 4, 5, 6, 7),
-                (3,),
-                expected_max_kv_by_mode={m: 512 for m in range(8)},
+                (0, 1, 2, 3, 4, 5, 6, 7, 8),
+                (3, 8),
+                expected_max_kv_by_mode={m: 512 for m in range(9)},
             ),
             (True, True, True),
         )
@@ -734,9 +756,9 @@ class TestXdnaCompileParams(unittest.TestCase):
             _inspect_generator_wiring(
                 lfm3_dec,
                 "q4layer_lfm3",
-                (0, 1, 2, 3, 4),
-                (3,),
-                expected_max_kv_by_mode={0: 256, 1: 512, 2: 256, 3: 256, 4: 256},
+                (0, 1, 2, 3, 4, 5),
+                (3, 5),
+                expected_max_kv_by_mode={0: 256, 1: 512, 2: 256, 3: 256, 4: 256, 5: 256},
             ),
             (True, True, True),
         )
@@ -787,6 +809,8 @@ class TestXdnaCompileParams(unittest.TestCase):
         self.assertLessEqual(c_lfm3_dec["SLOT_DEC_FA_STATE"] + 6144, c_lfm3_dec["SLOT_NORM_0"])
 
         c_lfm2_pre = _eval_top_level_ints(lfm2_pre)
+        self.assertEqual(c_lfm2_pre["SLOT_CONV_B"], rs["LFM2_PREFILL_SLOT_CONV_B"])
+        self.assertEqual(c_lfm2_pre["SLOT_CONV_X"], rs["LFM2_PREFILL_SLOT_CONV_X"])
         self.assertEqual(c_lfm2_pre["SLOT_NORM_0"], rs["LFM2_PREFILL_SLOT_NORM_0"])
         self.assertEqual(c_lfm2_pre["SLOT_NORM_1"], rs["LFM2_PREFILL_SLOT_NORM_1"])
         self.assertEqual(c_lfm2_pre["SLOT_ROPE_PKT_0"], rs["LFM2_PREFILL_SLOT_ROPE_PKT_0"])
@@ -799,6 +823,8 @@ class TestXdnaCompileParams(unittest.TestCase):
         self.assertLessEqual(c_lfm2_pre["SLOT_FA_STATE"] + 147456, c_lfm2_pre["SLOT_XQ"])
 
         c_lfm2_ext = _eval_top_level_ints(lfm2_pre_ext)
+        self.assertEqual(c_lfm2_ext["SLOT_CONV_B"], rs["LFM2_PREFILL_SLOT_CONV_B"])
+        self.assertEqual(c_lfm2_ext["SLOT_CONV_X"], rs["LFM2_PREFILL_SLOT_CONV_X"])
         self.assertEqual(c_lfm2_ext["SLOT_EXT_PARAMS_0"], rs["LFM2_PREFILL_SLOT_EXT_PARAMS_0"])
         self.assertEqual(c_lfm2_ext["SLOT_EXT_PARAMS_1"], rs["LFM2_PREFILL_SLOT_EXT_PARAMS_1"])
         self.assertEqual(c_lfm2_ext["SLOT_EXT_PARAMS_2"], rs["LFM2_PREFILL_SLOT_EXT_PARAMS_2"])
@@ -813,6 +839,8 @@ class TestXdnaCompileParams(unittest.TestCase):
         self.assertEqual(c_lfm2_ext["KV_TOTAL"] * 4, rs["LFM2_KV_BYTES"])
 
         c_lfm3_pre = _eval_top_level_ints(lfm3_pre)
+        self.assertEqual(c_lfm3_pre["SLOT_CONV_B"], rs["LFM3_PREFILL_SLOT_CONV_B"])
+        self.assertEqual(c_lfm3_pre["SLOT_CONV_X"], rs["LFM3_PREFILL_SLOT_CONV_X"])
         self.assertEqual(c_lfm3_pre["SLOT_FA_Q"], rs["LFM3_PREFILL_SLOT_Q_BF16"])
         self.assertEqual(c_lfm3_pre["SLOT_ATTN_GATE"], rs["LFM3_PREFILL_SLOT_ATTN_GATE"])
         self.assertEqual(c_lfm3_pre["SLOT_NORM_0"], rs["LFM3_PREFILL_SLOT_NORM_0"])
@@ -885,13 +913,27 @@ class TestXdnaCompileParams(unittest.TestCase):
                         with mock.patch.object(sys, "argv", [path, "--layer-mode", "9"]):
                             mod.main()
 
-            # Script-specific boundary assertions.
+            # Script-specific boundary assertions and Mode 5/8 CLI dispatch checks.
             lfm2_dec = _load_iron_module("q4layer_lfm2", "bounds")
             with mock.patch.object(sys, "argv", ["q4layer_lfm2.py", "--layer-mode", "1", "--kv-chunks", "512"]):
                 lfm2_dec.main()
+            with mock.patch.object(sys, "argv", ["q4layer_lfm2.py", "--layer-mode", "8", "--kv-chunks", "4"]):
+                lfm2_dec.main()
+            self.assertEqual(dispatched[-1], {"fn": "q4layer_lfm2", "device": "NPU2", "kwargs": {"layer_mode": 8, "kv_chunks": 4}})
+            with self.assertRaisesRegex(ValueError, "layer_mode=8 requires kv_chunks >= 1"):
+                with mock.patch.object(sys, "argv", ["q4layer_lfm2.py", "--layer-mode", "8", "--kv-chunks", "0"]):
+                    lfm2_dec.main()
             with self.assertRaisesRegex(ValueError, "out of range 0..=512"):
                 with mock.patch.object(sys, "argv", ["q4layer_lfm2.py", "--layer-mode", "1", "--kv-chunks", "513"]):
                     lfm2_dec.main()
+
+            lfm3_dec = _load_iron_module("q4layer_lfm3", "bounds_lfm3")
+            with mock.patch.object(sys, "argv", ["q4layer_lfm3.py", "--layer-mode", "5", "--kv-chunks", "4"]):
+                lfm3_dec.main()
+            self.assertEqual(dispatched[-1], {"fn": "q4layer_lfm3", "device": "NPU2", "kwargs": {"layer_mode": 5, "kv_chunks": 4}})
+            with self.assertRaisesRegex(ValueError, "layer_mode=5 requires kv_chunks >= 1"):
+                with mock.patch.object(sys, "argv", ["q4layer_lfm3.py", "--layer-mode", "5", "--kv-chunks", "0"]):
+                    lfm3_dec.main()
 
             lfm3_dec = _load_iron_module("q4layer_lfm3", "bounds")
             for c in ("511", "512"):
@@ -950,6 +992,7 @@ class TestXdnaCompileParams(unittest.TestCase):
             ("q4layer_lfm3", "q4layer_lfm3", 0, 0, None),
             ("q4layer_lfm3", "q4layer_lfm3", 2, 0, None),
             ("q4layer_lfm3", "q4layer_lfm3", 3, 256, None),
+            ("q4layer_lfm3", "q4layer_lfm3", 5, 32, None),
             *[("q4layer_lfm3", "q4layer_lfm3", 1, c, None) for c in sh_lfm3["LFM3_DEC_ATTN_BUCKETS"]],
             *[("q4layer_lfm3", "q4layer_lfm3", 4, c, None) for c in sh_lfm3["LFM3_ATTN_BUCKETS"]],
             # build_lfm2_kernels.sh: q4prefill_lfm2
@@ -970,7 +1013,14 @@ class TestXdnaCompileParams(unittest.TestCase):
             ("q4layer_lfm2", "q4layer_lfm2", 5, 0, None),
             ("q4layer_lfm2", "q4layer_lfm2", 2, 0, None),
             ("q4layer_lfm2", "q4layer_lfm2", 3, 512, None),
-            *[("q4layer_lfm2", "q4layer_lfm2", 1, c, None) for c in sh_lfm2["LFM2_DEC_BUCKETS"]],
+            ("q4layer_lfm2", "q4layer_lfm2", 8, 32, None),
+            *[(
+                "q4layer_lfm2",
+                "q4layer_lfm2",
+                1,
+                c,
+                None,
+            ) for c in sh_lfm2["LFM2_DEC_BUCKETS"]],
             *[("q4layer_lfm2", "q4layer_lfm2", 6, c, None) for c in sh_lfm2["LFM2_DEC_BUCKETS"]],
             *[("q4layer_lfm2", "q4layer_lfm2", 4, c, None) for c in sh_lfm2["LFM2_DEC_BUCKETS"]],
             *[("q4layer_lfm2", "q4layer_lfm2", 7, c, None) for c in sh_lfm2["LFM2_DEC_BUCKETS"]],

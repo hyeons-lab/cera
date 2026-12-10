@@ -108,6 +108,7 @@ if [ "${PRE_ONLY:-0}" != "1" ]; then
     done
     spawn_job build_one "$DST/iron/q4layer_lfm2/q4layer_lfm2.py" 2 0 "lfm2_da" "insts_lfm2_dec_phase_a.bin"
     spawn_job build_one "$DST/iron/q4layer_lfm2/q4layer_lfm2.py" 3 512 "lfm2_dp" "insts_lfm2_dec_fa_part_c512.bin"
+    spawn_job build_one "$DST/iron/q4layer_lfm2/q4layer_lfm2.py" 8 32 "lfm2_dh64k" "insts_lfm2_dec_head_64k.bin"
     flush_jobs
   else
     # Fast initial smoke build: c=0 for dec_attn as well
