@@ -1795,6 +1795,13 @@ jobs:
         with:
           toolchain: nightly-2026-07-10
       - uses: Swatinem/rust-cache@v2
+      # The windows-latest image's Git Bash no longer has unzip, which the action's setup.sh calls to
+      # unpack the Flutter SDK ("unzip: command not found", subosito/flutter-action#408; the fix,
+      # #409, is not released). Chocolatey's unzip is on the PATH that bash inherits.
+      - name: Install unzip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install unzip --no-progress -y
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
