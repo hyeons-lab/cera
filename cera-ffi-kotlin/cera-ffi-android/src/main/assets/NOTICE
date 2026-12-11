@@ -4,8 +4,9 @@ cera-ffi-android third-party notices
 This library embeds prebuilt Qualcomm Hexagon DSP worker libraries
 (`libcera-htp-v73.so`, `libcera-htp-v75.so`, `libcera-htp-v79.so`,
 `libcera-htp-v81.so`, `libcera-htp-v85.so`, inside libcera_ffi.so). They are compiled from
-llama.cpp sources plus seven patches (a fix to the Q8 activation quantizer and the
-Conv1D, ConvTranspose1D and additional unary operations; in the cera repository under
+llama.cpp sources plus ten patches (a fix to the Q8 activation quantizer, the Conv1D,
+ConvTranspose1D and additional unary operations, and fixes to the VTCM handover, the
+mapping-reuse mask and the worker pool; in the cera repository under
 `cera-hexagon-skels/skels/patches/`):
 
   Copyright (c) 2023-2026 The ggml authors
