@@ -33,10 +33,11 @@ vendoring them.
 
 ## Provenance
 
-- Source: llama.cpp at upstream commit `e95426f16` (2026-11-07) plus the seven patches in `patches/`,
-  applied in filename order with `git apply`. They are exported from eight commits of a local,
-  unpublished llama.cpp branch (`feat/hexagon-nov-rebase`), and the series applied to a bare
-  `e95426f16` gives exactly that branch's tree (compared by tree hash):
+- Source: llama.cpp at upstream commit `e95426f16` (2026-11-07) plus the nine patches in `patches/`,
+  applied in filename order with `git apply`. `0001` to `0007` are exported from eight commits of a
+  local, unpublished llama.cpp branch (`feat/hexagon-nov-rebase`), and `0008` and `0009` from two
+  further commits on top of that tree (local branch `fix/htp-skel-upstream`); the nine applied to a
+  bare `e95426f16` give exactly that branch's tree (compared by tree hash, `8d6c0631`):
   - `0001` is the quantizer patch below (`93b1163c9` and `b5d25b652`, as one combined diff);
   - `0002` adds the Conv1D op and the Snake activation (`ead90bfd3`);
   - `0003` adds ConvTranspose1D, Sin, Cos, HardSigmoid, HardSwish and ELU, with the op-remap
@@ -49,10 +50,15 @@ vendoring them.
     alignment-safe and makes both conv ops refuse inconsistent shapes (`d8b012aee`);
   - `0006` makes Snake and ELU read their alpha as given (`3cf6cd686`);
   - `0007` makes both conv ops refuse results the worker would leave partly unwritten
-    (`95e217f83`).
+    (`95e217f83`);
+  - `0008` clears a session's VTCM release request before it acquires VTCM instead of after
+    (`b264156b0`): see "VTCM handover and mapping slots" below;
+  - `0009` tracks all 64 DSP mapping slots in `prep_op_bufs`' reuse mask (`9ed58624c`): same
+    section.
 
   `0001` shares no file with the others, so its place in the order does not matter; `0002` to
-  `0007` all touch `conv1d-ops.c` or `unary-ops.c` and must stay in order. The previous skels were
+  `0007` all touch `conv1d-ops.c` or `unary-ops.c` and must stay in order; `0008` and `0009` touch
+  only `htp/main.c` and apply after them. The previous skels were
   built from upstream `de7fa0a3c` with the same extensions.
 - Host contract: every op's `kernel_params` come from the host, and every layout changed with the
   refresh (the FastRPC `start` call also gained `vtcm_size` and `power_mode`; `HtpOpCode` is
@@ -175,17 +181,46 @@ vendoring them.
 
 ## Integrity (md5)
 
-- v73: 76c72db29fae2ecc6b47a32a955abbb4
-- v75: ab2eb03f4ae3ae5329911456ce853a97
-- v79: 06b17ec6e60dabdbb2ec2135d16c2c65
-- v81: 1f0d967ff00122fa977317aa30e048c5
-- v85: 6b159fca504a9b984dc588108d88274e
+- v73: 7c58f6ecf82fa66e2a5d104aa18be639
+- v75: 8c748353f48e3087e567eb166e10b97e
+- v79: 584a4428da360d37fafc2aeee7422bfb
+- v81: 19118d40c1b55bfce42de168fab52c29
+- v85: bb1ebe190a55f68bc921f77c754acc6e
 
 These are the md5s of the shipped, renamed files. The unrenamed build outputs were
-v73 377925c5e8768578e8ae3a945805d8c7, v75 4482706490c14c933b0bcbe72e3e2045,
-v79 d6ff8c37af1094ffeb18476596d894c7, v81 9e17813855cc6e0a3ffc0956abd35708 and
-v85 d188dbd182bc6978e0d7ee046b9d100a. `scripts/hexagon-skels/finalize.py --check <skel>` verifies a
+v73 9851688fc6a83be47e9c9137dc2fb132, v75 2bfbb3f6ef493cc02caf33ea73d5099b,
+v79 5e269bca2cd8b71c57ce26223a3c0199, v81 bed42ad9637ff985e696b1111d7da9c5 and
+v85 739bf6cd4d0badfe4ed5bff6a52771d9. The same build of the series without `0008` and `0009`
+reproduces the previous v79 and v85 skels byte for byte (unrenamed v79
+d6ff8c37af1094ffeb18476596d894c7 and v85 d188dbd182bc6978e0d7ee046b9d100a, finalized v79
+06b17ec6e60dabdbb2ec2135d16c2c65), so the difference between the old and new files is the two
+patches. `scripts/hexagon-skels/finalize.py --check <skel>` verifies a
 file's SWIV CRC and lists the SONAME inside.
+
+## VTCM handover and mapping slots (`0008`, `0009`)
+
+Every session caches the whole VTCM (with HMX) through `HAP_compute_res_acquire_cached` and gives it
+up when another session asks for it: HAP's release callback sets `vtcm_needs_release`, and
+`process_ops` releases VTCM after the batch in hand, or once its queue has been idle for 10 ms (100
+polls of 100 us).
+
+- `0008`: `vtcm_acquire` cleared `vtcm_needs_release` after the acquire returned, so a release
+  request whose callback ran in between was erased, and the holder kept VTCM until its queue had been
+  idle for 10 ms while the session that asked waited. Clearing the flag before acquiring keeps such a
+  request; a stale one costs one extra handover.
+- `0009`: `HTP_MAX_MMAPS` is 64, but `prep_op_bufs` tracked the mappings a batch reuses in a
+  `uint32_t` with `1 << i`: for slots 32 to 63 the shift is undefined and the bit is lost, so the
+  pass that drops unused mappings under vmem pressure could drop one the batch was already using.
+  It only matters once a session holds more than 32 mappings.
+
+Both are fixes by reading, not measured fixes. They came out of debugging a hang on a Galaxy S25
+Ultra (SM8750, v79) with several sessions busy at once: the DSP log of the hang shows a session's
+acquire timing out after its 10 s ("HAP_compute_res_acquire_cached failed due to timeout (9999892)
+... result 47", "ggml-hex: failed to acquire VTCM: 0x00000012") and the session aborting. `0008` was
+not run alone: a build with it and two other changes (serve at least one batch per acquire; retry a
+failed acquire instead of aborting) logged no failed acquire in 18 minutes, but the sessions then
+handed VTCM back and forth about 50,000 times in 24 s and the work still hung. So several busy
+sessions need more than these two patches; those two other changes are not in this series.
 
 ## Rebuilding
 
