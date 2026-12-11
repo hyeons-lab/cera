@@ -1,0 +1,24 @@
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index cc6b1a7d5..d26def788 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -289,13 +289,18 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
+ 
+ static void vtcm_acquire(struct htp_context * ctx) {
+     if (!atomic_load(&ctx->vtcm_valid)) {
++        // Clear the release request before acquiring, never after: once the acquire returns, a session waiting for
++        // VTCM can have its release callback land at any moment, and clearing the flag after that erased the request.
++        // The holder then kept VTCM until its own queue went idle, and with both sessions busy the waiter's acquire
++        // timed out. A stale request costs one extra handover.
++        atomic_store(&ctx->vtcm_needs_release, false);
++
+         int err = HAP_compute_res_acquire_cached(ctx->vtcm_rctx, 10000000u);
+         if (err != 0) {
+             FARF(ERROR, "ggml-hex: failed to acquire VTCM: 0x%08x", (unsigned)err);
+             abort();
+         }
+ 
+-        atomic_store(&ctx->vtcm_needs_release, false);
+         atomic_store(&ctx->vtcm_valid, true);
+ 
+         // Drop the priority to make sure we get the release callback from other GGML-HTP and QNN-HTP sessions

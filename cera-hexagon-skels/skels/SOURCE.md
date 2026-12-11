@@ -33,10 +33,11 @@ vendoring them.
 
 ## Provenance
 
-- Source: llama.cpp at upstream commit `e95426f16` (2026-11-07) plus the seven patches in `patches/`,
-  applied in filename order with `git apply`. They are exported from eight commits of a local,
-  unpublished llama.cpp branch (`feat/hexagon-nov-rebase`), and the series applied to a bare
-  `e95426f16` gives exactly that branch's tree (compared by tree hash):
+- Source: llama.cpp at upstream commit `e95426f16` (2026-11-07) plus the ten patches in `patches/`,
+  applied in filename order with `git apply`. `0001` to `0007` are exported from eight commits of a
+  local, unpublished llama.cpp branch (`feat/hexagon-nov-rebase`), and `0008` to `0010` from three
+  further commits on top of that tree (local branch `fix/htp-skel-upstream`); the ten applied to a
+  bare `e95426f16` give exactly that branch's tree (compared by tree hash, `d9a8e67b`):
   - `0001` is the quantizer patch below (`93b1163c9` and `b5d25b652`, as one combined diff);
   - `0002` adds the Conv1D op and the Snake activation (`ead90bfd3`);
   - `0003` adds ConvTranspose1D, Sin, Cos, HardSigmoid, HardSwish and ELU, with the op-remap
@@ -49,10 +50,16 @@ vendoring them.
     alignment-safe and makes both conv ops refuse inconsistent shapes (`d8b012aee`);
   - `0006` makes Snake and ELU read their alpha as given (`3cf6cd686`);
   - `0007` makes both conv ops refuse results the worker would leave partly unwritten
-    (`95e217f83`).
+    (`95e217f83`);
+  - `0008` clears a session's VTCM release request before it acquires VTCM instead of after
+    (`b264156b0`): see "VTCM handover and mapping slots" below;
+  - `0009` tracks all 64 DSP mapping slots in `prep_op_bufs`' reuse mask (`ca5943b38`): same
+    section;
+  - `0010` makes each worker-pool job run exactly once (`cb29a0777`): see "Worker pool" below.
 
   `0001` shares no file with the others, so its place in the order does not matter; `0002` to
-  `0007` all touch `conv1d-ops.c` or `unary-ops.c` and must stay in order. The previous skels were
+  `0007` all touch `conv1d-ops.c` or `unary-ops.c` and must stay in order; `0008` and `0009` touch
+  only `htp/main.c`, `0010` only `htp/work-queue.c`, and they apply after them. The previous skels were
   built from upstream `de7fa0a3c` with the same extensions.
 - Host contract: every op's `kernel_params` come from the host, and every layout changed with the
   refresh (the FastRPC `start` call also gained `vtcm_size` and `power_mode`; `HtpOpCode` is
@@ -175,17 +182,68 @@ vendoring them.
 
 ## Integrity (md5)
 
-- v73: 76c72db29fae2ecc6b47a32a955abbb4
-- v75: ab2eb03f4ae3ae5329911456ce853a97
-- v79: 06b17ec6e60dabdbb2ec2135d16c2c65
-- v81: 1f0d967ff00122fa977317aa30e048c5
-- v85: 6b159fca504a9b984dc588108d88274e
+- v73: 7b46530d510f9dfa90a6be977dd23437
+- v75: 0b94f35c59953e808a681565f26c7780
+- v79: 0680a4a8f39a9ca8c5cdb5f53494085c
+- v81: f0a2284b9c7c6415b7e7b39735379b8d
+- v85: 097ce52cc4ae037a86ea23f8462aedd3
 
 These are the md5s of the shipped, renamed files. The unrenamed build outputs were
-v73 377925c5e8768578e8ae3a945805d8c7, v75 4482706490c14c933b0bcbe72e3e2045,
-v79 d6ff8c37af1094ffeb18476596d894c7, v81 9e17813855cc6e0a3ffc0956abd35708 and
-v85 d188dbd182bc6978e0d7ee046b9d100a. `scripts/hexagon-skels/finalize.py --check <skel>` verifies a
+v73 13b31353fa3ae0c63f972a37b6aa2307, v75 11e810dad4d33d647dd41472574f96e3,
+v79 06ce704624daad0ff0727d2d4b189db5, v81 47e75eae38e45b441f3feca4c9cdbe0d and
+v85 1b3f1cbcebcae3a9e06651a0dcda873c. The same build of the series without `0008` to `0010`
+reproduces the previous v79 and v85 skels byte for byte (unrenamed v79
+d6ff8c37af1094ffeb18476596d894c7 and v85 d188dbd182bc6978e0d7ee046b9d100a, finalized v79
+06b17ec6e60dabdbb2ec2135d16c2c65), so the difference between the old and new files is the three
+patches. `scripts/hexagon-skels/finalize.py --check <skel>` verifies a
 file's SWIV CRC and lists the SONAME inside.
+
+## VTCM handover and mapping slots (`0008`, `0009`)
+
+Every session caches the whole VTCM (with HMX) through `HAP_compute_res_acquire_cached` and gives it
+up when another session asks for it: HAP's release callback sets `vtcm_needs_release`, and
+`process_ops` releases VTCM after the batch in hand, or once its queue has been idle for 10 ms (100
+polls of 100 us).
+
+- `0008`: `vtcm_acquire` cleared `vtcm_needs_release` after the acquire returned, so a release
+  request whose callback ran in between was erased, and the holder kept VTCM until its queue had been
+  idle for 10 ms while the session that asked waited. Clearing the flag before acquiring keeps such a
+  request; a stale one costs one extra handover.
+- `0009`: `HTP_MAX_MMAPS` is 64, but `prep_op_bufs` tracked the mappings a batch reuses in a
+  `uint32_t` with `1 << i`: for slots 32 to 63 the shift is undefined and the bit is lost, so the
+  pass that drops unused mappings under vmem pressure could drop one the batch was already using.
+  It only matters once a session holds more than 32 mappings. A `_Static_assert` keeps
+  `HTP_MAX_MMAPS` within the mask's 64 bits.
+
+Both are fixes by reading, not measured fixes. They came out of debugging a hang on a Galaxy S25
+Ultra (SM8750, v79) with several sessions busy at once: the DSP log of the hang shows a session's
+acquire timing out after its 10 s ("HAP_compute_res_acquire_cached failed due to timeout (9999892)
+... result 47", "ggml-hex: failed to acquire VTCM: 0x00000012") and the session aborting. `0008` was
+not run alone: a build with it and two other changes (serve at least one batch per acquire; retry a
+failed acquire instead of aborting) logged no failed acquire in 18 minutes, but the sessions then
+handed VTCM back and forth about 50,000 times in 24 s and the work still hung. So several busy
+sessions need more than these two patches; those two other changes are not in this series.
+
+## Worker pool (`0010`)
+
+`work_queue_run_async` publishes one job at a time (it returns only once the job's barrier has
+drained), and a worker used to find work by reading `seqn`, then walking `idx_read` to `idx_write`.
+A worker that a job did not use (its index at or above the job's thread count) and that fell behind
+could find the next job already in that walk: the job it sat out finished without it and the main
+thread published the next one. It ran its part of that job, then saw the job's `seqn` as new, found
+`idx_read` still on the job (still running) and ran its part a second time. The second barrier
+decrement let the main thread return while another worker was still in the job, and the stack frame
+holding the job's data was reused under it. On a Galaxy S25 Ultra (v79) under sustained load this
+crashed the DSP process in the HMX weight dequant: TLBMISS in `work-queue:4` in
+`dequantize_tiled_weight_to_fp16_task_q4_0`, at addresses that are a NULL `state->src` plus a
+Q4_0 tile offset (`0x9C80` is tile 62 + 384 with 640-byte tiles, `0x9500` tile 59 + 384, `0x9480`
+tile 59 + 256), after 10 to 43 minutes in four runs. `0010` tags each job with the `seqn` that
+published it, and a worker runs only that job, once; `idx_write` and `seqn` are published with
+release and read with acquire, so a worker sees a job's fields before the job. With `0010` the same
+load ran for 60 minutes on the S25 Ultra without a fault: 1,119 language-model turns, 0 errors.
+Upstream replaced this queue in "ggml-hexagon 2.0" (`e0f884d40`, 2026-11-25: one job in flight and
+a barrier that every worker decrements on every `seqn`), but that rewrite changes every op's callback,
+so `0010` keeps the queue and its API.
 
 ## Rebuilding
 

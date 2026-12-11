@@ -1,0 +1,93 @@
+diff --git a/ggml/src/ggml-hexagon/htp/work-queue.c b/ggml/src/ggml-hexagon/htp/work-queue.c
+index 6c74445f7..8267d3358 100644
+--- a/ggml/src/ggml-hexagon/htp/work-queue.c
++++ b/ggml/src/ggml-hexagon/htp/work-queue.c
+@@ -24,6 +24,7 @@ struct work_queue_task_s {
+     work_queue_func_t func;
+     void *            data;
+     unsigned int      n_threads;
++    unsigned int      seqn;      // the seqn that published this job
+     atomic_uint       barrier;
+ };
+ 
+@@ -69,26 +70,26 @@ static void work_queue_thread(void * context) {
+ 
+         prev_seqn = seqn;
+ 
+-        // Process all active tasks in the queue
+-        unsigned int ir = atomic_load_explicit(&q->idx_read, memory_order_relaxed);
+-        unsigned int iw = atomic_load_explicit(&q->idx_write, memory_order_relaxed);
+-
+-        while (ir != iw) {
+-            struct work_queue_task_s * task = &q->queue[ir];
+-
+-            unsigned int n = task->n_threads;
+-            unsigned int i = me->id;
+-            if (i < n) {
+-                task->func(n, i, task->data);
+-
+-                atomic_fetch_sub_explicit(&task->barrier, 1, memory_order_release);
+-            } else {
+-                while (atomic_load_explicit(&task->barrier, memory_order_relaxed) > 0) {
+-                    hex_pause();
+-                }
+-            }
++        // At most one job is in flight (work_queue_run_async returns only once its barrier drains), and each job
++        // carries the seqn that published it, so run the job this seqn published, once. The previous loop walked
++        // idx_read..idx_write from a snapshot taken after seqn: a worker that sat out one job and fell behind could
++        // find the next job in that snapshot, run it, then see that job's seqn as new, find idx_read still on it and
++        // run it a second time. The second barrier decrement let the producer return while another worker was still
++        // in the job, and the stack frame holding the job's data was reused under it (a NULL `state->src` in the
++        // HMX weight dequant, a TLBMISS near address 0).
++        unsigned int               iw   = atomic_load_explicit(&q->idx_write, memory_order_acquire);
++        struct work_queue_task_s * task = &q->queue[(iw - 1) & q->idx_mask];
++        if (task->seqn != seqn) {
++            // A newer job was published after seqn was read; the next pass runs it. This worker was not needed by
++            // the job of seqn: that job has finished, which takes every worker it counted on.
++            continue;
++        }
+ 
+-            ir = (ir + 1) & q->idx_mask;
++        unsigned int n = task->n_threads;
++        unsigned int i = me->id;
++        if (i < n) {
++            task->func(n, i, task->data);
++            atomic_fetch_sub_explicit(&task->barrier, 1, memory_order_release);
+         }
+     }
+ 
+@@ -109,16 +110,24 @@ bool work_queue_run_async(work_queue_t q, work_queue_func_t func, void * data, u
+         return false;
+     }
+ 
++    // Never publish seqn 0: it is every worker's starting prev_seqn.
++    unsigned int seqn = atomic_load_explicit(&q->seqn, memory_order_relaxed) + 1;
++    if (seqn == 0) {
++        seqn = 1;
++    }
++
+     struct work_queue_task_s * task = &q->queue[iw];
+     task->func      = func;
+     task->data      = data;
+     task->n_threads = n;
++    task->seqn      = seqn;
+     atomic_store_explicit(&task->barrier, n, memory_order_relaxed);
+ 
+-    atomic_store_explicit(&q->idx_write, (iw + 1) & q->idx_mask, memory_order_relaxed);
++    // Release: a worker that sees the new idx_write also sees the job's fields.
++    atomic_store_explicit(&q->idx_write, (iw + 1) & q->idx_mask, memory_order_release);
+ 
+     // publish job to workers (already awake and polling)
+-    atomic_fetch_add_explicit(&q->seqn, 1, memory_order_release);
++    atomic_store_explicit(&q->seqn, seqn, memory_order_release);
+ 
+     // main thread runs job #0
+     func(n, 0, data);
+@@ -179,6 +188,7 @@ work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t capacity,
+         q->queue[i].func      = NULL;
+         q->queue[i].data      = NULL;
+         q->queue[i].n_threads = 0;
++        q->queue[i].seqn      = 0;
+     }
+ 
+     // launch the workers
