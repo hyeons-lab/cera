@@ -85,7 +85,8 @@ vendoring them.
   a test):
   - cera solves matmuls with `opt_mm_select` 2 (F16 HMX, then HVX), not upstream's default 3, which
     tries the int8-activation (W8A8) HMX kernels first, and does not lower F32 activations to F16
-    (`opt_oplower`): both change numerics and are not adopted here;
+    (`opt_oplower`): both change numerics and are not adopted here (`CERA_HEXAGON_MM_SELECT=3`
+    opts in to W8A8 for measurement, see `docs/HEXAGON_NPU.md`);
   - a copy whose source view overlaps itself (cera builds a conv's K-window that way) skips the
     tiled-transpose kernel, whose input DMA faulted the DSP, and takes the generic reshape kernel;
   - HMX matmul needs 8 rows (upstream: 5), because the HMX path is racy below 8 on a v79; a

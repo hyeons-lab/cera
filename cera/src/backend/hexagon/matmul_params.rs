@@ -546,16 +546,38 @@ pub struct MmSession {
     pub mm_fwht: i32,
 }
 
+/// The kernel preference and activation rotation cera's sessions solve with: [`CERA_MM_SELECT`]
+/// and upstream's rotation rule, unless `CERA_HEXAGON_MM_SELECT` (0 to 3) or
+/// `CERA_HEXAGON_MM_FWHT` (0 to 2) set them. `CERA_HEXAGON_MM_SELECT=3` turns on the W8A8 int8
+/// HMX kernels, which quantize the activations to 8 bits and so change the numerics; it is an
+/// opt-in for measurement, read once per process.
+fn session_mm_options() -> (i32, i32) {
+    static OPTS: std::sync::OnceLock<(i32, i32)> = std::sync::OnceLock::new();
+    *OPTS.get_or_init(|| {
+        let read = |name: &str, max: i32| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .filter(|v| (0..=max).contains(v))
+        };
+        (
+            read("CERA_HEXAGON_MM_SELECT", 3).unwrap_or(CERA_MM_SELECT),
+            read("CERA_HEXAGON_MM_FWHT", 2).unwrap_or(1),
+        )
+    })
+}
+
 impl MmSession {
     pub fn new(n_hvx: u32, vtcm_bytes: usize, n_hmx: u32) -> Self {
+        let (mm_select, mm_fwht) = session_mm_options();
         Self {
             n_hvx,
             vtcm_bytes,
             n_hmx,
             mdev_count: 1,
             hmx_min_rows: HMX_MM_MIN_NROWS as u64,
-            mm_select: CERA_MM_SELECT,
-            mm_fwht: 1,
+            mm_select,
+            mm_fwht,
         }
     }
 
