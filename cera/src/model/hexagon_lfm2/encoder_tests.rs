@@ -326,6 +326,28 @@ fn interpret(bufs: &[HtpBufDesc], tens: &[crate::backend::hexagon::HtpTensor], o
     }
 }
 
+/// [`interpret`] over a whole pass: only the ops of the conv window and its state
+/// writeback (`Concat`, `Cpy`, `SsmConv`) run, and every other op (norms, matmuls,
+/// the `b * x` and gate `Mul`s) is skipped, so a test can check the window and the
+/// conv state on host data it wrote itself without modelling the rest of the layer.
+pub(super) fn interpret_conv_window_ops(
+    bufs: &[HtpBufDesc],
+    tens: &[crate::backend::hexagon::HtpTensor],
+    ops: &[HtpOpDesc],
+) {
+    let window_ops: Vec<HtpOpDesc> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                HtpOpCode::from_u32(op.opcode),
+                Some(HtpOpCode::Concat | HtpOpCode::Cpy | HtpOpCode::SsmConv)
+            )
+        })
+        .copied()
+        .collect();
+    interpret(bufs, tens, &window_ops);
+}
+
 fn encoder_spec(n_layers: usize) -> fx::Spec {
     let mut s = fx::spec(
         |p| {

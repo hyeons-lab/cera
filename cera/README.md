@@ -444,8 +444,8 @@ reduction orders can pick opposite sides of a near-tie. It engages only on the
 plain greedy path (`temperature <= 0` or `top_k == 1`, no grammar), with a model
 that reports `supports_all_logits()`, an uncompressed (f32/f16) KV cache, and no
 audio decoder. CPU dense transformers and LFM2, native Metal models, Qualcomm Hexagon
-NPU (`HexagonLfmModel`), and wgpu models with batched prefill advertise this
-capability. Speculative decoding defaults to disabled (off) unless explicitly configured
+NPU (`HexagonLfmModel`, except models with DeltaNet layers, whose state cannot be
+rewound), and wgpu models with batched prefill advertise this capability. Speculative decoding defaults to disabled (off) unless explicitly configured
 via `opts.spec` or when a draft sidecar model is present. Setting `opts.no_spec = true`,
 configuring `SessionConfig::disable_spec`, or calling `session.disable_spec()` disables
 speculative decoding across all execution paths. Configurations excluded by these gates
