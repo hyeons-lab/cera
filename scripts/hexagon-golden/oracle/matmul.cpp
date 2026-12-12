@@ -1,11 +1,10 @@
 // Case table for MUL_MAT with tiled quantized weights (the layouts cera uploads) through the
-// host's op-node path: `htp_opnode_collapse` (a 2-D weight against batched activations folds them
+// host's op-node path: `htp_lower_opnode` (a 2-D weight against batched activations folds them
 // into rows), then `htp_kparams_solve(sess, node)`. Line format:
-//   <weight> | <act> | <dst> | <threads> <vtcm> <hmx> <mdev> => <act'> | <dst'> | <params> | <raw>
-// where act' / dst' are the node's tensors after the collapse ("=" when unchanged), <params> are
-// the 23 words of `htp_mm_kernel_params` (or "unsupported"), and <raw> the params of the same op
-// solved against the tensors as given, without collapsing ("=" unless the collapse applies).
-// Every tensor is "type ne0..3 nb0..3 flags".
+//   <weight> | <act> | <dst> | <hvx> <vtcm> <hmx> <mdev> <mm_select> => <act'> | <dst'> | <params>
+// where act' / dst' are the node's tensors after the collapse ("=" when unchanged) and <params>
+// the 32 words of `htp_mm_kernel_params` (or "unsupported"). Every tensor is
+// "type ne0..3 nb0..3 flags".
 #include "mm_common.h"
 
 static int n_cases = 0;
@@ -19,6 +18,8 @@ static void emit(const ggml_tensor & w, const ggml_tensor & x, const ggml_tensor
 
     htp_opnode node(htp_op_remap(&dst), &dst);
     const bool ok = htp_kparams_solve(&sess, node);
+    // htp_kparams_solve lowers a copy of the node; lower this one too to print what the DSP gets
+    htp_lower_opnode(&sess, node, nullptr);
     const ggml_tensor * xc = node.inputs[1];
     const ggml_tensor * dc = node.outputs[0];
 
@@ -26,24 +27,6 @@ static void emit(const ggml_tensor & w, const ggml_tensor & x, const ggml_tensor
     printf(" | "); mm_print_cfg(c); printf(" => ");
     mm_print_t_or_same(*xc, x0); printf(" | "); mm_print_t_or_same(*dc, dst); printf(" |");
     mm_print_words(ok, *node.kparams<htp_mm_kernel_params>());
-    printf(" | ");
-    if (htp_matmul_can_collapse(&w0, &x0, &dst)) {
-        // The check that the operand types are fine at all is a separate static function: ask
-        // the op path again with room to spare, then solve the original tensors directly.
-        ggml_hexagon_session big = sess;
-        big.vtcm_size = 256u << 20;
-        htp_mm_kernel_params raw;
-        const bool types_ok = htp_kparams_solve(&big, &dst, nullptr);
-        const bool raw_ok   = types_ok && htp_kparams_solve_mmidnx(&sess, &w0, &x0, &dst, 0, &raw);
-        if (!raw_ok) {
-            memset(&raw, 0, sizeof(raw));
-        }
-        // a leading "raw" keeps an unsupported raw solve distinct from the "=" placeholder
-        printf("raw");
-        mm_print_words(raw_ok, raw);
-    } else {
-        printf("=");
-    }
     printf("\n");
     n_cases++;
 }
@@ -69,8 +52,10 @@ int main() {
         for (ggml_type t : main_types) {
             const bool kq = k_quant(t);
             for (int64_t k : kq ? std::vector<int64_t>(ks_k, ks_k + 7) : std::vector<int64_t>(ks_plain, ks_plain + 9))
-            for (int64_t n : ns) for (int64_t m : ms) {
-                mm(t, k, n, m);
+            for (int64_t n : ns) for (int64_t m : ms) for (int sel : { 3, 2 }) {
+                MmCfg c = MM_BASE;
+                c.sel = sel;
+                mm(t, k, n, m, c);
             }
         }
     }
@@ -81,8 +66,8 @@ int main() {
         const int64_t ms[]        = { 1, 5, 33, 130, 512 };
         const uint32_t ths[]      = { 1, 4, 6 };
         for (ggml_type t : main_types) for (auto & s : shapes) for (int64_t m : ms)
-        for (uint32_t th : ths) for (size_t vt : MM_VTCMS) for (uint32_t hmx : { 0u, 1u }) {
-            mm(t, s[0], s[1], m, { th, vt, hmx, 1 });
+        for (uint32_t th : ths) for (size_t vt : MM_VTCMS) for (uint32_t hmx : { 0u, 1u }) for (int sel : { 3, 2 }) {
+            mm(t, s[0], s[1], m, { th, vt, hmx, 1, sel });
         }
     }
 

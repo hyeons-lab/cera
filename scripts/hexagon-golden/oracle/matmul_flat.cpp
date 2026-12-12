@@ -1,7 +1,7 @@
 // Case table for MUL_MAT with plain (untiled) F16 / F32 / BF16 weights: the HMX flat and batched
-// kernels, the HVX flat kernels, and the collapse of batched activations. Same line format as
-// matmul.cpp:
-//   <weight> | <act> | <dst> | <threads> <vtcm> <hmx> <mdev> => <act'> | <dst'> | <params> | <raw>
+// kernels, the HVX flat and small-K kernels, and the collapse of batched activations. Same line
+// format as matmul.cpp:
+//   <weight> | <act> | <dst> | <hvx> <vtcm> <hmx> <mdev> <mm_select> => <act'> | <dst'> | <params>
 #include "mm_common.h"
 
 static int n_cases = 0;
@@ -15,6 +15,8 @@ static void emit(const ggml_tensor & w, const ggml_tensor & x, const ggml_tensor
 
     htp_opnode node(htp_op_remap(&dst), &dst);
     const bool ok = htp_kparams_solve(&sess, node);
+    // htp_kparams_solve lowers a copy of the node; lower this one too to print what the DSP gets
+    htp_lower_opnode(&sess, node, nullptr);
     const ggml_tensor * xc = node.inputs[1];
     const ggml_tensor * dc = node.outputs[0];
 
@@ -22,21 +24,6 @@ static void emit(const ggml_tensor & w, const ggml_tensor & x, const ggml_tensor
     printf(" | "); mm_print_cfg(c); printf(" => ");
     mm_print_t_or_same(*xc, x0); printf(" | "); mm_print_t_or_same(*dc, dst); printf(" |");
     mm_print_words(ok, *node.kparams<htp_mm_kernel_params>());
-    printf(" | ");
-    if (htp_matmul_can_collapse(&w0, &x0, &dst)) {
-        ggml_hexagon_session big = sess;
-        big.vtcm_size = 256u << 20;
-        htp_mm_kernel_params raw;
-        const bool types_ok = htp_kparams_solve(&big, &dst, nullptr);
-        const bool raw_ok   = types_ok && htp_kparams_solve_mmidnx(&sess, &w0, &x0, &dst, 0, &raw);
-        if (!raw_ok) {
-            memset(&raw, 0, sizeof(raw));
-        }
-        printf("raw");
-        mm_print_words(raw_ok, raw);
-    } else {
-        printf("=");
-    }
     printf("\n");
     n_cases++;
 }
@@ -132,6 +119,14 @@ int main() {
         emit(pw(t, 256, 1024), mm_f(256, m, b, 1), mm_f(1024, m, b, 1), c);
         emit(pw(t, 256, 1024), mm_f(256, m, b, 3), mm_f(1024, m, b), c);
         emit(pw(t, 256, 1024), mm_f(256, m, b, 2), mm_f(1024, m, b), c);
+    }
+
+    // 4b. Tiny contractions (K <= 8): the small-K HVX kernel, either operand short.
+    for (ggml_type t : { F32, F16 }) for (int64_t k : { 1, 2, 4, 7, 8, 9 }) for (int64_t q : { 1, 3, 4, 5 })
+    for (int64_t n : { 31, 32, 100, 1000 }) {
+        emit(pw(t, k, q), mm_f(k, n, 1, 0, t), mm_f(q, n), MM_BASE);
+        emit(pw(t, k, n), mm_f(k, q, 1, 0, t), mm_f(n, q), MM_BASE);
+        emit(pw(t, k, n), mm_f(k, q, 3, 0, t), mm_f(n, q, 3), MM_BASE);
     }
 
     // 5. Operands the host sends to the CPU.

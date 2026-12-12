@@ -1,7 +1,7 @@
 // Case table for ARGSORT and TOP_K through the real `htp_kparams_solve`. Line format:
 //   <op: 0 ARGSORT, 1 TOP_K> <sort order> <src0> | <dst> | <session threads> <session vtcm bytes>
 //   => <12 words | unsupported>
-// The words are `htp_sort_kernel_params`: n_threads, order, is_top_k, chunk_elems, n_chunks,
+// The words are `htp_sort_kernel_params`: n_hvx, order, is_top_k, chunk_elems, n_chunks,
 // vtcm_size, merge_elems, n_slots, then div_ne01 and div_ne01_ne02 {mp, l}. A TOP_K ignores the
 // order word of its op_params.
 #include "common.h"
@@ -12,7 +12,7 @@ int n_cases = 0;
 
 void emit(bool top_k, int order, const ggml_tensor & s, const ggml_tensor & d, uint32_t th, size_t vt) {
     ggml_hexagon_session sess;
-    sess.n_threads = th;
+    sess.n_hvx = th;
     sess.vtcm_size = vt;
 
     ggml_tensor op = d;
@@ -76,12 +76,29 @@ int main() {
         emit_shape(top_k, GGML_SORT_ORDER_DESC, ne0, k, ne1, ne2, ne3, th, vt);
     }
 
+    // A top-k that keeps every element (k >= ne0), over few and many rows and widths whose index
+    // rows batch by 16, 4 or 1.
+    for (int64_t ne0 : { 1, 8, 100, 1024, 4096, 20000 }) for (int64_t ne1 : { 1, 2, 5, 64, 300 })
+    for (uint32_t th : { 0u, 1u, 6u }) for (size_t vt : { (size_t) (8u << 20), (size_t) (64u << 10), (size_t) (4u << 10) }) {
+        emit_shape(true, GGML_SORT_ORDER_DESC, ne0, ne0, ne1, 1, 1, th, vt);
+    }
+
+    // F16 sources, one row and many, sorted and top-k.
+    for (int64_t ne0 : { 32, 300, 5000, 65536 }) for (int64_t ne1 : { 1, 9 }) for (bool top_k : { false, true }) {
+        const int64_t s_ne[4] = { ne0, ne1, 1, 1 };
+        const int64_t d_ne[4] = { top_k ? 20 : ne0, ne1, 1, 1 };
+        ggml_tensor s = oracle_tensor(GGML_TYPE_F16, s_ne);
+        ggml_tensor d = oracle_tensor(GGML_TYPE_I32, d_ne);
+        emit(top_k, GGML_SORT_ORDER_DESC, s, d, 6, 8u << 20);
+        emit(top_k, GGML_SORT_ORDER_DESC, s, d, 4, 64u << 10);
+    }
+
     // Orders other than 0 and 1 reach the kernel as given.
     for (int order : { 2, -1, 255 }) {
         emit_shape(false, order, 128, 128, 1, 1, 1, 6, 8u << 20);
     }
 
-    // Refusals: a non-F32 source or a non-I32 destination.
+    // Refusals: a source neither F32 nor F16, or a non-I32 destination.
     for (ggml_type st : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_I32, GGML_TYPE_BF16 })
     for (ggml_type dt : { GGML_TYPE_I32, GGML_TYPE_I64, GGML_TYPE_F32, GGML_TYPE_F16 })
     for (bool top_k : { false, true }) {

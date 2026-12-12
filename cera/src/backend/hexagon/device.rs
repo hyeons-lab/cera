@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use super::LockOrRecover;
 use super::queue::HexagonQueueSession;
 use super::sys::{FastRpcDriver, RemoteArg, RemoteBuf, RemoteHandle64, remote_scalars_make};
-use super::types::{HTP_POWER_MODE_BURST, HtpHwInfo};
+use super::types::{HTP_POWER_MODE_BURST, HtpHwInfo, htp_vtcm_usable_size};
 use crate::session::CeraError;
 
 /// Target Hexagon architecture generations.
@@ -175,6 +175,33 @@ struct HtpProfilerPayload {
     events: [u32; 8],
 }
 
+/// `htp_iface_hwinfo` failure defaults, as llama.cpp's host takes them: 8 threads, of which 4
+/// run HVX work, one HMX unit, 8 MB of VTCM.
+const HW_INFO_FALLBACK: HtpHwInfo = HtpHwInfo {
+    n_threads: 8,
+    n_hvx: 4,
+    n_hmx: 1,
+    vtcm_size: 8 * 1024 * 1024,
+};
+
+/// The session's thread and HVX counts from what `htp_iface_hwinfo` reported, the rule of
+/// llama.cpp's host (`ggml_hexagon_session::allocate`): at most `HTP_OP_MAX_NTHREADS` (10)
+/// threads, and at most one less HVX worker than threads and `HTP_OP_MAX_NHVX` (8). The DSP
+/// already keeps two threads for its DMA proxy and HMX queue, so its `n_hvx` is the binding term.
+fn hw_info_from_dsp(n_threads: u32, n_hvx: u32, n_hmx: u32, vtcm_size: u64) -> HtpHwInfo {
+    let n_threads = n_threads.min(10);
+    let n_hvx = n_hvx.min(n_threads.saturating_sub(1)).min(8);
+    if n_hvx == 0 {
+        return HW_INFO_FALLBACK;
+    }
+    HtpHwInfo {
+        n_threads,
+        n_hvx,
+        n_hmx,
+        vtcm_size,
+    }
+}
+
 impl HexagonDevice {
     pub fn new(driver: Arc<FastRpcDriver>, arch: HexagonArch) -> Result<Self, CeraError> {
         // Enable Unsigned Process Domain (domain 3) for standard Android APK deployment
@@ -204,8 +231,8 @@ impl HexagonDevice {
 
         // Query DSP capabilities via `htp_iface_hwinfo` (IDL Method 8).
         // Like the start payload, scalars pack as one C struct, here a
-        // single out-buffer. kparams thread counts derive from this
-        // (llama's `sess->n_threads`); on failure take llama's
+        // single out-buffer. kparams worker counts derive from this
+        // (llama's `sess->n_hvx`); on failure take llama's
         // hwinfo-failure defaults.
         #[repr(C)]
         struct HwInfoOut {
@@ -233,23 +260,21 @@ impl HexagonDevice {
             .is_ok()
             && hw_out.n_threads > 0
         {
-            HtpHwInfo {
-                n_threads: hw_out.n_threads.min(10), // HTP_MAX_NTHREADS
-                n_hvx: hw_out.n_hvx,
-                n_hmx: hw_out.n_hmx,
-                vtcm_size: hw_out.vtcm_size,
-            }
+            hw_info_from_dsp(
+                hw_out.n_threads,
+                hw_out.n_hvx,
+                hw_out.n_hmx,
+                hw_out.vtcm_size,
+            )
         } else {
-            super::hexagon_warn!("hwinfo query failed; using fallback threads=8");
-            HtpHwInfo {
-                n_threads: 8,
-                n_hvx: 8,
-                n_hmx: 1,
-                vtcm_size: 8 * 1024 * 1024,
-            }
+            super::hexagon_warn!("hwinfo query failed; using fallback threads=8 hvx=4");
+            HW_INFO_FALLBACK
         };
-        queue_session.set_dsp_threads(hw_info.n_threads);
-        queue_session.set_dsp_hw(hw_info.n_hmx, hw_info.vtcm_size as usize);
+        queue_session.set_dsp_threads(hw_info.n_hvx);
+        queue_session.set_dsp_hw(
+            hw_info.n_hmx,
+            htp_vtcm_usable_size(hw_info.vtcm_size as usize),
+        );
         tracing::debug!(
             target: "cera::hexagon",
             "hwinfo: threads={} hvx={} hmx={} vtcm={}MB",
@@ -264,7 +289,9 @@ impl HexagonDevice {
             sess_id: 0,
             _pad0: 0,
             dsp_queue_id: queue_session.queue_id(),
-            n_hvx: 0,
+            // The kparams were solved for this many HVX workers, so the session must run exactly
+            // that many (the DSP refuses a job wider than its own count).
+            n_hvx: hw_info.n_hvx,
             n_hmx: 1,
             vtcm_size: 0,
             max_vmem: 0xc800_0000,
