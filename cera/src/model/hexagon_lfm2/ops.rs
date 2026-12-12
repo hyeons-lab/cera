@@ -1368,9 +1368,10 @@ impl HexagonLfmModel {
         // the dim-1 stride differs: HVX walks N rows of K tiles while HMX
         // addresses N-tile starts as `nc * nb[1]`, so HMX needs the
         // tiled row size (`ggml_hexagon_tiled_row_size`).
-        let hmx_kparams = if self.use_hmx && mm_is_hmx_eligible(wtype, ne0, ne1, n_rows) {
-            build_hmx_mm_kernel_params(
+        let hmx_kparams = if self.use_hmx && mm_is_hmx_eligible_for(wtype, true, ne0, ne1, n_rows) {
+            build_hmx_mm_kernel_params_for(
                 wtype,
+                true,
                 ne0,
                 ne1,
                 n_rows,
@@ -1495,14 +1496,16 @@ impl HexagonLfmModel {
         let pad32 = |d: usize| d.div_ceil(32) * 32;
         let wtype = w0.wire_dtype;
         let k = w0.in_dim;
-        let hmx0 = self.use_hmx && mm_is_hmx_eligible(wtype, pad32(k), pad32(w0.out_dim), n_rows);
+        let hmx0 = self.use_hmx
+            && mm_is_hmx_eligible_for(wtype, true, pad32(k), pad32(w0.out_dim), n_rows);
         let fusable = (2..=4).contains(&n)
             && out_offsets.len() == n
             && !w0.is_plain_f16() // plain F16 weights have no fused kernel
-            && ws.iter().all(|w| w.in_dim == k && w.wire_dtype == wtype)
+            && ws.iter().all(|w| w.in_dim == k && w.wire_dtype == wtype && w.is_tiled())
             && ws.iter().all(|w| w.out_dim <= w0.out_dim)
             && ws.iter().all(|w| {
-                (self.use_hmx && mm_is_hmx_eligible(wtype, pad32(k), pad32(w.out_dim), n_rows))
+                (self.use_hmx
+                    && mm_is_hmx_eligible_for(wtype, true, pad32(k), pad32(w.out_dim), n_rows))
                     == hmx0
             });
         if !fusable {

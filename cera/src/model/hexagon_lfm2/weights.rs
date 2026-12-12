@@ -8,11 +8,12 @@ use super::{
     DenseExtras, HexagonDenseFfn, HexagonFfn, HexagonMoeFfn, HexagonStackedWeight, HexagonWeight,
 };
 use crate::backend::hexagon::{
-    HMX_MM_MIN_NROWS, HtpDataType, RpcmemBuffer, TILE_SIZE_Q4_0, TILE_SIZE_Q4_K, TILE_SIZE_Q6_K,
-    TILE_SIZE_Q8_0, hexagon_warn, repack_bf16_to_q8_0, repack_f16_to_q8_0, repack_f32_to_q8_0,
-    repack_q4_0, repack_q4_1, repack_q4_k, repack_q6_k, repack_q8_0, repacked_matrix_size_q4_0,
-    repacked_matrix_size_q4_1, repacked_matrix_size_q4_k, repacked_matrix_size_q6_k,
-    repacked_matrix_size_q8_0, requant_q5_k_to_q8_0,
+    HMX_MM_MIN_NROWS, HtpDataType, RpcmemBuffer, TILE_SIZE_F16, TILE_SIZE_Q4_0, TILE_SIZE_Q4_K,
+    TILE_SIZE_Q6_K, TILE_SIZE_Q8_0, hexagon_warn, repack_bf16_to_q8_0, repack_f16,
+    repack_f16_to_q8_0, repack_f32_to_q8_0, repack_q4_0, repack_q4_1, repack_q4_k, repack_q6_k,
+    repack_q8_0, repacked_matrix_size_f16, repacked_matrix_size_q4_0, repacked_matrix_size_q4_1,
+    repacked_matrix_size_q4_k, repacked_matrix_size_q6_k, repacked_matrix_size_q8_0,
+    requant_q5_k_to_q8_0,
 };
 use crate::gguf::GgufFile;
 use crate::model::ModelConfig;
@@ -72,11 +73,13 @@ pub(super) trait TensorSource {
         sw: &HexagonStackedWeight,
         buf: &mut RpcmemBuffer,
     ) -> Result<(), CeraError>;
-    /// Copy the plain F16 weight `name` into `buf` at `offset` verbatim for the HMX.
+    /// Copy the F16 weight `name` into `buf` at `offset` for the HMX: verbatim, or tiled
+    /// ([`repack_f16`]) when `tiled`.
     fn copy_weight_f16(
         &self,
         name: &str,
         _offset: usize,
+        _tiled: bool,
         _buf: &mut RpcmemBuffer,
     ) -> Result<(), CeraError> {
         Err(CeraError::Backend(format!(
@@ -96,8 +99,10 @@ pub(super) enum F16Weights {
     /// Q8_0 for every F16 tensor: generative models, a device without the HMX, or the opt-out.
     #[default]
     Q8,
-    /// Plain row-major F16 on the HMX where the tensor has a plan for every row count of a
-    /// chunk, Q8_0 (requantized to Q8_0 at load time, one warning) where it has none.
+    /// F16 on the HMX where the tensor has a plan for every row count of a chunk, Q8_0
+    /// (requantized to Q8_0 at load time, one warning) where it has none. The F16 bytes are
+    /// tiled at load ([`f16_tiled_plan`]) unless `CERA_HEXAGON_F16_TILED` is off, which keeps
+    /// them plain row-major ([`f16_plain_plan`]).
     Plain { vtcm_budget: usize, threads: u32 },
 }
 
@@ -109,21 +114,59 @@ pub(super) fn f16_matmul_plans_exist(
     threads: u32,
     vtcm_budget: usize,
 ) -> bool {
+    let tiled = f16_tiled_enabled();
     (HMX_MM_MIN_NROWS..=super::PREFILL_MAX_ROWS).all(|m| {
-        crate::backend::hexagon::dispatch::f16_mm_kernel_params_in(
-            rows,
-            cols,
-            m,
-            threads,
-            vtcm_budget,
-        )
-        .is_some()
+        if tiled {
+            rows.is_multiple_of(32)
+                && cols.is_multiple_of(32)
+                && crate::backend::hexagon::build_hmx_mm_kernel_params_for(
+                    HtpDataType::F16,
+                    true,
+                    cols,
+                    rows,
+                    m,
+                    threads,
+                    vtcm_budget,
+                )
+                .is_some()
+        } else {
+            crate::backend::hexagon::dispatch::f16_mm_kernel_params_in(
+                rows,
+                cols,
+                m,
+                threads,
+                vtcm_budget,
+            )
+            .is_some()
+        }
     })
 }
 
 /// Wire plan of a plain F16 `[ne1, ne0]` weight: its own bytes, 2 per element, no tiles.
 pub(super) fn f16_plain_plan(ne0: usize, ne1: usize) -> SlicePlan {
     (ne0 * ne1 * 2, HtpDataType::F16, 2, 0)
+}
+
+/// Wire plan of a tiled F16 `[ne1, ne0]` weight ([`repack_f16`]): 32x32 tiles of 2048 bytes,
+/// which the DSP's HMX matmul streams directly, where a plain matrix is converted to tiles on
+/// every call.
+pub(super) fn f16_tiled_plan(ne0: usize, ne1: usize) -> Result<SlicePlan, CeraError> {
+    Ok((
+        repacked_matrix_size_f16(ne0, ne1)?,
+        HtpDataType::F16,
+        2,
+        TILE_SIZE_F16,
+    ))
+}
+
+/// `CERA_HEXAGON_F16_TILED` (default on): plan the encoder's F16 matmul weights in the DSP's
+/// tiled F16 layout instead of plain row-major F16 (`0` or `false` keeps them plain).
+pub(super) fn f16_tiled_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("CERA_HEXAGON_F16_TILED")
+            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    })
 }
 
 /// Whether the HMX path can run on `hw`: the device has an HMX and a VTCM large enough for the
@@ -166,7 +209,12 @@ pub(super) enum CopyOp {
     /// Repack the 2D weight `name` at `offset`.
     Weight { name: String, offset: usize },
     /// Copy the plain row-major F16 weight `name` at `offset` for the HMX.
-    WeightF16 { name: String, offset: usize },
+    WeightF16 {
+        name: String,
+        offset: usize,
+        /// Repack into the tiled F16 layout ([`repack_f16`]) instead of copying verbatim.
+        tiled: bool,
+    },
     /// Copy the F32 vector `name` verbatim at `offset`; `len` is the reserved
     /// slot length in elements.
     Vector {
@@ -319,7 +367,11 @@ impl<'a> WeightPlanner<'a> {
             } = self.f16
             && f16_matmul_plans_exist(out_dim, in_dim, threads, vtcm_budget)
         {
-            let (size, wire_dtype, block_bytes, tile_size) = f16_plain_plan(ne0, ne1);
+            let (size, wire_dtype, block_bytes, tile_size) = if f16_tiled_enabled() {
+                f16_tiled_plan(ne0, ne1)?
+            } else {
+                f16_plain_plan(ne0, ne1)
+            };
             let w = HexagonWeight {
                 offset: plan_offset(&mut self.total, size),
                 in_dim,
@@ -331,6 +383,7 @@ impl<'a> WeightPlanner<'a> {
             self.copies.push(CopyOp::WeightF16 {
                 name: name.to_string(),
                 offset: w.offset,
+                tiled: tile_size != 0,
             });
             return Ok(w);
         }
@@ -607,7 +660,11 @@ fn run_copies(
     for op in copies {
         match op {
             CopyOp::Weight { name, offset } => src.copy_weight(name, *offset, buf)?,
-            CopyOp::WeightF16 { name, offset } => src.copy_weight_f16(name, *offset, buf)?,
+            CopyOp::WeightF16 {
+                name,
+                offset,
+                tiled,
+            } => src.copy_weight_f16(name, *offset, *tiled, buf)?,
             CopyOp::Vector { name, offset, len } => {
                 let v = src.vector(name)?;
                 // `<=`: LFM2 q/k norm slots are q_dim / kv_dim wide while
@@ -730,6 +787,7 @@ impl TensorSource for GgufSource<'_> {
         &self,
         name: &str,
         offset: usize,
+        tiled: bool,
         buf: &mut RpcmemBuffer,
     ) -> Result<(), CeraError> {
         let (dtype, ne0, ne1) = self.weight_shape(name)?;
@@ -742,6 +800,10 @@ impl TensorSource for GgufSource<'_> {
             .gguf
             .tensor_data(name)
             .map_err(|e| CeraError::Backend(e.to_string()))?;
+        if tiled {
+            return repack_f16(raw, ne0, ne1, &mut buf.as_mut_slice()[offset..])
+                .map_err(|e| CeraError::Backend(format!("{name}: {e}")));
+        }
         copy_f16_weight(raw, ne0, ne1, &mut buf.as_mut_slice()[offset..], name)
     }
 
