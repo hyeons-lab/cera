@@ -260,7 +260,7 @@ fn pack_4bit_wb_row(qs: &[u8], tile: &mut [u8], row: usize) {
 /// Repack a linear GGUF Q4_0 weight matrix into HTP 32x32 tiled layout.
 ///
 /// Same tiling as Q8_0, in four 128-byte quant planes where row `r` owns bytes
-/// `4r..4r + 4` ([`pack_4bit_wb_row`], upstream's `repack_4bit_wb_row`); padded
+/// `4r..4r + 4` (`pack_4bit_wb_row`, upstream's `repack_4bit_wb_row`); padded
 /// rows read 8, the zero point, in every nibble.
 pub fn repack_q4_0(
     src_bytes: &[u8],
@@ -335,7 +335,7 @@ pub fn repack_q4_0(
 ///
 /// Q4_1 shares the 640-byte Q4_1/Q4_K wire tile format with per-row f16
 /// scale (d) and minimum (m) pairs. Each block of 32 K values feeds one
-/// K tile, packed like Q4_0 ([`pack_4bit_wb_row`]); padded rows stay zero.
+/// K tile, packed like Q4_0 (`pack_4bit_wb_row`); padded rows stay zero.
 pub fn repack_q4_1(
     src_bytes: &[u8],
     ne0: usize,
