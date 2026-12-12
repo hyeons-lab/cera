@@ -448,8 +448,27 @@ struct HexagonKnobs {
     /// `ScratchOffsets::conv_stage`).
     batch_tensors: Option<usize>,
     /// The same knob as it applies to the encoder and head passes: unset means
-    /// [`ENCODER_MAX_TENSORS_PER_FLUSH`], `0` unbounded, a positive N that cap.
-    encoder_batch_tensors: Option<usize>,
+    /// [`EncoderTensorCap::SmallM`], `0` unbounded, a positive N that cap for every pass.
+    encoder_batch_tensors: EncoderTensorCap,
+}
+
+/// The tensor cap of a bidirectional encoder or decision-head pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EncoderTensorCap {
+    /// [`ENCODER_MAX_TENSORS_PER_FLUSH`] on a pass the small-M ops cap applies to (its
+    /// smallest chunk is under [`SMALL_M_FLUSH_CAP_ROWS`] rows), none on any other.
+    SmallM,
+    /// This cap on every pass (`None`: unbounded), from `CERA_HEXAGON_BATCH_TENSORS`.
+    Fixed(Option<usize>),
+}
+
+impl EncoderTensorCap {
+    fn for_pass(self, small_m: bool) -> Option<usize> {
+        match self {
+            Self::SmallM => small_m.then_some(ENCODER_MAX_TENSORS_PER_FLUSH),
+            Self::Fixed(cap) => cap,
+        }
+    }
 }
 
 impl HexagonKnobs {
@@ -500,11 +519,11 @@ impl HexagonKnobs {
                 },
             },
             encoder_batch_tensors: match get("CERA_HEXAGON_BATCH_TENSORS") {
-                None => Some(ENCODER_MAX_TENSORS_PER_FLUSH),
+                None => EncoderTensorCap::SmallM,
                 Some(raw) => match raw.trim().parse::<usize>() {
-                    Ok(0) => None,
-                    Ok(n) => Some(n),
-                    Err(_) => Some(ENCODER_MAX_TENSORS_PER_FLUSH),
+                    Ok(0) => EncoderTensorCap::Fixed(None),
+                    Ok(n) => EncoderTensorCap::Fixed(Some(n)),
+                    Err(_) => EncoderTensorCap::SmallM,
                 },
             },
         }
@@ -921,14 +940,16 @@ const SMALL_M_FLUSH_CAP_ROWS: usize = 32;
 /// Ops-per-flush cap for small-M prefill chunks (see above).
 const MAX_OPS_PER_FLUSH: usize = 24;
 
-/// Tensors per DSP batch for the bidirectional encoder and the decision head, unless
-/// `CERA_HEXAGON_BATCH_TENSORS` says otherwise (`0` is unbounded). Those emitters register
-/// a weight or a scratch tensor once and reuse it across the ops of a group, so the
-/// small-M ops cap (`MAX_OPS_PER_FLUSH`) must never fire in the middle of a group: it would
-/// clear the tensor table under the later ops. The tensor cap ends a batch at a group
-/// boundary long before 24 ops accumulate, which keeps that cap from firing; it is also
-/// the setting these passes were verified with on the device. The generative paths keep
-/// the uncapped default.
+/// Tensors per DSP batch for a bidirectional encoder or decision-head pass that the small-M
+/// ops cap (`MAX_OPS_PER_FLUSH`) applies to, unless `CERA_HEXAGON_BATCH_TENSORS` says
+/// otherwise (`0` is unbounded). Those emitters register a weight or a scratch tensor once
+/// and reuse it across the ops of a group, so the ops cap must never fire in the middle of a
+/// group: it would clear the tensor table under the later ops. The tensor cap ends a batch at
+/// a group boundary long before 24 ops accumulate, which keeps that cap from firing. A pass
+/// whose chunks all have `SMALL_M_FLUSH_CAP_ROWS` rows or more has no ops cap, so it runs
+/// uncapped like the generative paths: for a 350M bidirectional LFM2 F16 encoder at 125 and
+/// 92 tokens that was bit for bit the capped output on a v79 and a v85 DSP, and 1 to 2 ms
+/// faster per pass.
 const ENCODER_MAX_TENSORS_PER_FLUSH: usize = 32;
 
 pub const MAX_ALL_LOGITS_TOKENS: usize = 64;
@@ -1470,7 +1491,7 @@ pub struct HexagonLfmModel {
     /// (`CERA_HEXAGON_BATCH_TENSORS`, `None` = unbounded).
     batch_tensor_cap: Option<usize>,
     /// The tensor cap of the encoder and head passes (see [`ENCODER_MAX_TENSORS_PER_FLUSH`]).
-    encoder_batch_tensor_cap: Option<usize>,
+    encoder_batch_tensor_cap: EncoderTensorCap,
     current_seq_len: AtomicUsize,
     /// Set when a forward failed mid-flight on a model with recurrent (conv or
     /// DeltaNet) layers: those states advance in `kv_state_buf` op by op while

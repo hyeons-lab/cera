@@ -842,12 +842,10 @@ impl HexagonLfmModel {
         min_rows: usize,
         wait_rows: usize,
     ) -> QueueSessionCapsGuard<'a> {
-        let max_ops = if min_rows < SMALL_M_FLUSH_CAP_ROWS {
-            Some(MAX_OPS_PER_FLUSH)
-        } else {
-            None
-        };
-        QueueSessionCapsGuard::new(session, max_ops, self.encoder_batch_tensor_cap)
+        let small_m = min_rows < SMALL_M_FLUSH_CAP_ROWS;
+        let max_ops = small_m.then_some(MAX_OPS_PER_FLUSH);
+        let max_tensors = self.encoder_batch_tensor_cap.for_pass(small_m);
+        QueueSessionCapsGuard::new(session, max_ops, max_tensors)
             .with_encoder(PassWait::for_rows(wait_rows), pipeline_enabled())
     }
 
