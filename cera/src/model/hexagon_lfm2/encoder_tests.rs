@@ -874,11 +874,26 @@ fn attention_emission_is_the_causal_prefills() {
                 .encode_rows(EncoderInput::Tokens(&tokens), None, &mut state)
                 .unwrap();
         }
+        // The fixture's buffers share one fd, so a batch holds one buffer entry whose size is that
+        // of the first buffer the batch registered; which one that is depends on the ops the
+        // batch starts with, which the encoder and the causal prefill batch differently, so
+        // `bsize` is left out.
         op_capture::take()
             .join("")
             .lines()
             .filter(|l| l.starts_with("FlashAttnExt"))
-            .map(str::to_string)
+            .map(|l| {
+                l.split(" bsize=")
+                    .enumerate()
+                    .map(|(i, part)| {
+                        if i == 0 {
+                            part
+                        } else {
+                            part.trim_start_matches(|c: char| c.is_ascii_digit())
+                        }
+                    })
+                    .collect::<String>()
+            })
             .collect()
     };
     let (enc, cau) = (fa_lines(false), fa_lines(true));
@@ -1103,7 +1118,7 @@ fn encoder_op_sequence_is_pinned() {
     op_capture::assert_golden("hexagon_encoder_two_pass", key, GOLDEN, &batches);
 }
 
-const GOLDEN: (usize, u64) = (115, 14313632724952052888);
+const GOLDEN: (usize, u64) = (107, 10731637282172783085);
 
 /// A real LFM2 GGUF (full-size scratch: hidden 1024, 16 layers) through both
 /// encoder passes on the fake device, with the config flipped to non-causal:

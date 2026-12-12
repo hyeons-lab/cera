@@ -588,19 +588,19 @@ fn forward_op_sequences_are_pinned() {
             "dense",
             dense_spec,
             (32, 10935756802308736200),
-            (32, 18272180613193179791),
+            (30, 18347163469960805905),
         ),
         (
             "conv",
             conv_spec,
             (33, 15707476601137466067),
-            (32, 18333934799607376689),
+            (30, 12701775199813202351),
         ),
         (
             "deltanet",
             deltanet_spec,
             (32, 10424020090175850730),
-            (94, 16404004563755073411),
+            (92, 5926347378709422849),
         ),
         (
             "extras_dsp",
@@ -612,7 +612,7 @@ fn forward_op_sequences_are_pinned() {
             "extras_host",
             extras_host_spec,
             (22, 15290494531763016051),
-            (22, 1398590854940214146),
+            (20, 17116392575419587724),
         ),
     ];
     for (label, spec, decode, prefill) in cases {
@@ -668,7 +668,7 @@ fn small_m_capped_prefill_is_pinned() {
             "flush {i} carries {n} ops, above the {MAX_OPS_PER_FLUSH} cap"
         );
     }
-    assert_pinned("fwd_dense_small_m_prefill", &p, (32, 11897065574895854135));
+    assert_pinned("fwd_dense_small_m_prefill", &p, (30, 4210609674669173397));
 }
 
 /// The dense-path semantics add exactly the ops the CPU reference performs:

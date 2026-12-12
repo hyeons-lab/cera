@@ -103,48 +103,66 @@ impl HexagonLfmModel {
         };
         match ffn {
             HexagonFfn::Dense(dense) => {
-                self.dispatch_mul_mat_nx(
-                    session,
-                    &self.weights_buf,
-                    &[&dense.gate, &dense.up],
-                    scratch,
-                    ffn_in,
-                    scratch,
-                    &[so.ffn_gate, so.ffn_up],
-                    rows,
-                )?;
-                if let Some(b) = dense.gate_bias {
-                    self.dispatch_bias_add(
+                // a prefill chunk without biases takes gate, up and the GLU as one HMX op
+                let fused = !decode
+                    && dense.gate_bias.is_none()
+                    && dense.up_bias.is_none()
+                    && self.dispatch_mul_mat_nx_glu(
+                        session,
+                        &self.weights_buf,
+                        &dense.gate,
+                        &dense.up,
+                        scratch,
+                        ffn_in,
+                        scratch,
+                        so.ffn_out,
+                        rows,
+                        self.activation,
+                    )?;
+                if !fused {
+                    self.dispatch_mul_mat_nx(
+                        session,
+                        &self.weights_buf,
+                        &[&dense.gate, &dense.up],
+                        scratch,
+                        ffn_in,
+                        scratch,
+                        &[so.ffn_gate, so.ffn_up],
+                        rows,
+                    )?;
+                    if let Some(b) = dense.gate_bias {
+                        self.dispatch_bias_add(
+                            session,
+                            scratch,
+                            so.ffn_gate,
+                            b,
+                            intermediate_size,
+                            rows,
+                        )?;
+                    }
+                    if let Some(b) = dense.up_bias {
+                        self.dispatch_bias_add(
+                            session,
+                            scratch,
+                            so.ffn_up,
+                            b,
+                            intermediate_size,
+                            rows,
+                        )?;
+                    }
+                    Self::dispatch_glu(
                         session,
                         scratch,
                         so.ffn_gate,
-                        b,
-                        intermediate_size,
-                        rows,
-                    )?;
-                }
-                if let Some(b) = dense.up_bias {
-                    self.dispatch_bias_add(
-                        session,
                         scratch,
                         so.ffn_up,
-                        b,
+                        scratch,
+                        so.ffn_out,
                         intermediate_size,
                         rows,
+                        self.activation,
                     )?;
                 }
-                Self::dispatch_glu(
-                    session,
-                    scratch,
-                    so.ffn_gate,
-                    scratch,
-                    so.ffn_up,
-                    scratch,
-                    so.ffn_out,
-                    intermediate_size,
-                    rows,
-                    self.activation,
-                )?;
                 if decode {
                     self.dispatch_mul_mat(
                         session,

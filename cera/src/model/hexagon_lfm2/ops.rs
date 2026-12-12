@@ -4,7 +4,7 @@ use super::*;
 use crate::backend::hexagon::dispatch::{self, ConcatSrc, TokenShape, TokenTile, View};
 use crate::backend::hexagon::{
     CopyTensor, MmKernelParams, MmTensor, build_mul_mat_id_kernel_params,
-    build_mul_mat_nx_kernel_params, collapse_glu, solve_binary,
+    build_mul_mat_nx_glu_kernel_params, build_mul_mat_nx_kernel_params, collapse_glu, solve_binary,
 };
 
 impl HexagonLfmModel {
@@ -1622,6 +1622,112 @@ impl HexagonLfmModel {
             kparams,
         )?;
         Ok(())
+    }
+
+    /// The FFN's gate and up matmuls with the GLU fused into the HMX epilogue (`MulMatNxGlu`):
+    /// one op writes the GLU's output at `out_offset` instead of two matmul outputs and a GLU op.
+    /// Returns `false`, having queued nothing, when the fused kernel does not apply (HMX off, a
+    /// row count under the HMX floor, gate and up of other shapes or types, widths that are not
+    /// whole tiles, or no layout within the budget); the caller then takes the unfused path.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_mul_mat_nx_glu(
+        &self,
+        session: &mut HexagonQueueSession,
+        weights: &RpcmemBuffer,
+        gate: &HexagonWeight,
+        up: &HexagonWeight,
+        in_act: &RpcmemBuffer,
+        in_offset: usize,
+        out_act: &RpcmemBuffer,
+        out_offset: usize,
+        n_rows: usize,
+        activation: FfnActivation,
+    ) -> Result<bool, CeraError> {
+        let (k, n0, wtype) = (gate.in_dim, gate.out_dim, gate.wire_dtype);
+        if !self.use_hmx
+            || gate.is_plain_f16()
+            || up.wire_dtype != wtype
+            || up.in_dim != k
+            || up.out_dim != n0
+            || !k.is_multiple_of(32)
+            || !n0.is_multiple_of(32)
+        {
+            return Ok(false);
+        }
+        let glu_op = match activation {
+            FfnActivation::Swiglu => HtpOpCode::GluSwiglu,
+            FfnActivation::Geglu => HtpOpCode::GluGeglu,
+        } as u8;
+        let Some(kparams) = build_mul_mat_nx_glu_kernel_params(
+            wtype,
+            k,
+            k,
+            n0,
+            n_rows,
+            glu_op,
+            session.dsp_threads(),
+            self.vtcm_budget,
+        ) else {
+            return Ok(false);
+        };
+        let tiled_row_bytes = (k / 32) * gate.tile_size;
+        let w_bytes = (n0 / 32) * tiled_row_bytes;
+        let w_nb1 = mm_hmx_nb1(wtype, k);
+        let mut srcs = Vec::with_capacity(3);
+        for w in [gate, up] {
+            srcs.push(session.add_tensor(
+                weights,
+                w.offset,
+                w_bytes,
+                HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED,
+                w.wire_dtype as u32,
+                [k as u32, n0 as u32, 1, 1],
+                [
+                    w.block_bytes as u32,
+                    w_nb1 as u32,
+                    w_bytes as u32,
+                    w_bytes as u32,
+                ],
+            )?);
+        }
+        srcs.push(session.add_tensor(
+            in_act,
+            in_offset,
+            k * n_rows * 4,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [k as u32, n_rows as u32, 1, 1],
+            [
+                4,
+                (k * 4) as u32,
+                (k * n_rows * 4) as u32,
+                (k * n_rows * 4) as u32,
+            ],
+        )?);
+        let dst = session.add_tensor(
+            out_act,
+            out_offset,
+            n0 * n_rows * 4,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [n0 as u32, n_rows as u32, 1, 1],
+            [
+                4,
+                (n0 * 4) as u32,
+                (n0 * n_rows * 4) as u32,
+                (n0 * n_rows * 4) as u32,
+            ],
+        )?;
+        Self::enqueue_labeled(
+            session,
+            "dispatch_mul_mat_nx_glu",
+            HtpOpCode::MulMatNxGlu as u32,
+            &srcs,
+            &[dst],
+            [0i32; 16],
+            kparams,
+        )?;
+        Ok(true)
     }
 
     pub(super) fn dispatch_glu(
