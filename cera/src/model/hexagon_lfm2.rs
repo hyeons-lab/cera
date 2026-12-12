@@ -17,10 +17,10 @@ use crate::backend::hexagon::{
     AdpfSession, CopyTensor, FlashAttnHost, FlashAttnOp, HTP_TENSOR_COMPUTE, HTP_TENSOR_TILED,
     HTP_TENSOR_WEIGHT, HexagonArch, HexagonContext, HexagonDevice, HexagonQueueSession,
     HtpDataType, HtpOpCode, LockOrRecover, RpcmemBuffer, StagedBatch,
-    build_flash_attn_kernel_params, build_get_rows_kernel_params, build_hmx_mm_kernel_params,
+    build_flash_attn_kernel_params, build_get_rows_kernel_params, build_hmx_mm_kernel_params_for,
     build_mul_mat_kernel_params, build_rms_norm_params, build_rope_params, flash_attn_hmx_rows_ok,
     flash_attn_kernel_request, flash_attn_op_params, lock_or_discard, mm_hmx_nb1,
-    mm_is_hmx_eligible,
+    mm_is_hmx_eligible_for,
 };
 use crate::backend::hexagon::{hexagon_error, hexagon_warn};
 use crate::gguf::GgufFile;
@@ -63,9 +63,15 @@ impl HexagonWeight {
     }
 
     /// A plain row-major F16 matrix (no repack, no tiles) for the HMX kernel: only the
-    /// decision model's encoder passes plan these (see `weights::F16Weights`).
+    /// decision model's encoder passes plan these, and only with `CERA_HEXAGON_F16_TILED` off
+    /// (see `weights::F16Weights`). A tiled F16 weight takes the generic tiled paths.
     fn is_plain_f16(&self) -> bool {
-        self.wire_dtype == HtpDataType::F16
+        self.wire_dtype == HtpDataType::F16 && self.tile_size == 0
+    }
+
+    /// Whether the weight is in the DSP's tiled layout (every planned weight except a plain F16).
+    fn is_tiled(&self) -> bool {
+        self.tile_size != 0
     }
 }
 
