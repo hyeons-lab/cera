@@ -2281,8 +2281,11 @@ fn lfm3_decode_template_replays_like_fresh_emission() {
 fn lfm3_prefill_emits_the_lfm3_graph() {
     const M: usize = 8;
     let (_, prefill) = lfm3_forward_ops(M);
-    // each layer's FFN pre-norm is folded into its fused gate/up/GLU op
-    assert_eq!(count(&prefill, "RmsNormMul"), 4 * 3 + 2 * 2 + 1);
+    // each layer's FFN pre-norm is folded into its fused gate/up/GLU op, and both sandwich
+    // post-norms run with their residual adds as one op: per layer one block pre-norm, Q and K
+    // norms on the two attention layers, the final norm
+    assert_eq!(count(&prefill, "RmsNormMul"), 4 + 2 * 2 + 1);
+    assert_eq!(count(&prefill, "RmsNormMulAdd"), 4 * 2);
     assert_eq!(count(&prefill, "MulMatNxGlu"), 4);
     assert_eq!(count(&prefill, "UnarySigmoid"), 2);
     assert_eq!(count(&prefill, "SsmConv"), 2);
@@ -2365,7 +2368,7 @@ fn lfm3_constructor_is_pinned() {
     assert_model(
         "ctor_lfm3",
         &model,
-        (12179404470355845175, 14462119069158205699),
+        (12179404470355845175, 13894751060687275081),
     );
 }
 
