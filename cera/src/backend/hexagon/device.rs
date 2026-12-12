@@ -270,11 +270,11 @@ impl HexagonDevice {
             super::hexagon_warn!("hwinfo query failed; using fallback threads=8 hvx=4");
             HW_INFO_FALLBACK
         };
+        // What the DSP reported, at most the one unit llama.cpp's host ever starts with; the queue
+        // and the start call must agree on it.
+        let n_hmx = hw_info.n_hmx.min(1);
         queue_session.set_dsp_threads(hw_info.n_hvx);
-        queue_session.set_dsp_hw(
-            hw_info.n_hmx,
-            htp_vtcm_usable_size(hw_info.vtcm_size as usize),
-        );
+        queue_session.set_dsp_hw(n_hmx, htp_vtcm_usable_size(hw_info.vtcm_size as usize));
         tracing::debug!(
             target: "cera::hexagon",
             "hwinfo: threads={} hvx={} hmx={} vtcm={}MB",
@@ -292,8 +292,7 @@ impl HexagonDevice {
             // The kparams were solved for this many HVX workers, so the session must run exactly
             // that many (the DSP refuses a job wider than its own count).
             n_hvx: hw_info.n_hvx,
-            // What the DSP reported, at most the one unit llama.cpp's host ever starts with.
-            n_hmx: hw_info.n_hmx.min(1),
+            n_hmx,
             vtcm_size: 0,
             max_vmem: 0xc800_0000,
             // BURST pins every voltage corner to its maximum and disables DCVS, which is what the

@@ -19,10 +19,15 @@ use super::{
 };
 use crate::session::CeraError;
 
-/// VTCM budget the mul-mat kernel-param builders in this module plan against (8 MB on Snapdragon 8
-/// Elite). Ops whose params the queue derives itself (elementwise, softmax, `ssm_conv`, ...) use the
-/// session's reported VTCM size instead.
-pub(crate) const VTCM_BUDGET: usize = 8 * 1024 * 1024;
+/// The VTCM size the mul-mat kernel-param builders in this module assume (8 MB on Snapdragon 8
+/// Elite), before the DSP's tail guard. Only capability checks compare against it.
+pub(crate) const VTCM_RAW: usize = 8 * 1024 * 1024;
+
+/// VTCM budget the mul-mat kernel-param builders in this module plan against: [`VTCM_RAW`] less
+/// the 128-byte guard the DSP keeps for HVX tail loads ([`super::types::htp_vtcm_usable_size`]),
+/// which is the size the DSP itself budgets with. Ops whose params the queue derives itself
+/// (elementwise, softmax, `ssm_conv`, ...) use the session's usable VTCM size instead.
+pub(crate) const VTCM_BUDGET: usize = super::types::htp_vtcm_usable_size(VTCM_RAW);
 
 /// Destination for emitted tensors and ops.
 ///
@@ -1183,6 +1188,19 @@ pub(crate) fn cpy_f32_to_f16<S: OpSink>(
         )
         .map_err(|e| op_err("cpy_f32_to_f16", e))?;
     session.end_group().map_err(|e| op_err("cpy_f32_to_f16", e))
+}
+
+#[cfg(test)]
+mod vtcm_budget_tests {
+    /// The builders plan for the usable VTCM, the 128-byte tail guard taken off, as the DSP does.
+    #[test]
+    fn the_matmul_budget_is_the_usable_vtcm() {
+        assert_eq!(super::VTCM_BUDGET, super::VTCM_RAW - 128);
+        assert_eq!(
+            super::VTCM_BUDGET,
+            crate::backend::hexagon::htp_vtcm_usable_size(super::VTCM_RAW)
+        );
+    }
 }
 
 #[cfg(test)]

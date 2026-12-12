@@ -579,22 +579,26 @@ fn constructors_build_pinned_models() {
     assert_model(
         "ctor_dense",
         &dense,
-        (14431229468136390274, 8657206345546262514),
+        (12474106075752355236, 8657206345546262514),
     );
     let lfm2 = HexagonLfmModel::from_gguf_on(backend(), lfm2_gguf(false), 64).unwrap();
     assert_model(
         "ctor_lfm2",
         &lfm2,
-        (679948948232980576, 5508287668048909379),
+        (9813881244687592438, 5508287668048909379),
     );
     let moe = HexagonLfmModel::from_gguf_on(backend(), lfm2_gguf(true), 64).unwrap();
-    assert_model("ctor_moe", &moe, (7034437569920943681, 1314576568027876500));
+    assert_model(
+        "ctor_moe",
+        &moe,
+        (15518658654204427891, 1314576568027876500),
+    );
     let cpu = crate::model::qwen35::Qwen35Model::from_gguf(qwen35_gguf(), 64).unwrap();
     let qwen35 = HexagonLfmModel::from_qwen35_model_on(backend(), &cpu, 64).unwrap();
     assert_model(
         "ctor_qwen35",
         &qwen35,
-        (3166837985457189783, 825717926916604932),
+        (13598580594771447137, 825717926916604932),
     );
 }
 
@@ -2357,7 +2361,7 @@ fn lfm3_constructor_is_pinned() {
     assert_model(
         "ctor_lfm3",
         &model,
-        (13920766969807293877, 5389701882611335107),
+        (12179404470355845175, 5389701882611335107),
     );
 }
 
