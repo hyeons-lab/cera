@@ -1540,6 +1540,7 @@ impl HexagonLfmModel {
             session.dsp_threads(),
             self.vtcm_budget,
             self.use_hmx,
+            None,
         ) else {
             if crate::backend::hexagon::queue::debug_enabled() {
                 eprintln!(
@@ -1620,6 +1621,8 @@ impl HexagonLfmModel {
 
     /// The FFN's gate and up matmuls with the GLU fused into the HMX epilogue (`MulMatNxGlu`):
     /// one op writes the GLU's output at `out_offset` instead of two matmul outputs and a GLU op.
+    /// With `norm` (the RMS norm's weight buffer, offset and epsilon) the activation is the
+    /// un-normed input and the op applies the norm itself, replacing the `RmsNormMul` before it.
     /// Returns `false`, having queued nothing, when the fused kernel does not apply (HMX off, a
     /// row count under the HMX floor, gate and up of other shapes or types, widths that are not
     /// whole tiles, or no layout within the budget); the caller then takes the unfused path.
@@ -1636,6 +1639,7 @@ impl HexagonLfmModel {
         out_offset: usize,
         n_rows: usize,
         activation: FfnActivation,
+        norm: Option<(&RpcmemBuffer, usize, f32)>,
     ) -> Result<bool, CeraError> {
         let (k, n0, wtype) = (gate.in_dim, gate.out_dim, gate.wire_dtype);
         if !self.use_hmx
@@ -1661,6 +1665,7 @@ impl HexagonLfmModel {
             glu_op,
             session.dsp_threads(),
             self.vtcm_budget,
+            norm.map(|(_, _, eps)| eps),
         ) else {
             return Ok(false);
         };
@@ -1698,6 +1703,18 @@ impl HexagonLfmModel {
                 (k * n_rows * 4) as u32,
             ],
         )?);
+        if let Some((buf, offset, _)) = norm {
+            // the RMS norm's F32 weight, after the activation (`norm_w_idx` 3)
+            srcs.push(session.add_tensor(
+                buf,
+                offset,
+                k * 4,
+                HTP_TENSOR_WEIGHT,
+                HtpDataType::F32 as u32,
+                [k as u32, 1, 1, 1],
+                [4, (k * 4) as u32, (k * 4) as u32, (k * 4) as u32],
+            )?);
+        }
         let dst = session.add_tensor(
             out_act,
             out_offset,

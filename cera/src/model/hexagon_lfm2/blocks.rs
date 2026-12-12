@@ -84,7 +84,31 @@ impl HexagonLfmModel {
         let hs = self.config.hidden_size;
         let eps = self.config.rms_norm_eps;
         let intermediate_size = self.config.intermediate_size;
-        let ffn_in = if self.dense.post_norm {
+        // A prefill chunk of a dense FFN without biases takes gate, up and the GLU as one HMX op,
+        // which also applies the pre-norm itself when there is one.
+        let fusable = |dense: &HexagonDenseFfn| {
+            !decode && dense.gate_bias.is_none() && dense.up_bias.is_none()
+        };
+        let mut fused = false;
+        if let HexagonFfn::Dense(dense) = ffn
+            && !self.dense.post_norm
+            && fusable(dense)
+        {
+            fused = self.dispatch_mul_mat_nx_glu(
+                session,
+                &self.weights_buf,
+                &dense.gate,
+                &dense.up,
+                scratch,
+                next_act,
+                scratch,
+                so.ffn_out,
+                rows,
+                self.activation,
+                Some((&self.weights_buf, ffn_norm_offset, eps)),
+            )?;
+        }
+        let ffn_in = if self.dense.post_norm || fused {
             next_act
         } else {
             Self::dispatch_rms_norm_mul(
@@ -103,22 +127,21 @@ impl HexagonLfmModel {
         };
         match ffn {
             HexagonFfn::Dense(dense) => {
-                // a prefill chunk without biases takes gate, up and the GLU as one HMX op
-                let fused = !decode
-                    && dense.gate_bias.is_none()
-                    && dense.up_bias.is_none()
-                    && self.dispatch_mul_mat_nx_glu(
-                        session,
-                        &self.weights_buf,
-                        &dense.gate,
-                        &dense.up,
-                        scratch,
-                        ffn_in,
-                        scratch,
-                        so.ffn_out,
-                        rows,
-                        self.activation,
-                    )?;
+                let fused = fused
+                    || (fusable(dense)
+                        && self.dispatch_mul_mat_nx_glu(
+                            session,
+                            &self.weights_buf,
+                            &dense.gate,
+                            &dense.up,
+                            scratch,
+                            ffn_in,
+                            scratch,
+                            so.ffn_out,
+                            rows,
+                            self.activation,
+                            None,
+                        )?);
                 if !fused {
                     self.dispatch_mul_mat_nx(
                         session,
