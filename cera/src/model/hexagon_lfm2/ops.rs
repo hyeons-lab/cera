@@ -2137,6 +2137,61 @@ impl HexagonLfmModel {
         Ok(())
     }
 
+    /// `dst = rms_norm(src) * weight + residual` over `n_rows` rows of `dim` F32 values in one
+    /// `RmsNormMulAdd` op: a post-norm followed by the residual add. `dst` may be `residual`
+    /// itself (the same bytes, row for row), which the kernel reads before it writes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_rms_norm_mul_add(
+        session: &mut HexagonQueueSession,
+        src: &RpcmemBuffer,
+        src_offset: usize,
+        weight: &RpcmemBuffer,
+        weight_offset: usize,
+        residual: &RpcmemBuffer,
+        residual_offset: usize,
+        dst: &RpcmemBuffer,
+        dst_offset: usize,
+        eps: f32,
+        dim: usize,
+        n_rows: usize,
+    ) -> Result<(), CeraError> {
+        let total_bytes = dim * n_rows * 4;
+        let rows_nb = [4, (dim * 4) as u32, total_bytes as u32, total_bytes as u32];
+        let mut rows = |buf: &RpcmemBuffer, offset: usize| {
+            session.add_tensor(
+                buf,
+                offset,
+                total_bytes,
+                HTP_TENSOR_COMPUTE,
+                HtpDataType::F32 as u32,
+                [dim as u32, n_rows as u32, 1, 1],
+                rows_nb,
+            )
+        };
+        let src_ti = rows(src, src_offset)?;
+        let residual_ti = rows(residual, residual_offset)?;
+        let dst_ti = rows(dst, dst_offset)?;
+        let weight_ti = session.add_tensor(
+            weight,
+            weight_offset,
+            dim * 4,
+            HTP_TENSOR_WEIGHT,
+            HtpDataType::F32 as u32,
+            [dim as u32, 1, 1, 1],
+            [4, (dim * 4) as u32, (dim * 4) as u32, (dim * 4) as u32],
+        )?;
+        Self::enqueue_labeled(
+            session,
+            "dispatch_rms_norm_mul_add",
+            HtpOpCode::RmsNormMulAdd as u32,
+            &[src_ti, weight_ti, residual_ti],
+            &[dst_ti],
+            build_rms_norm_params(eps),
+            [0i32; 32],
+        )?;
+        Ok(())
+    }
+
     /// The limits a recorded decode template re-solves its flash attention against. A decode step
     /// is one query row, which stays on the HVX kernel (see [`flash_attn_hmx_rows_ok`]).
     pub(super) fn flash_attn_host(&self, session: &HexagonQueueSession) -> FlashAttnHost {

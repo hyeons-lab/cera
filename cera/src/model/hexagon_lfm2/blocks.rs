@@ -234,6 +234,35 @@ impl HexagonLfmModel {
                 }
             }
         }
+        // a prefill chunk's post-norm and residual add run as one op (no residual multiplier)
+        if !decode
+            && self.dense.residual_vec_offset.is_none()
+            && let Some(post_norm_offset) = post_norm_offset
+        {
+            Self::dispatch_rms_norm_mul_add(
+                session,
+                scratch,
+                cur_normed,
+                &self.weights_buf,
+                post_norm_offset,
+                scratch,
+                next_act,
+                scratch,
+                next_act,
+                eps,
+                hs,
+                rows,
+            )?;
+            self.dump_hidden(
+                session,
+                scratch,
+                layer_idx,
+                "prefill post-ffn",
+                next_act + (rows - 1) * hs * 4,
+                hs,
+            );
+            return Ok(());
+        }
         if let Some(post_norm_offset) = post_norm_offset {
             Self::dispatch_rms_norm_mul(
                 session,
@@ -855,31 +884,52 @@ impl HexagonLfmModel {
         if let Some(out_bias) = attn.out_bias {
             self.dispatch_bias_add(session, scratch, cur_normed, out_bias, hs, rows)?;
         }
-        if let Some(post_norm_offset) = attn.attn_post_norm_offset {
-            Self::dispatch_rms_norm_mul(
+        let last_row = (rows - 1) * hs * 4;
+        // a prefill chunk's post-norm and residual add run as one op (no residual multiplier)
+        let fused_post = !decode && self.dense.residual_vec_offset.is_none();
+        if fused_post && let Some(post_norm_offset) = attn.attn_post_norm_offset {
+            Self::dispatch_rms_norm_mul_add(
                 session,
                 scratch,
                 cur_normed,
                 &self.weights_buf,
                 post_norm_offset,
                 scratch,
-                cur_normed,
+                cur_act,
+                scratch,
+                next_act,
                 eps,
                 hs,
                 rows,
             )?;
+        } else {
+            if let Some(post_norm_offset) = attn.attn_post_norm_offset {
+                Self::dispatch_rms_norm_mul(
+                    session,
+                    scratch,
+                    cur_normed,
+                    &self.weights_buf,
+                    post_norm_offset,
+                    scratch,
+                    cur_normed,
+                    eps,
+                    hs,
+                    rows,
+                )?;
+            }
+            self.dispatch_residual_scale(session, scratch, cur_normed, hs, rows)?;
+            self.dump_hidden(
+                session,
+                scratch,
+                layer_idx,
+                "(attn) block-out",
+                cur_normed + last_row,
+                hs,
+            );
         }
-        self.dispatch_residual_scale(session, scratch, cur_normed, hs, rows)?;
-        let last_row = (rows - 1) * hs * 4;
-        self.dump_hidden(
-            session,
-            scratch,
-            layer_idx,
-            "(attn) block-out",
-            cur_normed + last_row,
-            hs,
-        );
-        if decode {
+        if fused_post && attn.attn_post_norm_offset.is_some() {
+            // the residual add is done
+        } else if decode {
             Self::dispatch_add(
                 session, scratch, cur_act, scratch, cur_normed, scratch, next_act, hs,
             )?;
@@ -1632,22 +1682,26 @@ impl HexagonLfmModel {
             );
         }
         if let Some(post_norm_offset) = conv.post_norm_offset {
-            Self::dispatch_rms_norm_mul(
+            // the post-norm and the residual add in one op
+            Self::dispatch_rms_norm_mul_add(
                 session,
                 scratch,
                 cur_normed,
                 &self.weights_buf,
                 post_norm_offset,
                 scratch,
-                cur_normed,
+                cur_act,
+                scratch,
+                next_act,
                 eps,
                 hs,
                 m,
             )?;
+        } else {
+            Self::dispatch_add_m(
+                session, scratch, cur_act, scratch, cur_normed, scratch, next_act, hs, m,
+            )?;
         }
-        Self::dispatch_add_m(
-            session, scratch, cur_act, scratch, cur_normed, scratch, next_act, hs, m,
-        )?;
         self.dump_hidden(
             session,
             scratch,
