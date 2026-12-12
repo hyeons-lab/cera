@@ -234,9 +234,9 @@ impl HexagonLfmModel {
                 }
             }
         }
-        // the post-norm and the residual add run as one op (no residual multiplier); a decode
-        // step keeps them apart only while hidden-state dumps want the normed output
-        if (!decode || !self.dump_act)
+        // the post-norm and the residual add run as one op (no residual multiplier); they stay
+        // apart while hidden-state dumps want the normed output, in prefill as in decode
+        if !self.dump_act
             && self.dense.residual_vec_offset.is_none()
             && let Some(post_norm_offset) = post_norm_offset
         {
@@ -888,9 +888,9 @@ impl HexagonLfmModel {
             self.dispatch_bias_add(session, scratch, cur_normed, out_bias, hs, rows)?;
         }
         let last_row = (rows - 1) * hs * 4;
-        // the post-norm and the residual add run as one op (no residual multiplier); a decode
-        // step keeps them apart only while hidden-state dumps want the block output
-        let fused_post = (!decode || !self.dump_act) && self.dense.residual_vec_offset.is_none();
+        // the post-norm and the residual add run as one op (no residual multiplier); they stay
+        // apart while hidden-state dumps want the block output, in prefill as in decode
+        let fused_post = !self.dump_act && self.dense.residual_vec_offset.is_none();
         if fused_post && let Some(post_norm_offset) = attn.attn_post_norm_offset {
             Self::dispatch_rms_norm_mul_add(
                 session,
@@ -1335,6 +1335,9 @@ impl HexagonLfmModel {
             cur_normed,
         )?;
 
+        // Conv layers come only from LFM2 and LFM3, which have no residual multiplier, so the
+        // fused post-norm and residual add below never skip one.
+        debug_assert!(self.dense.residual_vec_offset.is_none());
         match conv.post_norm_offset {
             // the post-norm and the residual add as one op, unless hidden-state dumps want the
             // block output
@@ -1705,6 +1708,8 @@ impl HexagonLfmModel {
                 hs,
             );
         }
+        // as in decode: no residual multiplier on a conv layer
+        debug_assert!(self.dense.residual_vec_offset.is_none());
         if let Some(post_norm_offset) = conv.post_norm_offset {
             // the post-norm and the residual add in one op
             Self::dispatch_rms_norm_mul_add(

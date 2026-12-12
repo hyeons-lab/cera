@@ -1644,6 +1644,7 @@ impl HexagonLfmModel {
         let (k, n0, wtype) = (gate.in_dim, gate.out_dim, gate.wire_dtype);
         if !self.use_hmx
             || gate.is_plain_f16()
+            || up.is_plain_f16()
             || up.wire_dtype != wtype
             || up.in_dim != k
             || up.out_dim != n0
@@ -1672,7 +1673,7 @@ impl HexagonLfmModel {
         let tiled_row_bytes = (k / 32) * gate.tile_size;
         let w_bytes = (n0 / 32) * tiled_row_bytes;
         let w_nb1 = mm_hmx_nb1(wtype, k);
-        let mut srcs = Vec::with_capacity(3);
+        let mut srcs = Vec::with_capacity(3 + usize::from(norm.is_some()));
         for w in [gate, up] {
             srcs.push(session.add_tensor(
                 weights,
