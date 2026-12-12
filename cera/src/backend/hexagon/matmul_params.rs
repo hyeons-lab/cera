@@ -1622,7 +1622,7 @@ fn solve_smallk(
     }
     Some(MmKernelParams {
         kernel_type: MM_KERNEL_HVX_SMALLK,
-        n_hvx: wire_byte(sess.n_hvx as usize),
+        n_hvx: wire_byte(sess.hvx() as usize),
         m_chunk: best as u32,
         vtcm_size: smallk_layout_total(k, q, best, n_hvx) as u32,
         flags: if swap { MM_FLAG_SWAP } else { 0 },
@@ -1878,7 +1878,7 @@ fn solve_hmx_mm(sess: &MmSession, c: &HmxCase<'_>) -> Option<MmKernelParams> {
         flags,
         m_chunk: m_chunk as u32,
         n_chunk: n_chunk as u32,
-        n_hvx: wire_byte(sess.n_hvx as usize),
+        n_hvx: wire_byte(sess.hvx() as usize),
         n_act_hvx: wire_byte(act_hvx as usize),
         tile_size: if is_tiled {
             tile_size(c.wtype) as u32
@@ -1915,7 +1915,7 @@ fn solve_hvx_mm(
     }
     let n_hvx = sess.hvx();
     kp.n_hmx = 0;
-    kp.n_hvx = wire_byte(sess.n_hvx as usize);
+    kp.n_hvx = wire_byte(sess.hvx() as usize);
     kp.vtcm_wtype = wtype as u8;
     let (ne10, ne11, ne12, ne13) = (src1.ne[0], src1.ne[1], src1.ne[2], src1.ne[3]);
     let src1_nrows = (ne11 * ne12 * ne13) as u32 as u64;
@@ -2548,7 +2548,7 @@ fn solve_mmnx_impl(
             return None;
         }
         kp = Some(MmKernelParams {
-            n_hvx: wire_byte(sess.n_hvx as usize),
+            n_hvx: wire_byte(sess.hvx() as usize),
             kernel_type: ktype,
             tile_size: tile_size(wtype) as u32,
             aligned_tile_size: tile_padded_size(wtype) as u32,
@@ -2563,7 +2563,7 @@ fn solve_mmnx_impl(
     }
     let mut kp = kp?;
     if kp.n_hvx == 0 {
-        kp.n_hvx = wire_byte(sess.n_hvx as usize);
+        kp.n_hvx = wire_byte(sess.hvx() as usize);
     }
     finalize_divs(&mut kp, src0, act);
     (u64::from(kp.vtcm_size) <= budget).then_some(kp)

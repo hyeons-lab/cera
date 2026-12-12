@@ -571,6 +571,17 @@ pub(crate) const fn align128(sz: usize) -> usize {
 mod tests {
     use super::*;
 
+    /// The 128-byte guard the HVX tail loads read past the end, then rounded down to whole vectors.
+    #[test]
+    fn usable_vtcm_keeps_the_tail_guard_and_whole_vectors() {
+        assert_eq!(htp_vtcm_usable_size(0), 0);
+        assert_eq!(htp_vtcm_usable_size(127), 0);
+        assert_eq!(htp_vtcm_usable_size(128), 0);
+        assert_eq!(htp_vtcm_usable_size(129), 0);
+        assert_eq!(htp_vtcm_usable_size(256), 128);
+        assert_eq!(htp_vtcm_usable_size(8 << 20), (8 << 20) - 128);
+    }
+
     #[test]
     fn test_htp_abi_sizes() {
         assert_eq!(std::mem::size_of::<HtpBufDesc>(), 24);

@@ -292,7 +292,8 @@ impl HexagonDevice {
             // The kparams were solved for this many HVX workers, so the session must run exactly
             // that many (the DSP refuses a job wider than its own count).
             n_hvx: hw_info.n_hvx,
-            n_hmx: 1,
+            // What the DSP reported, at most the one unit llama.cpp's host ever starts with.
+            n_hmx: hw_info.n_hmx.min(1),
             vtcm_size: 0,
             max_vmem: 0xc800_0000,
             // BURST pins every voltage corner to its maximum and disables DCVS, which is what the
@@ -460,6 +461,35 @@ pub(crate) fn probe_device_with(
 
 #[cfg(test)]
 mod tests {
+    /// llama.cpp's host rule: at most 10 threads, at most one less HVX worker than threads and at
+    /// most 8, and the fallback when the DSP leaves no HVX worker.
+    #[test]
+    fn hw_info_follows_the_hosts_thread_and_hvx_limits() {
+        use super::{HW_INFO_FALLBACK, hw_info_from_dsp};
+        let hw = hw_info_from_dsp(12, 12, 1, 8 << 20);
+        assert_eq!(
+            (hw.n_threads, hw.n_hvx, hw.n_hmx, hw.vtcm_size),
+            (10, 8, 1, 8 << 20)
+        );
+        let hw = hw_info_from_dsp(6, 6, 1, 4 << 20);
+        assert_eq!((hw.n_threads, hw.n_hvx), (6, 5));
+        let hw = hw_info_from_dsp(8, 4, 0, 8 << 20);
+        assert_eq!((hw.n_threads, hw.n_hvx, hw.n_hmx), (8, 4, 0));
+        for (threads, hvx) in [(1, 4), (8, 0), (0, 0)] {
+            let hw = hw_info_from_dsp(threads, hvx, 1, 8 << 20);
+            assert_eq!(
+                (hw.n_threads, hw.n_hvx, hw.n_hmx, hw.vtcm_size),
+                (
+                    HW_INFO_FALLBACK.n_threads,
+                    HW_INFO_FALLBACK.n_hvx,
+                    HW_INFO_FALLBACK.n_hmx,
+                    HW_INFO_FALLBACK.vtcm_size
+                ),
+                "threads {threads} hvx {hvx}"
+            );
+        }
+    }
+
     #[test]
     fn start_payload_matches_the_qaic_marshalling() {
         use super::HtpStartPayload as P;
