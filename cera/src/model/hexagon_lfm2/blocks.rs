@@ -234,8 +234,9 @@ impl HexagonLfmModel {
                 }
             }
         }
-        // a prefill chunk's post-norm and residual add run as one op (no residual multiplier)
-        if !decode
+        // the post-norm and the residual add run as one op (no residual multiplier); a decode
+        // step keeps them apart only while hidden-state dumps want the normed output
+        if (!decode || !self.dump_act)
             && self.dense.residual_vec_offset.is_none()
             && let Some(post_norm_offset) = post_norm_offset
         {
@@ -253,14 +254,16 @@ impl HexagonLfmModel {
                 hs,
                 rows,
             )?;
-            self.dump_hidden(
-                session,
-                scratch,
-                layer_idx,
-                "prefill post-ffn",
-                next_act + (rows - 1) * hs * 4,
-                hs,
-            );
+            if !decode {
+                self.dump_hidden(
+                    session,
+                    scratch,
+                    layer_idx,
+                    "prefill post-ffn",
+                    next_act + (rows - 1) * hs * 4,
+                    hs,
+                );
+            }
             return Ok(());
         }
         if let Some(post_norm_offset) = post_norm_offset {
@@ -885,8 +888,9 @@ impl HexagonLfmModel {
             self.dispatch_bias_add(session, scratch, cur_normed, out_bias, hs, rows)?;
         }
         let last_row = (rows - 1) * hs * 4;
-        // a prefill chunk's post-norm and residual add run as one op (no residual multiplier)
-        let fused_post = !decode && self.dense.residual_vec_offset.is_none();
+        // the post-norm and the residual add run as one op (no residual multiplier); a decode
+        // step keeps them apart only while hidden-state dumps want the block output
+        let fused_post = (!decode || !self.dump_act) && self.dense.residual_vec_offset.is_none();
         if fused_post && let Some(post_norm_offset) = attn.attn_post_norm_offset {
             Self::dispatch_rms_norm_mul_add(
                 session,
@@ -1331,34 +1335,54 @@ impl HexagonLfmModel {
             cur_normed,
         )?;
 
-        if let Some(post_norm_offset) = conv.post_norm_offset {
-            Self::dispatch_rms_norm_mul(
-                session,
-                scratch,
-                cur_normed,
-                &self.weights_buf,
-                post_norm_offset,
-                scratch,
-                cur_normed,
-                eps,
-                hs,
-                1,
-            )?;
+        match conv.post_norm_offset {
+            // the post-norm and the residual add as one op, unless hidden-state dumps want the
+            // block output
+            Some(post_norm_offset) if !self.dump_act => {
+                Self::dispatch_rms_norm_mul_add(
+                    session,
+                    scratch,
+                    cur_normed,
+                    &self.weights_buf,
+                    post_norm_offset,
+                    scratch,
+                    cur_act,
+                    scratch,
+                    next_act,
+                    eps,
+                    hs,
+                    1,
+                )?;
+            }
+            post_norm => {
+                if let Some(post_norm_offset) = post_norm {
+                    Self::dispatch_rms_norm_mul(
+                        session,
+                        scratch,
+                        cur_normed,
+                        &self.weights_buf,
+                        post_norm_offset,
+                        scratch,
+                        cur_normed,
+                        eps,
+                        hs,
+                        1,
+                    )?;
+                }
+                self.dump_hidden(
+                    session,
+                    scratch,
+                    layer_idx,
+                    "(conv) block-out",
+                    cur_normed,
+                    hs,
+                );
+                // Residual add: next_act = cur_act + cur_normed
+                Self::dispatch_add(
+                    session, scratch, cur_act, scratch, cur_normed, scratch, next_act, hs,
+                )?;
+            }
         }
-
-        self.dump_hidden(
-            session,
-            scratch,
-            layer_idx,
-            "(conv) block-out",
-            cur_normed,
-            hs,
-        );
-
-        // Residual add: next_act = cur_act + cur_normed
-        Self::dispatch_add(
-            session, scratch, cur_act, scratch, cur_normed, scratch, next_act, hs,
-        )?;
         self.dump_hidden(
             session,
             scratch,

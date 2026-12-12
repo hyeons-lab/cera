@@ -2090,9 +2090,10 @@ fn lfm3_decode_emits_the_lfm3_graph() {
     // every rotation is a DSP op, so the whole token is one batch
     assert_eq!(decode.len(), 1, "no host step inside the token");
 
-    // norms: 4 per block (attn, post-attn, ffn, post-ffn) + 2 QK norms per attention
-    // layer + the output norm
-    assert_eq!(count(&decode, "RmsNormMul"), 4 * 4 + 2 * 2 + 1);
+    // norms: 2 per block (attn, ffn) + 2 QK norms per attention layer + the output norm; the
+    // post-attn and post-ffn norms run with their residual adds
+    assert_eq!(count(&decode, "RmsNormMul"), 4 * 2 + 2 * 2 + 1);
+    assert_eq!(count(&decode, "RmsNormMulAdd"), 4 * 2);
     assert_eq!(
         count(&decode, "UnarySigmoid"),
         2,
@@ -2368,7 +2369,7 @@ fn lfm3_constructor_is_pinned() {
     assert_model(
         "ctor_lfm3",
         &model,
-        (12179404470355845175, 13894751060687275081),
+        (12179404470355845175, 3208672349856082081),
     );
 }
 
