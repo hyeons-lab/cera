@@ -587,20 +587,20 @@ fn constructors_build_pinned_models() {
     assert_model(
         "ctor_lfm2",
         &lfm2,
-        (9813881244687592438, 8663130638305872775),
+        (9813881244687592438, 914914903823688047),
     );
     let moe = HexagonLfmModel::from_gguf_on(backend(), lfm2_gguf(true), 64).unwrap();
     assert_model(
         "ctor_moe",
         &moe,
-        (15518658654204427891, 15457644662318904745),
+        (15518658654204427891, 3815700261636150797),
     );
     let cpu = crate::model::qwen35::Qwen35Model::from_gguf(qwen35_gguf(), 64).unwrap();
     let qwen35 = HexagonLfmModel::from_qwen35_model_on(backend(), &cpu, 64).unwrap();
     assert_model(
         "ctor_qwen35",
         &qwen35,
-        (13598580594771447137, 12386703859848503332),
+        (13598580594771447137, 2538505239075504430),
     );
 }
 
@@ -2281,7 +2281,9 @@ fn lfm3_decode_template_replays_like_fresh_emission() {
 fn lfm3_prefill_emits_the_lfm3_graph() {
     const M: usize = 8;
     let (_, prefill) = lfm3_forward_ops(M);
-    assert_eq!(count(&prefill, "RmsNormMul"), 4 * 4 + 2 * 2 + 1);
+    // each layer's FFN pre-norm is folded into its fused gate/up/GLU op
+    assert_eq!(count(&prefill, "RmsNormMul"), 4 * 3 + 2 * 2 + 1);
+    assert_eq!(count(&prefill, "MulMatNxGlu"), 4);
     assert_eq!(count(&prefill, "UnarySigmoid"), 2);
     assert_eq!(count(&prefill, "SsmConv"), 2);
     assert_eq!(count(&prefill, "FlashAttnExt"), 2);
@@ -2363,7 +2365,7 @@ fn lfm3_constructor_is_pinned() {
     assert_model(
         "ctor_lfm3",
         &model,
-        (12179404470355845175, 11503684074737824047),
+        (12179404470355845175, 14462119069158205699),
     );
 }
 
