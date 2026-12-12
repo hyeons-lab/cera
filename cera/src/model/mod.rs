@@ -1417,12 +1417,19 @@ fn reject_bidirectional_lfm2(
     Ok(())
 }
 
-/// Whether `gguf` is a d1 trunk read only through the bidirectional hidden-state passes: a public
-/// `d1-omni` file or a cera-converted d1 file. Such a model has no use for a language-model head,
-/// and the Hexagon loader lets it through where it refuses every other bidirectional LFM2.
+/// Whether `gguf` is read on the Hexagon NPU only through the bidirectional hidden-state passes: a
+/// public `d1-omni` file, a cera-converted d1 file, or any other bidirectional `lfm2` (an encoder
+/// such as an embedding model or a prompt router). Such a model has no use for a language-model
+/// head: the loader does not upload it, and the causal generation paths that would read it refuse
+/// with a typed error (`lm_head_weight`) instead of running a causal graph over a bidirectional
+/// model. A bidirectional `lfm3` d1 file is not one: it scores next-token logits in a single
+/// bidirectional prefill, so its head is planned.
 #[cfg(feature = "hexagon")]
 pub(crate) fn is_encoder_trunk(gguf: &GgufFile) -> bool {
-    crate::d1::public::is_head_based_omni(gguf) || crate::d1::head::Head::is_present(gguf)
+    crate::d1::public::is_head_based_omni(gguf)
+        || crate::d1::head::Head::is_present(gguf)
+        || (gguf.get_str("general.architecture") == Some("lfm2")
+            && !lfm2::gguf_is_causal(gguf, "lfm2"))
 }
 
 /// Load a model with GPU acceleration.
@@ -1541,9 +1548,10 @@ fn load_model_hexagon_impl(
         .get_str("general.architecture")
         .unwrap_or("unknown")
         .to_string();
-    // A d1 model's bidirectional trunk runs on the NPU through the encoder pass
-    // (`hidden_states` / `hidden_states_with_prefix`), which reads the whole sequence. Any
-    // other bidirectional LFM2 would be read by the generation graph, which is causal.
+    // A bidirectional `lfm2` (a d1 trunk, or another encoder) runs on the NPU through the
+    // encoder pass (`hidden_states` / `hidden_states_with_prefix`), which reads the whole
+    // sequence. It is loaded without its LM head, so the generation graph, which is causal,
+    // refuses it rather than reading it causally. The routed `lfm2moe` has no encoder pass.
     let encoder_trunk = arch == "lfm2" && is_encoder_trunk(&gguf);
     reject_bidirectional_lfm2(&gguf, &arch, "Hexagon NPU", encoder_trunk)?;
     if matches!(arch.as_str(), "lfm2" | "lfm2moe" | "lfm3")
@@ -1950,23 +1958,42 @@ mod tests {
         assert!(err.to_string().contains("bidirectional"), "{err}");
     }
 
+    /// Every bidirectional `lfm2` is read through the Hexagon encoder pass, so it loads without
+    /// its LM head; a causal one, the routed arch and a bidirectional `lfm3` keep the generation
+    /// path.
+    #[cfg(feature = "hexagon")]
+    #[test]
+    fn hexagon_reads_every_bidirectional_lfm2_as_an_encoder_trunk() {
+        let gguf = |arch: &str, causal: Option<bool>| bidir_test_gguf(arch, causal);
+        assert!(super::is_encoder_trunk(&gguf("lfm2", Some(false))));
+        assert!(!super::is_encoder_trunk(&gguf("lfm2", Some(true))));
+        assert!(!super::is_encoder_trunk(&gguf("lfm2", None)));
+        assert!(!super::is_encoder_trunk(&gguf("lfm2moe", Some(false))));
+        assert!(!super::is_encoder_trunk(&gguf("lfm3", Some(false))));
+    }
+
     // each loader's `reads_dense` literal pinned at the call site: flipping one ships silent
     // causal reads of bidirectional models on that backend, and the helper test only covers
     // hand-passed flags
     #[cfg(feature = "hexagon")]
     #[test]
-    fn hexagon_loader_rejects_bidirectional_lfm2() {
+    fn hexagon_loader_rejects_bidirectional_lfm2moe_and_reads_lfm2_as_an_encoder() {
         use crate::convert::writer::{GGML_TYPE_F32, GgufWriter};
 
-        for arch in ["lfm2", "lfm2moe"] {
-            // `Box<dyn Model>` has no `Debug`, so `expect_err` is unavailable; match instead
-            let err = match super::load_model_hexagon(bidir_test_gguf(arch, Some(false)), None, 256)
-            {
-                Ok(_) => panic!("{arch}: hexagon has no bidirectional path"),
-                Err(e) => e,
-            };
-            assert!(err.to_string().contains("causal attention only"), "{err}");
+        // `Box<dyn Model>` has no `Debug`, so `expect_err` is unavailable; match instead
+        let load_err = |gguf| match super::load_model_hexagon(gguf, None, 256) {
+            Ok(_) => panic!("a header-only file cannot load"),
+            Err(e) => e,
+        };
+        // The routed arch has no encoder pass: refused at the gate.
+        let err = load_err(bidir_test_gguf("lfm2moe", Some(false)));
+        assert!(err.to_string().contains("causal attention only"), "{err}");
+        // A dense `lfm2` gets past it (the encoder pass reads it, and its LM head is not
+        // loaded); this header-only file then fails on what it lacks, not on its attention.
+        let err = load_err(bidir_test_gguf("lfm2", Some(false)));
+        assert!(!err.to_string().contains("causal attention only"), "{err}");
 
+        for arch in ["lfm2", "lfm2moe"] {
             let mut writer = GgufWriter::new();
             writer.add_string("general.architecture", arch);
             writer.add_bool(format!("{arch}.is_causal"), true);
