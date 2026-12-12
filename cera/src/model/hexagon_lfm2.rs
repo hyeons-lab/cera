@@ -1892,7 +1892,9 @@ impl HexagonLfmModel {
         p: ModelParts,
     ) -> Self {
         Self {
-            vtcm_budget: device.hw_info().vtcm_size as usize,
+            // The usable size the session was given (the DSP keeps a 128-byte guard), not the raw
+            // size `hwinfo` reports: a layout in the guard band would pass here and fail on the DSP.
+            vtcm_budget: device.queue_session().dsp_vtcm_bytes(),
             device: Arc::new(Mutex::new(device)),
             has_moe: any_moe(&p.layers),
             config: p.config,

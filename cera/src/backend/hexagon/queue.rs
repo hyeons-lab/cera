@@ -407,7 +407,7 @@ impl HexagonQueueSession {
             stage_cursor: 0,
             dsp_threads: 8,
             dsp_hmx: 0,
-            dsp_vtcm_bytes: 8 * 1024 * 1024,
+            dsp_vtcm_bytes: super::dispatch::VTCM_BUDGET,
             resident_staged_id: None,
             blocking_wait: false,
             nap_us: 0,

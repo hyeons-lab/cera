@@ -1373,7 +1373,10 @@ pub fn solve_glu(
 
 /// How many source operands an elementwise op takes, as `(min, max)`.
 pub(crate) fn eltwise_operand_counts(opcode: u32) -> (usize, usize) {
-    if opcode == HtpOpCode::AddId as u32 || opcode == HtpOpCode::RmsNormMulAdd as u32 {
+    if opcode == HtpOpCode::AddId as u32
+        || opcode == HtpOpCode::RmsNormMulAdd as u32
+        || opcode == HtpOpCode::RmsNormMulGlu as u32
+    {
         (3, 3)
     } else if is_binary_opcode(opcode) || opcode == HtpOpCode::RmsNormMul as u32 {
         (2, 2)
@@ -1412,6 +1415,11 @@ pub(crate) fn derive_eltwise(
             n_threads,
             vtcm_size,
         );
+    }
+    if opcode == HtpOpCode::RmsNormMulGlu as u32 {
+        // Its `glu_op` word is not among these inputs: a caller that emits it passes solved
+        // kernel params (cera's graphs emit none today).
+        return None;
     }
     if is_unary_opcode(opcode) {
         let want = match opcode {
@@ -1468,6 +1476,20 @@ pub(crate) fn derive_eltwise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Three operands (src, norm weight, up), and never derived from them alone: its `glu_op`
+    /// word is not among them.
+    #[test]
+    fn rms_norm_mul_glu_takes_three_operands_and_is_not_derived() {
+        let op = HtpOpCode::RmsNormMulGlu as u32;
+        assert_eq!(eltwise_operand_counts(op), (3, 3));
+        let t = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [64, 4, 1, 1],
+            nb: [4, 256, 1024, 1024],
+        };
+        assert_eq!(derive_eltwise(op, &[t, t, t], &t, 4, 8 << 20), None);
+    }
 
     /// Parse `type ne0..3 nb0..3` from a golden-file side.
     fn tensor(f: &mut std::str::SplitWhitespace<'_>) -> CopyTensor {

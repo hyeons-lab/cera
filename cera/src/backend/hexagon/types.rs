@@ -571,6 +571,13 @@ pub(crate) const fn align128(sz: usize) -> usize {
 mod tests {
     use super::*;
 
+    /// The DSP's `enum htp_power_mode` numbers the host passes in the start call.
+    #[test]
+    fn power_modes_keep_the_dsp_enum_values() {
+        assert_eq!(HTP_POWER_MODE_BURST, 7);
+        assert_eq!(HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED, 8);
+    }
+
     /// The 128-byte guard the HVX tail loads read past the end, then rounded down to whole vectors.
     #[test]
     fn usable_vtcm_keeps_the_tail_guard_and_whole_vectors() {
