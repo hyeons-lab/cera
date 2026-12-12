@@ -66,7 +66,7 @@ static const int N_OPS = (int) (sizeof(ALL_OPS) / sizeof(ALL_OPS[0]));
 static void emit(const UOp & u, const ggml_tensor & s0, const ggml_tensor * s1, const ggml_tensor & d,
                  uint32_t th, size_t vt) {
     ggml_hexagon_session sess;
-    sess.n_threads = th;
+    sess.n_hvx = th;
     sess.vtcm_size = vt;
 
     ggml_tensor op = d;
@@ -84,12 +84,18 @@ static void emit(const UOp & u, const ggml_tensor & s0, const ggml_tensor * s1, 
     }
 
     // the node the host builds: the op's own tensors, or for a fused norm what fuse_rms_norm_mul
-    // sets (input, weight, output)
+    // sets (input, weight, output) and fuse_rms_norm_mul_add then appends (the residual: here a
+    // contiguous tensor of the input's type and shape)
+    const int64_t r_ne[4] = { s0.ne[0], s0.ne[1], s0.ne[2], s0.ne[3] };
+    const ggml_tensor resid = oracle_tensor(s0.type, r_ne);
     htp_opnode node(u.op, &op);
     if (fused) {
         node.inputs.clear();
         node.inputs.push_back(&s0);
         node.inputs.push_back(s1);
+        if (u.op == HTP_OP_RMS_NORM_MUL_ADD) {
+            node.inputs.push_back(&resid);
+        }
         node.outputs.clear();
         node.outputs.push_back(&d);
     }
@@ -105,19 +111,11 @@ static void emit(const UOp & u, const ggml_tensor & s0, const ggml_tensor * s1, 
             abort();
         }
     }
-    if (fused) {
-        htp_unary_kernel_params k2;
-        memset(&k2, 0xAA, sizeof(k2));  // poison, as the other oracles do
-        const bool ok2 = u.op == HTP_OP_RMS_NORM_MUL ? htp_kparams_solve_rms_norm_mul(&sess, &s0, s1, &d, &k2)
-                                                      : htp_kparams_solve_rms_norm_mul_add(&sess, &s0, s1, &d, &k2);
-        if (ok != ok2 || (ok && memcmp(&k2, node.kernel_params, sizeof(k2)) != 0)) {
-            fprintf(stderr, "oracle bug: node path and the fused solver disagree for %s\n", eltwise_op_name(u.op));
-            abort();
-        }
-    }
 
     oracle_print_tensor(s0); printf(" | "); print_tensor_or_dash(s1); printf(" | "); oracle_print_tensor(d);
     printf(" | %s %u %u %zu => ", eltwise_op_name(u.op), (unsigned) u.op, th, vt);
+    // the tensors after `htp_lower_opnode`'s collapse (htp_kparams_solve lowers a copy)
+    htp_lower_opnode(&sess, node, nullptr);
     oracle_print_tensor(*node.inputs[0]); printf(" | "); oracle_print_tensor(*node.outputs[0]); printf(" |");
     oracle_print_words(ok, node.kernel_params, sizeof(node.kernel_params));
     n_cases++;

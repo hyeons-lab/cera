@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
-index cc6b1a7d5..d26def788 100644
+index 8ac8ca805..5d4bed03c 100644
 --- a/ggml/src/ggml-hexagon/htp/main.c
 +++ b/ggml/src/ggml-hexagon/htp/main.c
-@@ -289,13 +289,18 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
+@@ -286,13 +286,18 @@ AEEResult htp_iface_munmap(remote_handle64 handle, uint32 fd) {
  
  static void vtcm_acquire(struct htp_context * ctx) {
      if (!atomic_load(&ctx->vtcm_valid)) {

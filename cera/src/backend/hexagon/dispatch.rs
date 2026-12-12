@@ -1843,7 +1843,7 @@ mod tests {
         concat_time_inner(&mut s, src(0), src(512), &"b", 2048, 8).unwrap();
         check(&s);
         // The softmax carries the mask as its second source and the scale in
-        // both the op params and the kernel params (word 7).
+        // both the op params and the kernel params (word 5).
         let sm = s
             .ops
             .iter()
@@ -1851,7 +1851,7 @@ mod tests {
             .unwrap();
         assert_eq!(sm.src.len(), 2);
         assert_eq!(f32::from_bits(sm.params[0] as u32), 0.5);
-        assert_eq!(f32::from_bits(sm.kparams[7] as u32), 0.5);
+        assert_eq!(f32::from_bits(sm.kparams[5] as u32), 0.5);
         for code in [HtpOpCode::Cpy as u32, HtpOpCode::Concat as u32] {
             let op = s.ops.iter().find(|o| o.opcode == code).unwrap();
             assert_ne!(op.kparams, [0i32; 32], "opcode {code} kparams precomputed");

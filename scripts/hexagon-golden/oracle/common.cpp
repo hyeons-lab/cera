@@ -5,23 +5,26 @@ int    opt_arch       = 79;
 size_t opt_ndev       = 1;
 size_t opt_nhvx       = 0;
 int    opt_nhmx       = 1;
-size_t opt_vmem       = 0xc8000000ull;
+size_t opt_vmem       = HTP_OP_MAX_VMEM_DEFAULT;
 int    opt_etm        = 0;
 int    opt_verbose    = 0;
 int    opt_profile    = 0;
 bool   opt_hostbuf    = true;
 bool   opt_dma64      = false;
 int    opt_power_mode = HTP_POWER_MODE_BURST;
+size_t opt_vtcm_size  = 0;
 
 size_t opt_mbuf_dyn    = 512ul * 1024 * 1024;
 size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024;
 size_t opt_mbuf_total  = 0;
 
-int opt_mm_select  = 2;
-int opt_fa_select  = 2;
+int opt_mm_select  = 3;
+int opt_mm_fwht    = 1;
+int opt_fa_select  = 3;
 int opt_fa_split   = 1;
 int opt_li_select  = 2;
 int opt_gdn_select = 2;
+int opt_ssm_select = 2;
 int opt_ar_select  = 2;
 int opt_ar_scatter = 1;
 
@@ -30,11 +33,12 @@ int opt_opqueue   = 8;
 int opt_optrace   = 0;
 int opt_oppoll    = 0;
 int opt_opfusion  = 1;
+int opt_oplower   = 1;
 int opt_rt_repack = 1;
 
 const char * htp_session_name(const struct ggml_hexagon_session *) { return "oracle"; }
 size_t       htp_session_vtcm_size(const struct ggml_hexagon_session * s) { return s->vtcm_size; }
-uint32_t     htp_session_n_threads(const struct ggml_hexagon_session * s) { return s->n_threads; }
+uint32_t     htp_session_n_hvx(const struct ggml_hexagon_session * s) { return s->n_hvx; }
 uint32_t     htp_session_n_hmx(const struct ggml_hexagon_session * s) { return s->n_hmx; }
 uint32_t     htp_session_mdev_count(const struct ggml_hexagon_session * s) { return s->mdev_count; }
 

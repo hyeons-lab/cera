@@ -33,47 +33,59 @@ vendoring them.
 
 ## Provenance
 
-- Source: llama.cpp at upstream commit `e95426f16` (2026-11-07) plus the eleven patches in `patches/`,
-  applied in filename order with `git apply`. `0001` to `0007` are exported from eight commits of a
-  local, unpublished llama.cpp branch (`feat/hexagon-nov-rebase`), and `0008` to `0010` from three
-  further commits on top of that tree (local branch `fix/htp-skel-upstream`); the ten applied to a
-  bare `e95426f16` give exactly that branch's tree (compared by tree hash, `d9a8e67b`), and `0011` is one
-  further commit on top (`307d0c880`, tree `fc85ff83`):
-  - `0001` is the quantizer patch below (`93b1163c9` and `b5d25b652`, as one combined diff);
-  - `0002` adds the Conv1D op and the Snake activation (`ead90bfd3`);
-  - `0003` adds ConvTranspose1D, Sin, Cos, HardSigmoid, HardSwish and ELU, with the op-remap
-    entries for these extensions in `htp-kparams.cpp` (`cf01d2b60`);
-  - `0004` fixes the HVX HardSigmoid and HardSwish clamps in `unary-ops.c` (single-float
-    `Q6_Vsf_vmax` and `Q6_Vsf_vmin` instead of the qf32 forms applied to float operands) and spells
-    the leftover-lane pointers of the Snake, Sin, Cos, HardSigmoid and HardSwish tails as float
-    offsets, which are the same addresses (`c2d4a889a`);
-  - `0005` pins the ConvTranspose1D operand order, makes the depthwise Conv1D vector path
-    alignment-safe and makes both conv ops refuse inconsistent shapes (`d8b012aee`);
-  - `0006` makes Snake and ELU read their alpha as given (`3cf6cd686`);
-  - `0007` makes both conv ops refuse results the worker would leave partly unwritten
-    (`95e217f83`);
-  - `0008` clears a session's VTCM release request before it acquires VTCM instead of after
-    (`b264156b0`): see "VTCM handover and mapping slots" below;
-  - `0009` tracks all 64 DSP mapping slots in `prep_op_bufs`' reuse mask (`ca5943b38`): same
-    section;
-  - `0010` makes each worker-pool job run exactly once (`cb29a0777`): see "Worker pool" below;
-  - `0011` adds the `HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED` power mode (8) (`307d0c880`): see
-    "Power modes (`0011`)" below.
+- Source: llama.cpp at upstream commit `87fc32a54` (2026-12-12) plus the five patches in
+  `patches/`, applied in filename order with `git apply`. The five applied to a bare `87fc32a54` give
+  exactly the tree they were exported from (compared file by file):
+  - `0001` is the quantizer patch below, re-cut onto upstream's reworked quantizers;
+  - `0002` adds the Conv1D and ConvTranspose1D ops (`conv1d-ops.c`) and the Snake, Sin, Cos,
+    HardSigmoid, HardSwish and ELU activations (`unary-ops.c`), with their op codes after
+    `HTP_OP_MUL_ID` (89 to 96), their entries in `htp_op_is_unary` and the op-remap entries in
+    `htp-kparams.cpp`. It is the previous series' `0002` to `0007` folded into one, fixes included
+    (see "Extension ops" below);
+  - `0003` clears a session's VTCM release request before it acquires VTCM instead of after, and
+    `0004` tracks all 64 DSP mapping slots in `prep_op_bufs`' reuse mask: see "VTCM handover and
+    mapping slots" below. Both touch only `htp/main.c` and are the previous `0008` and `0009`;
+  - `0005` (the previous series' `0011`, re-cut) adds the power mode
+    `HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED` (8): the
+    high-power-saver floors and targets with every ceiling at the maximum (DCVS on; bus and core
+    floor SVS_PLUS, target NOM, ceiling MAX; HMX floor and target SVS_L2, ceiling MAX). Alone, a
+    session is held near the saver's floors and targets, though with DCVS on and no ceiling its
+    own load can still raise its clocks past NOM; another session on the same DSP that votes
+    higher is not held to this one's ceilings, which the capped saver modes impose on every
+    session. The DDR performance vote, which upstream gives every mode from HIGH_PERFORMANCE up,
+    is bounded to the modes up to BURST so that the new mode does not take it. A mode upstream
+    adds after BURST would take index 8 when the series moves to it, so this one (and `types.rs`)
+    must then be renumbered.
 
-  `0001` shares no file with the others, so its place in the order does not matter; `0002` to
-  `0007` all touch `conv1d-ops.c` or `unary-ops.c` and must stay in order; `0008` and `0009` touch
-  only `htp/main.c`, `0010` only `htp/work-queue.c`, and they apply after them. `0011` touches
-  `htp/htp-ops.h` and `htp/main.c` and applies last. The previous skels were
-  built from upstream `de7fa0a3c` with the same extensions.
+  The previous series' `0010` (each worker-pool job runs exactly once) is gone: upstream replaced
+  that queue in "ggml-hexagon 2.0" (`e0f884d40`, 2026-11-25), whose workers all take part in every
+  job, so none can fall behind into the next one. The previous skels were built from upstream
+  `e95426f16` with eleven patches.
 - Host contract: every op's `kernel_params` come from the host, and every layout changed with the
-  refresh (the FastRPC `start` call also gained `vtcm_size` and `power_mode`; `HtpOpCode` is
-  regenerated from `htp-ops.h`). `params.rs`, `matmul_params.rs` and `eltwise.rs` port llama.cpp's
-  `htp-kparams.cpp` solvers and the layout helpers in `htp/*-ops.h` word for word, and each is
-  pinned by golden files (`testdata/*_golden.txt`) that `scripts/hexagon-golden/gen.py` produces by
-  compiling llama.cpp's own, unmodified solver sources against ggml-base and running them on a case
-  table (`LLAMA_CPP` set to a checkout). A golden proves the host sends what llama.cpp's host
+  refresh: the op codes moved (upstream inserted `RMS_NORM_MUL_GLU`, `DSV4_HC_COMB`, `SSM_SCAN`,
+  `TIMESTEP_EMBEDDING`, `MUL_MAT_NX_GLU` and `MUL_ID`, so cera's extensions now start at 89;
+  `HtpOpCode` is regenerated from `htp-ops.h`), the batch response carries ten trace counts, the
+  solvers size their work by HVX contexts (`n_hvx`, from the DSP's hardware info, as upstream's
+  host does) instead of threads, and the usable VTCM is the reported size less 128 bytes, rounded
+  down to 128. The weight layouts changed too: Q4_0, Q4_1 and Q4_K tiles hold each row's four bytes
+  of a 128-byte plane together (padded Q4_0 rows are `0x88`), Q8_0 tiles are eight such planes, and
+  Q6_K is as before (`repack.rs`, pinned against upstream's `htp-repack.cpp` by
+  `testdata/repack_golden.txt`). `params.rs`, `matmul_params.rs` and `eltwise.rs` port llama.cpp's
+  `htp-kparams.cpp` and `htp-lower.cpp` solvers and the layout helpers in `htp/*-ops.h` word for
+  word, and each is pinned by golden files (`testdata/*_golden.txt`) that
+  `scripts/hexagon-golden/gen.py` produces by compiling llama.cpp's own solver sources (those of the
+  patched tree: `0002` adds op codes and op-remap entries) against ggml-base and running them on a
+  case table (`LLAMA_CPP` set to a checkout). A golden proves the host sends what llama.cpp's host
   would send; it cannot prove the DSP accepts it for a shape upstream never produces, so the
-  on-device runs below matter. Deliberate deviations from the C++ (each pinned by a test):
+  on-device runs below matter. The model op-sequence goldens changed only in their kernel
+  parameters: with those removed, the op text of all 23 pinned graphs is byte for byte what it was
+  (same ops, operands, buffers and op params), and every matmul and attention kernel family maps
+  one to one (the HVX quantized matmul is now `HVX_QUANT_BLOCK`, the F16 HMX matmul and the HVX and
+  F16 HMX attention kernels keep their numbers). Deliberate deviations from the C++ (each pinned by
+  a test):
+  - cera solves matmuls with `opt_mm_select` 2 (F16 HMX, then HVX), not upstream's default 3, which
+    tries the int8-activation (W8A8) HMX kernels first, and does not lower F32 activations to F16
+    (`opt_oplower`): both change numerics and are not adopted here;
   - a copy whose source view overlaps itself (cera builds a conv's K-window that way) skips the
     tiled-transpose kernel, whose input DMA faulted the DSP, and takes the generic reshape kernel;
   - HMX matmul needs 8 rows (upstream: 5), because the HMX path is racy below 8 on a v79; a
@@ -87,6 +99,10 @@ vendoring them.
     the refresh (its HMX kernel has not been checked against that model's spectrum);
   - a softmax mask given as a strided view (the audio encoder's relative-position shift) is
     accepted, since `softmax-ops.c` DMAs mask rows by stride;
+  - an `RmsNormMul` (or `RmsNormMulAdd`) weight must be one row, one row per row of a matrix, or
+    the source's own shape: the solver takes any weight of the right width, and it is upstream's
+    fusion pass (`fuse_rms_norm_mul` in `htp-fusion.cpp`) that keeps the shapes to those the kernel
+    broadcasts; cera emits the fused op itself, so the queue applies that gate;
   - a session with no threads counts as one in the matmul, elementwise and SSM-conv solvers and is
     refused by the row-sum and row-gather layouts, where the C divides by the count;
   - the matmul builders (the routed one included) refuse an empty extent instead of solving a
@@ -99,9 +115,9 @@ vendoring them.
     and the new extents, so such a view came out addressing other bytes than it went in with. The
     DSP reads the uncollapsed descriptor correctly (`device_unary_ops_read_views_with_gaps_between_planes`).
   Kept as upstream, not deviations: the HMX flash-attention layout's VTCM size is recomputed with
-  the final pipeline flag and is not re-checked against the budget. The fusion pass's kernel checks
-  (`is_supported_mul_mat_nx_kernel` and its routed twin in `htp-fusion.cpp`) are copied by hand
-  into the `mmnx` and `mmidnx` oracles; `gen.py` fails when their upstream text changes.
+  the final pipeline flag and is not re-checked against the budget. The `mmnx` oracle builds
+  `MUL_MAT_NX` nodes and solves them with upstream's node solver; the fusion pass that decides when
+  to build such a node is not run, since cera emits the fused op itself.
 - Quantizer patch: `patches/0001-hvx-q8-activation-quantizer-f32-reciprocal.patch`
   (`hvx-mm-kernels-tiled.h`, the `q8_0` and `q8_1` tiled activation
   quantizers, including the Q2_K `sums16` path that shares one scale per 256-element
@@ -133,7 +149,23 @@ vendoring them.
   on four models (including a 1,300-token context), and decode replays stay bit-identical.
   v73, v75 and v81 are the same C code rebuilt and have not been run on hardware; v79 (Galaxy S25
   Ultra) and v85 (an SM8975, below) have.
-- Extension patches `0005` to `0007` (the ops `0002` and `0003` added): ConvTranspose1D took its
+  Upstream `87fc32a54` still computes the scale and its reciprocal in f16, and has since added
+  quantizers for F16 activations (tiled Q8_0, Q8_1 and the Q2_K `sums16` path) and an F16 row
+  quantizer. The re-cut `0001` puts all of them on the same rule (an F16 input is widened to f32
+  first), and the Q8_1 offset term now uses the rounded scales the int8 values were built against.
+  Without it the refreshed v85 skel was visibly wrong on the HVX path: LFM3-1.7B Q4_0 full-logit
+  cosine against the CPU fell to 0.865 for a one-token prompt and 0.945 for a five-token prompt
+  (the previous skels: 0.9976 and 0.9997), and greedy text left the CPU's from the second sentence
+  of a 96-token answer. With it the cosines are 0.9973 and 0.9996 (0.99952 at 90 prompt tokens,
+  where the HMX path dominates and the previous skels gave 0.99954), and the 96-token greedy answer
+  is byte for byte the previous skels' (both leave the CPU's at the same word, in the fourth
+  sentence). `hexagon_logit_parity` on the refreshed v85 skel with LFM3-1.7B Q4_0: 10 prompt
+  tokens and 24 decode steps at cosine min 0.9993 and mean 0.9997, the argmax agreeing on 25 of
+  25; 1,300 prompt tokens and 12 steps at min 0.9964 and mean 0.9985, agreeing on 12 of 13. The
+  next-token logits after that 1,300-token prefill are at cosine 0.99975 to the CPU's (the
+  previous skels: 0.99976; the two NPU vectors at 0.999996).
+- Extension ops (`0002`; the previous series built them in `0002` and `0003` and fixed them in
+  `0004` to `0007`, and the history below is theirs): ConvTranspose1D took its
   kernel from `src[0]` or `src[1]` by comparing widths, so an input no wider than the kernel swapped
   the roles and returned garbage; it is now always `src[0]` `[K, C_out, C_in]` and the input
   `src[1]`, the ggml order. The depthwise stride-1 Conv1D vector path loaded and stored through
@@ -162,7 +194,18 @@ vendoring them.
   that sends these ops yet, so those device tests are their only numeric coverage; the same tests
   pin the Q8_0 row quantizer's NaN and infinity contract and a Q4_1 matmul over activations with
   block maxima down to 3e-4 (cosine 0.99999), which the quantizer patch fixed earlier.
-  The v85 skel has run on an SM8975 (Android 17, `DSP architecture V85`): the same 14 device tests
+  On `87fc32a54` the two conv ops read their operands and write their result through the data
+  cache while every other op moves tensors by DMA (upstream dropped the per-tensor cache tracking
+  the previous base had), so each conv op cleans and invalidates the whole data cache before and
+  after its work. The refreshed v85 skel passes the same device tests on the SM8975 below: conv
+  within 1.3e-7, alpha 0 exact, the six activations within 4e-7 on rows ending in a partial
+  vector, unary views with gaps between planes exact (neg) or within 6e-8 (sin), Q8_0 SetRows
+  within 0.579% of a block's maximum, its NaN and infinity contract, Q4_1 matmuls with small
+  activation blocks at cosine 0.99999 and partial row tiles at 0.99999. In the first pass two of
+  these test processes aborted part way (the activations and the partial-tile matmul) while
+  another NPU client was running on the board; ten further runs of both passed, and the cause was
+  not identified.
+  The previous v85 skel had run on the SM8975 (Android 17, `DSP architecture V85`): the same 14 device tests
   pass with the same numbers as on the v79 (conv within 1.2e-7, alpha 0 exact, Q8_0 SetRows within
   0.58% of a block's maximum, Q4_1 and partial-tile matmuls at cosine 0.99999), and against the
   CPU the full-logit cosine is 0.9997 or better over 12 decode steps of LFM2-700M, 0.9985 at a
@@ -186,35 +229,31 @@ vendoring them.
 
 ## Integrity (md5)
 
-- v73: 529816a9b2307d51cf6260afbfbf347a
-- v75: bd1648c70ec8061ae3e276b8b622a675
-- v79: a9a6aec3434dd0db13a4ae328f5e405a
-- v81: 51ff18422a3b1e9d1e5e3af112f6883f
-- v85: 865d44ff202412c4673af0d224d14702
+- v73: d897770e66c7a71e292e41cf69ed3be5
+- v75: a47b161b8d31f046845f438a9673ad12
+- v79: 144c8527fe94334194a903be3737f2a1
+- v81: a9202f0f332dd76088f4955cc488a721
+- v85: 7308534b622071c0eba3422d63d3fae9
 
 These are the md5s of the shipped, renamed files. The unrenamed build outputs were
-v73 1f6d7ce62aed97235e71631dc2c32c52, v75 63c2acfe9e8741425014525853f31229,
-v79 a9cf38dbdace620f670b585506600094, v81 db50a3e88bc64dc5b2215656f9d72340 and
-v85 a31415b711ea21df7a6d4ec2eeb9bad0. The same build of the series without `0011` reproduces all
-five previous skels byte for byte (unrenamed v73 13b31353fa3ae0c63f972a37b6aa2307, v75
-11e810dad4d33d647dd41472574f96e3, v79 06ce704624daad0ff0727d2d4b189db5, v81
-47e75eae38e45b441f3feca4c9cdbe0d and v85 1b3f1cbcebcae3a9e06651a0dcda873c; finalized, the previous
-shipped files), so the difference between the old and new files is `0011`. Before that, the series
-without `0008` to `0010` reproduced the v79 and v85 skels from before those three patches the same way. `scripts/hexagon-skels/finalize.py --check <skel>` verifies a
-file's SWIV CRC and lists the SONAME inside.
+v73 1bfe9df089dd3359d4a4ea4acfe636f2, v75 81b59c9aa953f8605e749c73faf7dbaf,
+v79 3833306e63203718dcbc2c3f74d84bca, v81 ab1606ee59e15585728f72f766cfcb85 and
+v85 eddd007dd54e9f89fe3cf33ec23cf657 (0 compiler warnings on each).
+`scripts/hexagon-skels/finalize.py --check <skel>` verifies a file's SWIV CRC and lists the
+SONAME inside.
 
-## VTCM handover and mapping slots (`0008`, `0009`)
+## VTCM handover and mapping slots (`0003`, `0004`)
 
 Every session caches the whole VTCM (with HMX) through `HAP_compute_res_acquire_cached` and gives it
 up when another session asks for it: HAP's release callback sets `vtcm_needs_release`, and
 `process_ops` releases VTCM after the batch in hand, or once its queue has been idle for 10 ms (100
 polls of 100 us).
 
-- `0008`: `vtcm_acquire` cleared `vtcm_needs_release` after the acquire returned, so a release
+- `0003`: `vtcm_acquire` cleared `vtcm_needs_release` after the acquire returned, so a release
   request whose callback ran in between was erased, and the holder kept VTCM until its queue had been
   idle for 10 ms while the session that asked waited. Clearing the flag before acquiring keeps such a
   request; a stale one costs one extra handover.
-- `0009`: `HTP_MAX_MMAPS` is 64, but `prep_op_bufs` tracked the mappings a batch reuses in a
+- `0004`: `HTP_MAX_MMAPS` is 64, but `prep_op_bufs` tracked the mappings a batch reuses in a
   `uint32_t` with `1 << i`: for slots 32 to 63 the shift is undefined and the bit is lost, so the
   pass that drops unused mappings under vmem pressure could drop one the batch was already using.
   It only matters once a session holds more than 32 mappings. A `_Static_assert` keeps
@@ -223,71 +262,18 @@ polls of 100 us).
 Both are fixes by reading, not measured fixes. They came out of debugging a hang on a Galaxy S25
 Ultra (SM8750, v79) with several sessions busy at once: the DSP log of the hang shows a session's
 acquire timing out after its 10 s ("HAP_compute_res_acquire_cached failed due to timeout (9999892)
-... result 47", "ggml-hex: failed to acquire VTCM: 0x00000012") and the session aborting. `0008` was
+... result 47", "ggml-hex: failed to acquire VTCM: 0x00000012") and the session aborting. `0003` was
 not run alone: a build with it and two other changes (serve at least one batch per acquire; retry a
 failed acquire instead of aborting) logged no failed acquire in 18 minutes, but the sessions then
 handed VTCM back and forth about 50,000 times in 24 s and the work still hung. So several busy
 sessions need more than these two patches; those two other changes are not in this series.
 
-## Worker pool (`0010`)
-
-`work_queue_run_async` publishes one job at a time (it returns only once the job's barrier has
-drained), and a worker used to find work by reading `seqn`, then walking `idx_read` to `idx_write`.
-A worker that a job did not use (its index at or above the job's thread count) and that fell behind
-could find the next job already in that walk: the job it sat out finished without it and the main
-thread published the next one. It ran its part of that job, then saw the job's `seqn` as new, found
-`idx_read` still on the job (still running) and ran its part a second time. The second barrier
-decrement let the main thread return while another worker was still in the job, and the stack frame
-holding the job's data was reused under it. On a Galaxy S25 Ultra (v79) under sustained load this
-crashed the DSP process in the HMX weight dequant: TLBMISS in `work-queue:4` in
-`dequantize_tiled_weight_to_fp16_task_q4_0`, at addresses that are a NULL `state->src` plus a
-Q4_0 tile offset (`0x9C80` is tile 62 + 384 with 640-byte tiles, `0x9500` tile 59 + 384, `0x9480`
-tile 59 + 256), after 10 to 43 minutes in four runs. `0010` tags each job with the `seqn` that
-published it, and a worker runs only that job, once; `idx_write` and `seqn` are published with
-release and read with acquire, so a worker sees a job's fields before the job. With `0010` the same
-load ran for 60 minutes on the S25 Ultra without a fault: 1,119 language-model turns, 0 errors.
-Upstream replaced this queue in "ggml-hexagon 2.0" (`e0f884d40`, 2026-11-25: one job in flight and
-a barrier that every worker decrements on every `seqn`), but that rewrite changes every op's callback,
-so `0010` keeps the queue and its API.
-
-## Power modes (`0011`)
-
-The FastRPC `start` call takes a power mode (`enum htp_power_mode` in `htp-ops.h`), an index into
-`htp_power_profiles` in `htp/main.c`. The host asks for `HTP_POWER_MODE_BURST` (7): DCVS off, every
-corner at its maximum. The saver and balanced profiles leave DCVS on and set a floor, a ceiling and
-a target per clock (bus, core, HMX), with the target at the ceiling. A ceiling is not private to the
-session that sets it: on a v85 device, with one process holding a session in `high_power_saver`
-(`SVS_PLUS` to `NOM`, HMX at `SVS_L2`) for an always-on audio pipeline (voice activity and Whisper)
-and another process decoding LFM3-1.7B Q4_0 through llama.cpp's ggml-hexagon backend in burst, the
-decode ran at 60.6 and 51.5 tok/s after 2,700 and 8,000 prompt tokens, against 63.4 and 55.9 with the
-audio session in burst (A B B A, 128 decoded tokens each). Dropping the audio session's CPU latency
-and wakelock votes moved nothing; the profile did it all.
-
-`0011` adds `HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED` (8, `types.rs`
-`HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED`): `high_power_saver`'s floors (`SVS_PLUS`, HMX `SVS_L2`)
-and targets (`NOM`, HMX `SVS_L2`) with every ceiling at the maximum. The existing modes are unchanged.
-With the audio session on it, the same decode ran at 63.3 to 63.5 and 55.9 to 56.0 tok/s, burst's
-numbers, while the NSP temperature with the audio session alone (the mean of the 18 `nsp*` thermal
-zones over minutes 3 to 6 after a restart) was 35.4 and 34.8 C against 36.2 and 34.5 C for
-`high_power_saver` in the same A B B A run, a difference inside the board's cooling drift. With the
-audio session alone transcribing speech (a 38 s six-sentence clip fed eight times per arm, A B B A),
-the time from the end of a speech segment to its transcript was 655 ms median against 596 ms for
-`high_power_saver` (175 segments each; Mann-Whitney p 0.12, and the two arms of one mode differed by
-77 to 89 ms), and the NSP temperature was 38.2 against 38.7 C: no measurable cost to the session that
-asks for little, and no gain either. With DCVS on and no ceiling, such a session's own load can
-still raise its clocks past `NOM`; the temperatures above are what that came to in these runs. The index
-is after `BURST`, so a skel from before `0011` reads 8 as out of range (`>= HTP_POWER_MODE_COUNT`) and
-runs burst; this base has no `power_mode >= HIGH_PERFORMANCE` test that 8 would trip (llama.cpp's
-later `main.c` has one, for the DDR performance mode, which a port of `0011` must exclude it from).
-A mode that upstream adds after `BURST` would take index 8 when the series moves to it, so the port
-must renumber this one and `types.rs` with it.
-
 ## Rebuilding
 
 ```bash
-# in a llama.cpp checkout of upstream e95426f16 with the series from patches/ applied
+# in a llama.cpp checkout of upstream 87fc32a54 with the series from patches/ applied
 # (CERA is this repository's root):
-git checkout e95426f16
+git checkout 87fc32a54
 for p in "$CERA"/cera-hexagon-skels/skels/patches/*.patch; do git apply "$p"; done
 # Docker toolchain image
 # ghcr.io/snapdragon-toolchain/arm64-android:v0.7 (Hexagon SDK 6.6.0.0, Tools 19.0.07):

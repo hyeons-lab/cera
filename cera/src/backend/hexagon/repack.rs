@@ -171,9 +171,9 @@ pub fn repack_f16(
 /// Repack a linear GGUF Q8_0 weight matrix into HTP 32x32 tiled layout.
 ///
 /// The matrix is covered by column tiles (`ct`) of 32 rows and K tiles (`kt`)
-/// of 32 columns. Each tile holds 32 rows of interleaved int8 quants
-/// (`tile[cp * 64 + 2 * row + {0,1}] = qs[2 * cp + {0,1}]` for quant pairs
-/// `cp` in 0..16) followed by 32 f16 scales, one per row.
+/// of 32 columns. Each tile holds eight 128-byte planes of int8 quants, in
+/// which row `r` owns bytes `4r..4r + 4` (`tile[p * 128 + 4 * row + i] =
+/// qs[4 * p + i]`), followed by 32 f16 scales, one per row.
 pub fn repack_q8_0(
     src_bytes: &[u8],
     ne0: usize,
@@ -224,21 +224,15 @@ pub fn repack_q8_0(
             for kt in 0..n_k_tiles {
                 let tile_dst = &mut ct_dst[kt * TILE_SIZE_Q8_0..][..TILE_SIZE_Q8_0];
                 let (tile_quants, tile_scales) = tile_dst.split_at_mut(TILE_QUANTS_Q8_0);
-                for cp in 0..16 {
-                    for row in 0..32 {
-                        let r = ct * 32 + row;
-                        if r < ne1 && kt < ne0 / 32 {
-                            let blk_off = (r * blocks_per_row + kt) * block_size;
-                            let quants = &src_bytes[blk_off + 2..blk_off + 34];
-                            tile_quants[cp * 64 + 2 * row] = quants[2 * cp];
-                            tile_quants[cp * 64 + 2 * row + 1] = quants[2 * cp + 1];
-                        }
-                    }
-                }
                 for row in 0..32 {
                     let r = ct * 32 + row;
                     if r < ne1 && kt < ne0 / 32 {
                         let blk_off = (r * blocks_per_row + kt) * block_size;
+                        let quants = &src_bytes[blk_off + 2..blk_off + 34];
+                        for p in 0..8 {
+                            tile_quants[p * 128 + row * 4..][..4]
+                                .copy_from_slice(&quants[p * 4..p * 4 + 4]);
+                        }
                         tile_scales[row * 2..row * 2 + 2]
                             .copy_from_slice(&src_bytes[blk_off..blk_off + 2]);
                     }
@@ -249,12 +243,25 @@ pub fn repack_q8_0(
     Ok(())
 }
 
+/// One row of a 32-element 4-bit block (`qs`: 16 bytes, low nibbles elements 0..16, high nibbles
+/// 16..32) into a tile's four 128-byte quant planes, where row `row` owns bytes `4 * row..+4`
+/// of each (upstream's `repack_4bit_wb_row`): plane 0 holds elements 0..8 (low) and 8..16
+/// (high nibble, pairs `qs[j]`, `qs[4 + j]`), plane 1 the same for `qs[8..16]`, planes 2 and 3
+/// the high nibbles.
+fn pack_4bit_wb_row(qs: &[u8], tile: &mut [u8], row: usize) {
+    for j in 0..4 {
+        tile[row * 4 + j] = ((qs[4 + j] & 0x0f) << 4) | (qs[j] & 0x0f);
+        tile[128 + row * 4 + j] = ((qs[12 + j] & 0x0f) << 4) | (qs[8 + j] & 0x0f);
+        tile[256 + row * 4 + j] = (qs[4 + j] & 0xf0) | (qs[j] >> 4);
+        tile[384 + row * 4 + j] = (qs[12 + j] & 0xf0) | (qs[8 + j] >> 4);
+    }
+}
+
 /// Repack a linear GGUF Q4_0 weight matrix into HTP 32x32 tiled layout.
 ///
-/// Same tiling as Q8_0, but each block's 16 packed nibble bytes are first
-/// unpacked to 32 nibbles (low nibble = quants 0..16, high nibble = quants
-/// 16..32; padded entries read 8, the zero point) and re-packed column-wise:
-/// `tile[cp * 32 + row] = (q[2 * cp + 1] << 4) | q[2 * cp]`.
+/// Same tiling as Q8_0, in four 128-byte quant planes where row `r` owns bytes
+/// `4r..4r + 4` ([`pack_4bit_wb_row`], upstream's `repack_4bit_wb_row`); padded
+/// rows read 8, the zero point, in every nibble.
 pub fn repack_q4_0(
     src_bytes: &[u8],
     ne0: usize,
@@ -304,28 +311,18 @@ pub fn repack_q4_0(
             for kt in 0..n_k_tiles {
                 let tile_dst = &mut ct_dst[kt * TILE_SIZE_Q4_0..][..TILE_SIZE_Q4_0];
                 let (tile_quants, tile_scales) = tile_dst.split_at_mut(TILE_QUANTS_Q4_0);
-
-                let mut quants = [[8u8; 32]; 32];
                 for row in 0..32 {
                     let r = ct * 32 + row;
                     if r < ne1 && kt < ne0 / 32 {
                         let blk_off = (r * blocks_per_row + kt) * block_size;
                         let packed = &src_bytes[blk_off + 2..blk_off + 18];
-                        for (i, q) in quants[row].iter_mut().enumerate() {
-                            *q = if i < 16 {
-                                packed[i] & 0x0f
-                            } else {
-                                packed[i - 16] >> 4
-                            };
-                        }
+                        pack_4bit_wb_row(packed, tile_quants, row);
                         tile_scales[row * 2..row * 2 + 2]
                             .copy_from_slice(&src_bytes[blk_off..blk_off + 2]);
-                    }
-                }
-                for cp in 0..16 {
-                    for row in 0..32 {
-                        tile_quants[cp * 32 + row] =
-                            (quants[row][2 * cp + 1] << 4) | quants[row][2 * cp];
+                    } else {
+                        for p in 0..4 {
+                            tile_quants[p * 128 + row * 4..][..4].fill(0x88);
+                        }
                     }
                 }
             }
@@ -338,9 +335,7 @@ pub fn repack_q4_0(
 ///
 /// Q4_1 shares the 640-byte Q4_1/Q4_K wire tile format with per-row f16
 /// scale (d) and minimum (m) pairs. Each block of 32 K values feeds one
-/// K tile: low nibbles are elements 0..15, high nibbles are elements 16..31.
-/// These are column-interleaved into the 512-byte quant plane as
-/// `tile[cp * 32 + row] = (q[2*cp+1] << 4) | q[2*cp]`.
+/// K tile, packed like Q4_0 ([`pack_4bit_wb_row`]); padded rows stay zero.
 pub fn repack_q4_1(
     src_bytes: &[u8],
     ne0: usize,
@@ -395,18 +390,7 @@ pub fn repack_q4_1(
                         let b = &src_bytes[blk_off..blk_off + block_size];
                         tile_scales[row * 4..row * 4 + 4].copy_from_slice(&b[0..4]);
 
-                        let qs = &b[4..20];
-                        for cp in 0..8 {
-                            let q0 = qs[2 * cp] & 0x0f;
-                            let q1 = qs[2 * cp + 1] & 0x0f;
-                            tile_quants[cp * 32 + row] = (q1 << 4) | q0;
-                        }
-                        for cp in 8..16 {
-                            let idx = 2 * (cp - 8);
-                            let q0 = qs[idx] >> 4;
-                            let q1 = qs[idx + 1] >> 4;
-                            tile_quants[cp * 32 + row] = (q1 << 4) | q0;
-                        }
+                        pack_4bit_wb_row(&b[4..20], tile_quants, row);
                     }
                 }
             }
@@ -419,8 +403,8 @@ pub fn repack_q4_1(
 ///
 /// Mirrors `repack_q4_K_tiled` (Q4_1 wire format, 640-byte tiles). Each
 /// super-block (256 K values) feeds 8 K tiles; tile `(ct, kt)` takes the
-/// `kt_local = kt % 8` sub-block's 32 quants, column-interleaved as
-/// `tile[cp * 32 + row] = (q[2*cp+1] << 4) | q[2*cp]`, with per-row f16
+/// `kt_local = kt % 8` sub-block's 32 quants in four 128-byte planes where row
+/// `r` owns bytes `4r..4r + 4` (upstream's `repack_k4_wb_row`), with per-row f16
 /// `D = d * sc` / `M = -dmin * m` scale pairs (`tile[512 + 4*row ..]`).
 pub fn repack_q4_k(
     src_bytes: &[u8],
@@ -486,12 +470,14 @@ pub fn repack_q4_k(
 
                     let tile_dst = &mut ct_dst[kt * TILE_SIZE_Q4_K..][..TILE_SIZE_Q4_K];
                     let (tile_quants, tile_scales) = tile_dst.split_at_mut(TILE_QUANTS_Q4_K);
-                    let qs_base = 16 + (kt_local / 2) * 32;
+                    let qs_sub = &b[16 + (kt_local / 2) * 32..][..32];
                     let shift = (kt_local & 1) * 4;
-                    for cp in 0..16 {
-                        let q0 = (b[qs_base + 2 * cp] >> shift) & 0x0f;
-                        let q1 = (b[qs_base + 2 * cp + 1] >> shift) & 0x0f;
-                        tile_quants[cp * 32 + row] = (q1 << 4) | q0;
+                    for p in 0..4 {
+                        for j in 0..4 {
+                            let lo = (qs_sub[p * 8 + j] >> shift) & 0x0f;
+                            let hi = (qs_sub[p * 8 + 4 + j] >> shift) & 0x0f;
+                            tile_quants[p * 128 + row * 4 + j] = (hi << 4) | lo;
+                        }
                     }
                     tile_scales[row * 4..row * 4 + 2]
                         .copy_from_slice(&f32_to_f16(dd).to_le_bytes());
@@ -778,9 +764,8 @@ fn repack_dense_to_q8_0<const ELEM_BYTES: usize>(
                     }
                     let q = quantize_q8_0_block(&vals);
                     tile_scales[row * 2..row * 2 + 2].copy_from_slice(&q.delta.to_le_bytes());
-                    for cp in 0..16 {
-                        tile_quants[cp * 64 + 2 * row] = q.quants[2 * cp] as u8;
-                        tile_quants[cp * 64 + 2 * row + 1] = q.quants[2 * cp + 1] as u8;
+                    for (i, &qv) in q.quants.iter().enumerate() {
+                        tile_quants[(i / 4) * 128 + row * 4 + i % 4] = qv as u8;
                     }
                 }
             }
@@ -1002,66 +987,6 @@ mod tests {
     }
 
     #[test]
-    fn test_repack_q4_1_single_tile_layout() {
-        let (ne0, ne1) = (32, 1);
-        let mut src = vec![0u8; 20];
-        // d = 1.0 (f16 0x3c00), m = -0.5 (f16 0xb800)
-        src[0..2].copy_from_slice(&0x3c00u16.to_le_bytes());
-        src[2..4].copy_from_slice(&0xb800u16.to_le_bytes());
-        for i in 0..16 {
-            src[4 + i] = ((15 - i as u8) << 4) | (i as u8);
-        }
-        let mut dst = vec![0u8; TILE_SIZE_Q4_K];
-        repack_q4_1(&src, ne0, ne1, &mut dst).unwrap();
-
-        // cp in 0..8: low nibbles from qs[2*cp], qs[2*cp+1]
-        for cp in 0..8 {
-            let expected = ((2 * cp + 1) << 4 | (2 * cp)) as u8;
-            assert_eq!(dst[cp * 32], expected, "cp={cp}");
-        }
-        // cp in 8..16: high nibbles from qs[2*(cp-8)], qs[2*(cp-8)+1]
-        for cp in 8..16 {
-            let j = cp - 8;
-            let q0 = 15 - 2 * j as u8;
-            let q1 = 15 - (2 * j + 1) as u8;
-            let expected = (q1 << 4) | q0;
-            assert_eq!(dst[cp * 32], expected, "cp={cp}");
-        }
-        assert_eq!(u16::from_le_bytes([dst[512], dst[513]]), 0x3c00);
-        assert_eq!(u16::from_le_bytes([dst[514], dst[515]]), 0xb800);
-        // Padding rows 1..32 stay zero.
-        assert!(dst[1..32].iter().all(|&b| b == 0));
-        assert!(dst[512 + 4..512 + 128].iter().all(|&b| b == 0));
-    }
-
-    #[test]
-    fn test_repack_q8_0_single_tile_layout() {
-        // One 32x32 tile: block (row r, k-tile 0) holds quants 100+r and
-        // scale bytes [r, r+1]. Verify the interleaved tile encoding.
-        let (ne0, ne1) = (32, 32);
-        let mut src = vec![0u8; 32 * 34];
-        for r in 0..32 {
-            src[r * 34] = r as u8;
-            src[r * 34 + 1] = (r + 1) as u8;
-            for q in 0..32 {
-                src[r * 34 + 2 + q] = (100 + r) as u8;
-            }
-        }
-        let mut dst = vec![0u8; TILE_SIZE_Q8_0];
-        repack_q8_0(&src, ne0, ne1, &mut dst).unwrap();
-        for cp in 0..16 {
-            for row in 0..32 {
-                assert_eq!(dst[cp * 64 + 2 * row], (100 + row) as u8);
-                assert_eq!(dst[cp * 64 + 2 * row + 1], (100 + row) as u8);
-            }
-        }
-        for row in 0..32 {
-            assert_eq!(dst[1024 + row * 2], row as u8);
-            assert_eq!(dst[1024 + row * 2 + 1], (row + 1) as u8);
-        }
-    }
-
-    #[test]
     fn test_repack_q4_k_sizes() {
         assert_eq!(repacked_matrix_size_q4_k(256, 32).unwrap(), 8 * 640);
         assert_eq!(
@@ -1101,33 +1026,6 @@ mod tests {
         assert!(repack_q6_k(&src[..src.len() - 1], ne0, ne1, &mut dst).is_err());
         assert!(repack_q6_k(&src, ne0, ne1, &mut dst[..size - 1]).is_err());
         assert!(repack_q6_k(&src, 512 - 128, ne1, &mut dst).is_err());
-    }
-
-    #[test]
-    fn test_repack_q4_k_single_tile_layout() {
-        // ne0=256 (8 k-tiles), ne1=1: block d=1.0, dmin=0.5, scales[0]=33,
-        // scales[4]=17, qs[2cp]=cp, qs[2cp+1]=15-cp. Tile kt=0 takes
-        // sub-block 0: tile[cp*32] = ((15-cp) << 4) | cp, D=33.0, M=-8.5.
-        let (ne0, ne1) = (256, 1);
-        let mut src = vec![0u8; 144];
-        src[0..2].copy_from_slice(&0x3c00u16.to_le_bytes());
-        src[2..4].copy_from_slice(&0x3800u16.to_le_bytes());
-        src[4] = 33;
-        src[8] = 17;
-        for cp in 0..16 {
-            src[16 + 2 * cp] = cp as u8;
-            src[16 + 2 * cp + 1] = 15 - cp as u8;
-        }
-        let mut dst = vec![0u8; 8 * TILE_SIZE_Q4_K];
-        repack_q4_k(&src, ne0, ne1, &mut dst).unwrap();
-        for cp in 0..16 {
-            assert_eq!(dst[cp * 32], ((15 - cp) << 4 | cp) as u8, "cp={cp}");
-        }
-        assert_eq!(u16::from_le_bytes([dst[512], dst[513]]), f32_to_f16(33.0));
-        assert_eq!(u16::from_le_bytes([dst[514], dst[515]]), f32_to_f16(-8.5));
-        // Padding rows 1..32 of tile 0 stay zero.
-        assert!(dst[1..32].iter().all(|&b| b == 0));
-        assert!(dst[512 + 4..512 + 128].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -1196,41 +1094,89 @@ mod tests {
         assert!(requant_q5_k_to_q8_0(&src, 128, ne1).is_err());
     }
 
-    #[test]
-    fn test_repack_q4_0_single_tile_layout() {
-        // One 32x32 tile: block row r holds packed nibbles (r%16) and scale
-        // bytes [r, 0]. Nibble j of row r unpacks to (low: qs[j], high:
-        // qs[j-16]); tile byte = (q[2cp+1] << 4) | q[2cp].
-        let (ne0, ne1) = (32, 32);
-        let mut src = vec![0u8; 32 * 18];
-        for r in 0..32 {
-            src[r * 18] = r as u8;
-            for j in 0..16 {
-                src[r * 18 + 2 + j] = (((r + 1) & 0x0f) | (((r + 2) & 0x0f) << 4)) as u8;
+    /// Hostile dims must be `Err`, never a debug panic or a wrapped size.
+    /// The case generator of `oracle/repack.cpp`: xorshift32 bytes, then every f16 scale field
+    /// of a block rewritten to a finite value.
+    fn repack_case_bytes(dtype: u32, ne0: usize, ne1: usize, ne2: usize, seed: u32) -> Vec<u8> {
+        let (blck, bs, fields): (usize, usize, &[usize]) = match dtype {
+            2 => (32, 18, &[0]),
+            3 => (32, 20, &[0, 2]),
+            8 => (32, 34, &[0]),
+            12 => (256, 144, &[0, 2]),
+            14 => (256, 210, &[208]),
+            _ => unreachable!(),
+        };
+        let mut st = if seed == 0 { 1 } else { seed };
+        let mut xs = || {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            st
+        };
+        let n = ne0 / blck * bs * ne1 * ne2;
+        let mut v: Vec<u8> = (0..n).map(|_| xs() as u8).collect();
+        let finite_f16 =
+            |r: u32| ((r & 0x8000) | ((8 + ((r >> 10) & 7)) << 10) | (r & 0x3ff)) as u16;
+        for b in (0..n).step_by(bs) {
+            for &off in fields {
+                v[b + off..b + off + 2].copy_from_slice(&finite_f16(xs()).to_le_bytes());
             }
         }
-        let mut dst = vec![0u8; TILE_SIZE_Q4_0];
-        repack_q4_0(&src, ne0, ne1, &mut dst).unwrap();
-        for cp in 0..16 {
-            for row in 0..32 {
-                let q = |j: usize| {
-                    if j < 16 {
-                        (row + 1) & 0x0f
-                    } else {
-                        (row + 2) & 0x0f
-                    }
-                };
-                let expect = ((q(2 * cp + 1) << 4) | q(2 * cp)) as u8;
-                assert_eq!(dst[cp * 32 + row], expect, "cp={cp} row={row}");
-            }
-        }
-        for row in 0..32 {
-            assert_eq!(dst[512 + row * 2], row as u8);
-            assert_eq!(dst[512 + row * 2 + 1], 0);
-        }
+        v
     }
 
-    /// Hostile dims must be `Err`, never a debug panic or a wrapped size.
+    /// Every quantized case of `testdata/repack_golden.txt`: cera's repack of pseudo-random
+    /// blocks hashes to the bytes llama.cpp's `htp_repack_tensor_tiled` writes, for weights with
+    /// padded column tiles and stacked slices.
+    #[test]
+    fn repack_matches_the_llama_cpp_host_code() {
+        let mut checked = 0;
+        for line in include_str!("testdata/repack_golden.txt").lines() {
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            let (l, r) = line.split_once("=>").unwrap();
+            let v: Vec<u64> = l.split_whitespace().map(|w| w.parse().unwrap()).collect();
+            let w: Vec<u64> = r.split_whitespace().map(|w| w.parse().unwrap()).collect();
+            let (dtype, ne0, ne1, ne2, seed) = (
+                v[0] as u32,
+                v[1] as usize,
+                v[2] as usize,
+                v[3] as usize,
+                v[4] as u32,
+            );
+            type Repack = fn(&[u8], usize, usize, &mut [u8]) -> Result<(), CeraError>;
+            let (repack, tile, row): (Repack, usize, usize) = match dtype {
+                2 => (repack_q4_0, TILE_SIZE_Q4_0, ne0 / 32 * 18),
+                3 => (repack_q4_1, TILE_SIZE_Q4_K, ne0 / 32 * 20),
+                8 => (repack_q8_0, TILE_SIZE_Q8_0, ne0 / 32 * 34),
+                12 if ne0 % 256 == 0 => (repack_q4_k, TILE_SIZE_Q4_K, ne0 / 256 * 144),
+                14 if ne0 % 256 == 0 => (repack_q6_k, TILE_SIZE_Q6_K, ne0 / 256 * 210),
+                _ => continue,
+            };
+            let src = repack_case_bytes(dtype, ne0, ne1, ne2, seed);
+            let matrix = ne1.div_ceil(32) * ne0.div_ceil(32) * tile;
+            let mut dst = vec![0xa5u8; matrix * ne2];
+            for e in 0..ne2 {
+                repack(
+                    &src[e * row * ne1..(e + 1) * row * ne1],
+                    ne0,
+                    ne1,
+                    &mut dst[e * matrix..(e + 1) * matrix],
+                )
+                .unwrap();
+            }
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in &dst {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            assert_eq!((dst.len() as u64, h), (w[0], w[1]), "{line}");
+            checked += 1;
+        }
+        assert!(checked >= 250, "only {checked} cases checked");
+    }
+
     #[test]
     fn huge_dims_are_err_not_panic() {
         let huge = usize::MAX / 2;

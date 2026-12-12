@@ -21,7 +21,7 @@ int main() {
         ggml_tensor s = oracle_tensor(st, s_ne), i = oracle_tensor(it, i_ne), d = oracle_tensor(dt, d_ne);
 
         ggml_hexagon_session sess;
-        sess.n_threads = th;
+        sess.n_hvx = th;
         sess.vtcm_size = vt;
 
         ggml_tensor op = d;
