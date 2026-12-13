@@ -1381,6 +1381,13 @@ impl HexagonLfmModel {
         } else {
             None
         };
+        // A tiled F16 weight is planned only where every chunk takes the HMX
+        // (`f16_matmul_plans_exist`; the encoder pads chunks to `HMX_MM_MIN_NROWS`), so the
+        // HVX row kernel below never sees one.
+        debug_assert!(
+            wtype != HtpDataType::F16 || hmx_kparams.is_some(),
+            "tiled F16 weight on the HVX path ({n_rows} rows)"
+        );
         let tiled_row_bytes = (ne0 / 32) * w.tile_size;
         let w_nb1 = if hmx_kparams.is_some() {
             mm_hmx_nb1(wtype, ne0)
@@ -1498,6 +1505,11 @@ impl HexagonLfmModel {
         let k = w0.in_dim;
         let hmx0 = self.use_hmx
             && mm_is_hmx_eligible_for(wtype, true, pad32(k), pad32(w0.out_dim), n_rows);
+        // As in `dispatch_mul_mat_m`: tiled F16 weights are planned only where the HMX runs them.
+        debug_assert!(
+            !(wtype == HtpDataType::F16 && w0.is_tiled()) || hmx0,
+            "tiled F16 weights on the HVX path ({n_rows} rows)"
+        );
         let fusable = (2..=4).contains(&n)
             && out_offsets.len() == n
             && !w0.is_plain_f16() // plain F16 weights have no fused kernel
