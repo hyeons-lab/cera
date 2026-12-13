@@ -1622,9 +1622,14 @@ impl HexagonLfmModel {
     /// the ones kept from the last: chunks of up to [`MAX_ALL_LOGITS_TOKENS`]
     /// rows, one window per conv layer each. The buffer is allocated on the first
     /// verify forward and grown on demand (the old one is released once the DSP
-    /// lets go of it).
-    fn prepare_conv_rewind(&self, rows: usize) -> Result<(), CeraError> {
+    /// lets go of it). A call the forward would refuse (a token past the vocab, a
+    /// length past the context, torn state) is refused first, with the kept windows
+    /// and the buffer left as they were.
+    fn prepare_conv_rewind(&self, tokens: &[u32], start_pos: usize) -> Result<(), CeraError> {
+        self.check_all_logits_input(tokens, start_pos)?;
+        let rows = tokens.len();
         let mut device = self.lock_device();
+        self.ensure_state_intact(&device)?;
         let session = device.queue_session_mut();
         let mut rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
         rewind.chunks.clear();
@@ -1656,6 +1661,25 @@ impl HexagonLfmModel {
         }
         rewind.stride = stride;
         Ok(())
+    }
+
+    /// The checks every chunk of a verify forward makes on its own tokens, over the
+    /// whole call, so they can run before anything is changed.
+    fn check_all_logits_input(&self, tokens: &[u32], start_pos: usize) -> Result<(), CeraError> {
+        let vocab_size = self.config.vocab_size;
+        if let Some(bad) = tokens.iter().copied().find(|&t| (t as usize) >= vocab_size) {
+            return Err(CeraError::Backend(format!(
+                "token ID {bad} exceeds model vocab size {vocab_size}"
+            )));
+        }
+        let max_seq_len = self.config.max_seq_len;
+        match start_pos.checked_add(tokens.len()) {
+            Some(end) if end <= max_seq_len => Ok(()),
+            end => Err(crate::model::context_overflow_error(
+                max_seq_len,
+                end.unwrap_or(usize::MAX),
+            )),
+        }
     }
 
     /// Whether a rewind to `len` can restore the short-conv state from the windows
@@ -4127,7 +4151,7 @@ impl Model for HexagonLfmModel {
         } else {
             let keep = self.keeps_conv_windows();
             let prepared = if keep {
-                self.prepare_conv_rewind(tokens.len())
+                self.prepare_conv_rewind(tokens, start_pos)
             } else {
                 Ok(())
             };

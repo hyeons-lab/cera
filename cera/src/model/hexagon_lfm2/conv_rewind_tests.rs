@@ -226,6 +226,37 @@ fn conv_rewind_refuses_what_its_windows_do_not_cover() {
     assert!(unsupported(model.check_kv_rewind(&state, START + 2)));
 }
 
+/// A verify forward the chunks would refuse (a token past the vocab, a length past
+/// the context) is refused before the windows of the last one are dropped, so the
+/// rewind that follows still lands.
+#[test]
+fn a_refused_verify_forward_keeps_the_last_windows() {
+    let model = build(|p| vec![p.conv(), p.attention(fx::Extras::default())]);
+    let mut state = state_at(&model, START);
+    model.forward_prefill_logits_all(&tokens(4), START, &mut state);
+    assert!(model.take_decode_error().is_none());
+    let attempts = || model.lock_device().queue_session().dispatch_attempts();
+    let seq = attempts();
+
+    let mut bad_token = tokens(3);
+    bad_token[1] = fx::VOCAB as u32;
+    let too_long = tokens(MAX_SEQ - START - 4 + 1);
+    for (what, input) in [
+        ("token past the vocab", bad_token),
+        ("past the context", too_long),
+    ] {
+        let logits = model.forward_prefill_logits_all(&input, START + 4, &mut state);
+        assert!(model.take_decode_error().is_some(), "{what}: refused");
+        assert!(logits.iter().all(|&v| v == 0.0), "{what}: no logits");
+        assert_eq!(attempts(), seq, "{what}: nothing dispatched");
+        assert_eq!(state.seq_len, START + 4, "{what}: length unchanged");
+        assert!(
+            model.check_kv_rewind(&state, START + 2).is_ok(),
+            "{what}: the last windows still cover the rewind"
+        );
+    }
+}
+
 /// A DeltaNet layer's SSM state keeps no history at all, so such a model never
 /// opts into speculative decoding (and its rejection rewind).
 #[test]
