@@ -3021,11 +3021,11 @@ impl HexagonLfmModel {
                         && ConvRewind::stride_for(hs, slots, m) <= rewind.stride
                 });
                 if chunk != rewind.chunks.len() || !fits {
+                    let kept = rewind.chunks.len();
                     rewind.chunks.clear();
                     return Err(CeraError::Backend(format!(
                         "verify chunk {chunk} of {m} rows has no prepared conv window \
-                         ({} kept)",
-                        rewind.chunks.len()
+                         ({kept} kept)"
                     )));
                 }
                 Some(chunk)
