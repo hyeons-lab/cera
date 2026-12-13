@@ -200,7 +200,7 @@ five previous skels byte for byte (unrenamed v73 13b31353fa3ae0c63f972a37b6aa230
 11e810dad4d33d647dd41472574f96e3, v79 06ce704624daad0ff0727d2d4b189db5, v81
 47e75eae38e45b441f3feca4c9cdbe0d and v85 1b3f1cbcebcae3a9e06651a0dcda873c; finalized, the previous
 shipped files), so the difference between the old and new files is `0011`. Before that, the series
-without `0008` to `0010` reproduced the skels before those three patches the same way. `scripts/hexagon-skels/finalize.py --check <skel>` verifies a
+without `0008` to `0010` reproduced the v79 and v85 skels from before those three patches the same way. `scripts/hexagon-skels/finalize.py --check <skel>` verifies a
 file's SWIV CRC and lists the SONAME inside.
 
 ## VTCM handover and mapping slots (`0008`, `0009`)
@@ -274,10 +274,13 @@ audio session alone transcribing speech (a 38 s six-sentence clip fed eight time
 the time from the end of a speech segment to its transcript was 655 ms median against 596 ms for
 `high_power_saver` (175 segments each; Mann-Whitney p 0.12, and the two arms of one mode differed by
 77 to 89 ms), and the NSP temperature was 38.2 against 38.7 C: no measurable cost to the session that
-asks for little, and no gain either. The index
+asks for little, and no gain either. With DCVS on and no ceiling, such a session's own load can
+still raise its clocks past `NOM`; the temperatures above are what that came to in these runs. The index
 is after `BURST`, so a skel from before `0011` reads 8 as out of range (`>= HTP_POWER_MODE_COUNT`) and
 runs burst; this base has no `power_mode >= HIGH_PERFORMANCE` test that 8 would trip (llama.cpp's
 later `main.c` has one, for the DDR performance mode, which a port of `0011` must exclude it from).
+A mode that upstream adds after `BURST` would take index 8 when the series moves to it, so the port
+must renumber this one and `types.rs` with it.
 
 ## Rebuilding
 
