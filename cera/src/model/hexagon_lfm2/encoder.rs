@@ -1182,6 +1182,7 @@ impl HexagonLfmModel {
         let run_res = (|| -> Result<(), CeraError> {
             let session = &mut *session;
             for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let layer_start = session.pending_bytes();
                 let (cur_act, next_act, cur_normed) = self.layer_buffers(layer_idx);
                 let res_at = |c: &LongChunk| lay.res + c.first * row;
                 // The chunk's residual rows into the scratch activation.
@@ -1286,7 +1287,16 @@ impl HexagonLfmModel {
                 // Without a tensor cap every chunk of every layer would sit in one batch, past
                 // the staging buffer on a deep model and a long input: flush once it is half
                 // full, as the routed-expert loop does, at a layer boundary (where the debug
-                // barrier flushes, so no tensor index is reused across it).
+                // barrier flushes, so no tensor index is reused across it). That bounds a batch only
+                // while one layer of every chunk fits in half the buffer, about 10 KB per chunk
+                // against 2 MiB for at most 32 chunks today; a smaller chunk or buffer must flush
+                // inside the layer instead.
+                debug_assert!(
+                    session.pending_bytes().saturating_sub(layer_start)
+                        <= session.staging_capacity() / 2,
+                    "one encoder layer of {} chunks queues more than half the staging buffer",
+                    chunks.len()
+                );
                 if session.pending_bytes() > session.staging_capacity() / 2 {
                     session.flush_capped().map_err(|e| {
                         CeraError::Backend(format!("encoder layer {layer_idx} flush failed: {e}"))
