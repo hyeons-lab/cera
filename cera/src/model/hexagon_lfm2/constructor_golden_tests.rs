@@ -339,6 +339,12 @@ fn lfm2_gguf(moe: bool) -> GgufFile {
 /// [`lfm2_gguf`] with `n_layers` layers: past layer 1 they alternate no
 /// further, every extra layer is a short conv (routed FFN when `moe`).
 fn lfm2_gguf_layers(moe: bool, n_layers: usize) -> GgufFile {
+    let (kv, t) = lfm2_gguf_parts(moe, n_layers);
+    gguf(kv, t)
+}
+
+/// The metadata and tensors of [`lfm2_gguf_layers`], for a test to edit.
+fn lfm2_gguf_parts(moe: bool, n_layers: usize) -> (Vec<(String, KvValue)>, Vec<Tensor>) {
     let mut g = Gen(0x9e37_79b9);
     let prefix = if moe { "lfm2moe" } else { "lfm2" };
     let mut t = vec![
@@ -408,7 +414,32 @@ fn lfm2_gguf_layers(moe: bool, n_layers: usize) -> GgufFile {
             EXPERT_FF as u32,
         ));
     }
-    gguf(kv, t)
+    (kv, t)
+}
+
+/// A plain bidirectional `lfm2` is loaded for the encoder pass alone (its LM head is not
+/// uploaded), so one the pass cannot run, a 4-tap conv here, is refused at load and `Auto`
+/// moves on to the next backend. The same file with the 3-tap conv loads.
+#[test]
+fn a_bidirectional_lfm2_the_encoder_pass_cannot_run_is_refused_at_load() {
+    let bidir = |taps: usize| {
+        let (mut kv, mut t) = lfm2_gguf_parts(false, 2);
+        set_kv(&mut kv, "lfm2.is_causal", Some(KvValue::Raw(7, vec![0])));
+        set_kv(
+            &mut kv,
+            "lfm2.shortconv.l_cache",
+            Some(KvValue::U32(taps as u32)),
+        );
+        resize(&mut t, "blk.0.shortconv.conv.weight", vec![taps, HS]);
+        gguf(kv, t)
+    };
+    let model = HexagonLfmModel::from_gguf_on(backend(), bidir(3), 64).unwrap();
+    assert!(!model.config.is_causal && !model.lm_head.is_planned());
+    let err = match HexagonLfmModel::from_gguf_on(backend(), bidir(4), 64) {
+        Ok(_) => panic!("a 4-tap bidirectional lfm2 has no encoder pass"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("symmetric conv kernel has 3 taps"), "{err}");
 }
 
 fn fnv(h: u64, bytes: &[u8]) -> u64 {

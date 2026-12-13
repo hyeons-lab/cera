@@ -1428,8 +1428,14 @@ fn reject_bidirectional_lfm2(
 pub(crate) fn is_encoder_trunk(gguf: &GgufFile) -> bool {
     crate::d1::public::is_head_based_omni(gguf)
         || crate::d1::head::Head::is_present(gguf)
-        || (gguf.get_str("general.architecture") == Some("lfm2")
-            && !lfm2::gguf_is_causal(gguf, "lfm2"))
+        || is_plain_bidirectional_lfm2(gguf)
+}
+
+/// A bidirectional `lfm2` that is not a d1 file: an embedding model, a prompt router. The encoder
+/// pass is the only way the NPU reads one, so the Hexagon loader refuses one the pass cannot run.
+#[cfg(feature = "hexagon")]
+pub(crate) fn is_plain_bidirectional_lfm2(gguf: &GgufFile) -> bool {
+    gguf.get_str("general.architecture") == Some("lfm2") && !lfm2::gguf_is_causal(gguf, "lfm2")
 }
 
 /// Load a model with GPU acceleration.
