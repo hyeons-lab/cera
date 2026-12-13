@@ -384,11 +384,13 @@ pub const HTP_TENSOR_TILED: u32 = 2;
 pub const HTP_TENSOR_FENCE: u32 = 4;
 
 /// `HTP_POWER_MODE_BURST`: the DCVS/HMX profile that pins every corner to its maximum and keeps
-/// the DSP awake (`enum htp_power_mode`; lower values trade speed for power).
+/// the DSP awake (`enum htp_power_mode`; the modes below it trade speed for power, and
+/// `HIGH_POWER_SAVER_UNCAPPED`, numbered after it, is a saver mode too).
 pub const HTP_POWER_MODE_BURST: u32 = 7;
 /// `HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED`: `high_power_saver`'s floors and targets with every
 /// ceiling at the maximum (skel patch `0011`). A session that holds the DSP all day and asks for
-/// little rests at the saver's corners, while a session on the same DSP that votes higher (a
+/// little is held near the saver's floors and targets (with DCVS on and no ceiling, its own load
+/// can still raise its clocks past `NOM`), while a session on the same DSP that votes higher (a
 /// burst model) is no longer held to the saver's ceilings, as it is under the capped saver modes.
 /// A skel from before `0011` reads it as out of range and runs burst.
 pub const HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED: u32 = 8;
