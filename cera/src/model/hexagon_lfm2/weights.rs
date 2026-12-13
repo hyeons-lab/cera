@@ -79,11 +79,11 @@ pub(super) trait TensorSource {
         &self,
         name: &str,
         _offset: usize,
-        _tiled: bool,
+        tiled: bool,
         _buf: &mut RpcmemBuffer,
     ) -> Result<(), CeraError> {
         Err(CeraError::Backend(format!(
-            "unsupported plain F16 copy for Hexagon weight {name}"
+            "unsupported F16 copy (tiled={tiled}) for Hexagon weight {name}"
         )))
     }
 }
@@ -100,10 +100,14 @@ pub(super) enum F16Weights {
     #[default]
     Q8,
     /// F16 on the HMX where the tensor has a plan for every row count of a chunk, Q8_0
-    /// (requantized to Q8_0 at load time, one warning) where it has none. The F16 bytes are
-    /// tiled at load ([`f16_tiled_plan`]) unless `CERA_HEXAGON_F16_TILED` is off, which keeps
-    /// them plain row-major ([`f16_plain_plan`]).
-    Plain { vtcm_budget: usize, threads: u32 },
+    /// (requantized to Q8_0 at load time, one warning) where it has none. With `tiled`
+    /// (`CERA_HEXAGON_F16_TILED`, default on) the F16 bytes are tiled at load
+    /// ([`f16_tiled_plan`]); without it they stay plain row-major ([`f16_plain_plan`]).
+    Plain {
+        vtcm_budget: usize,
+        threads: u32,
+        tiled: bool,
+    },
 }
 
 /// Whether the HMX F16 matmul has a plan for a `[rows, cols]` weight at every row count a
@@ -113,22 +117,23 @@ pub(super) fn f16_matmul_plans_exist(
     cols: usize,
     threads: u32,
     vtcm_budget: usize,
+    tiled: bool,
 ) -> bool {
-    let tiled = f16_tiled_enabled();
+    if tiled && !(rows.is_multiple_of(32) && cols.is_multiple_of(32)) {
+        return false;
+    }
     (HMX_MM_MIN_NROWS..=super::PREFILL_MAX_ROWS).all(|m| {
         if tiled {
-            rows.is_multiple_of(32)
-                && cols.is_multiple_of(32)
-                && crate::backend::hexagon::build_hmx_mm_kernel_params_for(
-                    HtpDataType::F16,
-                    true,
-                    cols,
-                    rows,
-                    m,
-                    threads,
-                    vtcm_budget,
-                )
-                .is_some()
+            crate::backend::hexagon::build_hmx_mm_kernel_params_for(
+                HtpDataType::F16,
+                true,
+                cols,
+                rows,
+                m,
+                threads,
+                vtcm_budget,
+            )
+            .is_some()
         } else {
             crate::backend::hexagon::dispatch::f16_mm_kernel_params_in(
                 rows,
@@ -159,16 +164,6 @@ pub(super) fn f16_tiled_plan(ne0: usize, ne1: usize) -> Result<SlicePlan, CeraEr
     ))
 }
 
-/// `CERA_HEXAGON_F16_TILED` (default on): plan the encoder's F16 matmul weights in the DSP's
-/// tiled F16 layout instead of plain row-major F16 (`0` or `false` keeps them plain).
-pub(super) fn f16_tiled_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("CERA_HEXAGON_F16_TILED")
-            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
-    })
-}
-
 /// Whether the HMX path can run on `hw`: the device has an HMX and a VTCM large enough for the
 /// HMX parameter solvers, which size their chunks for `VTCM_BUDGET`.
 fn hmx_available(hw: &crate::backend::hexagon::HtpHwInfo) -> bool {
@@ -177,10 +172,12 @@ fn hmx_available(hw: &crate::backend::hexagon::HtpHwInfo) -> bool {
 
 /// Pick the F16 policy of a decision model on a device: plain F16 where the HMX is available and
 /// the knobs allow it (`use_hmx`, `CERA_HEXAGON_HMX`; `decision_f16`,
-/// `CERA_HEXAGON_DECISION_F16`, the A/B opt-out that runs the matmuls as Q8_0), Q8_0 otherwise.
+/// `CERA_HEXAGON_DECISION_F16`, the A/B opt-out that runs the matmuls as Q8_0), Q8_0 otherwise;
+/// `f16_tiled` (`CERA_HEXAGON_F16_TILED`) picks the tiled layout for those F16 weights.
 pub(super) fn decision_f16_policy(
     use_hmx: bool,
     decision_f16: bool,
+    f16_tiled: bool,
     hw: &crate::backend::hexagon::HtpHwInfo,
     threads: u32,
 ) -> F16Weights {
@@ -188,6 +185,7 @@ pub(super) fn decision_f16_policy(
         F16Weights::Plain {
             vtcm_budget: hw.vtcm_size as usize,
             threads,
+            tiled: f16_tiled,
         }
     } else {
         F16Weights::Q8
@@ -364,10 +362,11 @@ impl<'a> WeightPlanner<'a> {
             && let F16Weights::Plain {
                 vtcm_budget,
                 threads,
+                tiled,
             } = self.f16
-            && f16_matmul_plans_exist(out_dim, in_dim, threads, vtcm_budget)
+            && f16_matmul_plans_exist(out_dim, in_dim, threads, vtcm_budget, tiled)
         {
-            let (size, wire_dtype, block_bytes, tile_size) = if f16_tiled_enabled() {
+            let (size, wire_dtype, block_bytes, tile_size) = if tiled {
                 f16_tiled_plan(ne0, ne1)?
             } else {
                 f16_plain_plan(ne0, ne1)

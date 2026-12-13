@@ -427,6 +427,9 @@ struct HexagonKnobs {
     /// `CERA_HEXAGON_DECISION_F16` (default on): a decision model's F16 matmuls run as plain F16
     /// on the HMX; off runs them as Q8_0 (the earlier behavior), for A/B comparison.
     decision_f16: bool,
+    /// `CERA_HEXAGON_F16_TILED` (default on): those F16 weights are repacked at load into the
+    /// DSP's 32x32 F16 tiles; off keeps them plain row-major.
+    f16_tiled: bool,
     /// `CERA_HEXAGON_ARCH`: skeleton architecture override (numeric id).
     arch_override: Option<HexagonArch>,
     /// `CERA_HEXAGON_KV_Q8` (opt-in): Q8_0 KV cache instead of F16.
@@ -500,6 +503,7 @@ impl HexagonKnobs {
             use_ssm_conv: default_on("CERA_HEXAGON_SSM_CONV"),
             use_hmx: default_on("CERA_HEXAGON_HMX"),
             decision_f16: default_on("CERA_HEXAGON_DECISION_F16"),
+            f16_tiled: default_on("CERA_HEXAGON_F16_TILED"),
             arch_override: crate::backend::hexagon::arch_override_with(&get),
             kv_q8: opt_in("CERA_HEXAGON_KV_Q8"),
             decode_ops: get("CERA_HEXAGON_DECODE_OPS")
@@ -512,7 +516,7 @@ impl HexagonKnobs {
                     Ok(n) => Some(n),
                     Err(_) => {
                         hexagon_warn!(
-                            "CERA_HEXAGON_BATCH_TENSORS={raw:?} is not an unsigned integer; running uncapped"
+                            "CERA_HEXAGON_BATCH_TENSORS={raw:?} is not an unsigned integer; keeping the default"
                         );
                         None
                     }
@@ -2151,7 +2155,13 @@ impl HexagonLfmModel {
         // (no HMX F16 kernel), so F16 weights are requantized to Q8_0 at load time.
         let f16_policy = if crate::model::is_encoder_trunk(&gguf) {
             let threads = device.queue_session_mut().dsp_threads();
-            decision_f16_policy(knobs.use_hmx, knobs.decision_f16, device.hw_info(), threads)
+            decision_f16_policy(
+                knobs.use_hmx,
+                knobs.decision_f16,
+                knobs.f16_tiled,
+                device.hw_info(),
+                threads,
+            )
         } else {
             F16Weights::Q8
         };
