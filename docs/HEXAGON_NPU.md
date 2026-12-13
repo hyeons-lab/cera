@@ -279,8 +279,7 @@ Measurements taken on a retail Samsung Galaxy S25 Ultra (Snapdragon 8 Elite, SM-
 | Workload | Model Architecture | Metric | Cera Hexagon NPU | Baseline / Comparison |
 |----------|-------------------|--------|-------------------|-----------------------|
 | **Text Generation** | LFM2.5-1.2B (Q4_0) | Decode Throughput | **154.91 tok/s** | llama.cpp: 157.8 tok/s |
-| **Speculative Text (350M)** | LFM2.5-350M (Q4_0) | Decode (Prompt Lookup) | **259.50 tok/s** | Sequential: 164.0 tok/s (1.58x uplift) |
-| **Speculative Text (2.6B)** | LFM2.5-2.6B (Q4_0) | Decode (Prompt Lookup) | **47.70 tok/s** | Sequential: 26.7 tok/s, llama CPU: 34.2 tok/s |
+| **Speculative Text** | LFM2.5-350M and 2.6B (Q4_0) | Decode (Prompt Lookup) | withdrawn, pending re-measurement | measured while a partly accepted draft corrupted the short-conv state (see the speculative decoding notes above) |
 | **Vision Ingestion** | LFM2.5-VL-450M (Q4_0) | Backbone Prefill | **3,805.38 tok/s** | CPU: 1,295.0 tok/s |
 | **Vision Generation** | LFM2.5-VL-450M (Q4_0) | Decode Throughput | **146.35 tok/s** | CPU: 140.97 tok/s |
 | **Audio Time-To-First-Token** | LFM2-Audio-1.5B (Q4_0) | Audio TTFT | **238.5 ms** | Leap CPU: 600.0 ms (2.52x faster) |

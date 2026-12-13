@@ -1632,21 +1632,23 @@ impl HexagonLfmModel {
         self.ensure_state_intact(&device)?;
         let session = device.queue_session_mut();
         let mut rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
-        rewind.chunks.clear();
         let (n_conv, slots) = self.conv_window_shape();
         let chunk_rows = rows.clamp(1, MAX_ALL_LOGITS_TOKENS);
         let stride = ConvRewind::stride_for(self.config.hidden_size, slots, chunk_rows);
         let bytes = rows.div_ceil(MAX_ALL_LOGITS_TOKENS).max(1) * n_conv * stride;
-        if rewind.buf.as_ref().is_none_or(|b| b.size() < bytes) {
-            if rewind.buf.is_some() && session.outstanding_batches() > 0 {
+        let idle = session.outstanding_batches() == 0;
+        let too_small = rewind.buf.as_ref().is_none_or(|b| b.size() < bytes);
+        // A buffer grown for one long all-logits call is given back once a call needs under a
+        // quarter of it, so the model does not keep that DSP mapping for its lifetime.
+        let oversized = idle && rewind.buf.as_ref().is_some_and(|b| b.size() / 4 > bytes);
+        if too_small || oversized {
+            if rewind.buf.is_some() && !idle {
                 return Err(CeraError::Backend(
                     "cannot replace the NPU conv rewind buffer while a DSP batch is still in flight"
                         .to_string(),
                 ));
             }
-            if let Some(old) = rewind.buf.take() {
-                session.release_dsp_reference(&old);
-            }
+            // The new buffer first, so a failed allocation leaves the last windows usable.
             let driver = self.scratch_buf.driver();
             let started = std::time::Instant::now();
             let buf = RpcmemBuffer::alloc(Arc::clone(driver), bytes, true).map_err(|e| {
@@ -1657,8 +1659,11 @@ impl HexagonLfmModel {
                 ))
             })?;
             encoder::trace_alloc("conv rewind buffer", buf.size(), started);
-            rewind.buf = Some(buf);
+            if let Some(old) = rewind.buf.replace(buf) {
+                session.release_dsp_reference(&old);
+            }
         }
+        rewind.chunks.clear();
         rewind.stride = stride;
         Ok(())
     }
@@ -1666,6 +1671,7 @@ impl HexagonLfmModel {
     /// The checks every chunk of a verify forward makes on its own tokens, over the
     /// whole call, so they can run before anything is changed.
     fn check_all_logits_input(&self, tokens: &[u32], start_pos: usize) -> Result<(), CeraError> {
+        let _ = self.lm_head_weight()?;
         let vocab_size = self.config.vocab_size;
         if let Some(bad) = tokens.iter().copied().find(|&t| (t as usize) >= vocab_size) {
             return Err(CeraError::Backend(format!(
@@ -3218,7 +3224,10 @@ impl HexagonLfmModel {
         if let Err(e) = run_res {
             session.drop_pending_batch();
             self.mark_state_torn_if_dispatched(session, dispatches_before);
-            rewind.chunks.clear();
+            // The windows kept before this chunk stay usable when none of it reached the DSP.
+            if kept_windows.is_none() || session.dispatch_attempts() != dispatches_before {
+                rewind.chunks.clear();
+            }
             return Err(e);
         }
         if kept_windows.is_some() {
