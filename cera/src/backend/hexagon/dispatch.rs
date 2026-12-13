@@ -354,8 +354,9 @@ pub(crate) fn f16_mm_shape_ok(rows: usize, cols: usize) -> bool {
     rows != 0 && cols != 0 && rows.is_multiple_of(32) && cols.is_multiple_of(32)
 }
 
-/// Kernel params of the F16 matmul against an explicit VTCM budget (the LFM2 engine sizes its
-/// kernels for the device's whole VTCM instead of [`VTCM_BUDGET`]).
+/// Kernel params of the F16 matmul against an explicit VTCM budget (the LFM2 engine passes its
+/// session's usable VTCM: the size the device reports, less the guard, or [`VTCM_BUDGET`] when it
+/// reports none).
 pub(crate) fn f16_mm_kernel_params_in(
     rows: usize,
     cols: usize,
