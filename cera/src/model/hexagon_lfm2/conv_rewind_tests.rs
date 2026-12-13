@@ -257,6 +257,27 @@ fn a_refused_verify_forward_keeps_the_last_windows() {
     }
 }
 
+/// A window buffer grown for a long all-logits call is given back once a call needs under a
+/// quarter of it, and the short call's windows still cover its rewinds.
+#[test]
+fn a_long_calls_window_buffer_shrinks_for_the_next_short_verify() {
+    let model = build(|p| vec![p.conv(), p.attention(fx::Extras::default())]);
+    let size = || {
+        let rewind = model.conv_rewind.lock().unwrap();
+        rewind.buf.as_ref().map_or(0, |b| b.size())
+    };
+    let mut state = state_at(&model, START);
+    let long_rows = 2 * MAX_ALL_LOGITS_TOKENS + 12;
+    model.forward_prefill_logits_all(&tokens(long_rows), START, &mut state);
+    assert!(model.take_decode_error().is_none());
+    let long = size();
+    model.forward_prefill_logits_all(&tokens(4), START + long_rows, &mut state);
+    assert!(model.take_decode_error().is_none());
+    let short = size();
+    assert!(short > 0 && short * 4 <= long, "{short} bytes after {long}");
+    assert!(model.check_kv_rewind(&state, START + long_rows + 2).is_ok());
+}
+
 /// A DeltaNet layer's SSM state keeps no history at all, so such a model never
 /// opts into speculative decoding (and its rejection rewind).
 #[test]
