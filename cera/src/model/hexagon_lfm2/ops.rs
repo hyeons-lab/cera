@@ -1648,9 +1648,10 @@ impl HexagonLfmModel {
         norm: Option<(&RpcmemBuffer, usize, f32)>,
     ) -> Result<bool, CeraError> {
         let (k, n0, wtype) = (gate.in_dim, gate.out_dim, gate.wire_dtype);
+        // F16 weights (plain, or tiled for an encoder) keep the separate matmuls: the fused
+        // kernel has no oracle or device check for F16 yet.
         if !self.use_hmx
-            || gate.is_plain_f16()
-            || up.is_plain_f16()
+            || wtype == HtpDataType::F16
             || up.wire_dtype != wtype
             || up.in_dim != k
             || up.out_dim != n0

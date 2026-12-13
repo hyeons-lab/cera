@@ -1708,9 +1708,12 @@ impl HexagonLfmModel {
                 hs,
             );
         }
-        // as in decode: no residual multiplier on a conv layer
+        // as in decode: no residual multiplier on a conv layer, and the post-norm and the residual
+        // add stay apart while hidden-state dumps run, so a dump run is the unfused graph
         debug_assert!(self.dense.residual_vec_offset.is_none());
-        if let Some(post_norm_offset) = conv.post_norm_offset {
+        if !self.dump_act
+            && let Some(post_norm_offset) = conv.post_norm_offset
+        {
             // the post-norm and the residual add in one op
             Self::dispatch_rms_norm_mul_add(
                 session,
@@ -1727,6 +1730,20 @@ impl HexagonLfmModel {
                 m,
             )?;
         } else {
+            if let Some(post_norm_offset) = conv.post_norm_offset {
+                Self::dispatch_rms_norm_mul(
+                    session,
+                    scratch,
+                    cur_normed,
+                    &self.weights_buf,
+                    post_norm_offset,
+                    scratch,
+                    cur_normed,
+                    eps,
+                    hs,
+                    m,
+                )?;
+            }
             Self::dispatch_add_m(
                 session, scratch, cur_act, scratch, cur_normed, scratch, next_act, hs, m,
             )?;
