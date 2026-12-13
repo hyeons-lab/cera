@@ -270,8 +270,9 @@ impl HexagonDevice {
             super::hexagon_warn!("hwinfo query failed; using fallback threads=8 hvx=4");
             HW_INFO_FALLBACK
         };
-        // What the DSP reported, at most the one unit llama.cpp's host ever starts with; the queue
-        // and the start call must agree on it.
+        // What the DSP reported, capped at one: llama.cpp's host passes the reported count, which
+        // is one on every DSP measured, and the kernels here plan for a single unit. The queue and
+        // the start call must agree on it.
         let n_hmx = hw_info.n_hmx.min(1);
         queue_session.set_dsp_threads(hw_info.n_hvx);
         queue_session.set_dsp_hw(n_hmx, htp_vtcm_usable_size(hw_info.vtcm_size as usize));

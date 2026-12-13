@@ -1096,9 +1096,10 @@ mod tests {
 
     /// Hostile dims must be `Err`, never a debug panic or a wrapped size.
     /// The case generator of `oracle/repack.cpp`: xorshift32 bytes, then every f16 scale field
-    /// of a block rewritten to a finite value.
+    /// of a block (every element of an F16 weight) rewritten to a finite value.
     fn repack_case_bytes(dtype: u32, ne0: usize, ne1: usize, ne2: usize, seed: u32) -> Vec<u8> {
         let (blck, bs, fields): (usize, usize, &[usize]) = match dtype {
+            1 => (1, 2, &[]),
             2 => (32, 18, &[0]),
             3 => (32, 20, &[0, 2]),
             8 => (32, 34, &[0]),
@@ -1122,12 +1123,17 @@ mod tests {
                 v[b + off..b + off + 2].copy_from_slice(&finite_f16(xs()).to_le_bytes());
             }
         }
+        if dtype == 1 {
+            for e in (0..n).step_by(2) {
+                v[e..e + 2].copy_from_slice(&finite_f16(xs()).to_le_bytes());
+            }
+        }
         v
     }
 
-    /// Every quantized case of `testdata/repack_golden.txt`: cera's repack of pseudo-random
-    /// blocks hashes to the bytes llama.cpp's `htp_repack_tensor_tiled` writes, for weights with
-    /// padded column tiles and stacked slices.
+    /// Every quantized and F16 case of `testdata/repack_golden.txt`: cera's repack of
+    /// pseudo-random blocks hashes to the bytes llama.cpp's `htp_repack_tensor_tiled` writes, for
+    /// weights with padded column tiles and stacked slices.
     #[test]
     fn repack_matches_the_llama_cpp_host_code() {
         let mut checked = 0;
@@ -1147,6 +1153,7 @@ mod tests {
             );
             type Repack = fn(&[u8], usize, usize, &mut [u8]) -> Result<(), CeraError>;
             let (repack, tile, row): (Repack, usize, usize) = match dtype {
+                1 => (repack_f16, TILE_SIZE_F16, ne0 * 2),
                 2 => (repack_q4_0, TILE_SIZE_Q4_0, ne0 / 32 * 18),
                 3 => (repack_q4_1, TILE_SIZE_Q4_K, ne0 / 32 * 20),
                 8 => (repack_q8_0, TILE_SIZE_Q8_0, ne0 / 32 * 34),
