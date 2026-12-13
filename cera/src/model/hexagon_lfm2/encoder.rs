@@ -1283,6 +1283,15 @@ impl HexagonLfmModel {
                         ));
                     }
                 }
+                // Without a tensor cap every chunk of every layer would sit in one batch, past
+                // the staging buffer on a deep model and a long input: flush once it is half
+                // full, as the routed-expert loop does, at a layer boundary (where the debug
+                // barrier flushes, so no tensor index is reused across it).
+                if session.pending_bytes() > session.staging_capacity() / 2 {
+                    session.flush_capped().map_err(|e| {
+                        CeraError::Backend(format!("encoder layer {layer_idx} flush failed: {e}"))
+                    })?;
+                }
                 if self.debug_barriers
                     && let Err(e) = session.flush()
                 {
