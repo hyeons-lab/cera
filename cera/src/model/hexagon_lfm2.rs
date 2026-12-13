@@ -2391,13 +2391,13 @@ impl HexagonLfmModel {
                 kv_dtype,
             },
         );
-        // A plain bidirectional `lfm2` was loaded for the encoder pass alone (no LM head): one the
-        // pass cannot run has no path on the NPU, so it is refused here and `Auto` moves on.
-        if crate::model::is_plain_bidirectional_lfm2(&gguf)
+        // A bidirectional `lfm2` without its own head was loaded for the encoder pass alone: one
+        // the pass cannot run has no path on the NPU, so it is refused here and `Auto` moves on.
+        if crate::model::is_headless_bidirectional_lfm2(&gguf)
             && let Some(why) = model.encoder_blocker()
         {
             return Err(CeraError::Backend(format!(
-                "the Hexagon encoder pass cannot run this bidirectional lfm2 model: {why}"
+                "the Hexagon encoder pass cannot run this bidirectional lfm2 model ({why})"
             )));
         }
         Ok(model)
@@ -3422,7 +3422,13 @@ impl HexagonLfmModel {
                 pos.saturating_add(1),
             ));
         }
-        if output == DecodeOutput::Logits || output == DecodeOutput::Greedy {
+        // Logits need the head. A model loaded for bidirectional encoding only (no head planned)
+        // refuses every single-token output, hidden states included, rather than running the
+        // causal graph over it.
+        if output == DecodeOutput::Logits
+            || output == DecodeOutput::Greedy
+            || !self.lm_head.is_planned()
+        {
             let _ = self.lm_head_weight()?;
         }
 
