@@ -576,10 +576,14 @@ fn mm_options_from_lookup(mut get: impl FnMut(&str) -> Option<String>) -> (i32, 
             }
         }
     };
-    (
-        read("CERA_HEXAGON_MM_SELECT", 2..=3, CERA_MM_SELECT),
-        read("CERA_HEXAGON_MM_FWHT", 0..=2, 1),
-    )
+    let select = read("CERA_HEXAGON_MM_SELECT", 2..=3, CERA_MM_SELECT);
+    let fwht = read("CERA_HEXAGON_MM_FWHT", 0..=2, 1);
+    if fwht != 1 && select != 3 {
+        super::hexagon_warn!(
+            "CERA_HEXAGON_MM_FWHT={fwht} has no effect unless CERA_HEXAGON_MM_SELECT=3 (W8A8)"
+        );
+    }
+    (select, fwht)
 }
 
 /// [`mm_options_from_lookup`] over the process environment, read once per process. Tests solve
