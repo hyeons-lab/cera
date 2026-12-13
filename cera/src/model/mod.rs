@@ -1418,8 +1418,8 @@ fn reject_bidirectional_lfm2(
 }
 
 /// Whether `gguf` is read on the Hexagon NPU only through the bidirectional hidden-state passes: a
-/// public `d1-omni` file, a cera-converted d1 file, or any other bidirectional `lfm2` (an encoder
-/// such as an embedding model or a prompt router). Such a model has no use for a language-model
+/// public `d1-omni` file, a cera-converted d1 file, or a bidirectional `lfm2` with no LM head of
+/// its own (an encoder such as an embedding model or a prompt router). Such a model has no use for a language-model
 /// head: the loader does not upload it, and the causal generation paths that would read it refuse
 /// with a typed error (`lm_head_weight`) instead of running a causal graph over a bidirectional
 /// model. A bidirectional `lfm3` d1 file is not one: it scores next-token logits in a single
@@ -1428,14 +1428,19 @@ fn reject_bidirectional_lfm2(
 pub(crate) fn is_encoder_trunk(gguf: &GgufFile) -> bool {
     crate::d1::public::is_head_based_omni(gguf)
         || crate::d1::head::Head::is_present(gguf)
-        || is_plain_bidirectional_lfm2(gguf)
+        || is_headless_bidirectional_lfm2(gguf)
 }
 
-/// A bidirectional `lfm2` that is not a d1 file: an embedding model, a prompt router. The encoder
-/// pass is the only way the NPU reads one, so the Hexagon loader refuses one the pass cannot run.
+/// A bidirectional `lfm2` with no LM head of its own (`output.weight`): an embedding model, a
+/// prompt router, or an `lfm2` d1 trunk. The encoder pass is the only way the NPU reads one, so the
+/// Hexagon loader refuses one the pass cannot run. A bidirectional `lfm2` that carries its own head
+/// is one used for its logits, which the NPU has no pass for: the loader refuses it as before, and
+/// `Auto` moves on to a backend that serves it.
 #[cfg(feature = "hexagon")]
-pub(crate) fn is_plain_bidirectional_lfm2(gguf: &GgufFile) -> bool {
-    gguf.get_str("general.architecture") == Some("lfm2") && !lfm2::gguf_is_causal(gguf, "lfm2")
+pub(crate) fn is_headless_bidirectional_lfm2(gguf: &GgufFile) -> bool {
+    gguf.get_str("general.architecture") == Some("lfm2")
+        && !lfm2::gguf_is_causal(gguf, "lfm2")
+        && !gguf.tensors.contains_key("output.weight")
 }
 
 /// Load a model with GPU acceleration.
@@ -1998,6 +2003,19 @@ mod tests {
         // loaded); this header-only file then fails on what it lacks, not on its attention.
         let err = load_err(bidir_test_gguf("lfm2", Some(false)));
         assert!(!err.to_string().contains("causal attention only"), "{err}");
+        // One with its own LM head is used for its logits, which the NPU has no pass for: refused
+        // at the gate as before, so `Auto` moves on.
+        let mut writer = GgufWriter::new();
+        writer.add_string("general.architecture", "lfm2");
+        writer.add_bool("lfm2.is_causal", false);
+        writer.add_tensor("output.weight", vec![2], GGML_TYPE_F32, 8);
+        let mut bytes = Vec::new();
+        writer.write_header_and_tensor_info(&mut bytes).unwrap();
+        writer.write_tensor_data(&mut bytes, &[0u8; 8]).unwrap();
+        let headed = crate::gguf::GgufFile::from_bytes(bytes.into()).unwrap();
+        assert!(!super::is_encoder_trunk(&headed));
+        let err = load_err(headed);
+        assert!(err.to_string().contains("causal attention only"), "{err}");
 
         for arch in ["lfm2", "lfm2moe"] {
             let mut writer = GgufWriter::new();
