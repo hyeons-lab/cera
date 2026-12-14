@@ -386,6 +386,41 @@ fn tiled_raw_bytes_per_col_tile(wtype: u32, k: u64) -> u64 {
     (k as u32).div_ceil(tk as u32) as u64 * tile_padded_size(w)
 }
 
+/// `htp_mm_hvx_is_packed_tile_type`: the weight types whose HVX kernels can read their tiles
+/// unpadded.
+fn hvx_is_packed_tile_type(wtype: u32) -> bool {
+    matches!(wtype, Q4_0 | IQ4_NL | IQ4_XS | Q8_0)
+}
+
+/// `htp_mm_hvx_use_packed_tiles`: such a weight's tiles sit unpadded in the HVX kernels' VTCM
+/// when K is a whole number of tile pairs (two of these tiles end on a 128-byte line).
+fn hvx_use_packed_tiles(wtype: u32, k: u64) -> bool {
+    hvx_is_packed_tile_type(wtype) && (k as u32) & (2 * tile_k(wtype) as u32 - 1) == 0
+}
+
+/// `htp_mm_hvx_aligned_tile_size`: the stride of one weight tile in the HVX kernels' VTCM (the
+/// HMX kernels keep `tile_padded_size`).
+fn hvx_aligned_tile_size(wtype: u32, k: u64) -> u64 {
+    if hvx_use_packed_tiles(wtype, k) {
+        tile_size(wtype)
+    } else {
+        tile_padded_size(wtype)
+    }
+}
+
+/// `htp_mm_hvx_tiled_raw_bytes_per_col_tile`: the bytes of one 32-column strip as the HVX
+/// kernels stage it.
+fn hvx_tiled_raw_bytes_per_col_tile(wtype: u32, k: u64) -> u64 {
+    let w = tiled_weight_type(wtype);
+    let tk = tile_k(w);
+    (k as u32).div_ceil(tk as u32) as u64 * hvx_aligned_tile_size(w, k)
+}
+
+/// `htp_mm_fused_norm_vtcm_bytes`: the VTCM a fused RMS norm's F32 weight takes.
+fn fused_norm_vtcm_bytes(k: u64) -> u64 {
+    align_up(k * 4, 128)
+}
+
 /// `htp_mm_hmx_lut_bytes`.
 fn hmx_lut_bytes(wtype: u32) -> u64 {
     if wtype == IQ2_XXS {
@@ -395,13 +430,8 @@ fn hmx_lut_bytes(wtype: u32) -> u64 {
     }
 }
 
-/// `init_fastdiv_values(d)`. A zero divisor happens for a routed matmul with fewer tokens than
-/// experts (`ne12 / ne02`); the C++ then divides by zero, which on the aarch64 host is a
-/// hardware `udiv` yielding 0, so `mp = 0 + 1`. The routed kernels do not read that divider.
+/// `init_fastdiv_values(d)` of the low 32 bits of `d` (`{0, 0}` for 0, as the C returns).
 fn fastdiv(d: u64) -> FastDivValues {
-    if d as u32 == 0 {
-        return FastDivValues { mp: 1, l: 0 };
-    }
     init_fastdiv(d as u32)
 }
 
@@ -621,8 +651,9 @@ impl MmSession {
 
 /// `struct htp_mm_kernel_params` (`matmul-ops.h`) as it lies in the op's 32-word `kernel_params`
 /// blob: eleven one-byte fields and a `uint16_t` in the first three words, nine `uint32_t`
-/// sizes, nine `{mp, l}` fastdiv pairs, the fused-norm epsilon and the VTCM sizing type (128
-/// bytes, the whole blob). Build and patch through this struct rather than by word index.
+/// sizes, nine `{mp, l}` fastdiv pairs, the fused-norm epsilon, the VTCM sizing type and the
+/// fused norm's GLU (128 bytes, the whole blob). Build and patch through this struct rather than
+/// by word index.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MmKernelParams {
     /// `enum htp_mm_kernel_type` (the `MM_KERNEL_*` constants).
@@ -665,6 +696,9 @@ pub struct MmKernelParams {
     pub norm_eps: f32,
     /// The weight type the VTCM was sized for (`enum htp_data_type`).
     pub vtcm_wtype: u8,
+    /// `HTP_OP_GLU_*` of a fused `RMS_NORM_MUL_GLU` ahead of the matmul (its gate is input
+    /// `norm_w_idx + 1`), 0 when none. cera does not emit that fusion, so it sends 0.
+    pub norm_glu_op: u8,
 }
 
 impl MmKernelParams {
@@ -710,7 +744,7 @@ impl MmKernelParams {
             w[13 + 2 * i] = d.l as i32;
         }
         w[30] = self.norm_eps.to_bits() as i32;
-        w[31] = i32::from(self.vtcm_wtype);
+        w[31] = bytes([self.vtcm_wtype, self.norm_glu_op, 0, 0]);
         w
     }
 
@@ -753,7 +787,8 @@ impl MmKernelParams {
             div_hmx_n_groups: div(7),
             div_n_k_tiles: div(8),
             norm_eps: f32::from_bits(w[30] as u32),
-            vtcm_wtype: w[31] as u8,
+            vtcm_wtype: b(31)[0],
+            norm_glu_op: b(31)[1],
         }
     }
 
@@ -1372,12 +1407,14 @@ pub fn mm_hmx_solve_2d(
 
 // --- HVX layouts ------------------------------------------------------------------------------
 
-/// `struct htp_mm_hvx_vtcm_layout`'s sizes, as `htp_mm_hvx_vtcm_layout_build_ex` computes them.
+/// `struct htp_mm_hvx_vtcm_layout`'s sizes, as `htp_mm_hvx_vtcm_layout_build_ex` computes them
+/// (without the gate staging of a fused `RMS_NORM_MUL_GLU`, which cera does not emit).
 #[derive(Debug, Clone, Copy, Default)]
 struct HvxLayout {
     src0_bytes: u64,
     bias_bytes: u64,
     scale_bytes: u64,
+    norm_bytes: u64,
     dst_bytes: u64,
     lut_bytes: u64,
     total_bytes: u64,
@@ -1396,6 +1433,7 @@ fn hvx_layout(
     act_elem_size: u64,
     bias_row_size: u64,
     scale_size: u64,
+    norm_size: u64,
     n_prefetch: u64,
     is_matmul_id: bool,
     is_fused_nx: bool,
@@ -1409,6 +1447,11 @@ fn hvx_layout(
     };
     let scale_sz = if scale_size > 0 {
         align_up(scale_size, 128)
+    } else {
+        0
+    };
+    let norm_sz = if norm_size > 0 {
+        align_up(norm_size, 128)
     } else {
         0
     };
@@ -1427,7 +1470,9 @@ fn hvx_layout(
     // `n_k_tiles * aligned_tile_size`: 32-bit
     let tile_row = || {
         let tk = tile_k(wtype);
-        u64::from((ne10.div_ceil(tk) as u32).wrapping_mul(tile_padded_size(wtype) as u32))
+        u64::from(
+            (ne10.div_ceil(tk) as u32).wrapping_mul(hvx_aligned_tile_size(wtype, ne10) as u32),
+        )
     };
     let (src0_sz, act_sz, dst_sz, act_raw_sz);
     if is_fused_nx {
@@ -1486,14 +1531,15 @@ fn hvx_layout(
             }
         }
     }
-    // Group A: activation, bias, scale, LUT. Group B: weights and output staging. Group C
-    // (overlapping B): the raw activation staging.
-    let group_a = act_sz + bias_sz + scale_sz + lut_sz;
+    // Group A: activation, bias, scale, norm weight, LUT. Group B: weights and output staging.
+    // Group C (overlapping B): the raw activation staging.
+    let group_a = act_sz + bias_sz + scale_sz + norm_sz + lut_sz;
     let group_b = src0_sz + dst_sz;
     HvxLayout {
         src0_bytes: src0_sz,
         bias_bytes: bias_sz,
         scale_bytes: scale_sz,
+        norm_bytes: norm_sz,
         dst_bytes: dst_sz,
         lut_bytes: lut_sz,
         total_bytes: group_a + group_b.max(act_raw_sz),
@@ -1514,6 +1560,7 @@ fn hvx_solve_vtcm_params(
     act_elem_size: u64,
     bias_row_size: u64,
     scale_size: u64,
+    norm_size: u64,
     n_prefetch: u64,
     vtcm_budget: u64,
 ) -> Option<(HvxLayout, u64)> {
@@ -1530,6 +1577,7 @@ fn hvx_solve_vtcm_params(
             raw_elem,
             bias_row_size,
             scale_size,
+            norm_size,
             n_prefetch,
             false,
             false,
@@ -1539,7 +1587,8 @@ fn hvx_solve_vtcm_params(
     if l.total_bytes <= vtcm_budget {
         return Some((l, act_nrows));
     }
-    let fixed = l.src0_bytes + l.bias_bytes + l.scale_bytes + l.dst_bytes + l.lut_bytes;
+    let fixed =
+        l.src0_bytes + l.bias_bytes + l.scale_bytes + l.norm_bytes + l.dst_bytes + l.lut_bytes;
     if vtcm_budget <= fixed {
         return None;
     }
@@ -1755,7 +1804,11 @@ struct HmxCase<'a> {
     is_matmul_id: bool,
     is_batched: bool,
     is_glu: bool,
-    has_norm: bool,
+    /// Length of a fused RMS norm's weight (`ne[0]` of input `norm_w_idx`), 0 without one.
+    norm_len: u64,
+    /// The activation's `ne[0]`: a norm weight shorter than it is a grouped norm, whose VTCM
+    /// holds just the weight.
+    act_ne0: u64,
 }
 
 /// `htp_kparams_solve_hmx_mm` (no bias, no fused scale).
@@ -1812,11 +1865,17 @@ fn solve_hmx_mm(sess: &MmSession, c: &HmxCase<'_>) -> Option<MmKernelParams> {
     if c.is_glu && !is_hmx_2d_kernel(kernel_type) {
         return None;
     }
-    if c.has_norm && !c.ne00_padded.is_multiple_of(64) {
+    let has_norm = c.norm_len != 0;
+    if has_norm && !c.ne00_padded.is_multiple_of(64) {
         return None;
     }
-    let norm_size = if c.has_norm {
-        align_up(c.ne00_padded * 4, 128)
+    let norm_vtcm = if (c.norm_len as u32) < (c.act_ne0 as u32) {
+        c.norm_len as u32
+    } else {
+        c.ne00_padded as u32
+    };
+    let norm_size = if has_norm {
+        fused_norm_vtcm_bytes(u64::from(norm_vtcm))
     } else {
         0
     };
@@ -1826,7 +1885,7 @@ fn solve_hmx_mm(sess: &MmSession, c: &HmxCase<'_>) -> Option<MmKernelParams> {
     let mut solved = None;
     let mut use_grouped = false;
     if !c.is_glu
-        && !c.has_norm
+        && !has_norm
         && is_batched_val
         && c.wtype == F16
         && !is_tiled
@@ -1948,8 +2007,10 @@ fn solve_hmx_mm(sess: &MmSession, c: &HmxCase<'_>) -> Option<MmKernelParams> {
     })
 }
 
-/// `htp_kparams_solve_hvx_mm` (no bias, no fused scale). Always returns params; an unsupported
-/// shape comes back as `MM_KERNEL_UNSUPPORTED`, as in the C.
+/// `htp_kparams_solve_hvx_mm` (no bias, no fused scale, no fused norm GLU). Always returns
+/// params; an unsupported shape comes back as `MM_KERNEL_UNSUPPORTED`, as in the C. `norm_len`
+/// is the length of a fused RMS norm's weight (0 without one), which the routed kernels and a K
+/// that is not a multiple of 64 refuse.
 #[allow(clippy::too_many_arguments)]
 fn solve_hvx_mm(
     sess: &MmSession,
@@ -1959,11 +2020,20 @@ fn solve_hvx_mm(
     wtype: u32,
     is_tiled: bool,
     is_matmul_id: bool,
+    norm_len: u64,
 ) -> MmKernelParams {
     let mut kp = MmKernelParams::default();
     if sess.mm_select < 1 {
         return kp;
     }
+    if norm_len != 0 && (is_matmul_id || !(src1.ne[0] as u32).is_multiple_of(64)) {
+        return kp;
+    }
+    let norm_size = if norm_len != 0 {
+        fused_norm_vtcm_bytes(norm_len as u32 as u64)
+    } else {
+        0
+    };
     let n_hvx = sess.hvx();
     kp.n_hmx = 0;
     kp.n_hvx = wire_byte(sess.hvx() as usize);
@@ -1987,7 +2057,7 @@ fn solve_hvx_mm(
 
     if is_tiled {
         kp.tile_size = tile_size(wtype) as u32;
-        kp.aligned_tile_size = tile_padded_size(wtype) as u32;
+        kp.aligned_tile_size = hvx_aligned_tile_size(wtype, ne10) as u32;
         let k_align = ne10.is_multiple_of(tile_k(wtype));
         let pick_prefetch = |is_id: bool| {
             let mut d = max_prefetch;
@@ -2005,6 +2075,7 @@ fn solve_hvx_mm(
                     act_elem,
                     0,
                     0,
+                    if is_id { 0 } else { norm_size },
                     d,
                     is_id,
                     false,
@@ -2046,6 +2117,7 @@ fn solve_hvx_mm(
                 act_elem,
                 0,
                 0,
+                norm_size,
                 best,
                 budget,
             ) {
@@ -2085,6 +2157,7 @@ fn solve_hvx_mm(
             act_elem,
             0,
             0,
+            norm_size,
             16,
             budget,
         ) {
@@ -2105,22 +2178,19 @@ fn solve_hvx_mm(
     kp
 }
 
-/// The activation-batch dividers every solve ends with.
+/// The activation-batch dividers every solve ends with. A broadcast ratio below one (a routed
+/// matmul with fewer tokens than experts) is taken as 1.
 fn finalize_divs(kp: &mut MmKernelParams, src0: &MmTensor, act: &MmTensor) {
-    let (ne02, ne03) = (src0.ne[2] as u32 as u64, src0.ne[3] as u32 as u64);
+    let (ne02, ne03) = (src0.ne[2] as u32, src0.ne[3] as u32);
     let (ne11, ne12, ne13) = (act.ne[1], act.ne[2], act.ne[3]);
+    let ratio = |n: u64, d: u32| {
+        let n = n as u32;
+        u64::from(if d > 0 && n >= d { n / d } else { 1 })
+    };
     kp.div_ne12_ne1 = fastdiv(ne12 * ne11);
     kp.div_ne1 = fastdiv(ne11);
-    kp.div_r2 = fastdiv(if ne02 > 0 {
-        u64::from(ne12 as u32 / ne02 as u32)
-    } else {
-        1
-    });
-    kp.div_r3 = fastdiv(if ne03 > 0 {
-        u64::from(ne13 as u32 / ne03 as u32)
-    } else {
-        1
-    });
+    kp.div_r2 = fastdiv(ratio(ne12, ne02));
+    kp.div_r3 = fastdiv(ratio(ne13, ne03));
     kp.div_ne12 = fastdiv(ne12);
 }
 
@@ -2133,8 +2203,9 @@ fn weight_type(src0: &MmTensor) -> u32 {
     }
 }
 
-/// `htp_kparams_solve_matmul_impl` (no bias, no fused scale): small-K, then HMX when eligible
-/// and a chunking fits, else HVX. `None` when no kernel takes the shapes within the VTCM budget.
+/// `htp_kparams_solve_matmul_impl` (no bias, no fused scale, no fused norm GLU): small-K, then
+/// HMX when eligible and a chunking fits, else HVX. `None` when no kernel takes the shapes within
+/// the VTCM budget. `norm_len` is the length of a fused RMS norm's weight, 0 without one.
 fn solve_matmul_impl(
     sess: &MmSession,
     src0: &MmTensor,
@@ -2142,8 +2213,9 @@ fn solve_matmul_impl(
     dst: &MmTensor,
     is_matmul_id: bool,
     acc_f32: bool,
-    has_norm: bool,
+    norm_len: u64,
 ) -> Option<MmKernelParams> {
+    let has_norm = norm_len != 0;
     let (ne00, ne01, ne02, ne03) = (src0.ne[0], src0.ne[1], src0.ne[2], src0.ne[3]);
     let (ne11, ne12, ne13) = (src1.ne[1], src1.ne[2], src1.ne[3]);
     let is_tiled = src0.tiled;
@@ -2193,7 +2265,8 @@ fn solve_matmul_impl(
                 is_matmul_id,
                 is_batched,
                 is_glu: false,
-                has_norm,
+                norm_len,
+                act_ne0: src1.ne[0],
             },
         )
         .map(|mut kp| {
@@ -2203,11 +2276,18 @@ fn solve_matmul_impl(
             kp
         });
     }
-    if kp.is_none() && has_norm {
-        return None;
-    }
-    let mut kp =
-        kp.unwrap_or_else(|| solve_hvx_mm(sess, src0, src1, dst, wtype, is_tiled, is_matmul_id));
+    let mut kp = kp.unwrap_or_else(|| {
+        solve_hvx_mm(
+            sess,
+            src0,
+            src1,
+            dst,
+            wtype,
+            is_tiled,
+            is_matmul_id,
+            norm_len,
+        )
+    });
     finalize_divs(&mut kp, src0, src1);
     (kp.kernel_type != MM_KERNEL_UNSUPPORTED && u64::from(kp.vtcm_size) <= vtcm_budget)
         .then_some(kp)
@@ -2348,7 +2428,7 @@ pub fn solve_mul_mat(
     if !check_types(src0, src1, dst, None) {
         return None;
     }
-    solve_matmul_impl(sess, src0, src1, dst, false, false, false)
+    solve_matmul_impl(sess, src0, src1, dst, false, false, 0)
 }
 
 /// Kernel params of a `MulMatId` over `src0` `[k, n, n_expert]`, activations `src1`, expert
@@ -2365,7 +2445,7 @@ pub fn solve_mul_mat_id(
     if !check_types(src0, src1, dst, Some(ids)) {
         return None;
     }
-    solve_matmul_impl(sess, src0, src1, dst, true, acc_f32, false)
+    solve_matmul_impl(sess, src0, src1, dst, true, acc_f32, 0)
 }
 
 /// The node-level solve of a fused `MulMatNx` (`htp_kparams_solve_mm_node`'s `MUL_MAT_NX` case,
@@ -2407,7 +2487,16 @@ pub fn solve_mmnx(
             row_size(w.dtype, act.ne[0])
         }
     };
+    // the same strip as the HVX kernels stage it, which breaks a tie between two weight types
+    let hvx_raw_bytes_of = |w: &MmTensor| {
+        if is_tiled {
+            hvx_tiled_raw_bytes_per_col_tile(w.dtype, act.ne[0])
+        } else {
+            raw_bytes_of(w)
+        }
+    };
     let mut max_raw_bytes = raw_bytes_of(w0);
+    let mut max_hvx_raw_bytes = hvx_raw_bytes_of(w0);
     let mut max_nb1 = w0.nb[1];
     let (mut fwht_cols, mut no_fwht_cols) = (0u64, 0u64);
     for (w, d) in weights.iter().zip(&outs) {
@@ -2425,9 +2514,10 @@ pub fn solve_mmnx(
         if w.ne[1] > w_for_solve.ne[1] {
             w_for_solve = *w;
         }
-        let rb = raw_bytes_of(w);
-        if rb > max_raw_bytes {
+        let (rb, hrb) = (raw_bytes_of(w), hvx_raw_bytes_of(w));
+        if rb > max_raw_bytes || (rb == max_raw_bytes && hrb > max_hvx_raw_bytes) {
             max_raw_bytes = rb;
+            max_hvx_raw_bytes = hrb;
             max_raw_wtype = eff;
         }
         max_nb1 = max_nb1.max(w.nb[1]);
@@ -2458,14 +2548,9 @@ pub fn solve_mmnx(
         d_solve
     };
 
-    let mut kp = solve_mmnx_impl(
-        sess,
-        &w_solve,
-        &act,
-        &d_solve,
-        n_w as u32,
-        norm_eps.is_some(),
-    )?;
+    // the norm's weight is one row as wide as the activation
+    let norm_len = if norm_eps.is_some() { act.ne[0] } else { 0 };
+    let mut kp = solve_mmnx_impl(sess, &w_solve, &act, &d_solve, n_w as u32, norm_len)?;
     if kp.n_hmx > 0
         && !is_hmx_w8a8_kernel(kp.kernel_type)
         && weights.iter().any(|w| needs_scale(w.dtype))
@@ -2581,7 +2666,9 @@ pub fn solve_mmnx_glu(
             is_matmul_id: false,
             is_batched: false,
             is_glu: true,
-            has_norm: norm_eps.is_some(),
+            // the norm's weight is one row as wide as the activation
+            norm_len: if norm_eps.is_some() { act.ne[0] } else { 0 },
+            act_ne0: act.ne[0],
         },
     )?;
     kp.n_weights = 2;
@@ -2591,12 +2678,7 @@ pub fn solve_mmnx_glu(
         kp.norm_w_idx = 3;
         kp.norm_eps = eps;
     }
-    let fd = |d: u64| init_fastdiv(d as u32);
-    kp.div_ne12_ne1 = fd(ne12 * ne11);
-    kp.div_ne1 = fd(ne11);
-    kp.div_r2 = fd(ne12.checked_div(ne02).unwrap_or(1));
-    kp.div_r3 = fd(ne13.checked_div(ne03).unwrap_or(1));
-    kp.div_ne12 = fd(ne12);
+    finalize_divs(&mut kp, w_gate, act);
     (kp.n_hmx == 1 && is_hmx_2d_kernel(kp.kernel_type) && kp.vtcm_size as usize <= sess.vtcm_bytes)
         .then_some(kp)
 }
@@ -2607,7 +2689,7 @@ fn solve_mmnx_impl(
     act: &MmTensor,
     dst: &MmTensor,
     n_weights: u32,
-    has_norm: bool,
+    norm_len: u64,
 ) -> Option<MmKernelParams> {
     let budget = sess.vtcm_bytes as u64;
     let (ne00, ne01, ne02, ne03) = (src0.ne[0], src0.ne[1], src0.ne[2], src0.ne[3]);
@@ -2644,7 +2726,8 @@ fn solve_mmnx_impl(
                 is_matmul_id: false,
                 is_batched,
                 is_glu: false,
-                has_norm,
+                norm_len,
+                act_ne0: act.ne[0],
             },
         )
         .map(|mut kp| {
@@ -2653,9 +2736,18 @@ fn solve_mmnx_impl(
         });
     }
     if kp.is_none() {
-        if has_norm || !is_tiled || !matches!(act.dtype, F32 | F16) || !ne10.is_multiple_of(32) {
+        if !is_tiled
+            || !matches!(act.dtype, F32 | F16)
+            || !ne10.is_multiple_of(32)
+            || (norm_len != 0 && !ne10.is_multiple_of(64))
+        {
             return None;
         }
+        let norm_size = if norm_len != 0 {
+            fused_norm_vtcm_bytes(norm_len as u32 as u64)
+        } else {
+            0
+        };
         let n_hvx = u64::from(sess.hvx());
         let act_nrows = (ne11 * ne12 * ne13) as u32 as u64;
         let ktype = if (act_nrows as i32) < sess.n_hvx as i32 {
@@ -2677,6 +2769,7 @@ fn solve_mmnx_impl(
                 act_elem,
                 0,
                 0,
+                norm_size,
                 d,
                 false,
                 true,
@@ -2703,7 +2796,7 @@ fn solve_mmnx_impl(
             n_hvx: wire_byte(sess.hvx() as usize),
             kernel_type: ktype,
             tile_size: tile_size(wtype) as u32,
-            aligned_tile_size: tile_padded_size(wtype) as u32,
+            aligned_tile_size: hvx_aligned_tile_size(wtype, ne10) as u32,
             act_row_size: tiled_act_row_size(wtype, ne10) as u32,
             vtcm_scale_size: l.scale_bytes as u32,
             vtcm_size: l.total_bytes as u32,
@@ -2929,6 +3022,7 @@ pub(crate) fn mm_hvx_fused_nx_max_rows(
             0,
             0,
             4,
+            0,
             0,
             0,
             2,
@@ -3520,10 +3614,10 @@ mod tests {
     }
 
     /// Eleven one-byte fields and the `uint16_t` scale mode share the first three words, then
-    /// nine `uint32_t` sizes, nine `{mp, l}` dividers, the norm epsilon and the VTCM sizing type,
-    /// as `struct htp_mm_kernel_params` lays them out (offsets checked against the C header:
-    /// `m_chunk` at 12, `hmx_n_groups` 44, `div_ne12_ne1` 48, `div_n_k_tiles` 112, `norm_eps`
-    /// 120, `vtcm_wtype` 124).
+    /// nine `uint32_t` sizes, nine `{mp, l}` dividers, the norm epsilon, the VTCM sizing type and
+    /// the fused norm's GLU, as `struct htp_mm_kernel_params` lays them out (offsets checked
+    /// against the C header: `m_chunk` at 12, `hmx_n_groups` 44, `div_ne12_ne1` 48,
+    /// `div_n_k_tiles` 112, `norm_eps` 120, `vtcm_wtype` 124, `norm_glu_op` 125).
     #[test]
     fn params_pack_into_the_dsp_struct_layout() {
         let fd = |d: u32| init_fastdiv(d);
@@ -3559,6 +3653,7 @@ mod tests {
             div_n_k_tiles: fd(32),
             norm_eps: 1e-5,
             vtcm_wtype: 2,
+            norm_glu_op: 24,
         };
         let w = kp.to_words();
         assert_eq!(w[0] as u32, u32::from_le_bytes([3, 3, 24, 2]));
@@ -3569,7 +3664,7 @@ mod tests {
         assert_eq!(w[12] as u32, fd(3).mp);
         assert_eq!(w[29] as u32, fd(32).l);
         assert_eq!(w[30] as u32, 1e-5f32.to_bits());
-        assert_eq!(w[31], 2);
+        assert_eq!(w[31] as u32, u32::from_le_bytes([2, 24, 0, 0]));
         assert_eq!(MmKernelParams::from_words(&w), kp);
     }
 
