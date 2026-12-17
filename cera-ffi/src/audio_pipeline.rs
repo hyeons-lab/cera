@@ -724,6 +724,16 @@ impl FfiAudioPipeline {
             .is_ok_and(|p| p.vad().is_some_and(|v| v.is_accelerated()))
     }
 
+    /// Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
+    /// transcription that fails on the NPU runs on the CPU for that call, with a warning in the
+    /// log; the model stays on the NPU for the next one.
+    pub fn whisper_on_npu(&self) -> bool {
+        // A poisoned mutex reads as no Whisper, like `vad_on_npu`.
+        self.inner
+            .lock()
+            .is_ok_and(|p| p.whisper().is_some_and(|w| w.is_hexagon()))
+    }
+
     /// Register an utterance transcribed outside the pipeline so it gets an `UtteranceLabeled`
     /// event too. `start_ms` and `end_ms` are on the pipeline's clock, as in
     /// `UtteranceTranscribed`. Returns whether a diarizer will label it.

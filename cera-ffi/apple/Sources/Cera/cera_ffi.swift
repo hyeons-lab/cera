@@ -3327,6 +3327,13 @@ public protocol FfiAudioPipelineProtocol: AnyObject, Sendable {
      */
     func vadOnNpu()  -> Bool
     
+    /**
+     * Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
+     * transcription that fails on the NPU runs on the CPU for that call, with a warning in the
+     * log; the model stays on the NPU for the next one.
+     */
+    func whisperOnNpu()  -> Bool
+    
 }
 /**
  * Unified audio facade coordinating VAD, Hotword, and Whisper ASR.
@@ -3739,6 +3746,20 @@ open func vadOnNpu() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_cera_ffi_fn_method_ffiaudiopipeline_vad_on_npu(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
+     * transcription that fails on the NPU runs on the CPU for that call, with a warning in the
+     * log; the model stays on the NPU for the next one.
+     */
+open func whisperOnNpu() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_cera_ffi_fn_method_ffiaudiopipeline_whisper_on_npu(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -14551,6 +14572,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cera_ffi_checksum_method_ffiaudiopipeline_vad_on_npu() != 22101) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu() != 31818) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cera_ffi_checksum_method_chatsession_cancel() != 8345) {

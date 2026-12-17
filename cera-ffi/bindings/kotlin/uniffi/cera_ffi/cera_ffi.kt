@@ -1166,6 +1166,8 @@ internal object IntegrityCheckingUniffiLib {
 
     external fun uniffi_cera_ffi_checksum_method_ffiaudiopipeline_vad_on_npu(): Int
 
+    external fun uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu(): Int
+
     external fun uniffi_cera_ffi_checksum_method_chatsession_cancel(): Int
 
     external fun uniffi_cera_ffi_checksum_method_chatsession_clear_cancel(): Int
@@ -2321,6 +2323,11 @@ internal object UniffiLib {
         uniffi_out_err: UniffiRustCallStatus,
     ): Byte
 
+    external fun uniffi_cera_ffi_fn_method_ffiaudiopipeline_whisper_on_npu(
+        `ptr`: Long,
+        uniffi_out_err: UniffiRustCallStatus,
+    ): Byte
+
     external fun uniffi_cera_ffi_fn_clone_chatsession(
         `handle`: Long,
         uniffi_out_err: UniffiRustCallStatus,
@@ -3319,6 +3326,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_vad_on_npu() and 0xFFFF) != 22101) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu() and 0xFFFF) != 31818) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_cera_ffi_checksum_method_chatsession_cancel() and 0xFFFF) != 8345) {
@@ -7752,6 +7762,13 @@ public interface FfiAudioPipelineInterface {
      */
     fun `vadOnNpu`(): kotlin.Boolean
 
+    /**
+     * Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
+     * transcription that fails on the NPU runs on the CPU for that call, with a warning in the
+     * log; the model stays on the NPU for the next one.
+     */
+    fun `whisperOnNpu`(): kotlin.Boolean
+
     companion object
 }
 
@@ -8162,6 +8179,23 @@ open class FfiAudioPipeline :
             callWithHandle {
                 uniffiRustCall { _status ->
                     UniffiLib.uniffi_cera_ffi_fn_method_ffiaudiopipeline_vad_on_npu(
+                        it,
+                        _status,
+                    )
+                }
+            },
+        )
+
+    /**
+     * Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
+     * transcription that fails on the NPU runs on the CPU for that call, with a warning in the
+     * log; the model stays on the NPU for the next one.
+     */
+    override fun `whisperOnNpu`(): kotlin.Boolean =
+        FfiConverterBoolean.lift(
+            callWithHandle {
+                uniffiRustCall { _status ->
+                    UniffiLib.uniffi_cera_ffi_fn_method_ffiaudiopipeline_whisper_on_npu(
                         it,
                         _status,
                     )

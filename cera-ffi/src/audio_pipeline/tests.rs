@@ -273,6 +273,21 @@ fn test_vad_on_npu_is_false_without_a_vad() {
     assert!(!ffi.vad_on_npu());
 }
 
+/// A bare pipeline reports Whisper off the NPU. Needs no models.
+#[test]
+fn test_whisper_on_npu_is_false_without_whisper() {
+    let pipeline = cera::audio_pipeline::AudioPipeline::builder()
+        .build()
+        .expect("pipeline");
+    let cancel = pipeline.cancel_handle();
+    let ffi = FfiAudioPipeline {
+        inner: Mutex::new(pipeline),
+        cancel,
+        diarizer_on_npu: false,
+    };
+    assert!(!ffi.whisper_on_npu());
+}
+
 #[test]
 fn test_ffi_utterance_labeled_event_conversion() {
     // Both axes crossed: the stalled-diarizer event is `None` + `dropped`, so a leg with
