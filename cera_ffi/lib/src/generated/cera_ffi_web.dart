@@ -7541,6 +7541,11 @@ final class FfiAudioPipeline {
   /// Whether the VAD runs on the Hexagon NPU (false: the CPU, or no VAD). Read live: the VAD
   /// drops back to the CPU if the NPU fails mid-run.
   bool vadOnNpu() => _unsupportedOnWeb('FfiAudioPipeline.vadOnNpu');
+
+  /// Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
+  /// transcription that fails on the NPU runs on the CPU for that call, with a warning in the
+  /// log; the model stays on the NPU for the next one.
+  bool whisperOnNpu() => _unsupportedOnWeb('FfiAudioPipeline.whisperOnNpu');
 }
 
 final class FfiAudioPipelineFfiCodec {
