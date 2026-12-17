@@ -763,6 +763,8 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_vad_on_npu() != 22101:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu() != 31818:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cera_ffi_checksum_constructor_ffiaudiopipeline_from_bytes() != 9162:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cera_ffi_checksum_constructor_ffiaudiopipeline_from_bytes_with_diarizer() != 38831:
@@ -1329,6 +1331,9 @@ _UniffiLib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_transcribe_pcm.resty
 _UniffiLib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_vad_on_npu.argtypes = (
 )
 _UniffiLib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_vad_on_npu.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu.argtypes = (
+)
+_UniffiLib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cera_ffi_checksum_constructor_ffiaudiopipeline_from_bytes.argtypes = (
 )
 _UniffiLib.uniffi_cera_ffi_checksum_constructor_ffiaudiopipeline_from_bytes.restype = ctypes.c_uint16
@@ -2262,6 +2267,11 @@ _UniffiLib.uniffi_cera_ffi_fn_method_ffiaudiopipeline_vad_on_npu.argtypes = (
     ctypes.POINTER(_UniffiRustCallStatus),
 )
 _UniffiLib.uniffi_cera_ffi_fn_method_ffiaudiopipeline_vad_on_npu.restype = ctypes.c_int8
+_UniffiLib.uniffi_cera_ffi_fn_method_ffiaudiopipeline_whisper_on_npu.argtypes = (
+    ctypes.c_uint64,
+    ctypes.POINTER(_UniffiRustCallStatus),
+)
+_UniffiLib.uniffi_cera_ffi_fn_method_ffiaudiopipeline_whisper_on_npu.restype = ctypes.c_int8
 _UniffiLib.uniffi_cera_ffi_fn_constructor_ffiaudiopipeline_from_bytes.argtypes = (
     _UniffiRustBuffer,
     _UniffiRustBuffer,
@@ -14976,6 +14986,13 @@ class FfiAudioPipelineProtocol(typing.Protocol):
         drops back to the CPU if the NPU fails mid-run.
 """
         raise NotImplementedError
+    def whisper_on_npu(self, ) -> bool:
+        """
+        Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
+        transcription that fails on the NPU runs on the CPU for that call, with a warning in the
+        log; the model stays on the NPU for the next one.
+"""
+        raise NotImplementedError
 
 class FfiAudioPipeline(FfiAudioPipelineProtocol):
     """
@@ -15518,6 +15535,23 @@ class FfiAudioPipeline(FfiAudioPipelineProtocol):
         _uniffi_ffi_result = _uniffi_rust_call_with_error(
             _uniffi_error_converter,
             _UniffiLib.uniffi_cera_ffi_fn_method_ffiaudiopipeline_vad_on_npu,
+            *_uniffi_lowered_args,
+        )
+        return _uniffi_lift_return(_uniffi_ffi_result)
+    def whisper_on_npu(self, ) -> bool:
+        """
+        Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
+        transcription that fails on the NPU runs on the CPU for that call, with a warning in the
+        log; the model stays on the NPU for the next one.
+"""
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+        )
+        _uniffi_lift_return = _UniffiFfiConverterBoolean.lift
+        _uniffi_error_converter = None
+        _uniffi_ffi_result = _uniffi_rust_call_with_error(
+            _uniffi_error_converter,
+            _UniffiLib.uniffi_cera_ffi_fn_method_ffiaudiopipeline_whisper_on_npu,
             *_uniffi_lowered_args,
         )
         return _uniffi_lift_return(_uniffi_ffi_result)
