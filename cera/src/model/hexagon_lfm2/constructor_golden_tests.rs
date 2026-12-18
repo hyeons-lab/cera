@@ -585,14 +585,10 @@ fn constructors_build_pinned_models() {
     assert_model(
         "ctor_lfm2",
         &lfm2,
-        (9813881244687592438, 3518224094832818823),
+        (9813881244687592438, 4844251376954646134),
     );
     let moe = HexagonLfmModel::from_gguf_on(backend(), lfm2_gguf(true), 64).unwrap();
-    assert_model(
-        "ctor_moe",
-        &moe,
-        (15518658654204427891, 7922059137516952445),
-    );
+    assert_model("ctor_moe", &moe, (15518658654204427891, 555261221720348058));
     let cpu = crate::model::qwen35::Qwen35Model::from_gguf(qwen35_gguf(), 64).unwrap();
     let qwen35 = HexagonLfmModel::from_qwen35_model_on(backend(), &cpu, 64).unwrap();
     assert_model(
@@ -2101,38 +2097,33 @@ fn lfm3_decode_emits_the_lfm3_graph() {
     // Q and K of both attention layers rotate on the DSP
     assert_eq!(count(&decode, "Rope"), 4);
 
-    // the 7-tap conv: [6 state slots | bx] -> [7, C], SsmConv with 7 taps, and the
-    // state advances by copying conv_x's last 6 columns back
-    let concats = op_lines(&decode, "Concat");
-    assert_eq!(concats.len(), 2);
-    for line in concats {
-        let (src, dst) = descs(line);
-        assert_eq!(src[0].ne[..2], [6, HS], "state: 6 slots per channel");
-        assert_eq!(src[0].nb[..2], [4, 6 * 4]);
-        assert_eq!(src[1].ne[..2], [1, HS]);
-        assert_eq!(dst[0].ne[..2], [7, HS]);
-        assert_eq!(dst[0].nb[..2], [4, 7 * 4]);
-    }
+    // the 7-tap conv: one token-major SsmConv reads the [C, 6] state, the taps and bx, writes
+    // y and shifts the state in place; no concat and no state copy
+    assert_eq!(count(&decode, "Concat"), 0);
     let convs = op_lines(&decode, "SsmConv");
     assert_eq!(convs.len(), 2);
     for line in &convs {
-        assert_eq!(kparams(line)[1], 7, "d_conv");
+        let k = kparams(line);
+        assert_eq!(k[1], 7, "d_conv");
+        assert_eq!(k[7], 0b1010, "token-major, with the state output");
         let (src, dst) = descs(line);
-        assert_eq!(src[0].ne[..2], [7, HS]);
+        assert_eq!(src.len(), 3);
+        assert_eq!(src[0].ne[..2], [6, HS], "state: 6 slots per channel");
+        assert_eq!(src[0].nb[..2], [4, 6 * 4]);
         assert_eq!(src[1].ne[..2], [7, HS], "taps are [7, C]");
+        assert_eq!(src[2].ne[..2], [HS, 1], "the new row");
+        assert_eq!(dst.len(), 2);
         assert_eq!(dst[0].ne[..2], [HS, 1]);
+        assert_eq!(dst[1].ne[..2], [6 * HS, 1], "the state, flat");
+        assert_eq!(dst[1].off, src[0].off, "updated in place");
     }
-    let concat_dst = descs(op_lines(&decode, "Concat")[0]).1[0].off;
-    let writebacks: Vec<_> = op_lines(&decode, "Cpy")
-        .into_iter()
-        .map(descs)
-        .filter(|(src, _)| src[0].ne[..2] == [6, HS])
-        .collect();
-    assert_eq!(writebacks.len(), 2, "one state copy per conv layer");
-    let (src, dst) = &writebacks[0];
-    assert_eq!(src[0].off, concat_dst + 4, "skip the oldest column");
-    assert_eq!(src[0].nb[..2], [4, 7 * 4]);
-    assert_eq!(dst[0].nb[..2], [4, 6 * 4], "dense [C, 6] state");
+    assert!(
+        op_lines(&decode, "Cpy")
+            .into_iter()
+            .map(descs)
+            .all(|(src, _)| src[0].ne[..2] != [6, HS]),
+        "no state copy"
+    );
 
     // the per-head gate: a matmul to the padded 32 outputs, then a per-row scalar
     // multiply of the attention output viewed as one row per head
@@ -2367,7 +2358,7 @@ fn lfm3_constructor_is_pinned() {
     assert_model(
         "ctor_lfm3",
         &model,
-        (12179404470355845175, 12353652049118093201),
+        (12179404470355845175, 5631554304273297351),
     );
 }
 

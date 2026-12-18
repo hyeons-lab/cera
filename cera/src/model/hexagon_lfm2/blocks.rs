@@ -1024,7 +1024,36 @@ impl HexagonLfmModel {
             3 * hs,
         );
 
-        if conv.d_conv != 3 {
+        if self.use_conv_step && (conv.d_conv != 3 || self.use_ssm_conv) {
+            // bx = b * x, then one token-major SsmConv reads the `[C, d_conv - 1]` history and bx,
+            // writes y and shifts the history by bx in place: the op llama.cpp fuses the concat,
+            // conv and state copy below into.
+            Self::dispatch_mul(
+                session,
+                scratch,
+                so.conv_in,
+                HTP_TENSOR_COMPUTE,
+                scratch,
+                so.conv_in + 2 * hs * 4,
+                HTP_TENSOR_COMPUTE,
+                scratch,
+                bx,
+                hs,
+            )?;
+            self.dispatch_ssm_conv_step(
+                session,
+                &self.kv_state_buf,
+                conv.state_offset,
+                scratch,
+                bx,
+                scratch,
+                so.conv_y,
+                conv.d_conv,
+                hs,
+                conv.conv_ssm_offset,
+            )?;
+            self.dump_hidden(session, scratch, layer_idx, "(conv) ssm-y", so.conv_y, hs);
+        } else if conv.d_conv != 3 {
             // Any other kernel width (`lfm3`'s 7 taps): the state is the previous
             // `d_conv - 1` bx values per channel, `[C, d_conv - 1]` channel-major.
             // Prepend it to bx with one CONCAT into `conv_x [d_conv, C]`, run SsmConv,
