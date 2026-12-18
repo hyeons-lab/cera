@@ -734,6 +734,21 @@ impl FastRpcDriver {
         spin: bool,
         nap_us: u64,
     ) -> Result<u32, CeraError> {
+        let mut naps = 0;
+        self.read_dsp_queue_counted(queue, buffers, msg, spin, nap_us, &mut naps)
+    }
+
+    /// [`Self::read_dsp_queue_napping`], counting into `naps` the naps a nap wait took: none
+    /// means the response had landed before the first poll.
+    pub fn read_dsp_queue_counted(
+        &self,
+        queue: DspQueueHandle,
+        buffers: &mut [super::types::DspQueueBuffer],
+        msg: &mut [u8],
+        spin: bool,
+        nap_us: u64,
+        naps: &mut u32,
+    ) -> Result<u32, CeraError> {
         let mut flags: u32 = 0;
         let mut n_bufs: u32 = 0;
         let mut msg_len: u32 = 0;
@@ -801,6 +816,7 @@ impl FastRpcDriver {
                 // ETIMEDOUT, AEE_EEXPIRED, AEE_EWOULDBLOCK: DSP is still
                 // processing.
                 if nap_wait {
+                    *naps = naps.saturating_add(1);
                     std::thread::sleep(std::time::Duration::from_micros(nap_us));
                     continue;
                 }
