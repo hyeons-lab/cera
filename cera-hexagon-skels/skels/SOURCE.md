@@ -33,9 +33,9 @@ vendoring them.
 
 ## Provenance
 
-- Source: llama.cpp at upstream commit `1c67757a4` (2026-12-14) plus the five patches in
-  `patches/`, applied in filename order with `git apply`. The five applied to a bare `1c67757a4` give
-  exactly the tree they were exported from (the same git tree object). They are the `87fc32a54`
+- Source: llama.cpp at upstream commit `1c67757a4` (2026-12-14) plus the six patches in
+  `patches/`, applied in filename order with `git apply`. The six applied to a bare `1c67757a4` give
+  exactly the tree they were exported from. The first five are the `87fc32a54`
   series (below) carried over unchanged: each applied to `1c67757a4` without a conflict, and only
   their `index` lines and one hunk offset of `0002` moved. Upstream's four Hexagon commits between
   the two bases (`65c49a2e2` norm, GLU and matmul fusion; `8612d6819` the L2 norm in the staged
@@ -53,6 +53,24 @@ vendoring them.
     not bring back per-tensor cache tracking, so the conv ops keep their data cache maintenance;
   - `0003` and `0004`: `htp/main.c` is unchanged;
   - `0005`: no power mode was added upstream, so `HIGH_POWER_SAVER_UNCAPPED` keeps index 8.
+
+  `0006` was written on `1c67757a4`. It adds a DDR bandwidth vote the DSP holds only while it has
+  work: `htp_iface_start` gains a last argument, `ddr_mbps` (0 votes none, as before), and with it
+  set the DSP votes that bandwidth (`HAP_power_set_mips_bw`) when a batch starts and drops the vote
+  once no batch has run for 40 ms, so an idle session holds none. The main thread checks between
+  packets; a session served by queue callbacks (a DSP that refuses an import without them) has no
+  main thread, so its last batch out drops the vote when it ends (the start log says which applies).
+  No power mode's clock corners raise DDR, and decode is bound by DDR
+  bandwidth: a host that polls for its responses (`CERA_HEXAGON_OPPOLL`, the default) keeps a CPU
+  core spinning whose own bus votes hold DDR up, and a host that sleeps instead left DDR at the
+  CPU's idle vote. Measured with llama.cpp's own host and the same change on a v85 device (a 1.7B
+  model, 128 decoded tokens): polling 1.95 s, sleeping 3.69 s, sleeping with the vote at 40 GB/s
+  2.32 s and at 20 GB/s 2.34 s; the CPU's own bus votes stayed at their floor while it slept. The
+  argument fills the four bytes of padding after `power_mode` in the marshalled arguments, which
+  stay 48 bytes, so a skel from before it reads the host's value as padding and ignores it. The host
+  sends `CERA_HEXAGON_DDR_MBPS` (`device.rs`). The patch also passes the argument from llama.cpp's
+  own host (`ggml-hexagon.cpp`, `GGML_HEXAGON_DDR_MBPS`) and its stub driver, so that tree still
+  builds.
 
   The series as it was cut onto `87fc32a54` (2026-12-12):
   - `0001` is the quantizer patch below, re-cut onto upstream's reworked quantizers;
@@ -283,28 +301,36 @@ vendoring them.
   these skels are 4 KB aligned (`p_align = 0x1000`), the DSP loader's own requirement; Android's
   16 KB page rule applies to the app's `.so` files, not to these embedded blobs. The `1c67757a4`
   skels were built the same way, in the images' `linux/amd64` form under emulation on an arm64
-  Mac: each target compiled all 44 objects with no compiler warning.
+  Mac: each target compiled all 44 objects with no compiler warning. With `0006` they were rebuilt
+  the same way, after a build of the first five alone had reproduced the earlier outputs byte for
+  byte, and again with no compiler warning.
 - Device status of the `1c67757a4` skels: built and checked on the host only (the goldens above,
   `finalize.py --check`, ELF `e_flags` 0x73 to 0x85, `p_align` 0x1000, `NEEDED` `libc.so` and
   `libgcc.so`). No device has run them yet; every device number in this file is from the
   `87fc32a54` skels or earlier. The packed-tile HVX kernels are new DSP code on every decode
   step (Q4_0 and Q8_0 weights with K a multiple of 64), so the checks under Rebuilding below,
-  against the `87fc32a54` skels, are what has to pass before these ship.
+  against the `87fc32a54` skels, are what has to pass before these ship. `0006` has not run in these
+  skels on a device either; its numbers above are from llama.cpp's own skels with the same change.
 - License of the compiled sources: MIT (llama.cpp). Toolchain output
   is not SDK redistribution.
 
 ## Integrity (md5)
 
-- v73: 3ec3e856de5eece9959780eae0441249
-- v75: 281140fdd1286e20734b33e1b3e2fdff
-- v79: 2ae850bf8bee54266001cc35d548957a
-- v81: fdb75a6e398bcd182bc572668cf4fc32
-- v85: 1bad0641b15651ea783abc72f14896e2
+- v73: b6e813c90b0fd6fafc091ab43c955161
+- v75: d6bb084cbddd58bb931d449ea8cbdeb5
+- v79: 9a27b21a333a96b159325b6abca0e745
+- v81: 0a5c06c81a675d799e545404d6d5a385
+- v85: db7aba2382d5f000a2fd6c03f5196f6d
 
 These are the md5s of the shipped, renamed files. The unrenamed build outputs were
+v73 6419ea255b6a0515fb803622abc9032a, v75 a837b24229858f7cde681c76fae05f8e,
+v79 6c0d4bb4552cc29a463180f8d5631794, v81 0ead5910bb9d9ca63218c71ffb3beca4 and
+v85 3934ec48986ff0a3e9c9beb17ea0f49e (0 compiler warnings on each). Without `0006` they were
 v73 aca0d2d237f6a7469d0a3504382203c1, v75 7abaaef98d2ae84b10bb99113e531108,
 v79 93a134c13e41d4a61d0a02a8a66dae81, v81 70f47fcea477d48827daea40dda4d1bd and
-v85 02d6dd1cdd8fc53b3583338935cf1b06 (0 compiler warnings on each).
+v85 02d6dd1cdd8fc53b3583338935cf1b06, renamed v73 3ec3e856de5eece9959780eae0441249,
+v75 281140fdd1286e20734b33e1b3e2fdff, v79 2ae850bf8bee54266001cc35d548957a,
+v81 fdb75a6e398bcd182bc572668cf4fc32 and v85 1bad0641b15651ea783abc72f14896e2.
 `scripts/hexagon-skels/finalize.py --check <skel>` verifies a file's SWIV CRC and lists the
 SONAME inside.
 
