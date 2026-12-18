@@ -418,6 +418,13 @@ pub const HTP_POWER_MODE_BURST: u32 = 7;
 /// burst model) is no longer held to the saver's ceilings, as it is under the capped saver modes.
 /// A skel from before that patch reads it as out of range and runs burst.
 pub const HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED: u32 = 8;
+/// `HTP_POWER_MODE_HIGH_POWER_SAVER_FIXED`: [`HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED`] while the
+/// session is idle; while it has work, DCVS is off and the clock holds at the session's corners
+/// (skel patch `0008`). On a v85 device that is 1,536 MHz, where DCVS took a vision model's decode
+/// to 2,304 MHz for about twice the NPU energy and 2 to 9% more speed. The busy and idle
+/// transitions are the DDR vote's (`CERA_HEXAGON_DDR_MBPS`). A skel from before that patch reads it
+/// as out of range and runs burst.
+pub const HTP_POWER_MODE_HIGH_POWER_SAVER_FIXED: u32 = 9;
 
 pub const HTP_MAX_DIMS: usize = 4;
 pub const HTP_MAX_OP_PARAMS: usize = 16;
@@ -576,6 +583,7 @@ mod tests {
     fn power_modes_keep_the_dsp_enum_values() {
         assert_eq!(HTP_POWER_MODE_BURST, 7);
         assert_eq!(HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED, 8);
+        assert_eq!(HTP_POWER_MODE_HIGH_POWER_SAVER_FIXED, 9);
     }
 
     /// The 128-byte guard the HVX tail loads read past the end, then rounded down to whole vectors.

@@ -1,0 +1,57 @@
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index 0be1c39e4..988954f98 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -1538,6 +1538,19 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+ #define DSPQUEUE_READ_TIMEOUT_USEC 5000
+ #define DSPQUEUE_POLL_TIMEOUT_USEC 100
+ #define DSPQUEUE_POLL_COUNT        100
++// A host that writes its next batch soon after the answer to the last (a decoding loop, a few
++// hundred microseconds) has it read without sleeping: a QuRT sleep lasts at least about 100 us, so
++// a sleeping poll held each such batch back by half that on average. The window is twice the last
++// gap between a batch's end and the next one's arrival, and nothing when that gap was a millisecond
++// or more, so a caller with sparse batches (a voice detector's frames) never spins.
++#define DSPQUEUE_SPIN_MAX_USEC 1000
++
++static inline uint64_t dspqueue_spin_window(uint64_t gap_us) {
++    if (gap_us == 0 || gap_us >= DSPQUEUE_SPIN_MAX_USEC) {
++        return 0;
++    }
++    return MIN(2 * gap_us + 50, DSPQUEUE_SPIN_MAX_USEC);
++}
+ 
+ // The DDR bandwidth vote. Polling for the responses kept the CPU's own bus votes high, and with them DDR; a host that
+ // sleeps instead leaves DDR at the CPU's idle vote, and decode, which is bound by DDR bandwidth, ran about 1.9x
+@@ -1617,6 +1630,8 @@ static void process_ops(struct htp_context * ctx) {
+     int err;
+ 
+     uint32_t poll_count = DSPQUEUE_POLL_COUNT;
++    uint64_t done_at    = 0;  // when the last batch of this burst ended
++    uint64_t spin_until = 0;
+ 
+     ddr_vote_enter(ctx);
+     vtcm_acquire(ctx);
+@@ -1631,6 +1646,10 @@ static void process_ops(struct htp_context * ctx) {
+ 
+         err = dspqueue_read_noblock(queue, &flags, n_dbufs, &n_dbufs, &dbuf, r_size, &r_size, (uint8_t *) &req);
+         if (err == AEE_EWOULDBLOCK) {
++            if (HAP_perf_get_time_us() < spin_until) {
++                hex_pause();
++                continue;
++            }
+             if (--poll_count) {
+                 qurt_sleep(DSPQUEUE_POLL_TIMEOUT_USEC);
+                 continue;
+@@ -1651,7 +1670,12 @@ static void process_ops(struct htp_context * ctx) {
+         // Reset poll count for valid requests
+         poll_count = DSPQUEUE_POLL_COUNT;
+ 
++        const uint64_t gap_us = done_at ? HAP_perf_get_time_us() - done_at : 0;
++
+         process_opbatch(ctx, &req, &dbuf);
++
++        done_at    = HAP_perf_get_time_us();
++        spin_until = done_at + dspqueue_spin_window(gap_us);
+     }
+ 
+     vtcm_release(ctx);
