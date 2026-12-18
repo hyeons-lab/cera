@@ -50,6 +50,52 @@ pub(crate) fn debug_enabled() -> bool {
 /// The nap of a predicted wait's tail, in microseconds.
 const PREDICT_NAP_US: u64 = 25;
 
+/// The environment variable that sets the timer slack, in nanoseconds, of a thread that sleeps
+/// through a predicted wait (`CERA_HEXAGON_DECODE_WAIT=predict`), once per thread. Unset means 1:
+/// Linux's default slack is 50 microseconds, by which each of the wait's sleeps may overshoot, and a
+/// decode step's response then sat unread on the host (a v85 phone, LFM3: host time between a step's
+/// response and the next batch 164 microseconds with the default slack, 112 with 1). `off` (or `0`)
+/// leaves the thread's slack alone.
+pub const TIMER_SLACK_ENV: &str = "CERA_HEXAGON_TIMERSLACK_NS";
+
+/// The slack named by `value` (see [`TIMER_SLACK_ENV`]); `None` leaves the thread's own.
+fn parse_timer_slack(value: Option<&str>) -> Option<u64> {
+    match value.map(str::trim) {
+        None | Some("") => Some(1),
+        Some(v) if v.eq_ignore_ascii_case("off") => None,
+        Some(v) => match v.parse::<u64>() {
+            Ok(0) => None,
+            Ok(ns) => Some(ns),
+            Err(_) => {
+                tracing::warn!("{TIMER_SLACK_ENV}={v:?} is not a slack in nanoseconds; using 1");
+                Some(1)
+            }
+        },
+    }
+}
+
+/// Sets this thread's timer slack for its predicted waits (see [`TIMER_SLACK_ENV`]), the first
+/// time the thread waits.
+fn set_wait_timer_slack() {
+    thread_local!(static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if DONE.with(|d| d.replace(true)) {
+        return;
+    }
+    static SLACK: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let Some(ns) =
+        *SLACK.get_or_init(|| parse_timer_slack(std::env::var(TIMER_SLACK_ENV).ok().as_deref()))
+    else {
+        return;
+    };
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    // SAFETY: PR_SET_TIMERSLACK takes a value and changes only the calling thread.
+    unsafe {
+        libc::prctl(libc::PR_SET_TIMERSLACK, ns as libc::c_ulong, 0, 0, 0);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    let _ = ns;
+}
+
 /// How long a predicted wait sleeps for a response expected after `est_ns`: up to its tail,
 /// an eighth of it and at least 250 microseconds, left to naps.
 fn predict_sleep_ns(est_ns: u64) -> u64 {
@@ -840,6 +886,19 @@ impl HexagonQueueSession {
         staged: &StagedBatch,
         patch_ranges: &[std::ops::Range<usize>],
     ) -> Result<(), CeraError> {
+        self.flush_staged_resident_then(resident_id, staged, patch_ranges, &mut || {})
+    }
+
+    /// [`Self::flush_staged_resident`], running `while_busy` on this thread once the batch is
+    /// on its way to the DSP and before waiting for its response: host work that the result
+    /// does not need (a power hint, say) then costs nothing, hidden behind the DSP's.
+    pub fn flush_staged_resident_then(
+        &mut self,
+        resident_id: u64,
+        staged: &StagedBatch,
+        patch_ranges: &[std::ops::Range<usize>],
+        while_busy: &mut dyn FnMut(),
+    ) -> Result<(), CeraError> {
         self.drain()?;
         staged.validate()?;
         let total_bytes = staged.total_bytes;
@@ -892,12 +951,13 @@ impl HexagonQueueSession {
 
         let prof_offset = staged.bufs_bytes + staged.tens_bytes + staged.ops_bytes;
         self.predict_id = Some(resident_id);
-        let res = self.dispatch_batch_buffer(
+        let res = self.dispatch_batch_buffer_then(
             total_bytes,
             staged.n_bufs,
             staged.n_tensors,
             staged.n_ops,
             prof_offset,
+            while_busy,
         );
         self.predict_id = None;
         res
@@ -1102,6 +1162,7 @@ impl HexagonQueueSession {
             .iter()
             .find(|(i, _)| *i == id)
             .map(|&(_, ns)| ns);
+        set_wait_timer_slack();
         let slept = est.map(predict_sleep_ns).filter(|&ns| ns > 0);
         if let Some(ns) = slept {
             let until = start + std::time::Duration::from_nanos(ns);
@@ -1420,6 +1481,27 @@ impl HexagonQueueSession {
         n_ops: u32,
         prof_offset: usize,
     ) -> Result<(), CeraError> {
+        self.dispatch_batch_buffer_then(
+            total_bytes,
+            n_bufs,
+            n_tensors,
+            n_ops,
+            prof_offset,
+            &mut || {},
+        )
+    }
+
+    /// [`Self::dispatch_batch_buffer`], running `while_busy` once the batch is written and
+    /// before its response is awaited (not at all when the write fails).
+    fn dispatch_batch_buffer_then(
+        &mut self,
+        total_bytes: usize,
+        n_bufs: u32,
+        n_tensors: u32,
+        n_ops: u32,
+        prof_offset: usize,
+        while_busy: &mut dyn FnMut(),
+    ) -> Result<(), CeraError> {
         self.staging_buf.flush_cpu_cache(0, total_bytes);
         let predict = self
             .predict_id
@@ -1458,6 +1540,7 @@ impl HexagonQueueSession {
         let mut read_res: Result<(), CeraError> = Ok(());
         if write_res.is_ok() {
             self.outstanding += 1;
+            while_busy();
             let res = match predict {
                 Some(id) => self.await_predicted(id, host_start),
                 None => self.await_response(self.seq),
@@ -2101,6 +2184,24 @@ mod tests {
         assert_eq!(predict_sleep_ns(20_000_000), 17_500_000);
         assert_eq!(predict_sleep_ns(1_000_000), 750_000);
         assert_eq!(predict_sleep_ns(200_000), 0, "too short to sleep through");
+    }
+
+    #[test]
+    fn a_predicted_wait_sleeps_with_1_ns_of_slack_unless_told_otherwise() {
+        assert_eq!(parse_timer_slack(None), Some(1));
+        assert_eq!(parse_timer_slack(Some(" ")), Some(1));
+        assert_eq!(parse_timer_slack(Some("20000")), Some(20_000));
+        assert_eq!(
+            parse_timer_slack(Some("Off")),
+            None,
+            "the thread's own slack"
+        );
+        assert_eq!(
+            parse_timer_slack(Some("0")),
+            None,
+            "0 is the default slack, not none"
+        );
+        assert_eq!(parse_timer_slack(Some("-1")), Some(1), "unreadable");
     }
 
     #[test]

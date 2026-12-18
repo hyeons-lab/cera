@@ -3,7 +3,8 @@
 use super::*;
 use crate::backend::hexagon::dispatch::{self, ConcatSrc, TokenShape, TokenTile, View};
 use crate::backend::hexagon::{
-    CopyTensor, MmKernelParams, MmTensor, build_mul_mat_id_kernel_params,
+    CopyTensor, MmKernelParams, MmTensor, build_mul_mat_add_kernel_params,
+    build_mul_mat_id_kernel_params, build_mul_mat_norm_kernel_params,
     build_mul_mat_nx_glu_kernel_params, build_mul_mat_nx_kernel_params, collapse_glu, solve_binary,
 };
 
@@ -1256,9 +1257,54 @@ impl HexagonLfmModel {
         out_act: &RpcmemBuffer,
         out_offset: usize,
     ) -> Result<(), CeraError> {
+        self.dispatch_mul_mat_normed(
+            session, weights, w, in_act, in_offset, out_act, out_offset, None,
+        )
+        .map(|_| ())
+    }
+
+    /// [`Self::dispatch_mul_mat`] with the RMS norm before it fused in: with `norm` (the norm's
+    /// F32 weight buffer, offset and epsilon) the activation is the un-normed input and the op
+    /// applies the norm itself. `false`, having queued nothing, when the kernel cannot take the
+    /// norm; the caller then norms and multiplies separately. Without `norm` it always queues.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_mul_mat_normed(
+        &self,
+        session: &mut HexagonQueueSession,
+        weights: &RpcmemBuffer,
+        w: &HexagonWeight,
+        in_act: &RpcmemBuffer,
+        in_offset: usize,
+        out_act: &RpcmemBuffer,
+        out_offset: usize,
+        norm: Option<(&RpcmemBuffer, usize, f32)>,
+    ) -> Result<bool, CeraError> {
         if w.is_plain_f16() {
             return Err(plain_f16_needs_rows());
         }
+        let kparams = match norm {
+            None => build_mul_mat_kernel_params(
+                w.wire_dtype,
+                w.in_dim,
+                1,
+                1,
+                w.out_dim * 4,
+                session.dsp_threads(),
+                self.vtcm_budget,
+            )
+            .ok_or_else(|| no_matmul_kernel(w.out_dim, w.in_dim, 1))?,
+            Some((_, _, eps)) => match build_mul_mat_norm_kernel_params(
+                w.wire_dtype,
+                w.in_dim,
+                w.out_dim * 4,
+                session.dsp_threads(),
+                self.vtcm_budget,
+                eps,
+            ) {
+                Some(kp) => kp,
+                None => return Ok(false),
+            },
+        };
         let in_dim = w.in_dim;
         let out_dim = w.out_dim;
         // Tiled wire format: dims padded to 32, row stride = K tiles wide.
@@ -1307,28 +1353,96 @@ impl HexagonLfmModel {
                 (out_dim * 4) as u32,
             ],
         )?;
-        let wtype = w.wire_dtype;
         let params = [0i32; 16];
-        let kparams = build_mul_mat_kernel_params(
-            wtype,
-            in_dim,
-            1,
-            1,
-            out_dim * 4,
-            session.dsp_threads(),
-            self.vtcm_budget,
-        )
-        .ok_or_else(|| no_matmul_kernel(out_dim, in_dim, 1))?;
+        let mut srcs = vec![w_ti, in_ti];
+        if let Some((buf, offset, _)) = norm {
+            // the RMS norm's F32 weight, after the activation (`norm_w_idx` 2)
+            srcs.push(session.add_tensor(
+                buf,
+                offset,
+                in_dim * 4,
+                HTP_TENSOR_WEIGHT,
+                HtpDataType::F32 as u32,
+                [in_dim as u32, 1, 1, 1],
+                [
+                    4,
+                    (in_dim * 4) as u32,
+                    (in_dim * 4) as u32,
+                    (in_dim * 4) as u32,
+                ],
+            )?);
+        }
         Self::enqueue_labeled(
             session,
             "dispatch_mul_mat",
             HtpOpCode::MulMat as u32,
-            &[w_ti, in_ti],
+            &srcs,
             &[out_ti],
             params,
             kparams,
         )?;
-        Ok(())
+        Ok(true)
+    }
+
+    /// One-row `out = in @ W + addend` as one `MulMatAdd` (the matmul and the residual add the
+    /// llama.cpp host fuses), with the weight registered as [`Self::dispatch_mul_mat`] registers
+    /// it. `addend` may be `out` itself. Emits nothing and returns `false` when the HVX kernel
+    /// does not take it (a plain F16 weight, or no fit in the VTCM), so the caller keeps the
+    /// matmul and the add apart.
+    pub(super) fn dispatch_mul_mat_add(
+        &self,
+        session: &mut HexagonQueueSession,
+        weights: &RpcmemBuffer,
+        w: &HexagonWeight,
+        act: &RpcmemBuffer,
+        in_offset: usize,
+        addend_offset: usize,
+        out_offset: usize,
+    ) -> Result<bool, CeraError> {
+        if w.is_plain_f16() {
+            return Ok(false);
+        }
+        let (in_dim, out_dim) = (w.in_dim, w.out_dim);
+        let Some(kparams) = build_mul_mat_add_kernel_params(
+            w.wire_dtype,
+            in_dim,
+            out_dim * 4,
+            session.dsp_threads(),
+            self.vtcm_budget,
+        ) else {
+            return Ok(false);
+        };
+        let ne0 = in_dim.div_ceil(32) * 32;
+        let ne1 = out_dim.div_ceil(32) * 32;
+        let tiled_row_bytes = (ne0 / 32) * w.tile_size;
+        let w_ti = session.add_tensor(
+            weights,
+            w.offset,
+            (ne1 / 32) * tiled_row_bytes,
+            HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED,
+            w.wire_dtype as u32,
+            [ne0 as u32, ne1 as u32, 1, 1],
+            [
+                w.block_bytes as u32,
+                tiled_row_bytes as u32,
+                ((ne1 / 32) * tiled_row_bytes) as u32,
+                ((ne1 / 32) * tiled_row_bytes) as u32,
+            ],
+        )?;
+        let in_ti = Self::add_f32_vec(session, act, in_offset, in_dim, HTP_TENSOR_COMPUTE)?;
+        let addend_ti =
+            Self::add_f32_vec(session, act, addend_offset, out_dim, HTP_TENSOR_COMPUTE)?;
+        let out_ti = Self::add_f32_vec(session, act, out_offset, out_dim, HTP_TENSOR_COMPUTE)?;
+        Self::enqueue_labeled(
+            session,
+            "dispatch_mul_mat_add",
+            HtpOpCode::MulMatAdd as u32,
+            &[w_ti, in_ti, addend_ti],
+            &[out_ti],
+            [0i32; 16],
+            kparams,
+        )?;
+        Ok(true)
     }
 
     /// M-row (prefill) GEMM: `out[m, :] = in[m, :] @ W` over `n_rows`
@@ -1488,17 +1602,46 @@ impl HexagonLfmModel {
         out_offsets: &[usize],
         n_rows: usize,
     ) -> Result<(), CeraError> {
-        let unfused = |this: &Self, session: &mut HexagonQueueSession| -> Result<(), CeraError> {
+        if !self.try_dispatch_mul_mat_nx(
+            session,
+            weights,
+            ws,
+            in_act,
+            in_offset,
+            out_act,
+            out_offsets,
+            n_rows,
+            None,
+        )? {
             for (w, &off) in ws.iter().zip(out_offsets.iter()) {
-                this.dispatch_mul_mat_m(
+                self.dispatch_mul_mat_m(
                     session, weights, w, in_act, in_offset, out_act, off, n_rows,
                 )?;
             }
-            Ok(())
-        };
+        }
+        Ok(())
+    }
+
+    /// The fused [`Self::dispatch_mul_mat_nx`] alone: `false`, having queued nothing, when the
+    /// fused kernel does not take the set. With `norm` (the RMS norm's F32 weight buffer, offset
+    /// and epsilon) the activation is the un-normed input and the op applies the norm itself,
+    /// replacing the `RmsNormMul` before it; the norm's weight follows the activation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_dispatch_mul_mat_nx(
+        &self,
+        session: &mut HexagonQueueSession,
+        weights: &RpcmemBuffer,
+        ws: &[&HexagonWeight],
+        in_act: &RpcmemBuffer,
+        in_offset: usize,
+        out_act: &RpcmemBuffer,
+        out_offsets: &[usize],
+        n_rows: usize,
+        norm: Option<(&RpcmemBuffer, usize, f32)>,
+    ) -> Result<bool, CeraError> {
         let n = ws.len();
         let Some(w0) = ws.first() else {
-            return Ok(());
+            return Ok(true);
         };
         let pad32 = |d: usize| d.div_ceil(32) * 32;
         let wtype = w0.wire_dtype;
@@ -1524,8 +1667,7 @@ impl HexagonLfmModel {
             if crate::backend::hexagon::queue::debug_enabled() {
                 eprintln!("cera-hexagon: NX fallback: {n} unfused matmuls");
             }
-            unfused(self, session)?;
-            return Ok(());
+            return Ok(false);
         }
         // The solver takes the HMX when the rows and budget allow and falls back to the fused
         // HVX kernel (which cannot chunk rows) otherwise; a shape neither fused kernel takes,
@@ -1540,15 +1682,14 @@ impl HexagonLfmModel {
             session.dsp_threads(),
             self.vtcm_budget,
             self.use_hmx,
-            None,
+            norm.map(|(_, _, eps)| eps),
         ) else {
             if crate::backend::hexagon::queue::debug_enabled() {
                 eprintln!(
                     "cera-hexagon: NX fallback: no fused kernel for {n} x {k} over {n_rows} rows"
                 );
             }
-            unfused(self, session)?;
-            return Ok(());
+            return Ok(false);
         };
         let hmx_path = MmKernelParams::from_words(&kparams).n_hmx == 1;
         let tiled_row_bytes = (pad32(k) / 32) * w0.tile_size;
@@ -1557,7 +1698,7 @@ impl HexagonLfmModel {
         } else {
             tiled_row_bytes
         };
-        let mut srcs = Vec::with_capacity(n + 1);
+        let mut srcs = Vec::with_capacity(n + 2);
         let mut dsts = Vec::with_capacity(n);
         for w in ws {
             let ne1 = pad32(w.out_dim);
@@ -1590,6 +1731,18 @@ impl HexagonLfmModel {
                 (k * n_rows * 4) as u32,
             ],
         )?);
+        if let Some((buf, offset, _)) = norm {
+            // the RMS norm's F32 weight, after the activation (`norm_w_idx` n + 1)
+            srcs.push(session.add_tensor(
+                buf,
+                offset,
+                k * 4,
+                HTP_TENSOR_WEIGHT,
+                HtpDataType::F32 as u32,
+                [k as u32, 1, 1, 1],
+                [4, (k * 4) as u32, (k * 4) as u32, (k * 4) as u32],
+            )?);
+        }
         for (w, &off) in ws.iter().zip(out_offsets.iter()) {
             dsts.push(session.add_tensor(
                 out_act,
@@ -1616,7 +1769,7 @@ impl HexagonLfmModel {
             params,
             kparams,
         )?;
-        Ok(())
+        Ok(true)
     }
 
     /// The FFN's gate and up matmuls with the GLU fused into the HMX epilogue (`MulMatNxGlu`):
