@@ -788,11 +788,12 @@ impl FastRpcDriver {
             if ret == 0 {
                 return Ok(msg_len);
             }
-            if ret == 0x204 {
-                // AEE_EINTERRUPTED: retry immediately
-                continue;
-            }
-            if ret == 0x0c
+            // 0x204 is what `dspqueue_read_noblock` answers while the queue is empty (measured
+            // on a v85 device, every poll before the response): it is the same "not yet" as
+            // the codes below, so a nap wait naps on it and a spin counts it toward its
+            // fallback, where an immediate retry made every polled wait a spin.
+            if ret == 0x204
+                || ret == 0x0c
                 || ret == (0x8000_0407u32 as i32)
                 || ret == (0x8000_0408u32 as i32)
                 || ret == 11
@@ -880,6 +881,9 @@ pub(crate) mod fake {
         /// Polled reads still to answer "no response yet" before the queue yields one. A timed
         /// read waits for the response, so it never sees this.
         pub empty_reads: u32,
+        /// What an empty polled read answers instead of `0x0c` (a v85 device's no-block
+        /// entry answers `0x204`).
+        pub empty_code: Option<i32>,
         /// What the fake DSP answers the `ARCH_VER` query with (`None` = the call fails).
         pub dsp_arch_ver: Option<u32>,
         /// Skel file names `remote_handle64_open` was asked for, in order.
@@ -1091,7 +1095,7 @@ pub(crate) mod fake {
             })
         {
             // The still-processing code the real reads answer with.
-            return 0x0c;
+            return with(|s| s.empty_code).unwrap_or(0x0c);
         }
         let rsp = super::super::types::HtpOpBatchRsp {
             seq: with(|s| s.written.pop_front().unwrap_or(s.last_seq)),
@@ -1279,6 +1283,39 @@ mod tests {
                 s.read_timeouts.len(),
                 s.noblock_reads + 1,
                 "every read before the last was a poll"
+            );
+        });
+    }
+
+    /// A device's no-block entry answers `0x204` while the queue is empty: a nap wait sleeps on
+    /// it, where an immediate retry made the wait a spin.
+    #[test]
+    fn a_nap_poll_sleeps_on_the_devices_empty_answer() {
+        fake::reset();
+        fake::with(|s| s.empty_code = Some(0x204));
+        let driver = fake::driver_with_polling(false);
+        let start = std::time::Instant::now();
+        read_one(&driver, false, 2_000, 3);
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(6),
+            "three naps of 2 ms, not retries"
+        );
+        fake::with(|s| assert_eq!(s.noblock_reads, 4));
+    }
+
+    /// The same answer counts toward a spin's budget, so a slow batch still falls back to the
+    /// timed read.
+    #[test]
+    fn a_spin_on_the_devices_empty_answer_falls_back_past_its_budget() {
+        fake::reset();
+        fake::with(|s| s.empty_code = Some(0x204));
+        let driver = fake::driver_with_polling(true);
+        read_one(&driver, true, 0, 1_000_000);
+        fake::with(|s| {
+            assert_eq!(
+                s.read_timeouts.last(),
+                Some(&DSPQUEUE_TIMEOUT_US),
+                "the budget ran out and the read blocked"
             );
         });
     }
