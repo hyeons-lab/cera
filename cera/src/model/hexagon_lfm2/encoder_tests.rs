@@ -56,6 +56,73 @@ fn shape_pads_to_eight_rows_and_keeps_real_rows_apart() {
 }
 
 #[test]
+fn a_two_block_attention_span_is_padded_to_three_blocks() {
+    // (start_pos, real rows, max_seq_len) -> KV span: one block and three or
+    // more are their own; two are padded to three, within the cache.
+    for (start_pos, n, max_seq, kv) in [
+        (0, 64, 4096, 64),
+        (0, 65, 4096, 192),
+        (0, 121, 4096, 192),
+        (0, 191, 4096, 192),
+        (0, 192, 4096, 192),
+        (0, 300, 4096, 300),
+        (60, 5, 4096, 192),
+        (0, 121, 150, 150),
+        (0, 121, 121, 121),
+    ] {
+        let s = EncoderShape::plan(start_pos, n, max_seq).unwrap();
+        assert_eq!(
+            s.kv_len(),
+            kv,
+            "start {start_pos}, {n} rows, cache {max_seq}"
+        );
+        // The real rows stay the only visible slots.
+        assert_eq!(s.visible(), start_pos + n);
+        assert!(s.kv_len() >= start_pos + s.m && s.kv_len() <= max_seq);
+    }
+}
+
+/// The padded span reaches the DSP: the pass's flash attention reads K/V and
+/// the mask over 192 slots for 121 rows, and only the 121 real slots are
+/// visible to any query.
+#[test]
+fn a_padded_span_reaches_the_flash_attention_and_the_mask() {
+    let mut spec = fx::spec_with(
+        |p| vec![p.conv(), p.attention(fx::Extras::default())],
+        false,
+        256,
+        crate::tensor::DType::Q4_0,
+    );
+    spec.config.is_causal = false;
+    let model = {
+        let _fds = fx::DistinctFdsGuard::set(false);
+        fx::build(spec)
+    };
+    let mut state = text_state(&model);
+    op_capture::take();
+    let tokens: Vec<u32> = (0..121).map(|i| (i % fx::VOCAB) as u32).collect();
+    model
+        .encode_rows(EncoderInput::Tokens(&tokens), None, &mut state)
+        .unwrap();
+    let text = op_capture::take().join("");
+    let fa = text
+        .lines()
+        .find(|l| l.starts_with("FlashAttnExt"))
+        .expect("a flash attention op");
+    assert!(fa.contains("ne=[192, 121, 1, 1]"), "mask: {fa}");
+    let mask = unsafe {
+        std::slice::from_raw_parts(
+            model.scratch_buf.as_ptr().add(model.scratch_offsets.mask) as *const u16,
+            192 * 121,
+        )
+    };
+    for row in mask.chunks(192) {
+        assert!(row[..121].iter().all(|&v| v == 0));
+        assert!(row[121..].iter().all(|&v| v == MASK_NEG_INF));
+    }
+}
+
+#[test]
 fn shape_refuses_what_does_not_fit_with_typed_errors() {
     assert!(matches!(
         EncoderShape::plan(0, 0, 64),
