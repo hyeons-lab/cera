@@ -47,6 +47,33 @@ pub(crate) fn debug_enabled() -> bool {
     *DEBUG.get_or_init(|| std::env::var_os("CERA_HEXAGON_DEBUG").is_some())
 }
 
+/// The nap of a predicted wait's tail, in microseconds.
+const PREDICT_NAP_US: u64 = 25;
+
+/// How long a predicted wait sleeps for a response expected after `est_ns`: up to its tail,
+/// an eighth of it and at least 250 microseconds, left to naps.
+fn predict_sleep_ns(est_ns: u64) -> u64 {
+    est_ns.saturating_sub((est_ns / 8).max(250_000))
+}
+
+/// The expected response time after a predicted wait that expected `est`, slept `slept`,
+/// napped `naps` times and took `took` nanoseconds.
+fn predict_next(est: Option<u64>, slept: Option<u64>, naps: u32, took: u64) -> u64 {
+    match (est, slept) {
+        // the response landed before the first poll: the sleep overshot it by an unknown
+        // amount, so the next one is shorter
+        (Some(_), Some(ns)) if naps == 0 => ns - ns / 8,
+        (Some(e), _) => (e + took) / 2,
+        (None, _) => took,
+    }
+}
+
+/// `CERA_HEXAGON_DECODE_WAIT=predict`, read once.
+fn predict_wait_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CERA_HEXAGON_DECODE_WAIT").as_deref() == Ok("predict"))
+}
+
 fn profile_enabled() -> bool {
     static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PROFILE.get_or_init(|| std::env::var_os("CERA_HEXAGON_PROFILE").is_some())
@@ -344,6 +371,16 @@ pub struct HexagonQueueSession {
     /// Wait by polling and napping this many microseconds between polls (see
     /// [`Self::set_nap_wait`]); takes precedence over `blocking_wait`'s kernel sleep.
     nap_us: u64,
+    /// Sleep through most of a resident batch's replay before napping for its response
+    /// (`CERA_HEXAGON_DECODE_WAIT=predict`, [`Self::set_predict_wait`]); only when the
+    /// session does not spin.
+    predict_wait: bool,
+    /// The resident batch [`Self::flush_staged_resident`] is replaying, for the wait.
+    predict_id: Option<u64>,
+    /// The expected response time of each resident batch replayed, in nanoseconds.
+    predict_ns: Vec<(u64, u64)>,
+    /// Naps the last response read took (see [`FastRpcDriver::read_dsp_queue_counted`]).
+    last_naps: u32,
     /// Flush after every op (`CERA_HEXAGON_STEP`). A field, not a per-call
     /// env read, so tests can drive the step-mode error path.
     step_mode: bool,
@@ -411,6 +448,10 @@ impl HexagonQueueSession {
             resident_staged_id: None,
             blocking_wait: false,
             nap_us: 0,
+            predict_wait: predict_wait_enabled(),
+            predict_id: None,
+            predict_ns: Vec::new(),
+            last_naps: 0,
             step_mode: step_enabled(),
             outstanding: 0,
             #[cfg(test)]
@@ -850,13 +891,16 @@ impl HexagonQueueSession {
         }
 
         let prof_offset = staged.bufs_bytes + staged.tens_bytes + staged.ops_bytes;
-        self.dispatch_batch_buffer(
+        self.predict_id = Some(resident_id);
+        let res = self.dispatch_batch_buffer(
             total_bytes,
             staged.n_bufs,
             staged.n_tensors,
             staged.n_ops,
             prof_offset,
-        )
+        );
+        self.predict_id = None;
+        res
     }
 
     /// Register a buffer in the batch, returning its index.
@@ -1036,6 +1080,53 @@ impl HexagonQueueSession {
     /// is waited for. Returns the previous setting.
     pub fn set_nap_wait(&mut self, nap_us: u64) -> u64 {
         std::mem::replace(&mut self.nap_us, nap_us)
+    }
+
+    /// Predict the response time of a resident batch's replays and sleep through most of it
+    /// before napping for the response, instead of sleeping in the kernel until it lands:
+    /// a sleeping read wakes a few hundred microseconds late, and a host that answers late
+    /// leaves the DSP idle long enough for its clock to drop. Returns the previous setting.
+    pub fn set_predict_wait(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.predict_wait, on)
+    }
+
+    /// Wait for the response to a replay of resident batch `id` written at `start`: sleep
+    /// to the tail of its expected time, then nap for it, and learn the time it took.
+    fn await_predicted(
+        &mut self,
+        id: u64,
+        start: std::time::Instant,
+    ) -> Result<HtpOpBatchRsp, CeraError> {
+        let est = self
+            .predict_ns
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|&(_, ns)| ns);
+        let slept = est.map(predict_sleep_ns).filter(|&ns| ns > 0);
+        if let Some(ns) = slept {
+            let until = start + std::time::Duration::from_nanos(ns);
+            let now = std::time::Instant::now();
+            if until > now {
+                std::thread::sleep(until - now);
+            }
+        }
+        let nap = std::mem::replace(&mut self.nap_us, PREDICT_NAP_US);
+        let res = self.await_response(self.seq);
+        self.nap_us = nap;
+        if res.is_ok() {
+            let took = start.elapsed().as_nanos() as u64;
+            let next = predict_next(est, slept, self.last_naps, took);
+            match self.predict_ns.iter_mut().find(|(i, _)| *i == id) {
+                Some(entry) => entry.1 = next,
+                None => {
+                    if self.predict_ns.len() >= 8 {
+                        self.predict_ns.remove(0);
+                    }
+                    self.predict_ns.push((id, next));
+                }
+            }
+        }
+        res
     }
 
     fn spin_for_responses(&self) -> bool {
@@ -1330,6 +1421,10 @@ impl HexagonQueueSession {
         prof_offset: usize,
     ) -> Result<(), CeraError> {
         self.staging_buf.flush_cpu_cache(0, total_bytes);
+        let predict = self
+            .predict_id
+            .take()
+            .filter(|_| self.predict_wait && !self.spin_for_responses());
 
         let dbuf = DspQueueBuffer {
             fd: self.staging_buf.fd() as u32,
@@ -1363,7 +1458,11 @@ impl HexagonQueueSession {
         let mut read_res: Result<(), CeraError> = Ok(());
         if write_res.is_ok() {
             self.outstanding += 1;
-            match self.await_response(self.seq) {
+            let res = match predict {
+                Some(id) => self.await_predicted(id, host_start),
+                None => self.await_response(self.seq),
+            };
+            match res {
                 Ok(r) => rsp = r,
                 Err(e) => read_res = Err(e),
             }
@@ -1425,13 +1524,16 @@ impl HexagonQueueSession {
                     std::mem::size_of::<HtpOpBatchRsp>(),
                 )
             };
-            let n_read = self.driver.read_dsp_queue_napping(
+            let mut naps = 0;
+            let n_read = self.driver.read_dsp_queue_counted(
                 self.queue,
                 &mut resp_bufs,
                 rsp_bytes,
                 self.spin_for_responses(),
                 self.nap_us,
+                &mut naps,
             )?;
+            self.last_naps = naps;
             // Any message read consumed one outstanding response.
             self.outstanding = self.outstanding.saturating_sub(1);
             if (n_read as usize) < std::mem::size_of::<HtpOpBatchRsp>() {
@@ -1992,6 +2094,39 @@ fn htp_opcode_name(opcode: u32) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_predicted_wait_leaves_an_eighth_or_250_us_to_naps() {
+        assert_eq!(predict_sleep_ns(4_400_000), 3_850_000);
+        assert_eq!(predict_sleep_ns(20_000_000), 17_500_000);
+        assert_eq!(predict_sleep_ns(1_000_000), 750_000);
+        assert_eq!(predict_sleep_ns(200_000), 0, "too short to sleep through");
+    }
+
+    #[test]
+    fn a_predicted_wait_learns_from_what_it_took() {
+        assert_eq!(
+            predict_next(None, None, 0, 4_000_000),
+            4_000_000,
+            "first replay"
+        );
+        assert_eq!(
+            predict_next(Some(4_000_000), Some(3_500_000), 5, 4_400_000),
+            4_200_000,
+            "napped: halfway to what it took"
+        );
+        assert_eq!(
+            predict_next(Some(4_000_000), Some(3_500_000), 0, 3_600_000),
+            3_062_500,
+            "answered before the first poll: below the sleep"
+        );
+        assert_eq!(
+            predict_next(Some(100_000), None, 0, 300_000),
+            200_000,
+            "no sleep: no overshoot to correct"
+        );
+    }
+
     use super::super::sys::fake;
     use super::super::types::HtpDataType;
     use super::*;
