@@ -861,6 +861,170 @@ pub fn build_ssm_conv_kernel_params(
     (total <= vtcm_bytes as u64).then_some(k)
 }
 
+/// `HTP_SSM_CONV_FLAG_TOKEN_MAJOR` (`ssm-conv.h`): the conv reads its history and its new rows
+/// separately instead of one prepared window.
+const SSM_CONV_FLAG_TOKEN_MAJOR: u32 = 1 << 1;
+/// `HTP_SSM_CONV_FLAG_HAS_DST_STATE`: a second output receives the history after the new rows.
+const SSM_CONV_FLAG_HAS_DST_STATE: u32 = 1 << 3;
+
+/// Kernel parameters for a token-major `SsmConv`, the form llama.cpp fuses `CONCAT`, `SSM_CONV`
+/// and the state `CPY` into: port of `htp_kparams_solve_ssm_conv_token_major` (`htp-kparams.cpp`,
+/// without its fused L2 norm, which cera does not ask for) with
+/// `htp_ssm_conv_token_vtcm_layout_build` (`ssm-conv.h`). `state` is the `[d_conv - 1, d_inner,
+/// n_s]` history (each channel's taps dense, oldest first), `weight` the `[d_conv, d_inner]` taps,
+/// `x` the `[d_inner, n_t, n_s]` new rows, `dst` the `[d_inner, n_t, n_s]` output and
+/// `dst_state`, when given, the `[(d_conv - 1) * d_inner, n_s]` history after the new rows. The
+/// kernel reads each channel tile's history before it writes that tile's new history, so
+/// `dst_state` may be `state` itself. `None` when the operands are not a conv this kernel takes or
+/// its working set does not fit `vtcm_bytes`.
+///
+/// The words are those of [`build_ssm_conv_kernel_params`] with the token-major flag (and the
+/// state flag when `dst_state` is given); the C leaves the channel-tile divider at zero on this
+/// path, and so does this port. A session without workers divides by zero in the C and never
+/// reaches it, so it counts as one here.
+pub fn build_ssm_conv_token_kernel_params(
+    state: &CopyTensor,
+    weight: &CopyTensor,
+    x: &CopyTensor,
+    dst: &CopyTensor,
+    dst_state: Option<&CopyTensor>,
+    n_threads: u32,
+    vtcm_bytes: usize,
+) -> Option<[i32; 32]> {
+    let float = |t: u32| t == HtpDataType::F32 as u32 || t == HtpDataType::F16 as u32;
+    if !float(state.dtype) || !float(weight.dtype) || !float(x.dtype) || !float(dst.dtype) {
+        return None;
+    }
+    if dst_state.is_some_and(|t| !float(t.dtype)) {
+        return None;
+    }
+    if state.ne[3] != 1 || weight.ne[2] != 1 || weight.ne[3] != 1 || x.ne[3] != 1 || dst.ne[3] != 1
+    {
+        return None;
+    }
+    let (d_conv, d_inner, n_t, n_s) = (weight.ne[0], weight.ne[1], dst.ne[1], dst.ne[2]);
+    if !(2..=32).contains(&d_conv) || d_inner == 0 || n_t == 0 || n_s == 0 {
+        return None;
+    }
+    let taps = d_conv - 1;
+    if state.ne[0] != taps || state.ne[1] != d_inner || state.ne[2] != n_s {
+        return None;
+    }
+    if x.ne[0] != d_inner || x.ne[1] != n_t || x.ne[2] != n_s || dst.ne[0] != d_inner {
+        return None;
+    }
+    let (es_state, es_w, es_x, es_dst) = (
+        state.type_size()?,
+        weight.type_size()?,
+        x.type_size()?,
+        dst.type_size()?,
+    );
+    let nb = |t: &CopyTensor, i: usize| u64::from(t.nb[i]);
+    if nb(state, 0) != es_state || nb(weight, 0) != es_w || nb(x, 0) != es_x || nb(dst, 0) != es_dst
+    {
+        return None;
+    }
+    if nb(weight, 1) != u64::from(d_conv) * es_w {
+        return None;
+    }
+    if (d_inner > 1 && nb(state, 1) != u64::from(taps) * es_state)
+        || (n_s > 1 && nb(state, 2) < u64::from(d_inner) * nb(state, 1))
+    {
+        return None;
+    }
+    if (n_t > 1 && nb(x, 1) < u64::from(d_inner) * es_x)
+        || (n_s > 1 && nb(x, 2) < u64::from(n_t) * nb(x, 1))
+    {
+        return None;
+    }
+    if (n_t > 1 && nb(dst, 1) < u64::from(d_inner) * es_dst)
+        || (n_s > 1 && nb(dst, 2) < u64::from(n_t) * nb(dst, 1))
+    {
+        return None;
+    }
+    if let Some(ds) = dst_state {
+        let es = ds.type_size()?;
+        let row = u64::from(taps) * u64::from(d_inner);
+        if u64::from(ds.ne[0]) != row
+            || ds.ne[1] != n_s
+            || ds.ne[2] != 1
+            || ds.ne[3] != 1
+            || nb(ds, 0) != es
+            || (n_s > 1 && nb(ds, 1) < row * es)
+        {
+            return None;
+        }
+    }
+
+    // 32-channel chunks spread over the workers, one 64-channel-aligned tile per worker
+    let total_chunks = d_inner.div_ceil(32);
+    let n_hvx = n_threads.min(total_chunks).max(1);
+    let d_inner_per_hvx = total_chunks.div_ceil(n_hvx) * 32;
+    let mut d_inner_tile = hex_round_up(d_inner_per_hvx, 64);
+    let mut n_t_tile = n_t.min(64);
+    // htp_ssm_conv_token_vtcm_layout_build
+    let layout_total = |n_t_tile: u32, d_inner_tile: u32| -> u64 {
+        let r = |n: u64| u64::from(hex_round_up(n as u32, 128));
+        let w_stride = u64::from(hex_round_up(d_inner_per_hvx, 64));
+        let c_stride = u64::from(hex_round_up(d_inner_tile, 64));
+        let (d_conv, taps, n_t_tile) = (u64::from(d_conv), u64::from(taps), u64::from(n_t_tile));
+        let src1_raw = r(w_stride * d_conv * 4) + 128;
+        let src1_t = r(d_conv * w_stride * 4);
+        let x_row_stride = r(c_stride * es_x);
+        let x_tile_bytes = r(n_t_tile * x_row_stride);
+        let state_raw = r(c_stride * taps * 4) + 128;
+        let hist_bytes = r(taps * c_stride * 4);
+        let d_row_stride = r(c_stride * es_dst);
+        let d_tile_bytes = r(n_t_tile * d_row_stride);
+        let strip_bytes = r(n_t_tile * 64 * 4);
+        let src1_per = (src1_raw + src1_t) | 128;
+        let src0_per = (2 * x_tile_bytes + state_raw + hist_bytes) | 128;
+        let dst_per = (2 * d_tile_bytes + strip_bytes) | 128;
+        (src0_per + src1_per + dst_per) * u64::from(n_hvx)
+    };
+    let total = loop {
+        let total = layout_total(n_t_tile, d_inner_tile);
+        if total <= vtcm_bytes as u64 {
+            break total;
+        }
+        if n_t_tile > 8 {
+            n_t_tile /= 2;
+        } else if d_inner_tile > 64 {
+            d_inner_tile = hex_round_up(d_inner_tile / 2, 64);
+        } else if n_t_tile > 1 {
+            n_t_tile /= 2;
+        } else {
+            return None;
+        }
+    };
+
+    let flags = SSM_CONV_FLAG_TOKEN_MAJOR
+        | if dst_state.is_some() {
+            SSM_CONV_FLAG_HAS_DST_STATE
+        } else {
+            0
+        };
+    let mut k = [0i32; 32];
+    for (i, v) in [
+        n_hvx,
+        d_conv,
+        d_inner,
+        n_t,
+        n_s,
+        d_inner_tile,
+        total as u32,
+        flags,
+        n_t_tile,
+        n_t.div_ceil(n_t_tile),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        k[i] = v as i32;
+    }
+    Some(k)
+}
+
 /// `enum htp_fa_kernel_type`: the HVX kernel walks one query row (or one GQA group) at a time,
 /// the HMX kernels run tiled `Q K^T` and `P V` on the matrix unit, in F16 or (Q8_0 K/V) W8A8.
 const FA_KERNEL_HVX: u8 = 1;
@@ -3691,6 +3855,82 @@ mod tests {
             cases > 6000 && unsupported > 2000,
             "golden file looks truncated: {cases} cases, {unsupported} unsupported"
         );
+    }
+
+    #[test]
+    fn ssm_conv_token_kernel_params_match_the_llama_cpp_host_code() {
+        let (mut cases, mut unsupported) = (0usize, 0usize);
+        let golden = include_str!("testdata/ssm_conv_token_golden.txt");
+        for (line, t, run, want) in golden_cases(golden, 5) {
+            let dst_state = (run[2] != 0).then_some(&t[4]);
+            let got = build_ssm_conv_token_kernel_params(
+                &t[0],
+                &t[1],
+                &t[2],
+                &t[3],
+                dst_state,
+                run[0] as u32,
+                run[1] as usize,
+            );
+            assert_eq!(got.map(|k| k.to_vec()), want, "{line}");
+            cases += 1;
+            unsupported += usize::from(want.is_none());
+        }
+        assert!(
+            cases > 5000 && unsupported > 1000,
+            "golden file looks truncated: {cases} cases, {unsupported} unsupported"
+        );
+    }
+
+    /// The decode step cera sends: one new row, the history updated in place.
+    #[test]
+    fn a_token_major_decode_step_takes_the_state_output_flag() {
+        let f32t = HtpDataType::F32 as u32;
+        let t = |ne: [u32; 4]| CopyTensor {
+            dtype: f32t,
+            ne,
+            nb: [4, ne[0] * 4, ne[0] * ne[1] * 4, ne[0] * ne[1] * ne[2] * 4],
+        };
+        for (d_conv, d_inner) in [(3u32, 1024u32), (7, 2048)] {
+            let state = t([d_conv - 1, d_inner, 1, 1]);
+            let weight = t([d_conv, d_inner, 1, 1]);
+            let row = t([d_inner, 1, 1, 1]);
+            let new_state = t([(d_conv - 1) * d_inner, 1, 1, 1]);
+            let k = build_ssm_conv_token_kernel_params(
+                &state,
+                &weight,
+                &row,
+                &row,
+                Some(&new_state),
+                6,
+                8 << 20,
+            )
+            .unwrap();
+            assert_eq!(&k[..5], &[6, d_conv as i32, d_inner as i32, 1, 1]);
+            assert_eq!(
+                k[7] as u32,
+                SSM_CONV_FLAG_TOKEN_MAJOR | SSM_CONV_FLAG_HAS_DST_STATE
+            );
+            assert_eq!((k[8], k[9]), (1, 1));
+            let without =
+                build_ssm_conv_token_kernel_params(&state, &weight, &row, &row, None, 6, 8 << 20)
+                    .unwrap();
+            assert_eq!(without[7] as u32, SSM_CONV_FLAG_TOKEN_MAJOR);
+            // a state output one channel short is refused
+            let short = t([(d_conv - 1) * (d_inner - 1), 1, 1, 1]);
+            assert!(
+                build_ssm_conv_token_kernel_params(
+                    &state,
+                    &weight,
+                    &row,
+                    &row,
+                    Some(&short),
+                    6,
+                    8 << 20
+                )
+                .is_none()
+            );
+        }
     }
 
     /// Parse `ne0..3 nb0..3` after a type id, from a golden-file side.

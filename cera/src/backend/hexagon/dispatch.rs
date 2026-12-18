@@ -953,6 +953,90 @@ pub(crate) fn ssm_conv<S: OpSink>(
     session.end_group().map_err(|e| op_err("ssm_conv", e))
 }
 
+/// One decode step of a depthwise causal conv through the token-major `SsmConv`, the form
+/// llama.cpp fuses `CONCAT`, `SSM_CONV` and the state `CPY` into:
+/// `y[c] = sum_{j < d_conv - 1} state[c, j] * w[j, c] + x[c] * w[d_conv - 1, c]`, then the state
+/// shifts by one row in place (`state[c, j] = state[c, j + 1]`, the last tap taking `x[c]`). The
+/// state is `[d_inner, d_conv - 1]`, each channel's history dense and oldest first; the taps are
+/// the `[d_conv, d_inner]` matrix [`ssm_conv`] takes; `x` and `y` are `d_inner` floats. The
+/// kernel reads a channel tile's history before it writes that tile's new one, so the state is
+/// both an input and the second output. One op where the windowed form takes a concat, the conv
+/// and a copy back of the state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ssm_conv_step<S: OpSink>(
+    session: &mut S,
+    state: &S::Buf,
+    state_offset: usize,
+    taps: &S::Buf,
+    taps_offset: usize,
+    x: &S::Buf,
+    x_offset: usize,
+    y: &S::Buf,
+    y_offset: usize,
+    d_conv: usize,
+    d_inner: usize,
+) -> Result<(), CeraError> {
+    let hist = d_conv - 1;
+    let state_bytes = hist * d_inner * 4;
+    let state_ti = session.add_tensor(
+        state,
+        state_offset,
+        state_bytes,
+        HTP_TENSOR_COMPUTE,
+        HtpDataType::F32 as u32,
+        [hist as u32, d_inner as u32, 1, 1],
+        [4, (hist * 4) as u32, state_bytes as u32, state_bytes as u32],
+    )?;
+    let w_bytes = d_conv * d_inner * 4;
+    let w_ti = session.add_tensor(
+        taps,
+        taps_offset,
+        w_bytes,
+        HTP_TENSOR_WEIGHT,
+        HtpDataType::F32 as u32,
+        [d_conv as u32, d_inner as u32, 1, 1],
+        [4, (d_conv * 4) as u32, w_bytes as u32, w_bytes as u32],
+    )?;
+    let row_bytes = d_inner * 4;
+    let row = |session: &mut S, buf: &S::Buf, offset: usize| {
+        session.add_tensor(
+            buf,
+            offset,
+            row_bytes,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [d_inner as u32, 1, 1, 1],
+            [4, row_bytes as u32, row_bytes as u32, row_bytes as u32],
+        )
+    };
+    let x_ti = row(session, x, x_offset)?;
+    let y_ti = row(session, y, y_offset)?;
+    let state_out_ti = session.add_tensor(
+        state,
+        state_offset,
+        state_bytes,
+        HTP_TENSOR_COMPUTE,
+        HtpDataType::F32 as u32,
+        [(hist * d_inner) as u32, 1, 1, 1],
+        [
+            4,
+            state_bytes as u32,
+            state_bytes as u32,
+            state_bytes as u32,
+        ],
+    )?;
+    session
+        .enqueue_op(
+            HtpOpCode::SsmConv as u32,
+            &[state_ti, w_ti, x_ti],
+            &[y_ti, state_out_ti],
+            [0i32; 16],
+            [0i32; 32],
+        )
+        .map_err(|e| op_err("ssm_conv_step", e))?;
+    session.end_group().map_err(|e| op_err("ssm_conv_step", e))
+}
+
 /// A strided F32 view of up to three dims, for ops that take shaped tensors
 /// (batched matmul, softmax, copies). Strides are in bytes and `nb[0]` is
 /// always 4 unless the view transposes (`nb[0] > 4`).
