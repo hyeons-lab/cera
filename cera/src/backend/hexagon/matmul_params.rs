@@ -2024,6 +2024,7 @@ fn solve_hvx_mm(
     is_tiled: bool,
     is_matmul_id: bool,
     norm_len: u64,
+    bias_row_size: u64,
 ) -> MmKernelParams {
     let mut kp = MmKernelParams::default();
     if sess.mm_select < 1 {
@@ -2076,7 +2077,7 @@ fn solve_hvx_mm(
                     dst_row_size,
                     src0.nb[1],
                     act_elem,
-                    0,
+                    if is_id { 0 } else { bias_row_size },
                     0,
                     if is_id { 0 } else { norm_size },
                     d,
@@ -2118,7 +2119,7 @@ fn solve_hvx_mm(
                 dst_row_size,
                 src0.nb[1],
                 act_elem,
-                0,
+                bias_row_size,
                 0,
                 norm_size,
                 best,
@@ -2158,7 +2159,7 @@ fn solve_hvx_mm(
             dst_row_size,
             src0.nb[1],
             act_elem,
-            0,
+            bias_row_size,
             0,
             norm_size,
             16,
@@ -2206,9 +2207,10 @@ fn weight_type(src0: &MmTensor) -> u32 {
     }
 }
 
-/// `htp_kparams_solve_matmul_impl` (no bias, no fused scale, no fused norm GLU): small-K, then
-/// HMX when eligible and a chunking fits, else HVX. `None` when no kernel takes the shapes within
-/// the VTCM budget. `norm_len` is the length of a fused RMS norm's weight, 0 without one.
+/// `htp_kparams_solve_matmul_impl` (no fused scale, no fused norm GLU): small-K, then HMX when
+/// eligible and a chunking fits, else HVX. `None` when no kernel takes the shapes within the VTCM
+/// budget. `norm_len` is the length of a fused RMS norm's weight, 0 without one; `bias` is a
+/// `MulMatAdd`'s addend (HVX only: see [`solve_mul_mat_add`]).
 #[allow(clippy::too_many_arguments)]
 fn solve_matmul_impl(
     sess: &MmSession,
@@ -2219,6 +2221,7 @@ fn solve_matmul_impl(
     acc_f32: bool,
     norm_len: u64,
     try_smallk: bool,
+    bias: Option<&MmTensor>,
 ) -> Option<MmKernelParams> {
     let has_norm = norm_len != 0;
     let (ne00, ne01, ne02, ne03) = (src0.ne[0], src0.ne[1], src0.ne[2], src0.ne[3]);
@@ -2240,10 +2243,10 @@ fn solve_matmul_impl(
     let hmx_enabled = sess.n_hmx > 0 && sess.mm_select >= 2;
 
     let mut kp = None;
-    if try_smallk && !is_matmul_id && !is_tiled && !has_norm {
+    if try_smallk && !is_matmul_id && !is_tiled && !has_norm && bias.is_none() {
         kp = solve_smallk(sess, src0, src1, dst);
     }
-    if kp.is_none()
+    let hmx_ok = kp.is_none()
         && hmx_enabled
         && hmx_eligible(
             src0,
@@ -2252,8 +2255,8 @@ fn solve_matmul_impl(
             is_batched,
             flat_k_pad,
             sess.hmx_min_rows,
-        )
-    {
+        );
+    if hmx_ok {
         kp = solve_hmx_mm(
             sess,
             &HmxCase {
@@ -2280,6 +2283,13 @@ fn solve_matmul_impl(
             }
             kp
         });
+        // The HMX kernels' addend (a `MulMatAdd` over many rows) is not ported. Where the HMX
+        // takes the matmul without one, the host would try it with one, so refuse rather than
+        // answer with an HVX plan it might not pick; where it does not, an addend (which only
+        // adds VTCM) cannot make it fit either, and the host falls to the HVX as below.
+        if bias.is_some() && kp.is_some() {
+            return None;
+        }
     }
     let mut kp = kp.unwrap_or_else(|| {
         solve_hvx_mm(
@@ -2291,6 +2301,7 @@ fn solve_matmul_impl(
             is_tiled,
             is_matmul_id,
             norm_len,
+            bias.map_or(0, |b| b.nb[1]),
         )
     });
     finalize_divs(&mut kp, src0, src1);
@@ -2433,7 +2444,29 @@ pub fn solve_mul_mat(
     if !check_types(src0, src1, dst, None) {
         return None;
     }
-    solve_matmul_impl(sess, src0, src1, dst, false, false, 0, true)
+    solve_matmul_impl(sess, src0, src1, dst, false, false, 0, true, None)
+}
+
+/// Kernel params of a `MulMatAdd` (`dst = src0 x src1 + bias`), the op the host fuses a `MUL_MAT`
+/// and the `ADD` of its output into: the `HTP_OP_MUL_MAT_ADD` arm of `htp_kparams_solve` without a
+/// fused scale or norm. The bias is F32 or F16 with dense rows `nb[1]` apart; it takes VTCM beside
+/// the output and keeps the small-K kernel off. The HMX kernels' bias handling is not ported, so a
+/// case the host would put on the HMX is `None` here: call it for the HVX forms (one activation
+/// row, or a session without the HMX).
+pub fn solve_mul_mat_add(
+    sess: &MmSession,
+    src0: &MmTensor,
+    src1: &MmTensor,
+    bias: &MmTensor,
+    dst: &MmTensor,
+) -> Option<MmKernelParams> {
+    if (bias.dtype != F32 && bias.dtype != F16)
+        || bias.nb[0] != bias.type_size()
+        || !check_types(src0, src1, dst, None)
+    {
+        return None;
+    }
+    solve_matmul_impl(sess, src0, src1, dst, false, false, 0, false, Some(bias))
 }
 
 /// Kernel params of a `MulMatId` over `src0` `[k, n, n_expert]`, activations `src1`, expert
@@ -2450,7 +2483,7 @@ pub fn solve_mul_mat_id(
     if !check_types(src0, src1, dst, Some(ids)) {
         return None;
     }
-    solve_matmul_impl(sess, src0, src1, dst, true, acc_f32, 0, true)
+    solve_matmul_impl(sess, src0, src1, dst, true, acc_f32, 0, true, None)
 }
 
 /// The node-level solve of a fused `MulMatNx` (`htp_kparams_solve_mm_node`'s `MUL_MAT_NX` case,
@@ -2870,6 +2903,61 @@ pub fn build_mul_mat_kernel_params(
         dst_row_size as u64,
     );
     solve_mul_mat(&sess, &src0, &src1, &dst).as_ref().map(words)
+}
+
+/// [`build_mul_mat_kernel_params`] for one activation row with the RMS norm before the matmul
+/// fused in: the op norms the un-normed activation itself (`eps`), its F32 weight registered
+/// after the activation (`norm_w_idx` 2), as the host fuses `RMS_NORM` + `MUL` into a `MUL_MAT`.
+pub fn build_mul_mat_norm_kernel_params(
+    wtype: HtpDataType,
+    ne10: usize,
+    dst_row_size: usize,
+    n_hvx: u32,
+    vtcm_budget: usize,
+    eps: f32,
+) -> Option<[i32; 32]> {
+    if ne10 == 0 || dst_row_size < 4 {
+        return None;
+    }
+    let sess = builder_session(n_hvx, vtcm_budget, false);
+    let n = (dst_row_size / 4) as u64;
+    let k_padded = (ne10 as u64).next_multiple_of(32);
+    let src0 = MmTensor::tiled_weight(wtype as u32, [k_padded, n.next_multiple_of(32), 1, 1]);
+    let src1 = MmTensor::f32_rows([ne10 as u64, 1, 1, 1], ne10 as u64 * 4);
+    let dst = MmTensor::f32_rows([n, 1, 1, 1], dst_row_size as u64);
+    if !check_types(&src0, &src1, &dst, None) {
+        return None;
+    }
+    let mut kp = solve_matmul_impl(&sess, &src0, &src1, &dst, false, false, ne10 as u64, None)?;
+    kp.norm_w_idx = 2;
+    kp.norm_eps = eps;
+    Some(words(&kp))
+}
+
+/// The HVX kernel params of a `MulMatAdd` over one activation row: what
+/// [`build_mul_mat_kernel_params`] gives for `ne11 = ne12 = 1`, with an F32 addend as long as the
+/// output (`dst_row_size` bytes) taking its VTCM. One row only, as the host fuses it: its fusion pass
+/// refuses an HVX `MUL_MAT_ADD` over more rows. The addend may be the output itself (an in-place
+/// residual add); the kernel reads each thread's slice of it before writing that slice.
+pub fn build_mul_mat_add_kernel_params(
+    wtype: HtpDataType,
+    ne10: usize,
+    dst_row_size: usize,
+    n_hvx: u32,
+    vtcm_budget: usize,
+) -> Option<[i32; 32]> {
+    if ne10 == 0 || dst_row_size < 4 {
+        return None;
+    }
+    let sess = builder_session(n_hvx, vtcm_budget, false);
+    let n = (dst_row_size / 4) as u64;
+    let k_padded = (ne10 as u64).next_multiple_of(32);
+    let src0 = MmTensor::tiled_weight(wtype as u32, [k_padded, n.next_multiple_of(32), 1, 1]);
+    let src1 = MmTensor::f32_rows([ne10 as u64, 1, 1, 1], ne10 as u64 * 4);
+    let row = MmTensor::f32_rows([n, 1, 1, 1], dst_row_size as u64);
+    solve_mul_mat_add(&sess, &src0, &src1, &row, &row)
+        .as_ref()
+        .map(words)
 }
 
 /// The HMX kernel params of a MulMat over `m` activation rows against a `[k, n]` weight
@@ -3313,6 +3401,87 @@ mod tests {
         assert!(reach.has(MM_KERNEL_HMX_W8A8_2D, 1) > 1000);
         assert!(reach.has(MM_KERNEL_HVX_QUANT_ROW, 0) > 1000);
         assert!(reach.has(MM_KERNEL_HVX_QUANT_BLOCK, 0) > 1000);
+    }
+
+    /// Every case of `testdata/matmul_add_golden.txt` (`gen.py matmul_add`): the `MUL_MAT_ADD` the
+    /// host fuses a matmul and the add of its output into, over the shapes of LFM2's and LFM3's
+    /// residual adds, row counts, session limits, addend types and the operands the host refuses.
+    /// The HMX kernels' addend is not ported, so a case the host puts on the HMX must come back
+    /// `None` (the caller then keeps the matmul and the add apart).
+    #[test]
+    fn mul_mat_add_params_match_the_llama_cpp_host_code() {
+        let mut reach = Reach::default();
+        let (mut on_hmx, mut refused) = (0usize, 0usize);
+        for line in golden(include_str!("testdata/matmul_add_golden.txt")) {
+            let (l, r) = line.split_once("=>").unwrap();
+            let mut sides = l.split('|');
+            let w = tensor(sides.next().unwrap());
+            let x = tensor(sides.next().unwrap());
+            let b = tensor(sides.next().unwrap());
+            let d = tensor(sides.next().unwrap());
+            let sess = session(sides.next().unwrap());
+            let want = want_words(r);
+            let got = solve_mul_mat_add(&sess, &w, &x, &b, &d);
+            if want.is_some_and(|w| MmKernelParams::from_words(&w).n_hmx > 0) {
+                assert!(got.is_none(), "{line}: an HMX MulMatAdd is not ported");
+                on_hmx += 1;
+            } else if got.is_none() && want.is_some() {
+                // the HMX takes the matmul without the addend but not with it: the port refuses
+                let plain = solve_mul_mat(&sess, &w, &x, &d);
+                assert!(plain.is_some_and(|p| p.n_hmx > 0), "{line}");
+                refused += 1;
+            } else {
+                assert_params(line, got, want);
+            }
+            reach.note(&want);
+        }
+        assert!(
+            reach.cases > 8000 && reach.unsupported > 2000,
+            "golden file looks truncated: {} cases, {} unsupported",
+            reach.cases,
+            reach.unsupported
+        );
+        assert!(on_hmx > 500, "only {on_hmx} HMX cases");
+        assert!(refused < 50, "{refused} HVX cases refused");
+        assert!(reach.has(MM_KERNEL_HVX_QUANT_BLOCK, 0) > 1000);
+        assert!(reach.has(MM_KERNEL_HVX_QUANT_ROW, 0) > 100);
+    }
+
+    /// The decode builder is the golden solver at one row, with the addend as long as the output,
+    /// and it differs from the plain matmul's params only in the addend's VTCM.
+    #[test]
+    fn a_one_row_mul_mat_add_is_the_matmul_with_its_addend_in_vtcm() {
+        for (wtype, k, n) in [
+            (HtpDataType::Q4_0, 2048, 2048),
+            (HtpDataType::Q4_0, 8192, 2048),
+            (HtpDataType::Q8_0, 1024, 1024),
+            (HtpDataType::Q6K, 4608, 1024),
+        ] {
+            let plain = build_mul_mat_kernel_params(wtype, k, 1, 1, n * 4, 6, 8 << 20).unwrap();
+            let add = build_mul_mat_add_kernel_params(wtype, k, n * 4, 6, 8 << 20).unwrap();
+            let (p, a) = (
+                MmKernelParams::from_words(&plain),
+                MmKernelParams::from_words(&add),
+            );
+            assert_eq!(
+                a.vtcm_bias_size,
+                (n as u32 * 4).next_multiple_of(128),
+                "{wtype:?}"
+            );
+            assert_eq!(p.vtcm_bias_size, 0);
+            assert_eq!(a.vtcm_size, p.vtcm_size + a.vtcm_bias_size, "{wtype:?}");
+            assert_eq!(
+                MmKernelParams {
+                    vtcm_size: p.vtcm_size,
+                    vtcm_bias_size: 0,
+                    ..a
+                },
+                p,
+                "{wtype:?}"
+            );
+        }
+        // no VTCM, no kernel
+        assert!(build_mul_mat_add_kernel_params(HtpDataType::Q4_0, 2048, 2048 * 4, 6, 0).is_none());
     }
 
     /// Every case of `testdata/matmul_flat_golden.txt`: plain F16 / F32 / BF16 weights (the HMX
