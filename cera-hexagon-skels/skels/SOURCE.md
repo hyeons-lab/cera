@@ -33,8 +33,8 @@ vendoring them.
 
 ## Provenance
 
-- Source: llama.cpp at upstream commit `1c67757a4` (2026-12-14) plus the six patches in
-  `patches/`, applied in filename order with `git apply`. The six applied to a bare `1c67757a4` give
+- Source: llama.cpp at upstream commit `1c67757a4` (2026-12-14) plus the nine patches in
+  `patches/`, applied in filename order with `git apply`. The nine applied to a bare `1c67757a4` give
   exactly the tree they were exported from. The first five are the `87fc32a54`
   series (below) carried over unchanged: each applied to `1c67757a4` without a conflict, and only
   their `index` lines and one hunk offset of `0002` moved. Upstream's four Hexagon commits between
@@ -71,6 +71,46 @@ vendoring them.
   sends `CERA_HEXAGON_DDR_MBPS` (`device.rs`). The patch also passes the argument from llama.cpp's
   own host (`ggml-hexagon.cpp`, `GGML_HEXAGON_DDR_MBPS`) and its stub driver, so that tree still
   builds.
+
+  `0007` to `0009` were written on `1c67757a4` after `0006`, for decode speed. They change only
+  DSP code. Measured on a v85 device, LFM3-1.7B and LFM2.5-2.6B Q4_0, 256 decoded tokens after 16
+  prompt tokens, builds interleaved:
+  - `0007` moves `0001`'s scale rule into vector registers. `0001` computed each group's scale in scalar
+    code: the group maximum went from a vector to a scalar through memory, two f32 divisions and a
+    branchy f16 conversion ran for every 32 elements, and the 16 scale halfwords were stored and read
+    back as a vector. That ran on every decode matmul's activation and cost 1.5 to 2% of the decode rate
+    against upstream's quantizer (LFM3 63.9 against 64.9 to 65.0 tok/s, LFM2.5 43.8 to 43.9 against
+    44.5). Now the four groups of a 128-element block put their maxima in one vector, which is rounded
+    up to the f16 grid with integer operations and inverted in f32 once, and each group's scale and
+    reciprocal are broadcast back from it (`htp_quantize_q8_stage_vec` in `hvx-q8-scale.h`; the tiled
+    quantizers in `hvx-mm-kernels-tiled.h` and the row quantizer in `hvx-quant.h` take the scales as
+    vectors). The rule is `0001`'s, except that `amax / 127` is formed as `amax * (1 / 127)`, which can
+    land one f32 ulp from the quotient, so in rare cases a scale is one f16 step above the smallest. The
+    full-vocabulary logits of LFM3 for a one-token and a five-token prompt (the HVX path) are bit for
+    bit those of the scalar `0001` (cosine to the CPU 0.99971 and 0.99867, where upstream's quantizer
+    gives 0.96477, with another top token, and 0.97839). Decode in `0008`'s mode 9: 64.7 and 64.8 tok/s
+    (LFM3), 44.3 (LFM2.5). In the uncapped mode, with `0007` to `0009` together against the skels
+    without them (768 tokens an arm, two arms each, the chip's rails): LFM3 66.9 to 67.5 against 66.2 to
+    66.8 tok/s, chip energy 127.4 and 122.4 J against 123.3 and 127.9 J (no measurable change; the NPU
+    rail 41.8 and 42.0 J against 41.7 and 43.0 J).
+  - `0008` adds the power mode `HTP_POWER_MODE_HIGH_POWER_SAVER_FIXED` (9): `0005`'s corners, with DCVS
+    turned off when the session starts a batch and back on once it is idle, on the same busy and idle
+    transitions as `0006`'s DDR vote (made whether or not a bandwidth is voted). With DCVS off the clock
+    holds at the corners: on a v85 device the HMX target (SVS_L2) puts the core at 1,536 MHz, where
+    under DCVS a vision model's decode ran at 2,304 MHz for about twice the NPU energy and 2 to 9% more
+    speed. A brain's decode, the same arms against the uncapped mode: LFM3 64.4 to 64.8 against 66.9 to
+    67.5 tok/s, chip energy 83.2 and 84.4 J against 127.4 and 122.4 J (the NPU rail 18.3 against 42 J);
+    LFM2.5 44.3 to 44.4 against 45.5 to 45.8 tok/s, 135.9 and 124.2 J against 195.9 and 215.2 J (27.5
+    against 66 J). The session start's DCVS request and the busy votes share one helper
+    (`dcvs_request`), and the vote helper becomes `busy_votes`. A skel from before it reads mode 9 as
+    out of range and runs burst.
+  - `0009`: the main thread polled its queue between batches with `qurt_sleep(100)`, and a QuRT
+    sleep lasts at least about 100 us, so a decode step's batch, written a few hundred microseconds
+    after the previous answer, waited about half that on average. After each batch the thread now
+    spins (`hex_pause`) for twice the last gap between a batch's end and the next one's arrival,
+    plus 50 us and at most 1 ms, and not at all once a gap reached 1 ms, so a caller with sparse
+    batches (a voice detector's frames) never spins. The host time from a decode step's answer to
+    its next batch fell from 112 to 79 us (LFM3), about 0.5% of the decode rate.
 
   The series as it was cut onto `87fc32a54` (2026-12-12):
   - `0001` is the quantizer patch below, re-cut onto upstream's reworked quantizers;
@@ -113,8 +153,9 @@ vendoring them.
     and the host follows;
   - the HVX matmuls take a fused RMS norm (`norm_w_idx`; not routed, K a multiple of 64), so a
     norm-fused `MUL_MAT` or `MUL_MAT_NX` that the HMX does not fit is solved for the HVX instead of
-    refused (cera fuses the norm only into the HMX `MUL_MAT_NX_GLU`, so this reaches the golden
-    cases, not a model). The norm weight's VTCM is sized from its length, so a weight shorter than
+    refused (cera fuses the norm into the HMX `MUL_MAT_NX_GLU`, and in decode into the HVX
+    `MUL_MAT` and `MUL_MAT_NX` that start a block: a conv layer's input projection, the attention's
+    Q, K and V with LFM3's head gate, and the FFN's gate and up). The norm weight's VTCM is sized from its length, so a weight shorter than
     the activation (a grouped norm) takes only its own length;
   - `init_fastdiv_values(0)` returns `{0, 0}`, and a matmul broadcast ratio below one (a routed
     matmul with fewer tokens than experts) is taken as 1, which gives the divider of 1 the host
@@ -306,37 +347,43 @@ vendoring them.
   skels were built the same way, in the images' `linux/amd64` form under emulation on an arm64
   Mac: each target compiled all 44 objects with no compiler warning. With `0006` they were rebuilt
   the same way, after a build of the first five alone had reproduced the earlier outputs byte for
-  byte, and again with no compiler warning.
+  byte, and again with no compiler warning. With `0007` to `0009` they were rebuilt the same way,
+  with no compiler warning, and a second build of v85 reproduced it byte for byte.
 - Device status of the `1c67757a4` skels: checked on host (the goldens above,
   `finalize.py --check`, ELF `e_flags` 0x73 to 0x85, `p_align` 0x1000, `NEEDED` `libc.so` and
-  `libgcc.so`). Without `0006`, v79 (Galaxy S25 Ultra, SM8750) ran against the `87fc32a54` skel
-  (same binaries otherwise): 13 device dispatch tests (`cera-libtest device_ --ignored`) pass with
-  identical numbers; logit parity on LFM3-1.7B Q4_0 (25 steps and 1,300-token prompt: min cosine
-  0.999499 / 0.997411, byte-identical output) and LFM2.5-350M Q8_0 (packed HVX path, short and
-  long: min cosine 0.998479 / 0.999190, byte-identical output); decode replay (64 steps x 40, both
-  models: 0 of 38 replays differ); ViT LFM2.5-VL-450M (8 grids from 8x8 to 32x24, identical
-  fingerprints); Whisper base (3 s and 30 s), Silero VAD, LFM2.5-Audio conformer, and Nemotron-3
-  diarizer (identical outputs). Interleaved `cera bench --device hexagon --prompt-tokens 512
-  --max-tokens 128 --runs 5 --warmup 2 --no-cache` on LFM3-1.7B Q4_0 (8 arms, thermal headroom
+  `libgcc.so`). Without `0006` to `0009`, v79 (Galaxy S25 Ultra, SM8750) ran against the
+  `87fc32a54` skel (same binaries otherwise): 13 device dispatch tests (`cera-libtest device_
+  --ignored`) pass with identical numbers; logit parity on LFM3-1.7B Q4_0 (25 steps and 1,300-token
+  prompt: min cosine 0.999499 / 0.997411, byte-identical output) and LFM2.5-350M Q8_0 (packed HVX
+  path, short and long: min cosine 0.998479 / 0.999190, byte-identical output); decode replay (64
+  steps x 40, both models: 0 of 38 replays differ); ViT LFM2.5-VL-450M (8 grids from 8x8 to 32x24,
+  identical fingerprints); Whisper base (3 s and 30 s), Silero VAD, LFM2.5-Audio conformer, and
+  Nemotron-3 diarizer (identical outputs). Interleaved `cera bench --device hexagon --prompt-tokens
+  512 --max-tokens 128 --runs 5 --warmup 2 --no-cache` on LFM3-1.7B Q4_0 (8 arms, thermal headroom
   <= 0.62): tg128 55.2 tok/s vs 48.3 tok/s (+14.3%), pp512 3,370 tok/s vs 3,510 tok/s (-4.0%).
-  v73, v75, v81, and v85 have not run on hardware yet (no device available during rebuild).
   `0006` has not run in these skels on a device either; its numbers above are from llama.cpp's own
-  skels with the same change.
+  skels with the same change. The v85 skel with `0007` to `0009` ran on device (the numbers above);
+  the v73 to v81 skels with them have not.
 - License of the compiled sources: MIT (llama.cpp). Toolchain output
   is not SDK redistribution.
 
 ## Integrity (md5)
 
-- v73: b6e813c90b0fd6fafc091ab43c955161
-- v75: d6bb084cbddd58bb931d449ea8cbdeb5
-- v79: 9a27b21a333a96b159325b6abca0e745
-- v81: 0a5c06c81a675d799e545404d6d5a385
-- v85: db7aba2382d5f000a2fd6c03f5196f6d
+- v73: 06c0df973e9bcdb135241cd95035b92a
+- v75: 7b8b54b33e9acb408ae73ef54eaaff93
+- v79: e895b306b78544bce22e761ca5e715ed
+- v81: dfbfb98e3f541112cc47439e5a4122cd
+- v85: df502df5565f76f8c8519a4ab59762b6
 
 These are the md5s of the shipped, renamed files. The unrenamed build outputs were
-v73 6419ea255b6a0515fb803622abc9032a, v75 a837b24229858f7cde681c76fae05f8e,
+v73 39b2fe6eb19159e9025bd2460d4dd03d, v75 24354aafbb7f6e8b94e83d412db2e25c,
+v79 cfa859788a5c418564bafe571e56c8c2, v81 1f871f7bce7a39849df01283a5b8631b and
+v85 c4400d2f46b78e19b803eb407d67d0f7 (0 compiler warnings on each). Without `0007` to `0009`
+they were v73 6419ea255b6a0515fb803622abc9032a, v75 a837b24229858f7cde681c76fae05f8e,
 v79 6c0d4bb4552cc29a463180f8d5631794, v81 0ead5910bb9d9ca63218c71ffb3beca4 and
-v85 3934ec48986ff0a3e9c9beb17ea0f49e (0 compiler warnings on each). Without `0006` they were
+v85 3934ec48986ff0a3e9c9beb17ea0f49e, renamed v73 b6e813c90b0fd6fafc091ab43c955161,
+v75 d6bb084cbddd58bb931d449ea8cbdeb5, v79 9a27b21a333a96b159325b6abca0e745,
+v81 0a5c06c81a675d799e545404d6d5a385 and v85 db7aba2382d5f000a2fd6c03f5196f6d. Without `0006` they were
 v73 aca0d2d237f6a7469d0a3504382203c1, v75 7abaaef98d2ae84b10bb99113e531108,
 v79 93a134c13e41d4a61d0a02a8a66dae81, v81 70f47fcea477d48827daea40dda4d1bd and
 v85 02d6dd1cdd8fc53b3583338935cf1b06, renamed v73 3ec3e856de5eece9959780eae0441249,
