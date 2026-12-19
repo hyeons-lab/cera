@@ -160,8 +160,17 @@ pub fn conv_transpose1d_shapes_ok(
 // word for word; `scripts/hexagon-golden` runs the real C++ against each of them.
 
 /// `hex_round_up` (`hex-common.h`): 32-bit like the C, so an out-of-range size wraps the same way.
+/// A VTCM size derived from an operand's extents goes through [`round_up_u32`] instead.
 fn hex_round_up(n: u32, m: u32) -> u32 {
     m.wrapping_mul(n.wrapping_add(m - 1) / m)
+}
+
+/// `hex_round_up` of a size the C keeps in 32 bits, or `None` when the size or its round-up does
+/// not fit them. There the C wraps to a size smaller than what the kernel touches, and a layout
+/// built from it can pass the VTCM budget, so the ports refuse such an operand (or, where they
+/// shrink a tile until it fits, count the size as too big). Equal to `hex_round_up` elsewhere.
+fn round_up_u32(n: u64, m: u32) -> Option<u32> {
+    u32::try_from(n).ok()?.checked_next_multiple_of(m)
 }
 
 /// `{mp, l}` of `init_fastdiv_values(d)` as two kernel-param words.
@@ -538,16 +547,13 @@ pub fn build_rope_kernel_params(
     let threads = n_threads.min(src0_nrows);
     let n_freq_factors = freq_factors.map_or(0, |ff| ff.ne[0]);
     // htp_rope_vtcm_layout_build
-    let src0_row_aligned = u64::from(hex_round_up(
-        (u64::from(src0.ne[0]) * u64::from(elem)) as u32,
-        128,
-    ));
-    let theta_aligned = u64::from(hex_round_up((u64::from(src0.ne[0]) * 4) as u32, 256));
-    let ff_aligned = u64::from(hex_round_up((u64::from(n_freq_factors) * 4) as u32, 256));
+    let src0_row_aligned = u64::from(round_up_u32(u64::from(src0.ne[0]) * u64::from(elem), 128)?);
+    let theta_aligned = u64::from(round_up_u32(u64::from(src0.ne[0]) * 4, 256)?);
+    let ff_aligned = u64::from(round_up_u32(u64::from(n_freq_factors) * 4, 256)?);
     // HTP_ROPE_SPAD_NROWS = HTP_ROPE_SPAD_BLOCK (8) * HTP_ROPE_SPAD_NSLOTS (4)
     let bytes_per_thread = theta_aligned + 32 * src0_row_aligned;
-    let total =
-        bytes_per_thread * u64::from(threads) + if n_freq_factors > 0 { ff_aligned } else { 0 };
+    let total = bytes_per_thread.checked_mul(u64::from(threads))?
+        + if n_freq_factors > 0 { ff_aligned } else { 0 };
     if total > vtcm_bytes as u64 {
         return None;
     }
@@ -698,25 +704,30 @@ pub fn build_ssm_conv_kernel_params(
 
     let n_threads = n_threads.min(d_inner.div_ceil(32)).max(1);
     let raw_rpt = d_inner.div_ceil(n_threads);
-    let d_inner_per_thread = hex_round_up(raw_rpt, 32);
+    let d_inner_per_thread = round_up_u32(u64::from(raw_rpt), 32)?;
     // `htp_ssm_conv_raw_stride_bytes`: one channel's staged window, plus a lane of slack
     let raw_stride = |ncs: u32| {
-        if es0 == 2 {
-            u64::from(hex_round_up(ncs, 2)) * 2 + 4
+        Some(if es0 == 2 {
+            u64::from(round_up_u32(u64::from(ncs), 2)?) * 2 + 4
         } else {
             u64::from(ncs) * 4 + 4
-        }
+        })
     };
-    let src1_per_thread = u64::from(hex_round_up(
-        (u64::from(d_inner_per_thread) * u64::from(d_conv) * 4) as u32,
+    let src1_per_thread = u64::from(round_up_u32(
+        u64::from(d_inner_per_thread) * u64::from(d_conv) * 4,
         128,
-    )) + 128
-        + u64::from(hex_round_up(
-            (u64::from(d_conv) * u64::from(d_inner_per_thread) * 4) as u32,
+    )?) + 128
+        + u64::from(round_up_u32(
+            u64::from(d_conv) * u64::from(d_inner_per_thread) * 4,
             128,
-        ));
-    // htp_ssm_conv_vtcm_layout_build
-    let layout_total = |n_t: u32, d_inner_tile: u32| -> u64 {
+        )?);
+    // the tile search reads it as the C's 32-bit word
+    if src1_per_thread > u64::from(u32::MAX) {
+        return None;
+    }
+    // htp_ssm_conv_vtcm_layout_build; `None` where a size does not fit the C's 32 bits. A tile
+    // is at most 128 channels when `n_t > 1`, so no product here leaves 64 bits.
+    let layout_total = |n_t: u32, d_inner_tile: u32| -> Option<u64> {
         let (src0_per, dst_per);
         if n_t == 1 {
             let stride = if es0 == 2 {
@@ -724,27 +735,27 @@ pub fn build_ssm_conv_kernel_params(
             } else {
                 u64::from(d_conv) * 4
             };
-            let raw = u64::from(hex_round_up((u64::from(d_inner_tile) * stride) as u32, 128));
-            let t = u64::from(hex_round_up(
-                (u64::from(d_conv) * u64::from(d_inner_tile) * 4) as u32,
+            let raw = u64::from(round_up_u32(u64::from(d_inner_tile) * stride, 128)?);
+            let t = u64::from(round_up_u32(
+                u64::from(d_conv) * u64::from(d_inner_tile) * 4,
                 128,
-            ));
+            )?);
             src0_per = 2 * raw + t;
-            dst_per = 2 * u64::from(hex_round_up((u64::from(d_inner_tile) * 4) as u32, 128));
+            dst_per = 2 * u64::from(round_up_u32(u64::from(d_inner_tile) * 4, 128)?);
         } else {
             let ncs = d_conv - 1 + n_t;
-            let block_t = u64::from(hex_round_up((u64::from(ncs) * 32 * 4) as u32, 128));
-            let raw = u64::from(hex_round_up(
-                (u64::from(d_inner_tile) * raw_stride(ncs)) as u32,
+            let block_t = u64::from(round_up_u32(u64::from(ncs) * 32 * 4, 128)?);
+            let raw = u64::from(round_up_u32(
+                u64::from(d_inner_tile) * raw_stride(ncs)?,
                 128,
-            ));
+            )?);
             src0_per = 2 * raw + block_t;
-            dst_per = 2 * u64::from(hex_round_up(
-                (u64::from(d_inner_tile) * u64::from(n_t) * 4) as u32,
+            dst_per = 2 * u64::from(round_up_u32(
+                u64::from(d_inner_tile) * u64::from(n_t) * 4,
                 128,
-            ));
+            )?);
         }
-        (src0_per + src1_per_thread + dst_per) * u64::from(n_threads)
+        Some((src0_per + src1_per_thread + dst_per) * u64::from(n_threads))
     };
 
     let (d_inner_tile, n_t_tile, n_t_blocks, total);
@@ -752,7 +763,7 @@ pub fn build_ssm_conv_kernel_params(
         d_inner_tile = d_inner_per_thread;
         n_t_tile = 1;
         n_t_blocks = 1;
-        total = layout_total(1, d_inner_tile);
+        total = layout_total(1, d_inner_tile)?;
     } else {
         let vtcm_budget = vtcm_bytes as u64 / u64::from(n_threads);
         let target_max_tile =
@@ -760,17 +771,19 @@ pub fn build_ssm_conv_kernel_params(
         let mut tile_t = n_t;
         loop {
             let ncs = d_conv - 1 + tile_t;
-            let block_t = u64::from(hex_round_up(ncs.wrapping_mul(32 * 4), 128));
-            let fixed = (src1_per_thread as u32 as u64) + block_t;
+            // a window past the C's 32 bits counts as too big: fewer tokens per tile are tried
+            let block_t = round_up_u32(u64::from(ncs) * 32 * 4, 128).map_or(u64::MAX, u64::from);
+            let fixed = src1_per_thread.saturating_add(block_t);
             let avail = if vtcm_budget > fixed {
                 vtcm_budget - fixed
             } else {
                 128 * 1024
             };
-            let per_channel = 2 * (raw_stride(ncs) + u64::from(tile_t) * 4);
+            let per_channel =
+                raw_stride(ncs).map_or(u64::MAX, |raw| 2 * (raw + u64::from(tile_t) * 4));
             let tile = ((avail / per_channel) as u32 / 32 * 32).max(32);
             let tile = tile.min(target_max_tile).min(d_inner_per_thread);
-            let t = layout_total(tile_t, tile);
+            let t = layout_total(tile_t, tile).unwrap_or(u64::MAX);
             if t <= vtcm_bytes as u64 || tile_t <= 2 {
                 d_inner_tile = tile;
                 n_t_tile = tile_t;
@@ -2576,10 +2589,12 @@ fn gather_rows_slice_bytes(
 ) -> u64 {
     let vec_bytes = u64::from(vg) * 128;
     let region_aligned = u64::from(hex_round_up(region_size, 128));
-    let gather = u64::from(hex_round_up(
-        (u64::from(nr_max) * u64::from(ne) * u64::from(src_es)) as u32,
-        128,
-    ));
+    // past 32 bits (which the solver's row bound rules out) it is more than a slice holds
+    let Some(gather) = round_up_u32(u64::from(nr_max) * u64::from(ne) * u64::from(src_es), 128)
+    else {
+        return u64::MAX;
+    };
+    let gather = u64::from(gather);
     let out_aligned = if dst_es > src_es { 2 * gather } else { gather };
     // lookup table, increment and cursor vectors, then two (region, output) buffer pairs
     3 * vec_bytes + 2 * region_aligned + 2 * out_aligned
@@ -2609,7 +2624,8 @@ fn gather_rows_solve_layout(
     if src_es == 0 {
         return None;
     }
-    let ne = na.wrapping_add(nb);
+    // the C adds these in 32 bits; a sum that wraps would pass a long row as a short one
+    let ne = na.checked_add(nb)?;
     if ne == 0 || ne > 128 / src_es || n_hvx == 0 || mdev_count == 0 {
         return None;
     }
@@ -2642,24 +2658,30 @@ fn gather_rows_solve_layout(
 
     let max_es = src_es.max(dst_es);
     let fixed = 3u32.wrapping_mul(vg).wrapping_mul(128);
-    // bytes of source rows one output row needs: the `a` row plus the `b` row (or its columns)
-    let region_row = a_nb1.wrapping_add(if nb == 0 {
-        0
-    } else if b_dense {
-        b_nb1
-    } else {
-        nb.wrapping_mul(b_nb1)
-    });
-    let per_row = region_row.wrapping_add(ne.wrapping_mul(max_es));
-    if slice <= fixed.wrapping_add(2u32.wrapping_mul(per_row)) {
+    // bytes of source rows one output row needs: the `a` row plus the `b` row (or its columns).
+    // In 64 bits where the C's 32 wrap: a row past them does not fit a slice and is refused
+    // here, and the bound keeps `nr_max` rows within half a slice, so the 32-bit region sizes
+    // of the loop below cannot wrap.
+    let region_row = u64::from(a_nb1)
+        + if nb == 0 {
+            0
+        } else if b_dense {
+            u64::from(b_nb1)
+        } else {
+            u64::from(nb) * u64::from(b_nb1)
+        };
+    let per_row = region_row + u64::from(ne) * u64::from(max_es);
+    if u64::from(slice) <= u64::from(fixed) + 2 * per_row {
         return None;
     }
 
     let avail_per_buf = slice.wrapping_sub(fixed) / 2;
-    let mut nr_max = avail_per_buf.checked_div(per_row)?.min(rows_per_hvx);
+    let mut nr_max = u32::try_from(u64::from(avail_per_buf).checked_div(per_row)?)
+        .ok()?
+        .min(rows_per_hvx);
     if src_es == 2 && region_row > 0 {
         // f16 gathers address VTCM with 16-bit offsets, so a region stays near 32 KiB
-        nr_max = nr_max.min(1 + 32768 / region_row);
+        nr_max = nr_max.min(1 + (32768 / region_row) as u32);
     }
     if nr_max >= rg {
         nr_max = (nr_max / rg) * rg;
@@ -3199,8 +3221,8 @@ pub fn build_copy_kernel_params(
     }
 
     // htp_copy_convert_solve_layout
-    let src_row_stride = hex_round_up((src.ne[0] as u64 * src_ts) as u32, 256);
-    let dst_row_stride = hex_round_up((src.ne[0] as u64 * dst_ts) as u32, 256);
+    let src_row_stride = round_up_u32(u64::from(src.ne[0]) * src_ts, 256)?;
+    let dst_row_stride = round_up_u32(u64::from(src.ne[0]) * dst_ts, 256)?;
     let mut blk_rows = COPY_VTCM_BLK_BYTES
         .checked_div(src_row_stride.max(dst_row_stride))
         .unwrap_or(0);
@@ -3210,10 +3232,11 @@ pub fn build_copy_kernel_params(
     if blk_rows == 0 {
         blk_rows = 1;
     }
-    // htp_copy_convert_vtcm_layout_build: two buffers per HVX worker on each side
-    let spad0 = 2u32.wrapping_mul(blk_rows.wrapping_mul(src_row_stride));
-    let spad1 = 2u32.wrapping_mul(blk_rows.wrapping_mul(dst_row_stride));
-    let total = u64::from(n_threads) * u64::from(spad0) + u64::from(n_threads) * u64::from(spad1);
+    // htp_copy_convert_vtcm_layout_build: two buffers per HVX worker on each side, in 64 bits
+    // where the C's 32 would wrap a block of rows wider than 2 GiB
+    let spad0 = 2 * u64::from(blk_rows) * u64::from(src_row_stride);
+    let spad1 = 2 * u64::from(blk_rows) * u64::from(dst_row_stride);
+    let total = u64::from(n_threads).checked_mul(spad0 + spad1)?;
     if total > vtcm_size {
         return None;
     }
@@ -3412,29 +3435,33 @@ fn concat_transposed_vtcm(
     ed: u32,
     n_hvx: u32,
 ) -> u32 {
-    let block_rows = 128u32;
-    let block_cols = if es1 == 2 && ed == 2 { 512u32 } else { 256 };
+    // in 64 bits where the C's 32 wrap, so a row past them sizes more than any VTCM holds
+    let (es0, es1, ed) = (u64::from(es0), u64::from(es1), u64::from(ed));
+    let block_rows = 128u64;
+    let block_cols = if es1 == 2 && ed == 2 { 512u64 } else { 256 };
     let col_align = if es1 == 2 || ed == 2 { 64 } else { 32 };
-    let spad1_stride = (block_rows * es1).wrapping_add(es1);
-    let block_cols_padded = hex_round_up(src1_ne0, col_align).min(block_cols);
-    let dst_src0_row = hex_round_up(src0_ne0.wrapping_mul(ed), 128);
+    let spad1_stride = block_rows * es1 + es1;
+    let block_cols_padded = u64::from(src1_ne0)
+        .next_multiple_of(col_align)
+        .min(block_cols);
+    let dst_src0_row = (u64::from(src0_ne0) * ed).next_multiple_of(128);
     let raw_src0_row = if es0 != ed {
-        hex_round_up(src0_ne0.wrapping_mul(es0), 128)
+        (u64::from(src0_ne0) * es0).next_multiple_of(128)
     } else {
         0
     };
-    let spad0_row = dst_src0_row
-        .wrapping_add(block_cols_padded.wrapping_mul(ed))
-        .max(raw_src0_row);
+    let spad0_row = (dst_src0_row + block_cols_padded * ed).max(raw_src0_row);
     let cvt1 = if es1 != ed { block_rows * 64 * es1 } else { 0 };
     let cvt0 = if es0 != ed { dst_src0_row } else { 0 };
-    let spad0 = 2u32.wrapping_mul(block_rows).wrapping_mul(spad0_row);
-    let spad1 = 2u32
-        .wrapping_mul(block_cols_padded)
-        .wrapping_mul(spad1_stride);
-    let cvt = hex_round_up(cvt1.max(cvt0), 128);
+    let spad0 = 2 * block_rows * spad0_row;
+    let spad1 = 2 * block_cols_padded * spad1_stride;
+    let cvt = cvt1.max(cvt0).next_multiple_of(128);
     let n = u64::from(n_hvx);
-    (n * u64::from(spad0) + n * u64::from(spad1) + n * u64::from(cvt)) as u32
+    [spad0, spad1, cvt]
+        .into_iter()
+        .try_fold(0u64, |sum, b| sum.checked_add(n.checked_mul(b)?))
+        .and_then(|total| u32::try_from(total).ok())
+        .unwrap_or(u32::MAX)
 }
 
 /// `htp_concat_gather_rows_vtcm_layout_build(...).total_per_hvx`.
@@ -3451,10 +3478,17 @@ fn concat_gather_rows_slice_bytes(
     let vec_bytes = u64::from(vg) * 128;
     let region_aligned = u64::from(hex_round_up(region_size, 128));
     let out_end = region_aligned + u64::from(nr_max) * u64::from(ne) * u64::from(ed);
-    let out_aligned = u64::from(hex_round_up(out_end as u32, 128)).wrapping_sub(region_aligned);
+    // a size past 32 bits (which the solver's row bound rules out) is more than a slice holds
+    let Some(out_end) = round_up_u32(out_end, 128) else {
+        return u64::MAX;
+    };
+    let out_aligned = u64::from(out_end).wrapping_sub(region_aligned);
     let raw_a = if es0 != ed && na > 0 {
         let bytes = u64::from(nr_max - 1) * u64::from(a_nb1) + u64::from(na) * u64::from(es0);
-        u64::from(hex_round_up(bytes as u32, 128))
+        let Some(raw) = round_up_u32(bytes, 128) else {
+            return u64::MAX;
+        };
+        u64::from(raw)
     } else {
         0
     };
@@ -3465,7 +3499,10 @@ fn concat_gather_rows_slice_bytes(
         } else {
             u64::from(nb) * raw_span1
         };
-        u64::from(hex_round_up(bytes as u32, 128))
+        let Some(raw) = round_up_u32(bytes, 128) else {
+            return u64::MAX;
+        };
+        u64::from(raw)
     } else {
         0
     };
@@ -3496,7 +3533,8 @@ fn concat_gather_rows_solve_layout(
     if ed == 0 || n_hvx == 0 {
         return None;
     }
-    let ne = na.wrapping_add(nb);
+    // the C adds these in 32 bits; a sum that wraps would pass a long row as a short one
+    let ne = na.checked_add(nb)?;
     if ne == 0 || ne > 128 / ed {
         return None;
     }
@@ -3507,8 +3545,9 @@ fn concat_gather_rows_solve_layout(
     if !a_nb1.is_multiple_of(es0) || !b_nb1.is_multiple_of(es1) {
         return None;
     }
-    let a_reg_nb1 = (a_nb1 / es0).wrapping_mul(ed);
-    let b_reg_nb1 = (b_nb1 / es1).wrapping_mul(ed);
+    // row strides and per-row bytes in 64 bits where the C's 32 wrap; see the bound below
+    let a_reg_nb1 = u64::from(a_nb1 / es0) * u64::from(ed);
+    let b_reg_nb1 = u64::from(b_nb1 / es1) * u64::from(ed);
     let v_lanes = 128 / ed;
     let (mut x, mut y) = (ne, v_lanes);
     while y != 0 {
@@ -3525,37 +3564,46 @@ fn concat_gather_rows_solve_layout(
         if b_dense {
             b_reg_nb1
         } else {
-            nb.wrapping_mul(b_reg_nb1)
+            u64::from(nb) * b_reg_nb1
         }
     } else {
         0
     };
-    let per_row_raw_a = if es0 != ed && na > 0 { a_nb1 } else { 0 };
+    let per_row_raw_a = if es0 != ed && na > 0 {
+        u64::from(a_nb1)
+    } else {
+        0
+    };
     let per_row_raw_b = if es1 != ed && nb > 0 {
         if b_dense {
-            b_nb1
+            u64::from(b_nb1)
         } else {
-            nb.wrapping_mul(b_nb1)
+            u64::from(nb) * u64::from(b_nb1)
         }
     } else {
         0
     };
-    let per_row = per_row_reg_a
-        .wrapping_add(per_row_reg_b)
-        .wrapping_add(per_row_raw_a)
-        .wrapping_add(per_row_raw_b)
-        .wrapping_add(ne.wrapping_mul(ed));
-    if slice <= fixed.wrapping_add(2u32.wrapping_mul(per_row).wrapping_mul(rg)) {
+    let per_row =
+        per_row_reg_a + per_row_reg_b + per_row_raw_a + per_row_raw_b + u64::from(ne * ed);
+    // a row past 32 bits does not fit a slice and is refused here, where the C wraps; the bound
+    // keeps `nr_max` rows within half a slice, so the 32-bit region sizes below cannot wrap
+    if u64::from(slice) <= u64::from(fixed) + 2 * per_row * u64::from(rg) {
         return None;
     }
     let avail_per_buf = slice.wrapping_sub(fixed) / 2;
-    let mut nr_max = avail_per_buf.checked_div(per_row)?.min(rows_per_hvx);
+    let mut nr_max = u32::try_from(u64::from(avail_per_buf).checked_div(per_row)?)
+        .ok()?
+        .min(rows_per_hvx);
     if ed == 2 {
-        let region = per_row_reg_a.wrapping_add(per_row_reg_b);
-        if let Some(cap) = (32768u32 - 256).checked_div(region) {
-            nr_max = nr_max.min(cap);
+        let region = per_row_reg_a + per_row_reg_b;
+        if let Some(cap) = u64::from(32768u32 - 256).checked_div(region) {
+            nr_max = nr_max.min(cap as u32);
         }
     }
+    // a stride the plan reads fits 32 bits by the bound above; one it never reads (no `a` or no
+    // `b` elements) may not, and is left at 0
+    let a_reg_nb1 = if na > 0 { a_reg_nb1 as u32 } else { 0 };
+    let b_reg_nb1 = if nb > 0 { b_reg_nb1 as u32 } else { 0 };
     nr_max = (nr_max / rg) * rg;
 
     let (mut v1, mut span1, mut region_size) = (0u32, 0u32, 0u32);
@@ -5624,5 +5672,76 @@ mod tests {
 
         let p_custom = build_elu_params(0.5);
         assert_eq!(p_custom[0], 0.5f32.to_bits() as i32);
+    }
+
+    /// A row or window past 32 bits of bytes, or one whose 32-bit round-up wraps, sizes a layout
+    /// the C computes modulo 2^32: small enough to pass the VTCM budget while the kernel touches
+    /// the whole row. Each solver must refuse such an operand, never hand the DSP that layout.
+    #[test]
+    fn solvers_refuse_vtcm_sizes_that_wrap_32_bits() {
+        let vtcm = 8usize << 20;
+        let t = |dtype: HtpDataType, ne: [u32; 4], nb: [u32; 4]| CopyTensor {
+            dtype: dtype as u32,
+            ne,
+            nb,
+        };
+
+        // rope: an F32 row of 2^30 - 1 elements is 4 GiB - 4 bytes, which rounds up to 0
+        let wide = 0x3fff_ffffu32;
+        let row = t(
+            HtpDataType::F32,
+            [wide, 1, 1, 1],
+            [4, wide * 4, wide * 4, wide * 4],
+        );
+        let pos = dense(HtpDataType::I32, [1, 1, 1, 1]);
+        let mut params = build_rope_params(128, 2, 4096, 10000.0, 1.0);
+        params[3] = 0;
+        let rope = RopeOperands {
+            src0: &row,
+            positions: &pos,
+            freq_factors: None,
+            dst: &row,
+        };
+        assert_eq!(build_rope_kernel_params(&rope, &params, 1, vtcm), None);
+
+        // ssm_conv: 2^30 channels on one thread, whose taps and rows are 2^32 and 2^34 bytes
+        let d_inner = 1u32 << 30;
+        let state = t(HtpDataType::F32, [4, d_inner, 1, 1], [4, 16, 16, 16]);
+        let taps = t(HtpDataType::F32, [4, d_inner, 1, 1], [4, 16, 16, 16]);
+        let out = t(HtpDataType::F32, [d_inner, 1, 1, 1], [4, 0, 0, 0]);
+        assert_eq!(
+            build_ssm_conv_kernel_params(&state, &taps, &out, 1, vtcm),
+            None
+        );
+
+        // a converting copy of that F32 row to F16: its source rows round up to 0
+        let half = t(
+            HtpDataType::F16,
+            [wide, 1, 1, 1],
+            [2, wide * 2, wide * 2, wide * 2],
+        );
+        assert_eq!(build_copy_kernel_params(&row, &half, 1, vtcm), None);
+
+        // a transposed concat whose first operand's rows are 4 GiB: more than any VTCM
+        assert!(u64::from(concat_transposed_vtcm(1 << 30, 1, 4, 4, 4, 1)) > vtcm as u64);
+
+        // gathers whose row stride wraps the region: a plan must hold the rows it gathers
+        let covers = |plan: Option<GatherRowsPlan>, stride: u64, row_bytes: u64| {
+            plan.is_none_or(|p| {
+                u64::from(p.region_size) >= u64::from(p.nr_max - 1) * stride + row_bytes
+            })
+        };
+        let plan = gather_rows_solve_layout(4, u32::MAX, 0, 0, false, 4, 4, 1000, 1, 1, 8 << 20);
+        assert!(covers(plan, u64::from(u32::MAX), 16));
+        let a_nb1 = u32::MAX - 1;
+        let plan =
+            concat_gather_rows_solve_layout(4, a_nb1, 0, 0, false, [2, 2, 4], 1000, 1, 8 << 20);
+        assert!(covers(plan, u64::from(a_nb1 / 2) * 4, 16));
+        // an element count that wraps to a short row (u32::MAX + 2 = 1) must not pass as one
+        let plan = gather_rows_solve_layout(u32::MAX, 64, 2, 0, false, 4, 4, 1000, 1, 1, 8 << 20);
+        assert!(covers(plan, 64, u64::from(u32::MAX) * 4));
+        let plan =
+            concat_gather_rows_solve_layout(u32::MAX, 64, 2, 0, false, [4, 2, 4], 1000, 1, 8 << 20);
+        assert!(covers(plan, 64, u64::from(u32::MAX) * 4));
     }
 }
