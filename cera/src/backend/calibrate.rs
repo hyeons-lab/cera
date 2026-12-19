@@ -286,6 +286,27 @@ pub fn decode_thread_count(topo: &CoreTopology) -> usize {
     max_t.min(DECODE_MAX_AUTO)
 }
 
+/// Resolves default prefill thread width, capping homogeneous SMT hosts
+/// (unpinned fallback topology matching logical parallelism) to physical cores
+/// unless the user explicitly passed `CERA_THREADS`.
+fn prefill_width_for_topo(
+    topo: &CoreTopology,
+    phys_cores: Option<usize>,
+    logical_cpus: Option<usize>,
+    has_thread_override: bool,
+) -> usize {
+    if topo.pin_cores.is_empty()
+        && !has_thread_override
+        && let (Some(phys), Some(logical)) = (phys_cores, logical_cpus)
+        && phys > 0
+        && logical > phys
+        && topo.perf_core_count == logical
+    {
+        return phys;
+    }
+    topo.perf_core_count.max(1)
+}
+
 /// Resolve the prefill worker count for this device: the performance cores,
 /// same as decode, overridable with `CERA_PREFILL_THREADS=<n>` up to every
 /// pinnable core.
@@ -356,27 +377,6 @@ pub fn decode_thread_count(topo: &CoreTopology) -> usize {
 /// of the default, now for a plainer reason: 211 at the default width beats
 /// ~200 widened, so widening buys nothing even after it stopped being
 /// catastrophic.
-/// Resolves default prefill thread width, capping homogeneous SMT hosts
-/// (unpinned fallback topology matching logical parallelism) to physical cores
-/// unless the user explicitly passed `CERA_THREADS`.
-fn prefill_width_for_topo(
-    topo: &CoreTopology,
-    phys_cores: Option<usize>,
-    logical_cpus: Option<usize>,
-    has_thread_override: bool,
-) -> usize {
-    if topo.pin_cores.is_empty()
-        && !has_thread_override
-        && let (Some(phys), Some(logical)) = (phys_cores, logical_cpus)
-        && phys > 0
-        && logical > phys
-        && topo.perf_core_count == logical
-    {
-        return phys;
-    }
-    topo.perf_core_count.max(1)
-}
-
 pub fn prefill_thread_count(topo: &CoreTopology) -> usize {
     let logical = std::thread::available_parallelism().ok().map(|n| n.get());
     let default = prefill_width_for_topo(
@@ -915,16 +915,34 @@ mod tests {
             fast_cores: 6,
             core_weights: Vec::new(),
         };
-        assert_eq!(prefill_thread_count(&big_little), 6);
+        // pinned cores decide whatever the host's counts, through the pure function so an
+        // ambient `CERA_PREFILL_THREADS` or `CERA_THREADS` cannot reach it
+        assert_eq!(
+            prefill_width_for_topo(&big_little, Some(8), Some(8), false),
+            6
+        );
 
-        // A host with no affinity still gets its perf-core count as the width.
+        // A host with no affinity still gets its perf-core count as the width. Through the pure
+        // function with explicit counts: `prefill_thread_count` reads the host's, and on a
+        // 10-core Apple Silicon Mac (10 logical CPUs, 8 in `hw.perflevel0.physicalcpu`) this
+        // synthetic `perf_core_count: 10` topology reads as SMT and takes the cap, 8.
         let unpinned = CoreTopology {
             perf_core_count: 10,
             pin_cores: Vec::new(),
             fast_cores: 0,
             core_weights: Vec::new(),
         };
-        assert_eq!(prefill_thread_count(&unpinned), 10);
+        assert_eq!(
+            prefill_width_for_topo(&unpinned, Some(10), Some(10), false),
+            10
+        );
+        assert_eq!(prefill_width_for_topo(&unpinned, None, None, false), 10);
+        // The case that used to depend on the host: fewer physical cores than logical ones,
+        // with the logical count equal to the topology's, is the SMT cap.
+        assert_eq!(
+            prefill_width_for_topo(&unpinned, Some(8), Some(10), false),
+            8
+        );
     }
 
     #[test]
