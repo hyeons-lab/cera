@@ -4,7 +4,8 @@
 mod fixture;
 
 use cera_ffi::{
-    FfiError, FfiWhisperModel, FfiWhisperTranscribeOpts, whisper_default_transcribe_opts,
+    FfiAudioPipeline, FfiError, FfiWhisperModel, FfiWhisperTranscribeOpts,
+    whisper_default_transcribe_opts,
 };
 
 fn options(max_tokens: u32) -> FfiWhisperTranscribeOpts {
@@ -206,4 +207,17 @@ mod upstream_compatibility {
 
         Ok(())
     }
+}
+
+/// A pipeline with Whisper loaded on the CPU (no NPU on the host) says so, and the flag reads
+/// the model it holds, not only whether one is attached.
+#[test]
+fn a_pipeline_reports_its_cpu_whisper_off_the_npu() {
+    let pipeline =
+        FfiAudioPipeline::from_bytes(None, None, Some(fixture::model(false, false)), None)
+            .expect("pipeline with Whisper");
+    pipeline
+        .transcribe_pcm(fixture::pcm())
+        .expect("Whisper is attached and runs");
+    assert!(!pipeline.whisper_on_npu());
 }
