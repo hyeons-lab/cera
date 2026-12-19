@@ -18,6 +18,7 @@ except ImportError:
 COMMENT_TAG = "<!-- antigravity-code-review -->"
 MAX_COMMENT_CHARS = 65000
 DEFAULT_SUBPROCESS_TIMEOUT = 60
+DEFAULT_MODEL = "gemini-helium"
 
 JSON_ESCAPE_MAP = {
     'n': '\n',
@@ -184,12 +185,19 @@ def get_formatted_timestamps(now_utc: datetime.datetime | None = None) -> str:
     return f"{now_pt.strftime('%Y-%m-%d %I:%M:%S %p')} {tz_name} ({now_utc.strftime('%H:%M:%S UTC')})"
 
 
+def resolve_model(model_env: str) -> str:
+    """The model the workflow named in `GEMINI_MODEL`; unset or blank is [DEFAULT_MODEL]."""
+    return (model_env or "").strip() or DEFAULT_MODEL
+
+
 def format_model_label(model: str) -> str:
     """`gemini-helium` reads as `Gemini Helium`, `gemini-4-hydrogen` as `Gemini 4 Hydrogen`; a
-    name with no dash passes through."""
-    parts = (model or "").strip().split("-")
+    name with fewer than two non-empty dash-separated parts passes through stripped, and a blank
+    one reads as `Gemini`."""
+    name = (model or "").strip()
+    parts = [p for p in name.split("-") if p]
     if len(parts) < 2:
-        return model or "Gemini"
+        return name or "Gemini"
     return " ".join(p if p[:1].isdigit() else p.capitalize() for p in parts)
 
 
@@ -199,7 +207,7 @@ def build_comment_body(
     repo: str,
     head_sha: str,
     now_utc: datetime.datetime | None = None,
-    model: str = "gemini-helium",
+    model: str = DEFAULT_MODEL,
 ) -> str:
     review_text = review_text.strip()
 
@@ -333,7 +341,7 @@ def main() -> None:
     effort = os.environ.get("EFFORT_LEVEL", "high") or "high"
     repo = os.environ.get("GITHUB_REPOSITORY", "hyeons-lab/cera") or "hyeons-lab/cera"
     head_sha = resolve_head_sha(os.environ.get("HEAD_SHA", "").strip())
-    model = os.environ.get("GEMINI_MODEL", "gemini-helium") or "gemini-helium"
+    model = resolve_model(os.environ.get("GEMINI_MODEL", ""))
 
     final_body = build_comment_body(review_text, effort, repo, head_sha, model=model)
 
