@@ -407,7 +407,7 @@ impl HexagonQueueSession {
             stage_cursor: 0,
             dsp_threads: 8,
             dsp_hmx: 0,
-            dsp_vtcm_bytes: 8 * 1024 * 1024,
+            dsp_vtcm_bytes: super::dispatch::VTCM_BUDGET,
             resident_staged_id: None,
             blocking_wait: false,
             nap_us: 0,
@@ -1916,7 +1916,7 @@ where
                     dsp_threads,
                     vtcm_bytes,
                 ),
-                _ => p::build_sum_rows_kernel_params(opcode, &first, &out, dsp_threads),
+                _ => p::build_sum_rows_kernel_params(opcode, &first, &out, dsp_threads, vtcm_bytes),
             };
             kernel_params = derived.ok_or_else(|| {
                 let operands: Vec<&T> = src
@@ -2550,7 +2550,7 @@ mod tests {
         q.enqueue_op(HtpOpCode::FlashAttnExt as u32, &src, &[dt], capped, [0; 32])
             .unwrap();
         assert_eq!(
-            q.ops[2].kernel_params[5],
+            q.ops[2].kernel_params[6],
             (50.0f32 * std::f32::consts::LOG2_E).to_bits() as i32
         );
 
@@ -2598,7 +2598,7 @@ mod tests {
         let no_mask = build_flash_attn_kernel_params(&host, &flash_op(None, None)).unwrap();
         assert_eq!(q.ops[4].kernel_params, no_mask);
         assert_eq!(q.ops[4].kernel_params[0] & 0xff, 2);
-        assert_eq!(q.ops[4].kernel_params[10..12], [0, 0]);
+        assert_eq!(q.ops[4].kernel_params[11..13], [0, 0]);
         assert_ne!(q.ops[4].kernel_params, q.ops[0].kernel_params);
 
         // the attention sinks (a fifth source) reach the solver
@@ -2780,7 +2780,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(q.ops[2].kernel_params, want);
-        assert_eq!(f32::from_bits(want[7] as u32), 0.25);
+        assert_eq!(f32::from_bits(want[5] as u32), 0.25); // scale
 
         // Argmax over a vocabulary row, and Argsort descending over expert scores.
         let logits = q
@@ -2811,7 +2811,8 @@ mod tests {
                 HtpOpCode::Argmax as u32,
                 &view(&q, logits),
                 &view(&q, tok),
-                threads
+                threads,
+                vtcm
             )
             .unwrap()
         );
@@ -2897,7 +2898,9 @@ mod tests {
             assert_pending_empty(&q, "refused op");
         };
         refuse(HtpOpCode::Softmax, &[f32_row; 3], &[0, 1, 2], 0);
-        refuse(HtpOpCode::Rope, &[f16_act, positions], &[0, 1], 0);
+        // a Rope over F16 with an F32 destination (the kernels take F32 or F16 throughout)
+        let f32_act: Operand = (f32_t, [64, 8, 1, 1], [4, 256, 2048, 2048]);
+        refuse(HtpOpCode::Rope, &[f16_act, positions, f32_act], &[0, 1], 2);
         refuse(HtpOpCode::Argsort, &[f32_vec, f32_vec], &[0], 1);
         refuse(
             HtpOpCode::Rope,
@@ -3012,13 +3015,13 @@ mod tests {
         q.drop_pending_batch();
 
         // A VTCM too small for the plan: the error names the budget, and the batch is dropped.
-        q.set_dsp_hw(0, 64 * 1024);
+        q.set_dsp_hw(0, 8 * 1024);
         let (x, w, y) = register(&mut q);
         let err = q
             .enqueue_op(HtpOpCode::SsmConv as u32, &[x, w], &[y], [0; 16], [0; 32])
             .unwrap_err()
             .to_string();
-        assert!(err.contains("65536 bytes of VTCM"), "{err}");
+        assert!(err.contains("8192 bytes of VTCM"), "{err}");
         assert_pending_empty(&q, "ssm_conv vtcm");
     }
 
@@ -3100,7 +3103,16 @@ mod tests {
         );
         assert_eq!(
             q.ops[2].kernel_params,
-            solve_unary(HtpOpCode::UnarySilu as u32, &tx, None, &ty, threads, vtcm).unwrap()
+            solve_unary(
+                HtpOpCode::UnarySilu as u32,
+                &tx,
+                None,
+                None,
+                &ty,
+                threads,
+                vtcm
+            )
+            .unwrap()
         );
         assert_eq!(
             q.ops[3].kernel_params,
@@ -3108,6 +3120,7 @@ mod tests {
                 HtpOpCode::RmsNormMul as u32,
                 &tx,
                 Some(&tr),
+                None,
                 &ty,
                 threads,
                 vtcm

@@ -19,10 +19,15 @@ use super::{
 };
 use crate::session::CeraError;
 
-/// VTCM budget the mul-mat kernel-param builders in this module plan against (8 MB on Snapdragon 8
-/// Elite). Ops whose params the queue derives itself (elementwise, softmax, `ssm_conv`, ...) use the
-/// session's reported VTCM size instead.
-pub(crate) const VTCM_BUDGET: usize = 8 * 1024 * 1024;
+/// The VTCM size the mul-mat kernel-param builders in this module assume (8 MB on Snapdragon 8
+/// Elite), before the DSP's tail guard. Only capability checks compare against it.
+pub(crate) const VTCM_RAW: usize = 8 * 1024 * 1024;
+
+/// VTCM budget the mul-mat kernel-param builders in this module plan against: [`VTCM_RAW`] less
+/// the 128-byte guard the DSP keeps for HVX tail loads ([`super::types::htp_vtcm_usable_size`]),
+/// which is the size the DSP itself budgets with. Ops whose params the queue derives itself
+/// (elementwise, softmax, `ssm_conv`, ...) use the session's usable VTCM size instead.
+pub(crate) const VTCM_BUDGET: usize = super::types::htp_vtcm_usable_size(VTCM_RAW);
 
 /// Destination for emitted tensors and ops.
 ///
@@ -349,8 +354,9 @@ pub(crate) fn f16_mm_shape_ok(rows: usize, cols: usize) -> bool {
     rows != 0 && cols != 0 && rows.is_multiple_of(32) && cols.is_multiple_of(32)
 }
 
-/// Kernel params of the F16 matmul against an explicit VTCM budget (the LFM2 engine sizes its
-/// kernels for the device's whole VTCM instead of [`VTCM_BUDGET`]).
+/// Kernel params of the F16 matmul against an explicit VTCM budget (the LFM2 engine passes its
+/// session's usable VTCM: the size the device reports, less the guard, or [`VTCM_BUDGET`] when it
+/// reports none).
 pub(crate) fn f16_mm_kernel_params_in(
     rows: usize,
     cols: usize,
@@ -1186,6 +1192,19 @@ pub(crate) fn cpy_f32_to_f16<S: OpSink>(
 }
 
 #[cfg(test)]
+mod vtcm_budget_tests {
+    /// The builders plan for the usable VTCM, the 128-byte tail guard taken off, as the DSP does.
+    #[test]
+    fn the_matmul_budget_is_the_usable_vtcm() {
+        assert_eq!(super::VTCM_BUDGET, super::VTCM_RAW - 128);
+        assert_eq!(
+            super::VTCM_BUDGET,
+            crate::backend::hexagon::htp_vtcm_usable_size(super::VTCM_RAW)
+        );
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod testing {
     //! Recording [`OpSink`] shared by the model op-emission tests.
     use super::*;
@@ -1843,7 +1862,7 @@ mod tests {
         concat_time_inner(&mut s, src(0), src(512), &"b", 2048, 8).unwrap();
         check(&s);
         // The softmax carries the mask as its second source and the scale in
-        // both the op params and the kernel params (word 7).
+        // both the op params and the kernel params (word 5).
         let sm = s
             .ops
             .iter()
@@ -1851,7 +1870,7 @@ mod tests {
             .unwrap();
         assert_eq!(sm.src.len(), 2);
         assert_eq!(f32::from_bits(sm.params[0] as u32), 0.5);
-        assert_eq!(f32::from_bits(sm.kparams[7] as u32), 0.5);
+        assert_eq!(f32::from_bits(sm.kparams[5] as u32), 0.5);
         for code in [HtpOpCode::Cpy as u32, HtpOpCode::Concat as u32] {
             let op = s.ops.iter().find(|o| o.opcode == code).unwrap();
             assert_ne!(op.kparams, [0i32; 32], "opcode {code} kparams precomputed");

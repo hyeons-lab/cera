@@ -62,7 +62,7 @@ static void emit(const Case & c) {
     ggml_tensor rows = oracle_tensor(GGML_TYPE_I32, r_ne);
 
     ggml_hexagon_session sess;
-    sess.n_threads  = c.th;
+    sess.n_hvx  = c.th;
     sess.vtcm_size  = c.vtcm;
     sess.n_hmx      = c.hmx;
     sess.mdev_count = c.mdev;

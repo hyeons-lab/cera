@@ -1,8 +1,8 @@
 // Case table for SOFT_MAX through the real `htp_kparams_solve`. Line format:
 //   <src0> | <mask or -> | <dst> | <scale bits> <max_bias bits> <has sinks> | <session threads> <session vtcm bytes>
 //   => <19 words | unsupported>
-// The words are `htp_softmax_kernel_params`: kernel_type, n_threads, vtcm_size, n_head, n_head_log2,
-// use_src1, use_f16, scale, max_bias, m0, m1, then div_ne01, div_ne02, div_ne12, div_ne13 {mp, l}.
+// The words are `htp_softmax_kernel_params`: kernel_type | flags << 8, n_hvx, vtcm_size, n_head,
+// n_head_log2, scale, max_bias, m0, m1, then div_ne01, div_ne02, div_ne12, div_ne13 {mp, l}.
 #include "common.h"
 
 namespace {
@@ -18,7 +18,7 @@ uint32_t bits(float f) {
 void emit(const ggml_tensor & s, const ggml_tensor * m, const ggml_tensor & d, float scale, float max_bias,
           bool sinks, uint32_t th, size_t vt) {
     ggml_hexagon_session sess;
-    sess.n_threads = th;
+    sess.n_hvx = th;
     sess.vtcm_size = vt;
 
     const int64_t sink_ne[4] = { s.ne[2], 1, 1, 1 };
@@ -127,7 +127,28 @@ int main() {
         emit(s, nullptr, s, scale, 0.0f, false, 6, 8u << 20);
     }
 
-    // Refusals: sinks, non-F32 operands, non-contiguous source or destination, more than 512 heads.
+    // F16 sources and results, with and without masks and sinks.
+    for (int64_t ne00 : { 32, 126, 1500 }) for (int64_t ne01 : { 1, 9 }) for (int mask : { 0, 1, 2 })
+    for (ggml_type st : { GGML_TYPE_F32, GGML_TYPE_F16 }) for (ggml_type dt : { GGML_TYPE_F32, GGML_TYPE_F16 })
+    for (bool sinks : { false, true }) {
+        const int64_t ne[4] = { ne00, ne01, 8, 1 };
+        ggml_tensor s = oracle_tensor(st, ne);
+        ggml_tensor d = oracle_tensor(dt, ne);
+        ggml_tensor m = mask_tensor(mask == 2 ? GGML_TYPE_F16 : GGML_TYPE_F32, ne00, ne01, 8, 1);
+        emit(s, mask ? &m : nullptr, d, 0.125f, 0.0f, sinks, 6, 8u << 20);
+        emit(s, mask ? &m : nullptr, d, 0.125f, 0.0f, sinks, 2, 16u << 10);
+    }
+
+    // ALiBi with a mask over more than 512 heads is refused; without either it is not.
+    for (int64_t heads : { 512, 513, 1000 }) for (int mask : { 0, 1 }) for (float max_bias : { 0.0f, 8.0f }) {
+        const int64_t ne[4] = { 64, 2, heads, 1 };
+        ggml_tensor s = oracle_tensor(GGML_TYPE_F32, ne);
+        ggml_tensor m = mask_tensor(GGML_TYPE_F32, 64, 2, heads, 1);
+        emit(s, mask ? &m : nullptr, s, 1.0f, max_bias, false, 6, 8u << 20);
+    }
+
+    // Sinks, F16 operands, 513 heads (accepted now), then refusals: mask types, non-contiguous
+    // sources or destinations.
     {
         const int64_t ne[4] = { 128, 4, 8, 1 };
         ggml_tensor s = oracle_tensor(GGML_TYPE_F32, ne);
