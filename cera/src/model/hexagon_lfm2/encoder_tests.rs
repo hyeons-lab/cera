@@ -1277,6 +1277,14 @@ fn an_unplanned_lm_head_serves_the_encoder_and_refuses_logits() {
         dec_e.to_string().contains("bidirectional encoding only"),
         "{dec_e}"
     );
+    // Hidden states from the single-token graph are causal too, so they are refused as well.
+    let hid_e = model
+        .try_forward_input(DecodeInput::Token(1), DecodeOutput::Hidden, 0, &mut state)
+        .unwrap_err();
+    assert!(
+        hid_e.to_string().contains("bidirectional encoding only"),
+        "{hid_e}"
+    );
     assert!(
         op_capture::take().is_empty(),
         "upfront lm_head_weight check must reject before enqueueing DSP ops"
