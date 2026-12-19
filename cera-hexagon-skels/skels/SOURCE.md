@@ -33,9 +33,28 @@ vendoring them.
 
 ## Provenance
 
-- Source: llama.cpp at upstream commit `87fc32a54` (2026-12-12) plus the five patches in
-  `patches/`, applied in filename order with `git apply`. The five applied to a bare `87fc32a54` give
-  exactly the tree they were exported from (compared file by file):
+- Source: llama.cpp at upstream commit `1c67757a4` (2026-12-14) plus the five patches in
+  `patches/`, applied in filename order with `git apply`. The five applied to a bare `1c67757a4` give
+  exactly the tree they were exported from (the same git tree object). They are the `87fc32a54`
+  series (below) carried over unchanged: each applied to `1c67757a4` without a conflict, and only
+  their `index` lines and one hunk offset of `0002` moved. Upstream's four Hexagon commits between
+  the two bases (`65c49a2e2` norm, GLU and matmul fusion; `8612d6819` the L2 norm in the staged
+  SSM_CONV; `6790357d4` the `GGML_HEXAGON_STUB` host build; `6f5774124` HVX optimizations in flash
+  attention and matmul) do not touch what the patches change, and none of them makes a patch
+  redundant:
+  - `0001`: `hvx-quant.h` is unchanged, and `hvx-mm-kernels-tiled.h` only gains packed-tile
+    vec-dot kernels for Q4_0, Q8_0 and IQ4_NL, which read the activation scales the patched
+    quantizers write, in the same layout. The tiled quantizers on `1c67757a4` still compute the
+    scale and its reciprocal in f16, so the patch is still needed. The Q8_0 query quantizer that
+    `6f5774124` adds to flash attention (`fa_hvx_quant_q_f32_to_q8`, used with a Q8_0 K cache)
+    keeps its scale in f32 and multiplies by an f32 reciprocal, so the f16 overflow does not arise
+    there, and it is left as upstream wrote it;
+  - `0002`: `htp-ops.h` is unchanged, so the extension op codes stay 89 to 96, and upstream did
+    not bring back per-tensor cache tracking, so the conv ops keep their data cache maintenance;
+  - `0003` and `0004`: `htp/main.c` is unchanged;
+  - `0005`: no power mode was added upstream, so `HIGH_POWER_SAVER_UNCAPPED` keeps index 8.
+
+  The series as it was cut onto `87fc32a54` (2026-12-12):
   - `0001` is the quantizer patch below, re-cut onto upstream's reworked quantizers;
   - `0002` adds the Conv1D and ConvTranspose1D ops (`conv1d-ops.c`) and the Snake, Sin, Cos,
     HardSigmoid, HardSwish and ELU activations (`unary-ops.c`), with their op codes after
@@ -57,13 +76,48 @@ vendoring them.
     adds after BURST would take index 8 when the series moves to it, so this one (and `types.rs`)
     must then be renumbered.
 
-  The previous series' `0010` (each worker-pool job runs exactly once) is gone: upstream replaced
-  that queue in "ggml-hexagon 2.0" (`e0f884d40`, 2026-11-25), whose workers all take part in every
-  job, so none can fall behind into the next one. The previous skels were built from upstream
-  `e95426f16` with eleven patches.
-- Host contract: every op's `kernel_params` come from the host, and every layout changed with the
-  refresh: the op codes moved (upstream inserted `RMS_NORM_MUL_GLU`, `DSV4_HC_COMB`, `SSM_SCAN`,
-  `TIMESTEP_EMBEDDING`, `MUL_MAT_NX_GLU` and `MUL_ID`, so cera's extensions now start at 89;
+  The `e95426f16` series' `0010` (each worker-pool job runs exactly once) is gone: upstream
+  replaced that queue in "ggml-hexagon 2.0" (`e0f884d40`, 2026-11-25), whose workers all take part
+  in every job, so none can fall behind into the next one. The skels before `87fc32a54` were built
+  from upstream `e95426f16` with eleven patches.
+- Host contract, `87fc32a54` to `1c67757a4`: the `htp_iface` IDL, the batch protocol of
+  `htp/main.c` and the op codes are unchanged; five things in what the host sends changed, and the
+  host follows them (`matmul_params.rs`, `params.rs`):
+  - `htp_mm_kernel_params` has a new byte, `norm_glu_op` (offset 125, in what was padding after
+    `vtcm_wtype`): the GLU of an `RMS_NORM_MUL_GLU` fused ahead of a matmul, whose gate is input
+    `norm_w_idx + 1`. cera does not emit that fusion and sends 0;
+  - the HVX matmul kernels read Q4_0, IQ4_NL, IQ4_XS and Q8_0 tiles unpadded in VTCM when K is a
+    multiple of 64 (`htp_mm_hvx_use_packed_tiles`), so the HVX layouts, and the `aligned_tile_size`
+    the HVX solvers report, use the tile size instead of the padded one (Q4_0 576 bytes instead of
+    640, Q8_0 1088 instead of 1152). The DSP builds its HVX layout from the same rule; the HMX
+    kernels keep the padded tiles. Upstream's tie-break between two weight types of a fused
+    `MUL_MAT_NX` whose padded strips are equally wide now prefers the one whose HVX strip is wider,
+    and the host follows;
+  - the HVX matmuls take a fused RMS norm (`norm_w_idx`; not routed, K a multiple of 64), so a
+    norm-fused `MUL_MAT` or `MUL_MAT_NX` that the HMX does not fit is solved for the HVX instead of
+    refused (cera fuses the norm only into the HMX `MUL_MAT_NX_GLU`, so this reaches the golden
+    cases, not a model). The norm weight's VTCM is sized from its length, so a weight shorter than
+    the activation (a grouped norm) takes only its own length;
+  - `init_fastdiv_values(0)` returns `{0, 0}`, and a matmul broadcast ratio below one (a routed
+    matmul with fewer tokens than experts) is taken as 1, which gives the divider of 1 the host
+    sent before;
+  - `htp_ssm_conv_kernel_params` gains three floats at the end (the epsilon and Q and K scales of
+    an L2 norm fused into the token-major SSM_CONV) and two flags, and the token-major kernel now
+    writes its state output only when `HTP_SSM_CONV_FLAG_HAS_DST_STATE` says so. cera runs the
+    channel-major layout with one output, whose solver did not change (upstream's changes to the
+    kernel are in the token-major path), so it sends zeros there as before.
+
+  The golden files (`testdata/*_golden.txt`) were regenerated from the patched `1c67757a4` tree:
+  only `matmul`, `matmul_id`, `mmnx` and `mmnx_norm` changed in their words (the tile size and
+  VTCM size of the HVX cases, and 414 `mmnx_norm` cases that were refused and now solve on the
+  HVX), plus three zero words on every `ssm_conv` case; the other files changed only in their
+  header. The model op-sequence goldens changed only in the `aligned_tile_size` and `vtcm_size`
+  words of the HVX `MulMat`, `MulMatId` and `MulMatNx` params: with the kernel params removed, the
+  op text of all 23 pinned graphs is byte for byte what it was, and the plan digests are unchanged.
+- Host contract, `e95426f16` to `87fc32a54`: every op's `kernel_params` come from the host, and
+  every layout changed with that refresh: the op codes moved (upstream inserted
+  `RMS_NORM_MUL_GLU`, `DSV4_HC_COMB`, `SSM_SCAN`, `TIMESTEP_EMBEDDING`, `MUL_MAT_NX_GLU` and
+  `MUL_ID`, so cera's extensions now start at 89;
   `HtpOpCode` is regenerated from `htp-ops.h`), the batch response carries ten trace counts, the
   solvers size their work by HVX contexts (`n_hvx`, from the DSP's hardware info, as upstream's
   host does) instead of threads, and the usable VTCM is the reported size less 128 bytes, rounded
@@ -108,6 +162,8 @@ vendoring them.
     refused by the row-sum and row-gather layouts, where the C divides by the count;
   - the matmul builders (the routed one included) refuse an empty extent instead of solving a
     zero-sized matmul;
+  - the `RMS_NORM_MUL_GLU` fused ahead of a matmul (`norm_glu_op`) is not ported: cera does not
+    emit it, so the host sends 0 and its HVX layouts carry no gate staging;
   - an elementwise (binary, unary, GLU) operand whose extent from first to last byte exceeds the
     `u32` size of a registered descriptor is refused; the C holds sizes in 32 bits and would plan
     on wrapped, smaller ones;
@@ -150,17 +206,18 @@ vendoring them.
   on four models (including a 1,300-token context), and decode replays stay bit-identical.
   v73, v75 and v81 are the same C code rebuilt and have not been run on hardware; v79 (Galaxy S25
   Ultra) and v85 (an SM8975, below) have.
-  Upstream `87fc32a54` still computes the scale and its reciprocal in f16, and has since added
-  quantizers for F16 activations (tiled Q8_0, Q8_1 and the Q2_K `sums16` path) and an F16 row
-  quantizer. The re-cut `0001` puts all of them on the same rule (an F16 input is widened to f32
-  first), and the Q8_1 offset term now uses the rounded scales the int8 values were built against.
-  Without it the refreshed v85 skel was visibly wrong on the HVX path: LFM3-1.7B Q4_0 full-logit
+  Upstream `87fc32a54` (like `1c67757a4`) still computes the scale and its reciprocal in f16, and
+  had by then added quantizers for F16 activations (tiled Q8_0, Q8_1 and the Q2_K `sums16` path)
+  and an F16 row quantizer. The re-cut `0001` puts all of them on the same rule (an F16 input is
+  widened to f32 first), and the Q8_1 offset term now uses the rounded scales the int8 values were
+  built against.
+  Without it the `87fc32a54` v85 skel was visibly wrong on the HVX path: LFM3-1.7B Q4_0 full-logit
   cosine against the CPU fell to 0.865 for a one-token prompt and 0.945 for a five-token prompt
   (the previous skels: 0.9976 and 0.9997), and greedy text left the CPU's from the second sentence
   of a 96-token answer. With it the cosines are 0.9973 and 0.9996 (0.99952 at 90 prompt tokens,
   where the HMX path dominates and the previous skels gave 0.99954), and the 96-token greedy answer
   is byte for byte the previous skels' (both leave the CPU's at the same word, in the fourth
-  sentence). `hexagon_logit_parity` on the refreshed v85 skel with LFM3-1.7B Q4_0: 10 prompt
+  sentence). `hexagon_logit_parity` on the `87fc32a54` v85 skel with LFM3-1.7B Q4_0: 10 prompt
   tokens and 24 decode steps at cosine min 0.9993 and mean 0.9997, the argmax agreeing on 25 of
   25; 1,300 prompt tokens and 12 steps at min 0.9964 and mean 0.9985, agreeing on 12 of 13. The
   next-token logits after that 1,300-token prefill are at cosine 0.99975 to the CPU's (the
@@ -195,17 +252,17 @@ vendoring them.
   that sends these ops yet, so those device tests are their only numeric coverage; the same tests
   pin the Q8_0 row quantizer's NaN and infinity contract and a Q4_1 matmul over activations with
   block maxima down to 3e-4 (cosine 0.99999), which the quantizer patch fixed earlier.
-  On `87fc32a54` the two conv ops read their operands and write their result through the data
-  cache while every other op moves tensors by DMA (upstream dropped the per-tensor cache tracking
-  the previous base had), so each conv op cleans and invalidates the whole data cache before and
-  after its work. The refreshed v85 skel passes the same device tests on the SM8975 below: conv
-  within 1.3e-7, alpha 0 exact, the six activations within 4e-7 on rows ending in a partial
-  vector, unary views with gaps between planes exact (neg) or within 6e-8 (sin), Q8_0 SetRows
-  within 0.579% of a block's maximum, its NaN and infinity contract, Q4_1 matmuls with small
-  activation blocks at cosine 0.99999 and partial row tiles at 0.99999. In the first pass two of
-  these test processes aborted part way (the activations and the partial-tile matmul) while
-  another NPU client was running on the board; ten further runs of both passed, and the cause was
-  not identified.
+  Since `87fc32a54` (and still on `1c67757a4`) the two conv ops read their operands and write their
+  result through the data cache while every other op moves tensors by DMA (upstream dropped the
+  per-tensor cache tracking `e95426f16` had), so each conv op cleans and invalidates the whole
+  data cache before and after its work. The `87fc32a54` v85 skel passed the same device tests on
+  the SM8975 below: conv within 1.3e-7, alpha 0 exact, the six activations within 4e-7 on rows
+  ending in a partial vector, unary views with gaps between planes exact (neg) or within 6e-8
+  (sin), Q8_0 SetRows within 0.579% of a block's maximum, its NaN and infinity contract, Q4_1
+  matmuls with small activation blocks at cosine 0.99999 and partial row tiles at 0.99999. In the
+  first pass two of these test processes aborted part way (the activations and the partial-tile
+  matmul) while another NPU client was running on the board; ten further runs of both passed, and
+  the cause was not identified.
   The previous v85 skel had run on the SM8975 (Android 17, `DSP architecture V85`): the same 14 device tests
   pass with the same numbers as on the v79 (conv within 1.2e-7, alpha 0 exact, Q8_0 SetRows within
   0.58% of a block's maximum, Q4_1 and partial-tile matmuls at cosine 0.99999), and against the
@@ -224,22 +281,30 @@ vendoring them.
   the v0.7 image has no v85 mapping, so v85 alone is built with v0.8 (ELF `e_flags` 0x85, as the
   v81 file's is 0x81) while v73 to v81 stay on v0.7. The data segments of
   these skels are 4 KB aligned (`p_align = 0x1000`), the DSP loader's own requirement; Android's
-  16 KB page rule applies to the app's `.so` files, not to these embedded blobs.
+  16 KB page rule applies to the app's `.so` files, not to these embedded blobs. The `1c67757a4`
+  skels were built the same way, in the images' `linux/amd64` form under emulation on an arm64
+  Mac: each target compiled all 44 objects with no compiler warning.
+- Device status of the `1c67757a4` skels: built and checked on the host only (the goldens above,
+  `finalize.py --check`, ELF `e_flags` 0x73 to 0x85, `p_align` 0x1000, `NEEDED` `libc.so` and
+  `libgcc.so`). No device has run them yet; every device number in this file is from the
+  `87fc32a54` skels or earlier. The packed-tile HVX kernels are new DSP code on every decode
+  step (Q4_0 and Q8_0 weights with K a multiple of 64), so the checks under Rebuilding below,
+  against the `87fc32a54` skels, are what has to pass before these ship.
 - License of the compiled sources: MIT (llama.cpp). Toolchain output
   is not SDK redistribution.
 
 ## Integrity (md5)
 
-- v73: d897770e66c7a71e292e41cf69ed3be5
-- v75: a47b161b8d31f046845f438a9673ad12
-- v79: 144c8527fe94334194a903be3737f2a1
-- v81: a9202f0f332dd76088f4955cc488a721
-- v85: 7308534b622071c0eba3422d63d3fae9
+- v73: 3ec3e856de5eece9959780eae0441249
+- v75: 281140fdd1286e20734b33e1b3e2fdff
+- v79: 2ae850bf8bee54266001cc35d548957a
+- v81: fdb75a6e398bcd182bc572668cf4fc32
+- v85: 1bad0641b15651ea783abc72f14896e2
 
 These are the md5s of the shipped, renamed files. The unrenamed build outputs were
-v73 1bfe9df089dd3359d4a4ea4acfe636f2, v75 81b59c9aa953f8605e749c73faf7dbaf,
-v79 3833306e63203718dcbc2c3f74d84bca, v81 ab1606ee59e15585728f72f766cfcb85 and
-v85 eddd007dd54e9f89fe3cf33ec23cf657 (0 compiler warnings on each).
+v73 aca0d2d237f6a7469d0a3504382203c1, v75 7abaaef98d2ae84b10bb99113e531108,
+v79 93a134c13e41d4a61d0a02a8a66dae81, v81 70f47fcea477d48827daea40dda4d1bd and
+v85 02d6dd1cdd8fc53b3583338935cf1b06 (0 compiler warnings on each).
 `scripts/hexagon-skels/finalize.py --check <skel>` verifies a file's SWIV CRC and lists the
 SONAME inside.
 
@@ -272,9 +337,9 @@ sessions need more than these two patches; those two other changes are not in th
 ## Rebuilding
 
 ```bash
-# in a llama.cpp checkout of upstream 87fc32a54 with the series from patches/ applied
+# in a llama.cpp checkout of upstream 1c67757a4 with the series from patches/ applied
 # (CERA is this repository's root):
-git checkout 87fc32a54
+git checkout 1c67757a4
 for p in "$CERA"/cera-hexagon-skels/skels/patches/*.patch; do git apply "$p"; done
 # Docker toolchain image
 # ghcr.io/snapdragon-toolchain/arm64-android:v0.7 (Hexagon SDK 6.6.0.0, Tools 19.0.07):
