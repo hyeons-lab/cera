@@ -172,13 +172,30 @@ class TestFormatReviewComment(unittest.TestCase):
         self.assertIn("## 🪐 Antigravity Code Review", body)
         self.assertIn("[`1234567`](https://github.com/hyeons-lab/cera/commit/1234567890abcdef)", body)
         self.assertIn("high effort", body)
-        self.assertIn("Gemini 4 Hydrogen", body)
+        self.assertIn("Gemini Helium", body)
         self.assertIn("12:00:00 UTC", body)
         self.assertIn("05:00:00 AM PDT", body)
         self.assertIn("### 1. Summary\nVerified.", body)
 
     def test_format_model_label_versions(self):
+        self.assertEqual(formatter.format_model_label("gemini-helium"), "Gemini Helium")
         self.assertEqual(formatter.format_model_label("gemini-4-hydrogen"), "Gemini 4 Hydrogen")
+        self.assertEqual(formatter.format_model_label("gemini"), "gemini")
+        self.assertEqual(formatter.format_model_label(" gemini "), "gemini")
+        self.assertEqual(formatter.format_model_label("   "), "Gemini")
+
+    def test_format_model_label_ignores_empty_parts(self):
+        self.assertEqual(formatter.format_model_label("gemini-"), "gemini-")
+        self.assertEqual(formatter.format_model_label("-gemini"), "-gemini")
+        self.assertEqual(formatter.format_model_label("-"), "-")
+        self.assertEqual(formatter.format_model_label("gemini--helium"), "Gemini Helium")
+        self.assertEqual(formatter.format_model_label(" gemini-helium "), "Gemini Helium")
+
+    def test_resolve_model_falls_back_when_unset_or_blank(self):
+        self.assertEqual(formatter.resolve_model(""), formatter.DEFAULT_MODEL)
+        self.assertEqual(formatter.resolve_model("   "), formatter.DEFAULT_MODEL)
+        self.assertEqual(formatter.resolve_model(" gemini-4-hydrogen "), "gemini-4-hydrogen")
+        self.assertEqual(formatter.DEFAULT_MODEL, "gemini-helium")
         self.assertEqual(formatter.format_model_label("gemini-3.8-flash"), "Gemini 3.8 Flash")
         self.assertEqual(formatter.format_model_label(""), "Gemini")
 
