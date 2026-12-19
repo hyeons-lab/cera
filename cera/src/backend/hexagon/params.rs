@@ -3933,6 +3933,32 @@ mod tests {
                 build_ssm_conv_token_kernel_params(&state, &weight, &row, &row, None, 6, 8 << 20)
                     .unwrap();
             assert_eq!(without[7] as u32, SSM_CONV_FLAG_TOKEN_MAJOR);
+            // a hostile channel count is refused, not sized with wrapped `u32` math
+            for d_inner in [u32::MAX, u32::MAX - 31, 1 << 31] {
+                let wide = |ne: [u32; 4], nb1: u32| CopyTensor {
+                    dtype: f32t,
+                    ne,
+                    nb: [4, nb1, 0, 0],
+                };
+                let state = wide([d_conv - 1, d_inner, 1, 1], (d_conv - 1) * 4);
+                let weight = wide([d_conv, d_inner, 1, 1], d_conv * 4);
+                let row = wide([d_inner, 1, 1, 1], 0);
+                for threads in [1, 6] {
+                    assert!(
+                        build_ssm_conv_token_kernel_params(
+                            &state,
+                            &weight,
+                            &row,
+                            &row,
+                            None,
+                            threads,
+                            8 << 20
+                        )
+                        .is_none(),
+                        "d_inner {d_inner} on {threads} threads"
+                    );
+                }
+            }
             // a state output one channel short is refused
             let short = t([(d_conv - 1) * (d_inner - 1), 1, 1, 1]);
             assert!(
