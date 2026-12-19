@@ -2274,6 +2274,28 @@ fn lfm3_decode_template_replays_like_fresh_emission() {
     }
 }
 
+/// A hidden-state dump run (`CERA_DUMP_ACT`) issues the unfused FFN, so the dump sees the
+/// same graph as the ops it reports on.
+#[test]
+fn a_dump_run_keeps_the_prefill_ffn_unfused() {
+    let mut model = HexagonLfmModel::from_gguf_on(backend(), lfm3_gguf(), 64).unwrap();
+    model.dump_act = true;
+    let mut state = InferenceState::from_config_capped(
+        &model.config,
+        &KvCompression::None,
+        model.config.max_seq_len,
+    )
+    .unwrap();
+    op_capture::take();
+    let tokens: Vec<u32> = (0..8).collect();
+    model
+        .try_forward_prefill_chunk(&tokens, 0, &mut state)
+        .unwrap();
+    let prefill = op_capture::take();
+    assert!(!prefill.is_empty());
+    assert_eq!(count(&prefill, "MulMatNxGlu"), 0);
+}
+
 /// A prefill chunk issues the same graph over `m` rows, with the conv window and the
 /// state write-back sized to the chunk, and the gate packed per token.
 #[test]
