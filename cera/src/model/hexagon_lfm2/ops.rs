@@ -2530,6 +2530,37 @@ impl HexagonLfmModel {
             n_t,
         )
     }
+
+    /// One decode step of a conv layer's short conv in a single op: `y` from the
+    /// `[C, d_conv - 1]` history in `state` and the new row `x`, and the history
+    /// shifted by `x` in place (`dispatch::ssm_conv_step`).
+    pub(super) fn dispatch_ssm_conv_step(
+        &self,
+        session: &mut HexagonQueueSession,
+        state: &RpcmemBuffer,
+        state_offset: usize,
+        x: &RpcmemBuffer,
+        x_offset: usize,
+        y: &RpcmemBuffer,
+        y_offset: usize,
+        d_conv: usize,
+        d_inner: usize,
+        weights_offset: usize,
+    ) -> Result<(), CeraError> {
+        dispatch::ssm_conv_step(
+            session,
+            state,
+            state_offset,
+            &self.weights_buf,
+            weights_offset,
+            x,
+            x_offset,
+            y,
+            y_offset,
+            d_conv,
+            d_inner,
+        )
+    }
 }
 
 /// The queue a pager pages for: finishing pending work is a flush plus a wait

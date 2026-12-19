@@ -422,6 +422,11 @@ struct HexagonKnobs {
     /// `CERA_HEXAGON_SSM_CONV` (default on): fused SsmConv op for short conv. Only
     /// the 3-tap kernel has a manual fallback; wider kernels (`lfm3`) ignore `=0`.
     use_ssm_conv: bool,
+    /// `CERA_HEXAGON_CONV_STEP` (default on): a conv layer's decode step is one token-major
+    /// SsmConv that also updates the state, instead of a concat, the windowed SsmConv and the
+    /// state copies. Off restores those (and, with `CERA_HEXAGON_SSM_CONV=0`, the 3-tap manual
+    /// chain, which this step needs SsmConv for).
+    use_conv_step: bool,
     /// `CERA_HEXAGON_HMX` (default on): HMX kernels for prefill.
     use_hmx: bool,
     /// `CERA_HEXAGON_DECISION_F16` (default on): a decision model's F16 matmuls run as plain F16
@@ -501,6 +506,7 @@ impl HexagonKnobs {
                 .map(|ms| (ms.saturating_mul(1_000_000)).min(i64::MAX as u64) as i64)
                 .unwrap_or(10_000_000),
             use_ssm_conv: default_on("CERA_HEXAGON_SSM_CONV"),
+            use_conv_step: default_on("CERA_HEXAGON_CONV_STEP"),
             use_hmx: default_on("CERA_HEXAGON_HMX"),
             decision_f16: default_on("CERA_HEXAGON_DECISION_F16"),
             f16_tiled: default_on("CERA_HEXAGON_F16_TILED"),
@@ -1482,6 +1488,9 @@ pub struct HexagonLfmModel {
     /// Default on; `CERA_HEXAGON_SSM_CONV=0` restores the manual
     /// Mul/Add/Cpy chain (decode only; prefill always uses SsmConv).
     use_ssm_conv: bool,
+    /// Decode a conv layer's short conv in one token-major SsmConv that also shifts the state
+    /// (`CERA_HEXAGON_CONV_STEP`, default on).
+    use_conv_step: bool,
     /// Prefer HMX (matrix unit) matmul/attention kernels for prefill chunks
     /// with M >= 5, falling back to HVX when ineligible or when the solver
     /// finds no chunking. Default on; `CERA_HEXAGON_HMX=0` forces HVX.
@@ -1914,6 +1923,7 @@ impl HexagonLfmModel {
             debug_barriers: knobs.debug_barriers,
             adpf,
             use_ssm_conv: knobs.use_ssm_conv,
+            use_conv_step: knobs.use_conv_step,
             use_hmx: knobs.use_hmx,
             dump_act: knobs.dump_act,
             decode_ops_cap: knobs.decode_ops,
