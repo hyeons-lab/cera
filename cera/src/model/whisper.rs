@@ -2341,7 +2341,8 @@ impl WhisperModel {
                     {
                         return Err(anyhow::anyhow!("transcription cancelled"));
                     }
-                    tracing::warn!(
+                    // stderr too: an Android app installs no `tracing` subscriber
+                    crate::backend::hexagon::hexagon_warn!(
                         "Hexagon Whisper transcription failed: {e}; falling back to CPU"
                     );
                 }
