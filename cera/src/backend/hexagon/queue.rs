@@ -55,7 +55,8 @@ const PREDICT_NAP_US: u64 = 25;
 /// Linux's default slack is 50 microseconds, by which each of the wait's sleeps may overshoot, and a
 /// decode step's response then sat unread on the host (a v85 phone, LFM3: host time between a step's
 /// response and the next batch 164 microseconds with the default slack, 112 with 1). `off` (or `0`)
-/// leaves the thread's slack alone.
+/// leaves the thread's slack alone. A slack is capped at `u32::MAX` (about 4.3 s), the most
+/// `PR_SET_TIMERSLACK` takes on a 32-bit target.
 pub const TIMER_SLACK_ENV: &str = "CERA_HEXAGON_TIMERSLACK_NS";
 
 /// The slack named by `value` (see [`TIMER_SLACK_ENV`]); `None` leaves the thread's own.
@@ -65,9 +66,11 @@ fn parse_timer_slack(value: Option<&str>) -> Option<u64> {
         Some(v) if v.eq_ignore_ascii_case("off") => None,
         Some(v) => match v.parse::<u64>() {
             Ok(0) => None,
-            Ok(ns) => Some(ns),
+            Ok(ns) => Some(ns.min(u64::from(u32::MAX))),
             Err(_) => {
-                tracing::warn!("{TIMER_SLACK_ENV}={v:?} is not a slack in nanoseconds; using 1");
+                super::hexagon_warn!(
+                    "{TIMER_SLACK_ENV}={v:?} is not a slack in nanoseconds; using 1"
+                );
                 Some(1)
             }
         },
@@ -114,10 +117,31 @@ fn predict_next(est: Option<u64>, slept: Option<u64>, naps: u32, took: u64) -> u
     }
 }
 
-/// `CERA_HEXAGON_DECODE_WAIT=predict`, read once.
+/// The variable that turns the predicted wait on (`predict`; see [`TIMER_SLACK_ENV`]).
+const DECODE_WAIT_ENV: &str = "CERA_HEXAGON_DECODE_WAIT";
+
+/// Whether `value` (see [`DECODE_WAIT_ENV`]) asks for the predicted wait. Unset, empty, `0`,
+/// `off` and `false` leave it off quietly; any other value is warned about and leaves it off.
+fn parse_predict_wait(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some("predict") => true,
+        None | Some("" | "0") => false,
+        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        Some(v) => {
+            super::hexagon_warn!("{DECODE_WAIT_ENV}={v:?} is not `predict`; waiting as usual");
+            false
+        }
+    }
+}
+
+/// [`DECODE_WAIT_ENV`], read once. Host tests run on the fake driver and keep the default,
+/// whatever the shell sets ([`HexagonQueueSession::set_predict_wait`] turns it on for one).
 fn predict_wait_enabled() -> bool {
+    if cfg!(test) {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("CERA_HEXAGON_DECODE_WAIT").as_deref() == Ok("predict"))
+    *ON.get_or_init(|| parse_predict_wait(std::env::var(DECODE_WAIT_ENV).ok().as_deref()))
 }
 
 fn profile_enabled() -> bool {
@@ -2202,6 +2226,33 @@ mod tests {
             "0 is the default slack, not none"
         );
         assert_eq!(parse_timer_slack(Some("-1")), Some(1), "unreadable");
+        // capped at what a 32-bit `c_ulong` holds, never wrapped to 0 (the process default)
+        assert_eq!(
+            parse_timer_slack(Some("4294967296")),
+            Some(u64::from(u32::MAX))
+        );
+        assert_eq!(
+            parse_timer_slack(Some(&u64::MAX.to_string())),
+            Some(u64::from(u32::MAX))
+        );
+    }
+
+    #[test]
+    fn only_predict_turns_the_predicted_wait_on() {
+        assert!(parse_predict_wait(Some("predict")));
+        assert!(parse_predict_wait(Some(" predict ")));
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("off"),
+            Some("False"),
+            Some("predcit"),
+        ] {
+            assert!(!parse_predict_wait(off), "{off:?}");
+        }
+        // the shell's value never reaches a host test's session
+        assert!(!predict_wait_enabled());
     }
 
     #[test]
