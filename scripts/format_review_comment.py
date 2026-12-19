@@ -185,9 +185,10 @@ def get_formatted_timestamps(now_utc: datetime.datetime | None = None) -> str:
 
 
 def format_model_label(model: str) -> str:
-    """`gemini-4-hydrogen` reads as `Gemini 4 Hydrogen`; unknown shapes pass through."""
+    """`gemini-helium` reads as `Gemini Helium`, `gemini-4-hydrogen` as `Gemini 4 Hydrogen`; a
+    name with no dash passes through."""
     parts = (model or "").strip().split("-")
-    if len(parts) < 3:
+    if len(parts) < 2:
         return model or "Gemini"
     return " ".join(p if p[:1].isdigit() else p.capitalize() for p in parts)
 
@@ -198,7 +199,7 @@ def build_comment_body(
     repo: str,
     head_sha: str,
     now_utc: datetime.datetime | None = None,
-    model: str = "gemini-4-hydrogen",
+    model: str = "gemini-helium",
 ) -> str:
     review_text = review_text.strip()
 
@@ -332,7 +333,7 @@ def main() -> None:
     effort = os.environ.get("EFFORT_LEVEL", "high") or "high"
     repo = os.environ.get("GITHUB_REPOSITORY", "hyeons-lab/cera") or "hyeons-lab/cera"
     head_sha = resolve_head_sha(os.environ.get("HEAD_SHA", "").strip())
-    model = os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen") or "gemini-4-hydrogen"
+    model = os.environ.get("GEMINI_MODEL", "gemini-helium") or "gemini-helium"
 
     final_body = build_comment_body(review_text, effort, repo, head_sha, model=model)
 
