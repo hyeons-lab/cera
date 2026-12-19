@@ -910,14 +910,16 @@ pub fn build_ssm_conv_token_kernel_params(
     // 32-channel chunks spread over the workers, one 64-channel-aligned tile per worker
     let total_chunks = d_inner.div_ceil(32);
     let n_hvx = n_threads.min(total_chunks).max(1);
-    let d_inner_per_hvx = total_chunks.div_ceil(n_hvx) * 32;
-    let mut d_inner_tile = hex_round_up(d_inner_per_hvx, 64);
+    // Checked, like the layout below: a hostile channel count must be refused, never sized with
+    // wrapped arithmetic into a layout that looks as if it fits.
+    let d_inner_per_hvx = total_chunks.div_ceil(n_hvx).checked_mul(32)?;
+    let mut d_inner_tile = d_inner_per_hvx.checked_next_multiple_of(64)?;
     let mut n_t_tile = n_t.min(64);
     // htp_ssm_conv_token_vtcm_layout_build
     let layout_total = |n_t_tile: u32, d_inner_tile: u32| -> u64 {
-        let r = |n: u64| u64::from(hex_round_up(n as u32, 128));
-        let w_stride = u64::from(hex_round_up(d_inner_per_hvx, 64));
-        let c_stride = u64::from(hex_round_up(d_inner_tile, 64));
+        let r = |n: u64| n.next_multiple_of(128);
+        let w_stride = u64::from(d_inner_per_hvx).next_multiple_of(64);
+        let c_stride = u64::from(d_inner_tile).next_multiple_of(64);
         let (d_conv, taps, n_t_tile) = (u64::from(d_conv), u64::from(taps), u64::from(n_t_tile));
         let src1_raw = r(w_stride * d_conv * 4) + 128;
         let src1_t = r(d_conv * w_stride * 4);
@@ -3697,6 +3699,32 @@ mod tests {
                 build_ssm_conv_token_kernel_params(&state, &weight, &row, &row, None, 6, 8 << 20)
                     .unwrap();
             assert_eq!(without[7] as u32, SSM_CONV_FLAG_TOKEN_MAJOR);
+            // a hostile channel count is refused, not sized with wrapped `u32` math
+            for d_inner in [u32::MAX, u32::MAX - 31, 1 << 31] {
+                let wide = |ne: [u32; 4], nb1: u32| CopyTensor {
+                    dtype: f32t,
+                    ne,
+                    nb: [4, nb1, 0, 0],
+                };
+                let state = wide([d_conv - 1, d_inner, 1, 1], (d_conv - 1) * 4);
+                let weight = wide([d_conv, d_inner, 1, 1], d_conv * 4);
+                let row = wide([d_inner, 1, 1, 1], 0);
+                for threads in [1, 6] {
+                    assert!(
+                        build_ssm_conv_token_kernel_params(
+                            &state,
+                            &weight,
+                            &row,
+                            &row,
+                            None,
+                            threads,
+                            8 << 20
+                        )
+                        .is_none(),
+                        "d_inner {d_inner} on {threads} threads"
+                    );
+                }
+            }
             // a state output one channel short is refused
             let short = t([(d_conv - 1) * (d_inner - 1), 1, 1, 1]);
             assert!(
