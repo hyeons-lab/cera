@@ -1,0 +1,40 @@
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+index 40ae198a1..1a744a6fc 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -222,6 +222,10 @@ enum htp_power_mode {
+     HTP_POWER_MODE_HIGH_PERFORMANCE           = 5,
+     HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE = 6,
+     HTP_POWER_MODE_BURST                      = 7,
++    // HIGH_POWER_SAVER's floors and targets with every ceiling at the maximum. Alone, a session
++    // rests at the saver's corners; another session on the same DSP that votes higher (BURST) is
++    // not held to this one's ceilings, which the capped saver modes impose on every session.
++    HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED  = 8,
+ 
+     HTP_POWER_MODE_COUNT
+ };
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index b9f36f66f..199ce274a 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -443,6 +443,20 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
+         .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_MAX,
+         .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
+     },
++    [HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED] = {
++        .dcvs_enable        = TRUE,
++        .bus_min_corner     = HAP_DCVS_VCORNER_SVS_PLUS,
++        .bus_max_corner     = HAP_DCVS_VCORNER_MAX,
++        .bus_target_corner  = HAP_DCVS_VCORNER_NOM,
++        .core_min_corner    = HAP_DCVS_VCORNER_SVS_PLUS,
++        .core_max_corner    = HAP_DCVS_VCORNER_MAX,
++        .core_target_corner = HAP_DCVS_VCORNER_NOM,
++        .sleep_disable      = TRUE,
++        .hmx_min_corner     = HAP_DCVS_EXP_VCORNER_SVS_L2,
++        .hmx_max_corner     = HAP_DCVS_EXP_VCORNER_MAX,
++        .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_SVS_L2,
++        .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
++    },
+ };
+ 
+ #undef HTP_POWER_PROFILE_ENTRY
