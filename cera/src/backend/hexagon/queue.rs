@@ -1062,6 +1062,15 @@ impl HexagonQueueSession {
         self.flush_with(true)
     }
 
+    /// Flush the batch built so far the way a capped auto-flush does: without waiting for the
+    /// DSP's answer when the session is pipelined ([`Self::set_pipelined`]), waiting otherwise.
+    /// For a model loop that bounds its batch by [`Self::pending_bytes`]; like
+    /// [`Self::end_group`], it must only run where no later op reuses a tensor index
+    /// registered before it.
+    pub(crate) fn flush_capped(&mut self) -> Result<(), CeraError> {
+        self.flush_with(!self.pipelined)
+    }
+
     /// Let the capped auto-flushes of this session (the ones `enqueue_op` and `end_group`
     /// make when a cap is reached) write their batch and carry on without waiting for the
     /// DSP's response, so the host builds the next batch while the DSP runs the last: the

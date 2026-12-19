@@ -1021,13 +1021,34 @@ fn test_batch_tensor_cap_knob() {
     assert_eq!(cap(Some("many")), None, "unparsable runs uncapped");
 }
 
+/// The encoder and head passes cap only a pass the small-M ops cap applies to, unless the knob
+/// names a cap (or `0`, none) for every pass. An unparsable value keeps that default.
+#[test]
+fn test_encoder_batch_tensor_cap_knob() {
+    let cap = |v: Option<&str>, small_m: bool| {
+        let k = match v {
+            Some(v) => knobs(&[("CERA_HEXAGON_BATCH_TENSORS", v)]),
+            None => knobs(&[]),
+        };
+        k.encoder_batch_tensors.for_pass(small_m)
+    };
+    assert_eq!(cap(None, true), Some(ENCODER_MAX_TENSORS_PER_FLUSH));
+    assert_eq!(cap(None, false), None);
+    assert_eq!(cap(Some("0"), true), None);
+    assert_eq!(cap(Some("0"), false), None);
+    assert_eq!(cap(Some(" 24 "), true), Some(24));
+    assert_eq!(cap(Some(" 24 "), false), Some(24));
+    assert_eq!(cap(Some("many"), true), Some(ENCODER_MAX_TENSORS_PER_FLUSH));
+    assert_eq!(cap(Some("many"), false), None);
+}
+
 /// One boolean rule per knob kind: opt-in on for `1`/`true` only, default-on
 /// off for `0`/`false` only; an unrecognized value keeps the default.
 #[test]
 fn test_knob_boolean_rule() {
     let d = knobs(&[]);
     assert!(!d.cpu_rope && !d.debug_barriers && !d.dump_act && !d.kv_q8);
-    assert!(d.use_ssm_conv && d.use_hmx && d.decision_f16);
+    assert!(d.use_ssm_conv && d.use_hmx && d.decision_f16 && d.f16_tiled);
     assert_eq!(d.adpf_target_nanos, 10_000_000);
     assert_eq!(d.arch_override, None);
     assert_eq!(d.kv_dtype(), HtpDataType::F16);
@@ -1055,8 +1076,12 @@ fn test_knob_boolean_rule() {
             ("CERA_HEXAGON_SSM_CONV", off),
             ("CERA_HEXAGON_HMX", off),
             ("CERA_HEXAGON_DECISION_F16", off),
+            ("CERA_HEXAGON_F16_TILED", off),
         ]);
-        assert!(!k.use_ssm_conv && !k.use_hmx && !k.decision_f16, "{off:?}");
+        assert!(
+            !k.use_ssm_conv && !k.use_hmx && !k.decision_f16 && !k.f16_tiled,
+            "{off:?}"
+        );
     }
     // Default-on knobs stay on for anything else.
     for keep in ["1", "true", "", "off", "no"] {
@@ -1064,8 +1089,12 @@ fn test_knob_boolean_rule() {
             ("CERA_HEXAGON_SSM_CONV", keep),
             ("CERA_HEXAGON_HMX", keep),
             ("CERA_HEXAGON_DECISION_F16", keep),
+            ("CERA_HEXAGON_F16_TILED", keep),
         ]);
-        assert!(k.use_ssm_conv && k.use_hmx && k.decision_f16, "{keep:?}");
+        assert!(
+            k.use_ssm_conv && k.use_hmx && k.decision_f16 && k.f16_tiled,
+            "{keep:?}"
+        );
     }
 }
 

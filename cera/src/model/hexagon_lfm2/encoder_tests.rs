@@ -367,6 +367,59 @@ fn encoder_spec(n_layers: usize) -> fx::Spec {
     s
 }
 
+/// A long pass (more rows than one chunk) runs layer-outer and, with no tensor cap, would
+/// queue every chunk of every layer in one batch. With the staging buffer pretended small it
+/// still runs, in several batches, each flushed at a layer boundary once half the buffer is
+/// used.
+#[test]
+fn a_long_pass_flushes_at_layer_boundaries_before_the_staging_buffer_fills() {
+    let rows = 2 * PREFILL_MAX_ROWS + 3;
+    let mut spec = fx::spec_with(
+        |p| {
+            (0..8)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        p.conv()
+                    } else {
+                        p.attention(fx::Extras::default())
+                    }
+                })
+                .collect()
+        },
+        false,
+        rows + 8,
+        crate::tensor::DType::Q4_0,
+    );
+    spec.config.is_causal = false;
+    let model = {
+        let _fds = fx::DistinctFdsGuard::set(true);
+        fx::build(spec)
+    };
+    model
+        .device
+        .lock()
+        .unwrap()
+        .queue_session_mut()
+        .set_staging_capacity_for_test(Some(LONG_PASS_TEST_STAGING));
+    let mut state = text_state(&model);
+    let tokens: Vec<u32> = (0..rows).map(|i| (i % fx::VOCAB) as u32).collect();
+    op_capture::take();
+    let out = model
+        .encode_rows(EncoderInput::Tokens(&tokens), None, &mut state)
+        .expect("a long pass flushes before the staging buffer fills");
+    assert_eq!(out.len(), rows * HS);
+    let batches = op_capture::take();
+    assert!(
+        batches.len() > 2,
+        "expected several batches, got {}",
+        batches.len()
+    );
+}
+
+/// Small enough that the whole long pass above cannot fit one batch, large enough for half of
+/// it plus one layer of every chunk.
+const LONG_PASS_TEST_STAGING: usize = 160 * 1024;
+
 /// A non-causal conv/attention model on the fake device, one fd per buffer so
 /// the interpreter can tell them apart.
 fn build_encoder(n_layers: usize) -> HexagonLfmModel {

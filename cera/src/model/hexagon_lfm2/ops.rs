@@ -1368,9 +1368,10 @@ impl HexagonLfmModel {
         // the dim-1 stride differs: HVX walks N rows of K tiles while HMX
         // addresses N-tile starts as `nc * nb[1]`, so HMX needs the
         // tiled row size (`ggml_hexagon_tiled_row_size`).
-        let hmx_kparams = if self.use_hmx && mm_is_hmx_eligible(wtype, ne0, ne1, n_rows) {
-            build_hmx_mm_kernel_params(
+        let hmx_kparams = if self.use_hmx && mm_is_hmx_eligible_for(wtype, true, ne0, ne1, n_rows) {
+            build_hmx_mm_kernel_params_for(
                 wtype,
+                true,
                 ne0,
                 ne1,
                 n_rows,
@@ -1380,6 +1381,13 @@ impl HexagonLfmModel {
         } else {
             None
         };
+        // A tiled F16 weight is planned only where every chunk takes the HMX
+        // (`f16_matmul_plans_exist`; the encoder pads chunks to `HMX_MM_MIN_NROWS`), so the
+        // HVX row kernel below never sees one.
+        debug_assert!(
+            wtype != HtpDataType::F16 || hmx_kparams.is_some(),
+            "tiled F16 weight on the HVX path ({n_rows} rows)"
+        );
         let tiled_row_bytes = (ne0 / 32) * w.tile_size;
         let w_nb1 = if hmx_kparams.is_some() {
             mm_hmx_nb1(wtype, ne0)
@@ -1495,14 +1503,21 @@ impl HexagonLfmModel {
         let pad32 = |d: usize| d.div_ceil(32) * 32;
         let wtype = w0.wire_dtype;
         let k = w0.in_dim;
-        let hmx0 = self.use_hmx && mm_is_hmx_eligible(wtype, pad32(k), pad32(w0.out_dim), n_rows);
+        let hmx0 = self.use_hmx
+            && mm_is_hmx_eligible_for(wtype, true, pad32(k), pad32(w0.out_dim), n_rows);
+        // As in `dispatch_mul_mat_m`: tiled F16 weights are planned only where the HMX runs them.
+        debug_assert!(
+            !(wtype == HtpDataType::F16 && w0.is_tiled()) || hmx0,
+            "tiled F16 weights on the HVX path ({n_rows} rows)"
+        );
         let fusable = (2..=4).contains(&n)
             && out_offsets.len() == n
             && !w0.is_plain_f16() // plain F16 weights have no fused kernel
-            && ws.iter().all(|w| w.in_dim == k && w.wire_dtype == wtype)
+            && ws.iter().all(|w| w.in_dim == k && w.wire_dtype == wtype && w.is_tiled())
             && ws.iter().all(|w| w.out_dim <= w0.out_dim)
             && ws.iter().all(|w| {
-                (self.use_hmx && mm_is_hmx_eligible(wtype, pad32(k), pad32(w.out_dim), n_rows))
+                (self.use_hmx
+                    && mm_is_hmx_eligible_for(wtype, true, pad32(k), pad32(w.out_dim), n_rows))
                     == hmx0
             });
         if !fusable {
