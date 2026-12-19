@@ -1643,9 +1643,11 @@ impl HexagonLfmModel {
     ) -> Result<bool, CeraError> {
         let (k, n0, wtype) = (gate.in_dim, gate.out_dim, gate.wire_dtype);
         // F16 weights (plain, or tiled for an encoder) keep the separate matmuls: the fused
-        // kernel has no oracle or device check for F16 yet.
+        // kernel has no oracle or device check for F16 yet. It reads both weights as tiles.
         if !self.use_hmx
             || wtype == HtpDataType::F16
+            || !gate.is_tiled()
+            || !up.is_tiled()
             || up.wire_dtype != wtype
             || up.in_dim != k
             || up.out_dim != n0
