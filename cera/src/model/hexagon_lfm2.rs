@@ -1300,6 +1300,80 @@ fn chunked_all_logits(
     Ok(all)
 }
 
+/// One chunk of the last verify forward kept by [`ConvRewind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConvRewindChunk {
+    /// Position of the chunk's first row.
+    start_pos: usize,
+    /// Rows in the chunk.
+    rows: usize,
+}
+
+/// What lets speculative verification rewind the short-conv state.
+///
+/// The conv state lives in `kv_state_buf` and every forward advances it in
+/// place, so once a verify forward (`forward_prefill_logits_all`) has run over
+/// `[guaranteed, draft...]`, the slab alone cannot say what the state was after
+/// the accepted rows: it already includes the rejected ones. A verify forward
+/// therefore builds each conv layer's SsmConv window, `[C, d_conv - 1 + rows]`
+/// (the prior state, then the rows' `b*x`, time-inner), in its own region of
+/// `buf` instead of the shared scratch, and keeps it. The state after the first
+/// `j` rows of a chunk is columns `j .. j + d_conv - 1` of that window, so a
+/// rewind to any length the chunk covers copies those columns back into the
+/// slab, exactly. Locked only under the device lock.
+#[derive(Default)]
+struct ConvRewind {
+    /// The windows: chunk `c`, conv layer `i` (in layer order) at
+    /// `(c * n_conv + i) * stride`.
+    buf: Option<RpcmemBuffer>,
+    /// Bytes between consecutive windows.
+    stride: usize,
+    /// The chunks of the last verify forward, in order; empty when none is kept.
+    chunks: Vec<ConvRewindChunk>,
+    /// Queue dispatch count right after that forward's last chunk. Any batch
+    /// since (another forward) has moved the conv state past the windows.
+    seq: u64,
+}
+
+impl ConvRewind {
+    /// Window bytes per conv layer for chunks of up to `rows` rows (4 KiB
+    /// aligned, like the scratch regions the window used to live in).
+    fn stride_for(hidden_size: usize, slots: usize, rows: usize) -> usize {
+        (hidden_size * (slots + rows) * 4).next_multiple_of(4096)
+    }
+
+    /// Byte offset of conv layer `ordinal`'s window in chunk `chunk`.
+    fn window_offset(&self, n_conv: usize, chunk: usize, ordinal: usize) -> usize {
+        (chunk * n_conv + ordinal) * self.stride
+    }
+
+    /// The kept chunk that covers length `len` and how many of its rows that
+    /// length keeps, or `None` when no kept chunk does.
+    fn locate(&self, len: usize) -> Option<(usize, usize)> {
+        self.chunks.iter().enumerate().find_map(|(c, ch)| {
+            (ch.start_pos <= len && len <= ch.start_pos + ch.rows).then(|| (c, len - ch.start_pos))
+        })
+    }
+}
+
+/// Copy the short-conv state after the first `kept` rows of a chunk out of the
+/// layer's window: for every channel `c`, `state[c][t] = window[c][kept + t]`,
+/// `t < slots`, with the window `[C, slots + rows]` time-inner and the state
+/// `[C, slots]` channel-major (see `HexagonConvLayer::state_offset`).
+fn conv_state_from_window(
+    window: &[f32],
+    state: &mut [f32],
+    slots: usize,
+    rows: usize,
+    kept: usize,
+) {
+    debug_assert!(kept <= rows);
+    let cols = slots + rows;
+    for (dst, src) in state.chunks_exact_mut(slots).zip(window.chunks_exact(cols)) {
+        dst.copy_from_slice(&src[kept..kept + slots]);
+    }
+}
+
 /// The tensors one decode flash-attention op registered.
 #[derive(Clone, Copy, Debug)]
 struct FlashAttnTensors {
@@ -1423,6 +1497,9 @@ pub struct HexagonLfmModel {
     /// exactly that prefix's K/V rows and conv state (see `restore_encoder_state`). Locked
     /// only under the device lock.
     encoder_resident: Mutex<Option<(u64, u64)>>,
+    /// The short-conv windows of the last verify forward, which partial rewinds
+    /// restore the conv state from (see [`ConvRewind`]).
+    conv_rewind: Mutex<ConvRewind>,
 }
 
 unsafe impl Send for HexagonLfmModel {}
@@ -1487,6 +1564,8 @@ impl Drop for HexagonLfmModel {
         }
         let long = self.encoder_long.lock().unwrap_or_else(|e| e.into_inner());
         session.release_dsp_references(long.iter().collect::<Vec<_>>());
+        let rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
+        session.release_dsp_references(rewind.buf.iter().collect::<Vec<_>>());
     }
 }
 
@@ -1510,6 +1589,182 @@ impl HexagonLfmModel {
         self.layers
             .iter()
             .any(|l| !matches!(l, HexagonLayer::Attention(_)))
+    }
+
+    /// True when a DeltaNet layer keeps recurrent state, which no rewind short of
+    /// a full reset can restore (there is no history of its SSM state).
+    fn has_deltanet_layers(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| matches!(l, HexagonLayer::DeltaNet(_)))
+    }
+
+    /// Whether a verify forward keeps its short-conv windows (see [`ConvRewind`]):
+    /// a causal model whose recurrent layers are all short-conv layers.
+    fn keeps_conv_windows(&self) -> bool {
+        self.config.is_causal
+            && !self.has_deltanet_layers()
+            && self
+                .layers
+                .iter()
+                .any(|l| matches!(l, HexagonLayer::Conv(_)))
+    }
+
+    /// `(conv layer count, widest conv state in slots)`.
+    fn conv_window_shape(&self) -> (usize, usize) {
+        self.layers.iter().fold((0, 0), |(n, slots), l| match l {
+            HexagonLayer::Conv(c) => (n + 1, slots.max(c.d_conv - 1)),
+            _ => (n, slots),
+        })
+    }
+
+    /// Make room for the windows of a verify forward over `rows` rows and drop
+    /// the ones kept from the last: chunks of up to [`MAX_ALL_LOGITS_TOKENS`]
+    /// rows, one window per conv layer each. The buffer is allocated on the first
+    /// verify forward and grown on demand (the old one is released once the DSP
+    /// lets go of it). A call the forward would refuse (a token past the vocab, a
+    /// length past the context, torn state) is refused first, with the kept windows
+    /// and the buffer left as they were.
+    fn prepare_conv_rewind(&self, tokens: &[u32], start_pos: usize) -> Result<(), CeraError> {
+        self.check_all_logits_input(tokens, start_pos)?;
+        let rows = tokens.len();
+        let mut device = self.lock_device();
+        self.ensure_state_intact(&device)?;
+        let session = device.queue_session_mut();
+        let mut rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
+        let (n_conv, slots) = self.conv_window_shape();
+        let chunk_rows = rows.clamp(1, MAX_ALL_LOGITS_TOKENS);
+        let stride = ConvRewind::stride_for(self.config.hidden_size, slots, chunk_rows);
+        let bytes = rows.div_ceil(MAX_ALL_LOGITS_TOKENS).max(1) * n_conv * stride;
+        let idle = session.outstanding_batches() == 0;
+        let too_small = rewind.buf.as_ref().is_none_or(|b| b.size() < bytes);
+        // A buffer grown for one long all-logits call is given back once a call needs under a
+        // quarter of it, so the model does not keep that DSP mapping for its lifetime.
+        let oversized = idle && rewind.buf.as_ref().is_some_and(|b| b.size() / 4 > bytes);
+        if too_small || oversized {
+            if rewind.buf.is_some() && !idle {
+                return Err(CeraError::Backend(
+                    "cannot replace the NPU conv rewind buffer while a DSP batch is still in flight"
+                        .to_string(),
+                ));
+            }
+            // The new buffer first, so a failed allocation leaves the last windows usable.
+            let driver = self.scratch_buf.driver();
+            let started = std::time::Instant::now();
+            let buf = RpcmemBuffer::alloc(Arc::clone(driver), bytes, true).map_err(|e| {
+                CeraError::Backend(format!(
+                    "speculative verification over {rows} rows needs {} KiB of shared memory \
+                     for the conv windows: {e}",
+                    bytes >> 10
+                ))
+            })?;
+            encoder::trace_alloc("conv rewind buffer", buf.size(), started);
+            if let Some(old) = rewind.buf.replace(buf) {
+                session.release_dsp_reference(&old);
+            }
+        }
+        rewind.chunks.clear();
+        rewind.stride = stride;
+        Ok(())
+    }
+
+    /// The checks every chunk of a verify forward makes on its own tokens, over the
+    /// whole call, so they can run before anything is changed.
+    fn check_all_logits_input(&self, tokens: &[u32], start_pos: usize) -> Result<(), CeraError> {
+        let _ = self.lm_head_weight()?;
+        let vocab_size = self.config.vocab_size;
+        if let Some(bad) = tokens.iter().copied().find(|&t| (t as usize) >= vocab_size) {
+            return Err(CeraError::Backend(format!(
+                "token ID {bad} exceeds model vocab size {vocab_size}"
+            )));
+        }
+        let max_seq_len = self.config.max_seq_len;
+        match start_pos.checked_add(tokens.len()) {
+            Some(end) if end <= max_seq_len => Ok(()),
+            end => Err(crate::model::context_overflow_error(
+                max_seq_len,
+                end.unwrap_or(usize::MAX),
+            )),
+        }
+    }
+
+    /// Whether a rewind to `len` can restore the short-conv state from the windows
+    /// of the last verify forward: no batch has run since, and one of its chunks
+    /// covers `len`.
+    fn conv_rewind_covers(&self, device: &HexagonDevice, len: usize) -> bool {
+        if !self.keeps_conv_windows() {
+            return false;
+        }
+        let rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
+        rewind.buf.is_some()
+            && rewind.seq == device.queue_session().dispatch_attempts()
+            && rewind.locate(len).is_some()
+    }
+
+    /// Restore every conv layer's state to what it was at length `len`, from the
+    /// windows of the last verify forward (see [`ConvRewind`]). Errors, with
+    /// nothing written, when they do not cover `len` or the DSP may still be
+    /// writing.
+    fn restore_conv_state(&self, device: &HexagonDevice, len: usize) -> Result<(), CeraError> {
+        if self.state_torn.load(Ordering::SeqCst)
+            || device.queue_session().outstanding_batches() > 0
+        {
+            return Err(CeraError::Backend(
+                "recurrent state torn or a DSP batch unanswered: only a full reset can rewind"
+                    .to_string(),
+            ));
+        }
+        if !self.conv_rewind_covers(device, len) {
+            return Err(CeraError::Backend(format!(
+                "no kept short-conv window covers length {len}: a partial rewind of a model \
+                 with recurrent layers is only exact inside the last verify forward"
+            )));
+        }
+        let rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
+        let (chunk, kept) = rewind.locate(len).expect("covered above");
+        let rows = rewind.chunks[chunk].rows;
+        let buf = rewind.buf.as_ref().expect("covered above");
+        let (n_conv, _) = self.conv_window_shape();
+        let hs = self.config.hidden_size;
+        let convs = self.layers.iter().filter_map(|l| match l {
+            HexagonLayer::Conv(c) => Some(c),
+            _ => None,
+        });
+        for (ordinal, conv) in convs.enumerate() {
+            let slots = conv.d_conv - 1;
+            let offset = rewind.window_offset(n_conv, chunk, ordinal);
+            let window_len = hs * (slots + rows);
+            buf.invalidate_cpu_cache(offset, window_len * 4);
+            // The window was written by the last verify batch, which has answered;
+            // the slab is this layer's alone and no batch is in flight.
+            let window = unsafe {
+                std::slice::from_raw_parts(buf.as_ptr().add(offset) as *const f32, window_len)
+            };
+            let state = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.kv_state_buf.as_mut_ptr().add(conv.state_offset) as *mut f32,
+                    hs * slots,
+                )
+            };
+            conv_state_from_window(window, state, slots, rows, kept);
+            self.kv_state_buf
+                .flush_cpu_cache(conv.state_offset, hs * slots * 4);
+        }
+        // The slabs also hold a resident encoder prefix's left neighbour.
+        *self
+            .encoder_resident
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
+    }
+
+    /// Forget the kept short-conv windows: the conv state no longer follows them.
+    fn drop_conv_windows(&self) {
+        self.conv_rewind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .chunks
+            .clear();
     }
 
     /// Record that a forward failed after it may have advanced recurrent
@@ -1630,6 +1885,7 @@ impl HexagonLfmModel {
             encoder_id: encoder::next_encoder_model_id(),
             encoder_long: Mutex::new(None),
             encoder_resident: Mutex::new(None),
+            conv_rewind: Mutex::default(),
         }
     }
 
@@ -2676,12 +2932,16 @@ impl HexagonLfmModel {
     /// run as M-row HVX GEMMs (weights stream once per chunk); attention
     /// uses multi-query flash attention over the valid prefix with a
     /// host-built causal mask; conv layers use one SsmConv per chunk.
+    /// `window_chunk` keeps the conv windows as that chunk of a verify forward
+    /// (see [`ConvRewind`]); every other pass leaves `None`, and any pass drops
+    /// the windows kept before it.
     fn try_forward_prefill_chunk_input(
         &self,
         input: PrefillInput<'_>,
         start_pos: usize,
         state: &mut InferenceState,
         all_logits: bool,
+        window_chunk: Option<usize>,
     ) -> Result<Vec<f32>, CeraError> {
         let hs = self.config.hidden_size;
         let m = match input {
@@ -2756,6 +3016,32 @@ impl HexagonLfmModel {
         let so = self.scratch_offsets;
         let scratch = &self.scratch_buf;
 
+        // Where each conv layer builds its SsmConv window: kept for a verify
+        // forward, the shared scratch otherwise.
+        let mut rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
+        let (n_conv, slots) = self.conv_window_shape();
+        let kept_windows = match window_chunk {
+            Some(chunk) => {
+                let fits = rewind.buf.as_ref().is_some_and(|b| {
+                    rewind.window_offset(n_conv, chunk + 1, 0) <= b.size()
+                        && ConvRewind::stride_for(hs, slots, m) <= rewind.stride
+                });
+                if chunk != rewind.chunks.len() || !fits {
+                    let kept = rewind.chunks.len();
+                    rewind.chunks.clear();
+                    return Err(CeraError::Backend(format!(
+                        "verify chunk {chunk} of {m} rows has no prepared conv window \
+                         ({kept} kept)"
+                    )));
+                }
+                Some(chunk)
+            }
+            None => {
+                rewind.chunks.clear();
+                None
+            }
+        };
+
         // Ingest token embeddings or raw float embeddings, positions, and causal mask.
         unsafe {
             match input {
@@ -2826,8 +3112,10 @@ impl HexagonLfmModel {
             self.batch_tensor_cap,
         );
 
+        let kept = &*rewind;
         let run_res = (|| -> Result<(), CeraError> {
             let session = &mut *session;
+            let mut conv_ordinal = 0;
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let (cur_act, next_act, cur_normed) = self.layer_buffers(layer_idx);
 
@@ -2844,8 +3132,13 @@ impl HexagonLfmModel {
                         )?;
                     }
                     HexagonLayer::Conv(conv) => {
+                        let window = kept_windows.and_then(|chunk| {
+                            let offset = kept.window_offset(n_conv, chunk, conv_ordinal);
+                            kept.buf.as_ref().map(|buf| (buf, offset))
+                        });
+                        conv_ordinal += 1;
                         self.emit_conv_prefill(
-                            session, conv, layer_idx, cur_act, next_act, cur_normed, m,
+                            session, conv, layer_idx, cur_act, next_act, cur_normed, m, window,
                         )?;
                     }
                     HexagonLayer::DeltaNet(dnet) => {
@@ -2931,8 +3224,17 @@ impl HexagonLfmModel {
         if let Err(e) = run_res {
             session.drop_pending_batch();
             self.mark_state_torn_if_dispatched(session, dispatches_before);
+            // The windows kept before this chunk stay usable when none of it reached the DSP.
+            if kept_windows.is_none() || session.dispatch_attempts() != dispatches_before {
+                rewind.chunks.clear();
+            }
             return Err(e);
         }
+        if kept_windows.is_some() {
+            rewind.chunks.push(ConvRewindChunk { start_pos, rows: m });
+            rewind.seq = session.dispatch_attempts();
+        }
+        drop(rewind);
 
         self.current_seq_len.store(start_pos + m, Ordering::SeqCst);
         state.seq_len = start_pos + m;
@@ -2968,7 +3270,13 @@ impl HexagonLfmModel {
         start_pos: usize,
         state: &mut InferenceState,
     ) -> Result<Vec<f32>, CeraError> {
-        self.try_forward_prefill_chunk_input(PrefillInput::Tokens(tokens), start_pos, state, false)
+        self.try_forward_prefill_chunk_input(
+            PrefillInput::Tokens(tokens),
+            start_pos,
+            state,
+            false,
+            None,
+        )
     }
 
     fn try_forward_prefill_chunk_from_embeddings(
@@ -2982,16 +3290,26 @@ impl HexagonLfmModel {
             start_pos,
             state,
             false,
+            None,
         )
     }
 
+    /// `window_chunk`: keep the short-conv windows as chunk `i` of the current
+    /// verify forward (see [`ConvRewind`]; `prepare_conv_rewind` sized them).
     fn try_forward_prefill_logits_all(
         &self,
         tokens: &[u32],
         start_pos: usize,
         state: &mut InferenceState,
+        window_chunk: Option<usize>,
     ) -> Result<Vec<f32>, CeraError> {
-        self.try_forward_prefill_chunk_input(PrefillInput::Tokens(tokens), start_pos, state, true)
+        self.try_forward_prefill_chunk_input(
+            PrefillInput::Tokens(tokens),
+            start_pos,
+            state,
+            true,
+            window_chunk,
+        )
     }
 
     /// Run one prefill chunk, or `None` when the chunk failed. A failed
@@ -3834,17 +4152,31 @@ impl Model for HexagonLfmModel {
             return Vec::new();
         }
         // Speculative verification batches `1 + k` tokens and `k` can be 64, so
-        // split at the scratch capacity instead of panicking.
+        // split at the scratch capacity instead of panicking. Every chunk keeps
+        // its short-conv windows, so the rejection rewind that follows can land
+        // in any of them (see `ConvRewind`).
         let result = if !self.config.is_causal {
-            self.try_forward_prefill_logits_all(tokens, start_pos, state)
+            self.try_forward_prefill_logits_all(tokens, start_pos, state, None)
         } else {
-            chunked_all_logits(
-                tokens,
-                start_pos,
-                MAX_ALL_LOGITS_TOKENS,
-                self.config.vocab_size,
-                |chunk, chunk_start| self.try_forward_prefill_logits_all(chunk, chunk_start, state),
-            )
+            let keep = self.keeps_conv_windows();
+            let prepared = if keep {
+                self.prepare_conv_rewind(tokens, start_pos)
+            } else {
+                Ok(())
+            };
+            prepared.and_then(|()| {
+                chunked_all_logits(
+                    tokens,
+                    start_pos,
+                    MAX_ALL_LOGITS_TOKENS,
+                    self.config.vocab_size,
+                    |chunk, chunk_start| {
+                        let window_chunk =
+                            keep.then(|| (chunk_start - start_pos) / MAX_ALL_LOGITS_TOKENS);
+                        self.try_forward_prefill_logits_all(chunk, chunk_start, state, window_chunk)
+                    },
+                )
+            })
         };
         match result {
             Ok(logits) => logits,
@@ -3856,8 +4188,11 @@ impl Model for HexagonLfmModel {
         }
     }
 
+    /// Also the speculative-decoding gate, which opts the model into the rewind
+    /// that drops rejected drafts: a DeltaNet layer's SSM state cannot be rewound
+    /// (see `check_kv_rewind_locked`), so such a model stays on plain decode.
     fn supports_all_logits(&self) -> bool {
-        self.lm_head.is_planned()
+        self.lm_head.is_planned() && !self.has_deltanet_layers()
     }
 
     fn backend_label(&self) -> &'static str {
@@ -3960,7 +4295,16 @@ impl Model for HexagonLfmModel {
         );
         let mut device = self.lock_device();
         if let Err(e) = self.truncate_kv_locked(&mut device, state, len) {
-            hexagon_error!("state reset skipped, DSP not quiesced: {e}");
+            if len == 0 {
+                hexagon_error!("state reset skipped, DSP not quiesced: {e}");
+            } else {
+                // A partial rewind the kept conv windows cannot serve would leave
+                // the recurrent state at the old length: mark it torn and surface
+                // the fault rather than decode from it.
+                hexagon_error!("rewind to {len} left the recurrent state behind: {e}");
+                self.state_torn.store(true, Ordering::SeqCst);
+                record_first_fault(&self.decode_error, e);
+            }
             // The infallible trait method still moves the position; the state
             // stays torn, so every later forward refuses until a reset lands.
             self.current_seq_len.store(len, Ordering::SeqCst);
@@ -4030,10 +4374,16 @@ impl HexagonLfmModel {
             });
         }
         state.check_rewind_for_device_kv_config(&self.config, len)?;
-        // Short-conv state lives on the device and advances in place with no
-        // history ring, so a partial rewind would keep the discarded tail.
-        // Full rewind (0) is served by `truncate_kv` zeroing the state.
-        if len != state.seq_len && len != 0 && self.has_recurrent_layers() {
+        // Recurrent state lives on the device and advances in place, so a partial
+        // rewind would keep the discarded tail. The one exception is a rewind
+        // inside the last verify forward of a short-conv model, whose kept
+        // windows hold the state at every length it covers (`ConvRewind`). Full
+        // rewind (0) is served by `truncate_kv` zeroing the state.
+        if len != state.seq_len
+            && len != 0
+            && self.has_recurrent_layers()
+            && !self.conv_rewind_covers(device, len)
+        {
             return Err(crate::kv_cache::KvRewindError::BackendUnsupported);
         }
         // Torn state or an unanswered hung DSP batch is only recoverable by a full
@@ -4080,6 +4430,7 @@ impl HexagonLfmModel {
     /// re-attempts the quiesce). Shared by `truncate_kv(0)` and `try_reset_kv`.
     fn reset_recurrent_state(&self, device: &mut HexagonDevice) -> Result<(), CeraError> {
         self.quiesce_for_recovery(device)?;
+        self.drop_conv_windows();
         unsafe {
             std::ptr::write_bytes(self.kv_state_buf.as_mut_ptr(), 0, self.kv_state_buf.size());
         }
@@ -4105,6 +4456,7 @@ impl HexagonLfmModel {
             .encoder_resident
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.drop_conv_windows();
         let zero = |offset: usize, len: usize| unsafe {
             std::ptr::write_bytes(self.kv_state_buf.as_mut_ptr().add(offset), 0, len);
             self.kv_state_buf.flush_cpu_cache(offset, len);
@@ -4134,7 +4486,8 @@ impl HexagonLfmModel {
     }
 
     /// Move the position to `len`, quiescing any in-flight DSP batch and healing
-    /// `state_torn` on a full rewind (zeroing recurrent state when present).
+    /// `state_torn` on a full rewind (zeroing recurrent state when present), and
+    /// restoring the short-conv state on a partial one (see [`ConvRewind`]).
     /// On error nothing about `state` or the position has changed.
     fn truncate_kv_locked(
         &self,
@@ -4151,6 +4504,8 @@ impl HexagonLfmModel {
                 self.quiesce_for_recovery(device)?;
                 self.state_torn.store(false, Ordering::SeqCst);
             }
+        } else if len < state.seq_len && self.has_recurrent_layers() {
+            self.restore_conv_state(device, len)?;
         }
         self.clear_decode_templates();
         self.current_seq_len.store(len, Ordering::SeqCst);
@@ -4161,6 +4516,8 @@ impl HexagonLfmModel {
 
 #[cfg(test)]
 mod constructor_golden_tests;
+#[cfg(test)]
+mod conv_rewind_tests;
 #[cfg(test)]
 mod encoder_tests;
 #[cfg(test)]
