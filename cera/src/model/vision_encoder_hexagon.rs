@@ -958,6 +958,7 @@ impl HexagonVisionEncoder {
                     session.dsp_threads(),
                     dispatch::VTCM_BUDGET,
                     false,
+                    None,
                 )
                 .map(|kparams| (quant, kparams))
             });
