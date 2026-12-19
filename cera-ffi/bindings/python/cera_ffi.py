@@ -763,7 +763,7 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_vad_on_npu() != 22101:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu() != 31818:
+    if lib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu() != 62135:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cera_ffi_checksum_constructor_ffiaudiopipeline_from_bytes() != 9162:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -14990,7 +14990,8 @@ class FfiAudioPipelineProtocol(typing.Protocol):
         """
         Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
         transcription that fails on the NPU runs on the CPU for that call, with a warning in the
-        log; the model stays on the NPU for the next one.
+        log; the model stays on the NPU for the next one. Read at construction, so it answers at
+        once while a transcription is running.
 """
         raise NotImplementedError
 
@@ -15542,7 +15543,8 @@ class FfiAudioPipeline(FfiAudioPipelineProtocol):
         """
         Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
         transcription that fails on the NPU runs on the CPU for that call, with a warning in the
-        log; the model stays on the NPU for the next one.
+        log; the model stays on the NPU for the next one. Read at construction, so it answers at
+        once while a transcription is running.
 """
         _uniffi_lowered_args = (
             self._uniffi_clone_handle(),

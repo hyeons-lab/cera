@@ -7544,7 +7544,8 @@ final class FfiAudioPipeline {
 
   /// Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
   /// transcription that fails on the NPU runs on the CPU for that call, with a warning in the
-  /// log; the model stays on the NPU for the next one.
+  /// log; the model stays on the NPU for the next one. Read at construction, so it answers at
+  /// once while a transcription is running.
   bool whisperOnNpu() => _unsupportedOnWeb('FfiAudioPipeline.whisperOnNpu');
 }
 

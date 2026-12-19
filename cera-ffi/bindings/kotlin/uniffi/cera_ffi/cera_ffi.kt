@@ -3328,7 +3328,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_vad_on_npu() and 0xFFFF) != 22101) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu() and 0xFFFF) != 31818) {
+    if ((lib.uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu() and 0xFFFF) != 62135) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_cera_ffi_checksum_method_chatsession_cancel() and 0xFFFF) != 8345) {
@@ -7765,7 +7765,8 @@ public interface FfiAudioPipelineInterface {
     /**
      * Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
      * transcription that fails on the NPU runs on the CPU for that call, with a warning in the
-     * log; the model stays on the NPU for the next one.
+     * log; the model stays on the NPU for the next one. Read at construction, so it answers at
+     * once while a transcription is running.
      */
     fun `whisperOnNpu`(): kotlin.Boolean
 
@@ -8189,7 +8190,8 @@ open class FfiAudioPipeline :
     /**
      * Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
      * transcription that fails on the NPU runs on the CPU for that call, with a warning in the
-     * log; the model stays on the NPU for the next one.
+     * log; the model stays on the NPU for the next one. Read at construction, so it answers at
+     * once while a transcription is running.
      */
     override fun `whisperOnNpu`(): kotlin.Boolean =
         FfiConverterBoolean.lift(

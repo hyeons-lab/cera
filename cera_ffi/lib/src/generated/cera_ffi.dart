@@ -10483,8 +10483,8 @@ class CeraFfiFfi {
     } catch (err) {
       throw StateError('Missing or invalid UniFFI checksum symbol `uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu`: $err');
     }
-    if (_checksum_uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu != 31818) {
-      throw StateError('UniFFI API checksum mismatch for `uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu`: expected 31818, got $_checksum_uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu');
+    if (_checksum_uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu != 62135) {
+      throw StateError('UniFFI API checksum mismatch for `uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu`: expected 62135, got $_checksum_uniffi_cera_ffi_checksum_method_ffiaudiopipeline_whisper_on_npu');
     }
     final int _checksum_uniffi_cera_ffi_checksum_method_chatsession_cancel;
     try {
@@ -35532,7 +35532,8 @@ final class FfiAudioPipeline {
 
   /// Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
   /// transcription that fails on the NPU runs on the CPU for that call, with a warning in the
-  /// log; the model stays on the NPU for the next one.
+  /// log; the model stays on the NPU for the next one. Read at construction, so it answers at
+  /// once while a transcription is running.
   bool whisperOnNpu() {
     _ensureOpen();
     return _ffi.ffiAudioPipelineInvokeWhisperOnNpu(_handle);
