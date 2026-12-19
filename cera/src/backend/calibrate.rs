@@ -917,14 +917,28 @@ mod tests {
         };
         assert_eq!(prefill_thread_count(&big_little), 6);
 
-        // A host with no affinity still gets its perf-core count as the width.
+        // A host with no affinity still gets its perf-core count as the width. Through the pure
+        // function with the host's counts given: `prefill_thread_count` reads this machine's,
+        // and on one with 10 logical CPUs and fewer physical performance cores (a 10-core
+        // Apple Silicon Mac reports 8 in `hw.perflevel0.physicalcpu`) this topology would read
+        // as SMT and take the physical count instead.
         let unpinned = CoreTopology {
             perf_core_count: 10,
             pin_cores: Vec::new(),
             fast_cores: 0,
             core_weights: Vec::new(),
         };
-        assert_eq!(prefill_thread_count(&unpinned), 10);
+        assert_eq!(
+            prefill_width_for_topo(&unpinned, Some(10), Some(10), false),
+            10
+        );
+        assert_eq!(prefill_width_for_topo(&unpinned, None, None, false), 10);
+        // the case above that used to depend on the host: fewer physical cores than logical
+        // ones, the logical count equal to the topology's, is the SMT cap
+        assert_eq!(
+            prefill_width_for_topo(&unpinned, Some(8), Some(10), false),
+            8
+        );
     }
 
     #[test]
