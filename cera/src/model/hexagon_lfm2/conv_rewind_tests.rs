@@ -278,6 +278,31 @@ fn a_long_calls_window_buffer_shrinks_for_the_next_short_verify() {
     assert!(model.check_kv_rewind(&state, START + long_rows + 2).is_ok());
 }
 
+/// A shrink is only a saving: when its allocation fails, the verify keeps the larger buffer,
+/// which still fits, instead of failing.
+#[test]
+fn a_failed_shrink_keeps_the_larger_window_buffer() {
+    let model = build(|p| vec![p.conv(), p.attention(fx::Extras::default())]);
+    let size = || {
+        let rewind = model.conv_rewind.lock().unwrap();
+        rewind.buf.as_ref().map_or(0, |b| b.size())
+    };
+    let mut state = state_at(&model, START);
+    let long_rows = 2 * MAX_ALL_LOGITS_TOKENS + 12;
+    model.forward_prefill_logits_all(&tokens(long_rows), START, &mut state);
+    assert!(model.take_decode_error().is_none());
+    let long = size();
+    crate::backend::hexagon::sys::fake::with(|s| s.fail_mmap = true);
+    model.forward_prefill_logits_all(&tokens(4), START + long_rows, &mut state);
+    crate::backend::hexagon::sys::fake::with(|s| s.fail_mmap = false);
+    assert!(
+        model.take_decode_error().is_none(),
+        "a failed shrink failed the verify"
+    );
+    assert_eq!(size(), long);
+    assert!(model.check_kv_rewind(&state, START + long_rows + 2).is_ok());
+}
+
 /// A DeltaNet layer's SSM state keeps no history at all, so such a model never
 /// opts into speculative decoding (and its rejection rewind).
 #[test]
