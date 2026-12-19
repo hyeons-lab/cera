@@ -1435,7 +1435,9 @@ pub(crate) fn is_encoder_trunk(gguf: &GgufFile) -> bool {
 /// prompt router, or an `lfm2` d1 trunk. The encoder pass is the only way the NPU reads one, so the
 /// Hexagon loader refuses one the pass cannot run. A bidirectional `lfm2` that carries its own head
 /// is one used for its logits, which the NPU has no pass for: the loader refuses it as before, and
-/// `Auto` moves on to a backend that serves it.
+/// `Auto` moves on to a backend that serves it. LFM2 files tie their head to `token_embd`, so a
+/// bidirectional `lfm2` read for its logits without one would be taken for a trunk too, and its
+/// logits calls would fail with the typed `lm_head_weight` error; no such model is known.
 #[cfg(feature = "hexagon")]
 pub(crate) fn is_headless_bidirectional_lfm2(gguf: &GgufFile) -> bool {
     gguf.get_str("general.architecture") == Some("lfm2")
@@ -1969,12 +1971,12 @@ mod tests {
         assert!(err.to_string().contains("bidirectional"), "{err}");
     }
 
-    /// Every bidirectional `lfm2` is read through the Hexagon encoder pass, so it loads without
-    /// its LM head; a causal one, the routed arch and a bidirectional `lfm3` keep the generation
-    /// path.
+    /// A bidirectional `lfm2` without its own LM head is read through the Hexagon encoder pass,
+    /// so it loads without one; a causal one, the routed arch and a bidirectional `lfm3` keep the
+    /// generation path (one with its own head is refused, below).
     #[cfg(feature = "hexagon")]
     #[test]
-    fn hexagon_reads_every_bidirectional_lfm2_as_an_encoder_trunk() {
+    fn hexagon_reads_a_headless_bidirectional_lfm2_as_an_encoder_trunk() {
         let gguf = |arch: &str, causal: Option<bool>| bidir_test_gguf(arch, causal);
         assert!(super::is_encoder_trunk(&gguf("lfm2", Some(false))));
         assert!(!super::is_encoder_trunk(&gguf("lfm2", Some(true))));

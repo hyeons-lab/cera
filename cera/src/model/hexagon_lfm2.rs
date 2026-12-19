@@ -1717,6 +1717,10 @@ impl HexagonLfmModel {
         let session = device.queue_session_mut();
         let mut rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
         let (n_conv, slots) = self.conv_window_shape();
+        debug_assert!(
+            n_conv > 0 && slots > 0,
+            "conv windows prepared for a model that keeps none"
+        );
         let chunk_rows = rows.clamp(1, MAX_ALL_LOGITS_TOKENS);
         let stride = ConvRewind::stride_for(self.config.hidden_size, slots, chunk_rows);
         let bytes = rows.div_ceil(MAX_ALL_LOGITS_TOKENS).max(1) * n_conv * stride;
@@ -1735,16 +1739,22 @@ impl HexagonLfmModel {
             // The new buffer first, so a failed allocation leaves the last windows usable.
             let driver = self.scratch_buf.driver();
             let started = std::time::Instant::now();
-            let buf = RpcmemBuffer::alloc(Arc::clone(driver), bytes, true).map_err(|e| {
-                CeraError::Backend(format!(
-                    "speculative verification over {rows} rows needs {} KiB of shared memory \
-                     for the conv windows: {e}",
-                    bytes >> 10
-                ))
-            })?;
-            encoder::trace_alloc("conv rewind buffer", buf.size(), started);
-            if let Some(old) = rewind.buf.replace(buf) {
-                session.release_dsp_reference(&old);
+            match RpcmemBuffer::alloc(Arc::clone(driver), bytes, true) {
+                Ok(buf) => {
+                    encoder::trace_alloc("conv rewind buffer", buf.size(), started);
+                    if let Some(old) = rewind.buf.replace(buf) {
+                        session.release_dsp_reference(&old);
+                    }
+                }
+                // A shrink that cannot allocate keeps the larger buffer, which still fits.
+                Err(_) if !too_small => {}
+                Err(e) => {
+                    return Err(CeraError::Backend(format!(
+                        "speculative verification over {rows} rows needs {} KiB of shared memory \
+                         for the conv windows: {e}",
+                        bytes >> 10
+                    )));
+                }
             }
         }
         rewind.chunks.clear();

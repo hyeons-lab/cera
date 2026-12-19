@@ -121,7 +121,7 @@ pub(crate) fn parse_ddr_mbps(value: Option<&str>) -> u32 {
         return 0;
     }
     v.parse::<u32>().unwrap_or_else(|_| {
-        tracing::warn!("{DDR_MBPS_ENV}={v:?} is not a bandwidth in MB/s; voting none");
+        super::hexagon_warn!("{DDR_MBPS_ENV}={v:?} is not a bandwidth in MB/s; voting none");
         0
     })
 }
@@ -310,7 +310,12 @@ impl HexagonDevice {
             hw_info.vtcm_size / (1024 * 1024),
         );
 
-        let ddr_mbps = parse_ddr_mbps(std::env::var(DDR_MBPS_ENV).ok().as_deref());
+        // Host tests run on the fake driver and keep the default, whatever the shell sets.
+        let ddr_mbps = if cfg!(test) {
+            0
+        } else {
+            parse_ddr_mbps(std::env::var(DDR_MBPS_ENV).ok().as_deref())
+        };
         tracing::info!(target: "cera::hexagon", "ddr vote {ddr_mbps} MB/s while busy");
 
         // Start session on DSP via htp_iface_start (Method 2: 1 in, 0 out)

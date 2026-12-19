@@ -85,9 +85,10 @@ impl HexagonLfmModel {
         let eps = self.config.rms_norm_eps;
         let intermediate_size = self.config.intermediate_size;
         // A prefill chunk of a dense FFN without biases takes gate, up and the GLU as one HMX op,
-        // which also applies the pre-norm itself when there is one.
+        // which also applies the pre-norm itself when there is one. Not with hidden-state dumps,
+        // so a dump run is the unfused graph.
         let fusable = |dense: &HexagonDenseFfn| {
-            !decode && dense.gate_bias.is_none() && dense.up_bias.is_none()
+            !self.dump_act && !decode && dense.gate_bias.is_none() && dense.up_bias.is_none()
         };
         let mut fused = false;
         if let HexagonFfn::Dense(dense) = ffn
@@ -301,16 +302,6 @@ impl HexagonLfmModel {
                 hs,
                 rows,
             )?;
-            if !decode {
-                self.dump_hidden(
-                    session,
-                    scratch,
-                    layer_idx,
-                    "prefill post-ffn",
-                    next_act + (rows - 1) * hs * 4,
-                    hs,
-                );
-            }
             return Ok(());
         }
         if let Some(post_norm_offset) = post_norm_offset {
