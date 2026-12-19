@@ -1669,6 +1669,11 @@ impl HexagonLfmModel {
             self.vtcm_budget,
             norm.map(|(_, _, eps)| eps),
         ) else {
+            if crate::backend::hexagon::queue::debug_enabled() {
+                eprintln!(
+                    "cera-hexagon: FFN GLU fallback: no fused kernel for {n0} x {k} over {n_rows} rows"
+                );
+            }
             return Ok(false);
         };
         let tiled_row_bytes = (k / 32) * gate.tile_size;
