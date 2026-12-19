@@ -1786,13 +1786,23 @@ impl HexagonLfmModel {
     /// of the last verify forward: no batch has run since, and one of its chunks
     /// covers `len`.
     fn conv_rewind_covers(&self, device: &HexagonDevice, len: usize) -> bool {
-        if !self.keeps_conv_windows() {
-            return false;
-        }
         let rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
-        rewind.buf.is_some()
-            && rewind.seq == device.queue_session().dispatch_attempts()
-            && rewind.locate(len).is_some()
+        self.covering_windows(&rewind, device, len).is_some()
+    }
+
+    /// The kept windows that cover a rewind to `len` (see [`Self::conv_rewind_covers`]): their
+    /// buffer, the chunk that covers `len` and the rows of it kept, read under the caller's lock.
+    fn covering_windows<'a>(
+        &self,
+        rewind: &'a ConvRewind,
+        device: &HexagonDevice,
+        len: usize,
+    ) -> Option<(&'a RpcmemBuffer, usize, usize)> {
+        if !self.keeps_conv_windows() || rewind.seq != device.queue_session().dispatch_attempts() {
+            return None;
+        }
+        let (chunk, kept) = rewind.locate(len)?;
+        Some((rewind.buf.as_ref()?, chunk, kept))
     }
 
     /// Restore every conv layer's state to what it was at length `len`, from the
@@ -1808,16 +1818,14 @@ impl HexagonLfmModel {
                     .to_string(),
             ));
         }
-        if !self.conv_rewind_covers(device, len) {
+        let rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((buf, chunk, kept)) = self.covering_windows(&rewind, device, len) else {
             return Err(CeraError::Backend(format!(
                 "no kept short-conv window covers length {len}: a partial rewind of a model \
                  with recurrent layers is only exact inside the last verify forward"
             )));
-        }
-        let rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
-        let (chunk, kept) = rewind.locate(len).expect("covered above");
+        };
         let rows = rewind.chunks[chunk].rows;
-        let buf = rewind.buf.as_ref().expect("covered above");
         let (n_conv, _) = self.conv_window_shape();
         let hs = self.config.hidden_size;
         let convs = self.layers.iter().filter_map(|l| match l {
