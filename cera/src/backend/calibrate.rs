@@ -915,10 +915,10 @@ mod tests {
             fast_cores: 6,
             core_weights: Vec::new(),
         };
-        // pinned cores decide whatever the host's counts, through the pure function so an
-        // ambient `CERA_PREFILL_THREADS` or `CERA_THREADS` cannot reach it
+        // Pinned cores decide whatever the host's counts. Pass counts where every other SMT-cap
+        // condition holds so this also exercises `topo.pin_cores.is_empty()`.
         assert_eq!(
-            prefill_width_for_topo(&big_little, Some(8), Some(8), false),
+            prefill_width_for_topo(&big_little, Some(4), Some(6), false),
             6
         );
 
