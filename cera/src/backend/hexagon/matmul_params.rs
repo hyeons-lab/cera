@@ -23,8 +23,10 @@
 //!   that the HMX worker was racy on device, so a session from [`MmSession::new`] keeps the HMX
 //!   off there, for the `build_*` entry points and the `solve_*` solvers alike. The golden tests
 //!   build their sessions with upstream's floor (`hmx_min_rows`) to pin the unmodified solver.
-//! - The kernel preference (`opt_mm_select`) is a session field, [`MmSession::mm_select`];
-//!   cera's sessions take [`CERA_MM_SELECT`].
+//! - The kernel preference (`opt_mm_select`) and rotation rule (`opt_mm_fwht`) are session
+//!   fields, [`MmSession::mm_select`] and [`MmSession::mm_fwht`]; cera's sessions default to
+//!   [`CERA_MM_SELECT`] and `1`, overridable once per process via `CERA_HEXAGON_MM_SELECT` and
+//!   `CERA_HEXAGON_MM_FWHT` (see `docs/HEXAGON_NPU.md`).
 
 use super::params::{FastDivValues, init_fastdiv, wire_byte};
 use super::types::{HTP_TENSOR_TILED, HtpDataType, HtpTensor};
@@ -39,8 +41,9 @@ pub const HMX_MM_MIN_NROWS: usize = 8;
 /// HVX solver switches its weight prefetch depth at, whatever the HMX floor.
 const UPSTREAM_HMX_MIN_NROWS: u64 = 4;
 
-/// The kernel preference cera's sessions solve with (`opt_mm_select`): 2 = F16 HMX, then HVX.
-/// 3 (upstream's default) tries the W8A8 int8 HMX kernels first.
+/// The default kernel preference cera's sessions solve with (`opt_mm_select`): 2 = F16 HMX, then
+/// HVX. 3 (upstream's default) tries the W8A8 int8 HMX kernels first; `CERA_HEXAGON_MM_SELECT=3`
+/// opts in for measurement.
 pub const CERA_MM_SELECT: i32 = 2;
 
 // `enum htp_mm_kernel_type`
@@ -546,16 +549,67 @@ pub struct MmSession {
     pub mm_fwht: i32,
 }
 
+/// The kernel preference and activation rotation named by `get` (the environment): [`CERA_MM_SELECT`]
+/// and upstream's rotation rule, unless `CERA_HEXAGON_MM_SELECT` (`2` or `3`) or
+/// `CERA_HEXAGON_MM_FWHT` (`0` to `2`) set them. `CERA_HEXAGON_MM_SELECT=3` turns on the W8A8 int8
+/// HMX kernels, which quantize the activations to 8 bits and so change the numerics; it is an
+/// opt-in for measurement. `0` (no DSP matmul) and `1` (HVX only) are refused: cera's NPU paths
+/// have no per-op CPU fallback, and the F16 ViT projections need HMX. A value that is not one of
+/// these logs a warning and keeps the default, and an override that applies logs once, so a run
+/// that measured W8A8 says so in its log.
+fn mm_options_from_lookup(mut get: impl FnMut(&str) -> Option<String>) -> (i32, i32) {
+    let mut read = |name: &str, range: std::ops::RangeInclusive<i32>, default: i32| {
+        let Some(raw) = get(name) else {
+            return default;
+        };
+        match raw.trim().parse::<i32>() {
+            Ok(v) if range.contains(&v) => {
+                if v != default {
+                    super::hexagon_warn!("{name}={v} overrides the default {default}");
+                }
+                v
+            }
+            _ => {
+                super::hexagon_warn!(
+                    "ignoring {name}={raw:?}: expected an integer in {}..={}, using {default}",
+                    range.start(),
+                    range.end()
+                );
+                default
+            }
+        }
+    };
+    let select = read("CERA_HEXAGON_MM_SELECT", 2..=3, CERA_MM_SELECT);
+    let fwht = read("CERA_HEXAGON_MM_FWHT", 0..=2, 1);
+    if fwht != 1 && select != 3 {
+        super::hexagon_warn!(
+            "CERA_HEXAGON_MM_FWHT={fwht} has no effect unless CERA_HEXAGON_MM_SELECT=3 (W8A8)"
+        );
+    }
+    (select, fwht)
+}
+
+/// [`mm_options_from_lookup`] over the process environment, read once per process. Tests solve
+/// with the defaults whatever the shell exports, so they stay hermetic.
+fn session_mm_options() -> (i32, i32) {
+    if cfg!(test) {
+        return (CERA_MM_SELECT, 1);
+    }
+    static OPTS: std::sync::OnceLock<(i32, i32)> = std::sync::OnceLock::new();
+    *OPTS.get_or_init(|| mm_options_from_lookup(|k| std::env::var(k).ok()))
+}
+
 impl MmSession {
     pub fn new(n_hvx: u32, vtcm_bytes: usize, n_hmx: u32) -> Self {
+        let (mm_select, mm_fwht) = session_mm_options();
         Self {
             n_hvx,
             vtcm_bytes,
             n_hmx,
             mdev_count: 1,
             hmx_min_rows: HMX_MM_MIN_NROWS as u64,
-            mm_select: CERA_MM_SELECT,
-            mm_fwht: 1,
+            mm_select,
+            mm_fwht,
         }
     }
 
@@ -3011,6 +3065,31 @@ pub fn build_mul_mat_id_kernel_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mm_options_take_only_valid_values_and_otherwise_keep_the_defaults() {
+        let opts = |sel: Option<&str>, fwht: Option<&str>| {
+            mm_options_from_lookup(|k| match k {
+                "CERA_HEXAGON_MM_SELECT" => sel.map(String::from),
+                "CERA_HEXAGON_MM_FWHT" => fwht.map(String::from),
+                _ => None,
+            })
+        };
+        assert_eq!(opts(None, None), (CERA_MM_SELECT, 1));
+        assert_eq!(opts(Some(" 3 "), Some("2")), (3, 2));
+        assert_eq!(opts(Some("2"), Some("0")), (2, 0));
+        for bad in ["0", "1", "4", "-1", "w8a8", ""] {
+            assert_eq!(opts(Some(bad), None).0, CERA_MM_SELECT, "{bad}");
+        }
+        for bad in ["3", "-1", "yes", ""] {
+            assert_eq!(opts(None, Some(bad)).1, 1, "{bad}");
+        }
+    }
+
+    #[test]
+    fn tests_solve_with_the_defaults_whatever_the_environment_exports() {
+        assert_eq!(session_mm_options(), (CERA_MM_SELECT, 1));
+    }
 
     fn nums(s: &str) -> Vec<u64> {
         s.split_whitespace().map(|w| w.parse().unwrap()).collect()
