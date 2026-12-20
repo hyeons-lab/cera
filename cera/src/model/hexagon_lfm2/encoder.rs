@@ -55,6 +55,23 @@
 //!   real row's right neighbour is exactly zero at every layer;
 //! * every other op is row-independent.
 //!
+//! # Padding the attention span to three KV blocks
+//!
+//! The flash-attention solver gives the HMX kernel every HVX worker and its
+//! block pipeline only from three KV blocks of 64 slots; below that it runs on
+//! one worker. A single-chunk pass whose `start_pos + m` slots span two blocks
+//! (65 to 191 slots) therefore attends over [`ENCODER_KV_PIPELINE_SLOTS`]
+//! slots instead (fewer when the cache is smaller). The extra mask columns are
+//! `-inf` like the padding rows' own, so they add nothing to any row. The pass
+//! does not write those slots with attention projections; the host zeroes the
+//! tail `start_pos + m..kv_len` in each attention layer's K and V slabs before
+//! dispatch (at most 127 slots per layer), so stale non-finite values from a
+//! prior pass cannot enter the softmax or value sum. A span of one block is
+//! left alone. On a v85 phone a
+//! bidirectional LFM2 encoder's pass (121 slots, six attention layers) spent 488 us
+//! per attention op on one worker; llama.cpp, whose cache is padded to 256
+//! slots, 229 us.
+//!
 //! # Long passes: the layer-outer driver
 //!
 //! One chunk is at most [`ENCODER_CHUNK_ROWS`] (512) rows, the activation
@@ -103,6 +120,25 @@ use std::sync::atomic::AtomicU64;
 
 /// Rows a pass is padded up to (see the module docs).
 pub(super) const ENCODER_MIN_ROWS: usize = 8;
+
+/// KV slots of one flash-attention block of the HMX kernel at the encoder's
+/// shapes.
+pub(super) const ENCODER_KV_BLOCK: usize = 64;
+
+/// Attention span from which the solver runs the HMX kernel on every HVX
+/// worker, pipelined: three KV blocks (see the module docs).
+pub(super) const ENCODER_KV_PIPELINE_SLOTS: usize = 3 * ENCODER_KV_BLOCK;
+
+/// KV slots a single-chunk pass of `slots` slots attends over: a span of two
+/// blocks is padded to [`ENCODER_KV_PIPELINE_SLOTS`], within `max_seq_len`;
+/// any other span is its own.
+pub(super) fn encoder_kv_span(slots: usize, max_seq_len: usize) -> usize {
+    if slots > ENCODER_KV_BLOCK && slots < ENCODER_KV_PIPELINE_SLOTS {
+        ENCODER_KV_PIPELINE_SLOTS.min(max_seq_len).max(slots)
+    } else {
+        slots
+    }
+}
 
 /// Rows of one chunk of a layer-outer pass: the activation scratch's capacity.
 pub(super) const ENCODER_CHUNK_ROWS: usize = PREFILL_MAX_ROWS;
@@ -373,6 +409,8 @@ pub(super) struct EncoderShape {
     pub n_real: usize,
     /// Rows the DSP runs: `n_real` padded up to [`ENCODER_MIN_ROWS`].
     pub m: usize,
+    /// KV slots the flash attention spans ([`encoder_kv_span`]).
+    kv_len: usize,
 }
 
 impl EncoderShape {
@@ -407,12 +445,14 @@ impl EncoderShape {
             start_pos,
             n_real,
             m,
+            kv_len: encoder_kv_span(slots, max_seq_len),
         })
     }
 
-    /// KV slots the flash attention spans: the prefix and all `m` rows.
+    /// KV slots the flash attention spans: the prefix and all `m` rows, padded
+    /// to three KV blocks when they span two ([`encoder_kv_span`]).
     pub(super) fn kv_len(&self) -> usize {
-        self.start_pos + self.m
+        self.kv_len
     }
 
     /// Leading slots a query may read: the prefix and the real rows. The mask
@@ -866,6 +906,7 @@ impl HexagonLfmModel {
             start_pos,
             n_real,
             m,
+            ..
         } = *shape;
         let so = self.scratch_offsets;
         let scratch = &self.scratch_buf;
@@ -929,6 +970,28 @@ impl HexagonLfmModel {
         }
         let resident =
             self.restore_encoder_state(prefix, device.queue_session_mut().dispatch_attempts());
+        let written = start_pos + m;
+        let kv_len = shape.kv_len();
+        if kv_len > written {
+            for layer in &self.layers {
+                if let HexagonLayer::Attention(attn) = layer {
+                    let row = kv_row_stride(self.kv_dtype, attn.kv_dim);
+                    let tail_off = written * row;
+                    let tail_bytes = (kv_len - written) * row;
+                    for base in [attn.k_offset, attn.v_offset] {
+                        let off = base + tail_off;
+                        unsafe {
+                            std::ptr::write_bytes(
+                                self.kv_state_buf.as_mut_ptr().add(off),
+                                0,
+                                tail_bytes,
+                            );
+                        }
+                        self.kv_state_buf.flush_cpu_cache(off, tail_bytes);
+                    }
+                }
+            }
+        }
         PassTrace::staged(&mut trace);
 
         let eps = self.config.rms_norm_eps;
@@ -949,7 +1012,8 @@ impl HexagonLfmModel {
                 let (cur_act, next_act, cur_normed) = self.layer_buffers(layer_idx);
                 match layer {
                     // The causal prefill's attention emission as is: the bidirectional
-                    // semantics are the host-built mask in `so.mask`.
+                    // semantics are the host-built mask in `so.mask`, over the
+                    // shape's (possibly padded) span.
                     HexagonLayer::Attention(attn) => self.emit_attention_stage(
                         session,
                         attn,
@@ -959,7 +1023,10 @@ impl HexagonLfmModel {
                         cur_normed,
                         AttnPass::Prefill { start_pos, m },
                         AttnStage::Whole,
-                        &AttnRoute::default(),
+                        &AttnRoute {
+                            kv_len: Some(shape.kv_len()),
+                            ..AttnRoute::default()
+                        },
                     )?,
                     HexagonLayer::Conv(conv) => {
                         let Some(win) = window else {
