@@ -427,9 +427,10 @@ struct HexagonKnobs {
     /// state copies. Off restores those (and, with `CERA_HEXAGON_SSM_CONV=0`, the 3-tap manual
     /// chain, which this step needs SsmConv for).
     use_conv_step: bool,
-    /// `CERA_HEXAGON_MM_ADD` (default on): in decode, a projection whose output goes straight into
-    /// the residual add (no bias, post-norm or residual multiplier between) runs as one
-    /// `MulMatAdd`. Off keeps the matmul and the `Add` apart.
+    /// `CERA_HEXAGON_MM_ADD` (default on): in decode, an attention output, conv output, or dense
+    /// FFN down projection whose output goes straight into the residual add (no bias, post-norm or
+    /// residual multiplier between) runs as one `MulMatAdd` (DeltaNet `ssm_out` stays unfused). Off
+    /// keeps the matmul and the `Add` apart.
     use_mm_add: bool,
     /// `CERA_HEXAGON_HMX` (default on): HMX kernels for prefill.
     use_hmx: bool,
@@ -1588,8 +1589,13 @@ fn greedy_excluding(
     vocab_size: usize,
     ban_ids: &[u32],
 ) -> u32 {
-    if !ban_ids.contains(&token) {
+    if (token as usize) < vocab_size && !ban_ids.contains(&token) {
         return token;
+    }
+    if (token as usize) >= vocab_size {
+        hexagon_warn!(
+            "DSP argmax returned out-of-range token {token} (vocab {vocab_size}); falling back to logits"
+        );
     }
     scratch.invalidate_cpu_cache(logits, vocab_size * 4);
     let mut row = unsafe {
@@ -3949,6 +3955,28 @@ impl HexagonLfmModel {
                 state,
                 ban_ids,
             );
+        }
+        // Softcap ties and non-positive logit scales can change argmax order relative to raw DSP
+        // logits, so route those models through the scaled/softcapped logits path.
+        let use_logits_for_greedy = self.final_logit_softcapping.is_some()
+            || self
+                .dense
+                .logit_scale
+                .is_some_and(|s| !(s.is_finite() && s > 0.0));
+        if use_logits_for_greedy {
+            return match self.try_forward_input_excluding(
+                DecodeInput::Token(tokens[0]),
+                DecodeOutput::Logits,
+                pos,
+                state,
+                ban_ids,
+            )? {
+                DecodeResult::Logits(mut logits) => {
+                    ban_logits(&mut logits, ban_ids);
+                    Ok(crate::sampler::argmax(&logits))
+                }
+                _ => unreachable!(),
+            };
         }
         match self.try_forward_input_excluding(
             DecodeInput::Token(tokens[0]),

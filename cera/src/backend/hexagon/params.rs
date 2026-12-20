@@ -3959,6 +3959,24 @@ mod tests {
                     );
                 }
             }
+            #[cfg(target_pointer_width = "64")]
+            {
+                let big_d = 1u32 << 24;
+                let big_dc = 32u32;
+                let mk = |ne: [u32; 4], nb1: u32| CopyTensor {
+                    dtype: f32t,
+                    ne,
+                    nb: [4, nb1, 0, 0],
+                };
+                let bs = mk([big_dc - 1, big_d, 1, 1], (big_dc - 1) * 4);
+                let bw = mk([big_dc, big_d, 1, 1], big_dc * 4);
+                let br = mk([big_d, 1, 1, 1], 0);
+                assert!(
+                    build_ssm_conv_token_kernel_params(&bs, &bw, &br, &br, None, 1, 10usize << 30)
+                        .is_none(),
+                    "vtcm_size > u32::MAX must be refused, not truncated"
+                );
+            }
             // a state output one channel short is refused
             let short = t([(d_conv - 1) * (d_inner - 1), 1, 1, 1]);
             assert!(

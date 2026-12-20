@@ -1311,4 +1311,7 @@ fn a_banned_dsp_pick_falls_back_to_the_masked_logits() {
     assert_eq!(pick(1, &[1, 3]), 2);
     // an id past the vocabulary is ignored
     assert_eq!(pick(1, &[1, 99]), 3);
+    // an out-of-range DSP argmax falls back to the host logits instead of leaking through
+    assert_eq!(pick(u32::MAX, &[]), 1);
+    assert_eq!(pick(row.len() as u32, &[]), 1);
 }

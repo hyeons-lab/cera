@@ -80,6 +80,9 @@ fn parse_timer_slack(value: Option<&str>) -> Option<u64> {
 /// Sets this thread's timer slack for its predicted waits (see [`TIMER_SLACK_ENV`]), the first
 /// time the thread waits.
 fn set_wait_timer_slack() {
+    if cfg!(test) {
+        return;
+    }
     thread_local!(static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
     if DONE.with(|d| d.replace(true)) {
         return;
@@ -99,10 +102,16 @@ fn set_wait_timer_slack() {
     let _ = ns;
 }
 
+/// Maximum predicted sleep duration before falling back to napping inside the hang guard.
+const PREDICT_MAX_SLEEP_NS: u64 = 100_000_000;
+
 /// How long a predicted wait sleeps for a response expected after `est_ns`: up to its tail,
-/// an eighth of it and at least 250 microseconds, left to naps.
+/// an eighth of it and at least 250 microseconds, left to naps, capped at
+/// [`PREDICT_MAX_SLEEP_NS`].
 fn predict_sleep_ns(est_ns: u64) -> u64 {
-    est_ns.saturating_sub((est_ns / 8).max(250_000))
+    est_ns
+        .saturating_sub((est_ns / 8).max(250_000))
+        .min(PREDICT_MAX_SLEEP_NS)
 }
 
 /// The expected response time after a predicted wait that expected `est`, slept `slept`,
@@ -112,8 +121,8 @@ fn predict_next(est: Option<u64>, slept: Option<u64>, naps: u32, took: u64) -> u
         // the response landed before the first poll: the sleep overshot it by an unknown
         // amount, so the next one is shorter
         (Some(_), Some(ns)) if naps == 0 => ns - ns / 8,
-        (Some(e), _) => (e + took) / 2,
-        (None, _) => took,
+        (Some(e), _) => e.midpoint(took.min(e.saturating_mul(2).max(1_000_000))),
+        (None, _) => took.min(PREDICT_MAX_SLEEP_NS),
     }
 }
 
@@ -1188,12 +1197,13 @@ impl HexagonQueueSession {
             .find(|(i, _)| *i == id)
             .map(|&(_, ns)| ns);
         set_wait_timer_slack();
-        let slept = est.map(predict_sleep_ns).filter(|&ns| ns > 0);
-        if let Some(ns) = slept {
+        let mut slept = None;
+        if let Some(ns) = est.map(predict_sleep_ns).filter(|&ns| ns > 0) {
             let until = start + std::time::Duration::from_nanos(ns);
             let now = std::time::Instant::now();
             if until > now {
                 std::thread::sleep(until - now);
+                slept = Some(ns);
             }
         }
         let nap = std::mem::replace(&mut self.nap_us, PREDICT_NAP_US);
@@ -2216,6 +2226,22 @@ mod tests {
         assert_eq!(predict_sleep_ns(20_000_000), 17_500_000);
         assert_eq!(predict_sleep_ns(1_000_000), 750_000);
         assert_eq!(predict_sleep_ns(200_000), 0, "too short to sleep through");
+        assert_eq!(
+            predict_sleep_ns(29_000_000_000),
+            PREDICT_MAX_SLEEP_NS,
+            "capped against transient stalls"
+        );
+        // outlier damping on both initial and subsequent samples
+        assert_eq!(
+            predict_next(None, None, 0, 29_000_000_000),
+            PREDICT_MAX_SLEEP_NS
+        );
+        assert_eq!(
+            predict_next(Some(4_000_000), Some(3_500_000), 1, 50_000_000),
+            6_000_000
+        );
+        // skipped sleep (slept == None) must not shrink the estimate as overshoot
+        assert_eq!(predict_next(Some(5_000_000), None, 0, 4_000_000), 4_500_000);
     }
 
     #[test]
@@ -2284,6 +2310,19 @@ mod tests {
             predict_next(Some(100_000), None, 0, 300_000),
             200_000,
             "no sleep: no overshoot to correct"
+        );
+        assert!(
+            predict_next(Some(0), None, 1, 4_000_000) > 0,
+            "0 ns estimate must recover"
+        );
+        assert!(
+            predict_next(Some(1), None, 1, 4_000_000) > 1,
+            "1 ns estimate must recover"
+        );
+        assert_eq!(
+            predict_next(Some(4_000_000), Some(3_500_000), 1, 50_000_000),
+            6_000_000,
+            "steady estimate clamps upward jump to 2x prior"
         );
     }
 

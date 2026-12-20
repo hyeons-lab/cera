@@ -1655,7 +1655,7 @@ impl HexagonLfmModel {
         // As in `dispatch_mul_mat_m`: tiled F16 weights run only on the HMX; fall through to
         // separate matmuls so `dispatch_mul_mat_m` returns its typed error.
         if wtype == HtpDataType::F16 && w0.is_tiled() && !hmx0 {
-            return unfused(self, session);
+            return Ok(false);
         }
         let fusable = (2..=4).contains(&n)
             && out_offsets.len() == n

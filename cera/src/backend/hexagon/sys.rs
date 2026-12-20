@@ -749,6 +749,7 @@ impl FastRpcDriver {
         nap_us: u64,
         naps: &mut u32,
     ) -> Result<u32, CeraError> {
+        *naps = 0;
         let mut flags: u32 = 0;
         let mut n_bufs: u32 = 0;
         let mut msg_len: u32 = 0;
@@ -1327,6 +1328,30 @@ mod tests {
             "three naps of 2 ms, not retries"
         );
         fake::with(|s| assert_eq!(s.noblock_reads, 4));
+    }
+
+    #[test]
+    fn read_dsp_queue_counted_resets_naps_on_entry() {
+        fake::reset();
+        fake::with(|s| {
+            s.empty_code = Some(0x204);
+            s.empty_reads = 0;
+        });
+        let driver = fake::driver_with_polling(false);
+        let mut bufs = [super::super::types::DspQueueBuffer::default(); 1];
+        let mut msg = [0u8; std::mem::size_of::<super::super::types::HtpOpBatchRsp>()];
+        let mut naps = 5u32;
+        driver
+            .read_dsp_queue_counted(
+                0x10 as DspQueueHandle,
+                &mut bufs,
+                &mut msg,
+                false,
+                1_000,
+                &mut naps,
+            )
+            .unwrap();
+        assert_eq!(naps, 0);
     }
 
     /// The same answer counts toward a spin's budget, so a slow batch still falls back to the

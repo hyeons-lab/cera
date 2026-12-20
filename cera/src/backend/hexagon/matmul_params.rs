@@ -2131,9 +2131,17 @@ fn solve_hvx_mm(
                 } else {
                     0
                 };
-                kp.vtcm_size = l.total_bytes as u32;
-                kp.vtcm_bias_size = l.bias_bytes as u32;
-                kp.vtcm_scale_size = l.scale_bytes as u32;
+                let (Ok(vtcm_size), Ok(vtcm_bias_size), Ok(vtcm_scale_size)) = (
+                    u32::try_from(l.total_bytes),
+                    u32::try_from(l.bias_bytes),
+                    u32::try_from(l.scale_bytes),
+                ) else {
+                    kp.kernel_type = MM_KERNEL_UNSUPPORTED;
+                    return kp;
+                };
+                kp.vtcm_size = vtcm_size;
+                kp.vtcm_bias_size = vtcm_bias_size;
+                kp.vtcm_scale_size = vtcm_scale_size;
                 return kp;
             }
         }
@@ -2171,9 +2179,15 @@ fn solve_hvx_mm(
             } else {
                 0
             };
+            let (Ok(vtcm_size), Ok(vtcm_bias_size)) =
+                (u32::try_from(l.total_bytes), u32::try_from(l.bias_bytes))
+            else {
+                kp.kernel_type = MM_KERNEL_UNSUPPORTED;
+                return kp;
+            };
             kp.act_row_size = hex_round_up(ne10 * act_e, 128) as u32;
-            kp.vtcm_size = l.total_bytes as u32;
-            kp.vtcm_bias_size = l.bias_bytes as u32;
+            kp.vtcm_size = vtcm_size;
+            kp.vtcm_bias_size = vtcm_bias_size;
             kp.n_prefetch = 16;
             return kp;
         }
@@ -2462,6 +2476,9 @@ pub fn solve_mul_mat_add(
 ) -> Option<MmKernelParams> {
     if (bias.dtype != F32 && bias.dtype != F16)
         || bias.nb[0] != bias.type_size()
+        || bias.nb[1]
+            .checked_next_multiple_of(128)
+            .is_none_or(|v| v > u64::from(u32::MAX))
         || !check_types(src0, src1, dst, None)
     {
         return None;
@@ -2916,19 +2933,36 @@ pub fn build_mul_mat_norm_kernel_params(
     vtcm_budget: usize,
     eps: f32,
 ) -> Option<[i32; 32]> {
-    if ne10 == 0 || dst_row_size < 4 {
+    if ne10 == 0
+        || dst_row_size < 4
+        || u32::try_from(ne10).is_err()
+        || u32::try_from(dst_row_size).is_err()
+    {
         return None;
     }
     let sess = builder_session(n_hvx, vtcm_budget, false);
     let n = (dst_row_size / 4) as u64;
-    let k_padded = (ne10 as u64).next_multiple_of(32);
+    let k_padded = (ne10 as u64).checked_next_multiple_of(32)?;
+    if k_padded > u64::from(u32::MAX) || n.checked_next_multiple_of(32)? > u64::from(u32::MAX) {
+        return None;
+    }
     let src0 = MmTensor::tiled_weight(wtype as u32, [k_padded, n.next_multiple_of(32), 1, 1]);
     let src1 = MmTensor::f32_rows([ne10 as u64, 1, 1, 1], ne10 as u64 * 4);
     let dst = MmTensor::f32_rows([n, 1, 1, 1], dst_row_size as u64);
     if !check_types(&src0, &src1, &dst, None) {
         return None;
     }
-    let mut kp = solve_matmul_impl(&sess, &src0, &src1, &dst, false, false, ne10 as u64, None)?;
+    let mut kp = solve_matmul_impl(
+        &sess,
+        &src0,
+        &src1,
+        &dst,
+        false,
+        false,
+        ne10 as u64,
+        false,
+        None,
+    )?;
     kp.norm_w_idx = 2;
     kp.norm_eps = eps;
     Some(words(&kp))
@@ -2946,12 +2980,19 @@ pub fn build_mul_mat_add_kernel_params(
     n_hvx: u32,
     vtcm_budget: usize,
 ) -> Option<[i32; 32]> {
-    if ne10 == 0 || dst_row_size < 4 {
+    if ne10 == 0
+        || dst_row_size < 4
+        || u32::try_from(ne10).is_err()
+        || u32::try_from(dst_row_size).is_err()
+    {
         return None;
     }
     let sess = builder_session(n_hvx, vtcm_budget, false);
     let n = (dst_row_size / 4) as u64;
-    let k_padded = (ne10 as u64).next_multiple_of(32);
+    let k_padded = (ne10 as u64).checked_next_multiple_of(32)?;
+    if k_padded > u64::from(u32::MAX) || n.checked_next_multiple_of(32)? > u64::from(u32::MAX) {
+        return None;
+    }
     let src0 = MmTensor::tiled_weight(wtype as u32, [k_padded, n.next_multiple_of(32), 1, 1]);
     let src1 = MmTensor::f32_rows([ne10 as u64, 1, 1, 1], ne10 as u64 * 4);
     let row = MmTensor::f32_rows([n, 1, 1, 1], dst_row_size as u64);
@@ -3217,7 +3258,7 @@ pub fn build_mul_mat_f32_kernel_params(
     if !check_types(&src0, &src1, &dst, None) {
         return None;
     }
-    solve_matmul_impl(&sess, &src0, &src1, &dst, false, false, 0, false)
+    solve_matmul_impl(&sess, &src0, &src1, &dst, false, false, 0, false, None)
         .as_ref()
         .map(words)
 }
@@ -4083,5 +4124,45 @@ mod tests {
         assert!(
             solve_mmnx_glu(&sess, &w_gate_strided, &w_up, &act_f16, &dst_f16, glu, None).is_none()
         );
+    }
+
+    #[test]
+    fn matmul_norm_and_add_refuse_wrapping_sizes_and_strides() {
+        let vt = 8usize << 20;
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(
+                build_mul_mat_norm_kernel_params(HtpDataType::Q4_0, 1usize << 32, 128, 6, vt, 1e-5),
+                None
+            );
+            assert_eq!(
+                build_mul_mat_add_kernel_params(HtpDataType::Q4_0, 1usize << 32, 128, 6, vt),
+                None
+            );
+        }
+        let sess = builder_session(6, vt, false);
+        let src0 = MmTensor::tiled_weight(Q4_0, [128, 32, 1, 1]);
+        let src1 = MmTensor::f32_rows([128, 1, 1, 1], 512);
+        let dst = MmTensor::f32_rows([32, 1, 1, 1], 128);
+        let mut bias = MmTensor::f32_rows([32, 1, 1, 1], 128);
+        bias.nb[1] = u64::MAX - 100;
+        assert!(solve_mul_mat_add(&sess, &src0, &src1, &bias, &dst).is_none());
+        bias.nb[1] = u64::from(u32::MAX);
+        assert!(solve_mul_mat_add(&sess, &src0, &src1, &bias, &dst).is_none());
+        #[cfg(target_pointer_width = "64")]
+        {
+            let big_sess = builder_session(1, 6usize << 30, false);
+            // Passes solve_mul_mat_add's bias.nb[1] guard (0xFFFF_FF80 <= u32::MAX) and forces
+            // solve_hvx_mm's u32::try_from on total_bytes (both tiled Q4_0 and flat F16 paths).
+            bias.nb[1] = u64::from(u32::MAX - 127);
+            assert!(solve_mul_mat_add(&big_sess, &src0, &src1, &bias, &dst).is_none());
+            let f16_src0 = MmTensor::f32_rows([128, 32, 1, 1], 256);
+            let f16_w = MmTensor {
+                dtype: F16,
+                nb: [2, 256, 256 * 32, 256 * 32],
+                ..f16_src0
+            };
+            assert!(solve_mul_mat_add(&big_sess, &f16_w, &src1, &bias, &dst).is_none());
+        }
     }
 }
