@@ -677,10 +677,12 @@ pub fn build_set_rows_kernel_params(
 /// Words (`htp_ssm_conv_kernel_params`): `n_hvx` (the session's, capped at one per 32 channels),
 /// `d_conv`, `d_inner`, `n_t`, `n_s`, `d_inner_tile` (the channel tile one worker stages),
 /// `vtcm_size`, `flags`, `n_t_tile` and `n_t_blocks` (a long prefill runs in token blocks that
-/// fit), then the divider of `d_inner_tile` (`mp, l`). `flags` carries llama.cpp's fused SiLU and
-/// token-major layout; cera applies its activations as separate ops and keeps the channel-major
-/// layout, so it stays 0. A session without workers divides by zero in the C and never reaches
-/// it, so it counts as one here.
+/// fit), the divider of `d_inner_tile` (`mp, l`), then the epsilon and the Q and K scales of a
+/// fused L2 norm. `flags` carries llama.cpp's fused SiLU, its token-major layout and, for that
+/// layout only, the fused L2 norm and whether a state output follows (the token-major kernel
+/// writes the state only when that flag says so); cera applies its activations as separate ops
+/// and keeps the channel-major layout, so the flags and the L2 words stay 0. A session without
+/// workers divides by zero in the C and never reaches it, so it counts as one here.
 pub fn build_ssm_conv_kernel_params(
     src0: &CopyTensor,
     src1: &CopyTensor,

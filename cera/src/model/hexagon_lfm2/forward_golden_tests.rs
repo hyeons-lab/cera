@@ -587,32 +587,32 @@ fn forward_op_sequences_are_pinned() {
         (
             "dense",
             dense_spec,
-            (32, 10935756802308736200),
-            (28, 7288484204143015361),
+            (32, 14363902125501305055),
+            (28, 11195261704925678752),
         ),
         (
             "conv",
             conv_spec,
-            (33, 15707476601137466067),
-            (28, 1640135563445630537),
+            (33, 6893073192585015074),
+            (28, 13994178985954730014),
         ),
         (
             "deltanet",
             deltanet_spec,
-            (32, 10424020090175850730),
-            (90, 2299663318073383607),
+            (32, 13727479331397586851),
+            (90, 16951517304628902312),
         ),
         (
             "extras_dsp",
             extras_dsp_spec,
-            (53, 6089409528335598875),
-            (53, 8425956366010765349),
+            (53, 18265183063483663514),
+            (53, 13531230631825846474),
         ),
         (
             "extras_host",
             extras_host_spec,
-            (22, 15290494531763016051),
-            (20, 17116392575419587724),
+            (22, 6910957229957769802),
+            (20, 16020450159403379399),
         ),
     ];
     for (label, spec, decode, prefill) in cases {
@@ -622,7 +622,7 @@ fn forward_op_sequences_are_pinned() {
         assert_pinned(&format!("fwd_{label}_prefill"), &p, prefill);
     }
     let greedy = decode_capture(dense_spec(), DecodeOutput::Greedy);
-    assert_pinned("fwd_dense_greedy", &greedy, (33, 3262842429835561906));
+    assert_pinned("fwd_dense_greedy", &greedy, (33, 13075408044359577701));
 }
 
 /// The Qwen 3.5 attention gate (`attn_out * sigmoid(gate)`) must see one row
@@ -668,7 +668,7 @@ fn small_m_capped_prefill_is_pinned() {
             "flush {i} carries {n} ops, above the {MAX_OPS_PER_FLUSH} cap"
         );
     }
-    assert_pinned("fwd_dense_small_m_prefill", &p, (28, 5550610738359130395));
+    assert_pinned("fwd_dense_small_m_prefill", &p, (28, 5948211658952309530));
 }
 
 /// The dense-path semantics add exactly the ops the CPU reference performs:
