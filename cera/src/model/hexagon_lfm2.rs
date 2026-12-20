@@ -17,10 +17,10 @@ use crate::backend::hexagon::{
     AdpfSession, CopyTensor, FlashAttnHost, FlashAttnOp, HTP_TENSOR_COMPUTE, HTP_TENSOR_TILED,
     HTP_TENSOR_WEIGHT, HexagonArch, HexagonContext, HexagonDevice, HexagonQueueSession,
     HtpDataType, HtpOpCode, LockOrRecover, RpcmemBuffer, StagedBatch,
-    build_flash_attn_kernel_params, build_get_rows_kernel_params, build_hmx_mm_kernel_params,
+    build_flash_attn_kernel_params, build_get_rows_kernel_params, build_hmx_mm_kernel_params_for,
     build_mul_mat_kernel_params, build_rms_norm_params, build_rope_params, flash_attn_hmx_rows_ok,
     flash_attn_kernel_request, flash_attn_op_params, lock_or_discard, mm_hmx_nb1,
-    mm_is_hmx_eligible,
+    mm_is_hmx_eligible_for,
 };
 use crate::backend::hexagon::{hexagon_error, hexagon_warn};
 use crate::gguf::GgufFile;
@@ -63,9 +63,15 @@ impl HexagonWeight {
     }
 
     /// A plain row-major F16 matrix (no repack, no tiles) for the HMX kernel: only the
-    /// decision model's encoder passes plan these (see `weights::F16Weights`).
+    /// decision model's encoder passes plan these, and only with `CERA_HEXAGON_F16_TILED` off
+    /// (see `weights::F16Weights`). A tiled F16 weight takes the generic tiled paths.
     fn is_plain_f16(&self) -> bool {
-        self.wire_dtype == HtpDataType::F16
+        self.wire_dtype == HtpDataType::F16 && self.tile_size == 0
+    }
+
+    /// Whether the weight is in the DSP's tiled layout (every planned weight except a plain F16).
+    fn is_tiled(&self) -> bool {
+        self.tile_size != 0
     }
 }
 
@@ -421,6 +427,9 @@ struct HexagonKnobs {
     /// `CERA_HEXAGON_DECISION_F16` (default on): a decision model's F16 matmuls run as plain F16
     /// on the HMX; off runs them as Q8_0 (the earlier behavior), for A/B comparison.
     decision_f16: bool,
+    /// `CERA_HEXAGON_F16_TILED` (default on): those F16 weights are repacked at load into the
+    /// DSP's 32x32 F16 tiles; off keeps them plain row-major.
+    f16_tiled: bool,
     /// `CERA_HEXAGON_ARCH`: skeleton architecture override (numeric id).
     arch_override: Option<HexagonArch>,
     /// `CERA_HEXAGON_KV_Q8` (opt-in): Q8_0 KV cache instead of F16.
@@ -442,8 +451,27 @@ struct HexagonKnobs {
     /// `ScratchOffsets::conv_stage`).
     batch_tensors: Option<usize>,
     /// The same knob as it applies to the encoder and head passes: unset means
-    /// [`ENCODER_MAX_TENSORS_PER_FLUSH`], `0` unbounded, a positive N that cap.
-    encoder_batch_tensors: Option<usize>,
+    /// [`EncoderTensorCap::SmallM`], `0` unbounded, a positive N that cap for every pass.
+    encoder_batch_tensors: EncoderTensorCap,
+}
+
+/// The tensor cap of a bidirectional encoder or decision-head pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EncoderTensorCap {
+    /// [`ENCODER_MAX_TENSORS_PER_FLUSH`] on a pass the small-M ops cap applies to (its
+    /// smallest chunk is under [`SMALL_M_FLUSH_CAP_ROWS`] rows), none on any other.
+    SmallM,
+    /// This cap on every pass (`None`: unbounded), from `CERA_HEXAGON_BATCH_TENSORS`.
+    Fixed(Option<usize>),
+}
+
+impl EncoderTensorCap {
+    fn for_pass(self, small_m: bool) -> Option<usize> {
+        match self {
+            Self::SmallM => small_m.then_some(ENCODER_MAX_TENSORS_PER_FLUSH),
+            Self::Fixed(cap) => cap,
+        }
+    }
 }
 
 impl HexagonKnobs {
@@ -475,6 +503,7 @@ impl HexagonKnobs {
             use_ssm_conv: default_on("CERA_HEXAGON_SSM_CONV"),
             use_hmx: default_on("CERA_HEXAGON_HMX"),
             decision_f16: default_on("CERA_HEXAGON_DECISION_F16"),
+            f16_tiled: default_on("CERA_HEXAGON_F16_TILED"),
             arch_override: crate::backend::hexagon::arch_override_with(&get),
             kv_q8: opt_in("CERA_HEXAGON_KV_Q8"),
             decode_ops: get("CERA_HEXAGON_DECODE_OPS")
@@ -487,18 +516,18 @@ impl HexagonKnobs {
                     Ok(n) => Some(n),
                     Err(_) => {
                         hexagon_warn!(
-                            "CERA_HEXAGON_BATCH_TENSORS={raw:?} is not an unsigned integer; running uncapped"
+                            "CERA_HEXAGON_BATCH_TENSORS={raw:?} is not an unsigned integer; keeping the default"
                         );
                         None
                     }
                 },
             },
             encoder_batch_tensors: match get("CERA_HEXAGON_BATCH_TENSORS") {
-                None => Some(ENCODER_MAX_TENSORS_PER_FLUSH),
+                None => EncoderTensorCap::SmallM,
                 Some(raw) => match raw.trim().parse::<usize>() {
-                    Ok(0) => None,
-                    Ok(n) => Some(n),
-                    Err(_) => Some(ENCODER_MAX_TENSORS_PER_FLUSH),
+                    Ok(0) => EncoderTensorCap::Fixed(None),
+                    Ok(n) => EncoderTensorCap::Fixed(Some(n)),
+                    Err(_) => EncoderTensorCap::SmallM,
                 },
             },
         }
@@ -915,14 +944,17 @@ const SMALL_M_FLUSH_CAP_ROWS: usize = 32;
 /// Ops-per-flush cap for small-M prefill chunks (see above).
 const MAX_OPS_PER_FLUSH: usize = 24;
 
-/// Tensors per DSP batch for the bidirectional encoder and the decision head, unless
-/// `CERA_HEXAGON_BATCH_TENSORS` says otherwise (`0` is unbounded). Those emitters register
-/// a weight or a scratch tensor once and reuse it across the ops of a group, so the
-/// small-M ops cap (`MAX_OPS_PER_FLUSH`) must never fire in the middle of a group: it would
-/// clear the tensor table under the later ops. The tensor cap ends a batch at a group
-/// boundary long before 24 ops accumulate, which keeps that cap from firing; it is also
-/// the setting these passes were verified with on the device. The generative paths keep
-/// the uncapped default.
+/// Tensors per DSP batch for a bidirectional encoder or decision-head pass that the small-M
+/// ops cap (`MAX_OPS_PER_FLUSH`) applies to, unless `CERA_HEXAGON_BATCH_TENSORS` says
+/// otherwise (`0` is unbounded). Those emitters register a weight or a scratch tensor once
+/// and reuse it across the ops of a group, so the ops cap must never fire in the middle of a
+/// group: it would clear the tensor table under the later ops. The tensor cap ends a batch at
+/// a group boundary long before 24 ops accumulate, which keeps that cap from firing. A pass
+/// whose chunks all have `SMALL_M_FLUSH_CAP_ROWS` rows or more has no ops cap and drops the
+/// tensor cap (conv layers still flush unconditionally via `flush_capped()` so two conv layers
+/// never share a batch around the shared window row): before per-conv-layer flushing was added,
+/// a 350M bidirectional LFM2 F16 encoder at 125 and 92 tokens was bit for bit the capped output
+/// on a v79 and a v85 DSP, and 1 to 2 ms faster per pass.
 const ENCODER_MAX_TENSORS_PER_FLUSH: usize = 32;
 
 pub const MAX_ALL_LOGITS_TOKENS: usize = 64;
@@ -1464,7 +1496,7 @@ pub struct HexagonLfmModel {
     /// (`CERA_HEXAGON_BATCH_TENSORS`, `None` = unbounded).
     batch_tensor_cap: Option<usize>,
     /// The tensor cap of the encoder and head passes (see [`ENCODER_MAX_TENSORS_PER_FLUSH`]).
-    encoder_batch_tensor_cap: Option<usize>,
+    encoder_batch_tensor_cap: EncoderTensorCap,
     current_seq_len: AtomicUsize,
     /// Set when a forward failed mid-flight on a model with recurrent (conv or
     /// DeltaNet) layers: those states advance in `kv_state_buf` op by op while
@@ -2124,7 +2156,13 @@ impl HexagonLfmModel {
         // (no HMX F16 kernel), so F16 weights are requantized to Q8_0 at load time.
         let f16_policy = if crate::model::is_encoder_trunk(&gguf) {
             let threads = device.queue_session_mut().dsp_threads();
-            decision_f16_policy(knobs.use_hmx, knobs.decision_f16, device.hw_info(), threads)
+            decision_f16_policy(
+                knobs.use_hmx,
+                knobs.decision_f16,
+                knobs.f16_tiled,
+                device.hw_info(),
+                threads,
+            )
         } else {
             F16Weights::Q8
         };

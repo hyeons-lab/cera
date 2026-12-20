@@ -842,12 +842,10 @@ impl HexagonLfmModel {
         min_rows: usize,
         wait_rows: usize,
     ) -> QueueSessionCapsGuard<'a> {
-        let max_ops = if min_rows < SMALL_M_FLUSH_CAP_ROWS {
-            Some(MAX_OPS_PER_FLUSH)
-        } else {
-            None
-        };
-        QueueSessionCapsGuard::new(session, max_ops, self.encoder_batch_tensor_cap)
+        let small_m = min_rows < SMALL_M_FLUSH_CAP_ROWS;
+        let max_ops = small_m.then_some(MAX_OPS_PER_FLUSH);
+        let max_tensors = self.encoder_batch_tensor_cap.for_pass(small_m);
+        QueueSessionCapsGuard::new(session, max_ops, max_tensors)
             .with_encoder(PassWait::for_rows(wait_rows), pipeline_enabled())
     }
 
@@ -977,6 +975,13 @@ impl HexagonLfmModel {
                             "DeltaNet layers have no bidirectional pass".into(),
                         ));
                     }
+                }
+                // A conv layer's state Cpy reads the shared window row with strided scalar loads;
+                // the next conv layer rewrites it at the same address (see `ScratchOffsets::conv_stage`).
+                if matches!(layer, HexagonLayer::Conv(_)) {
+                    session.flush_capped().map_err(|e| {
+                        CeraError::Backend(format!("encoder layer {layer_idx} flush failed: {e}"))
+                    })?;
                 }
                 if self.debug_barriers
                     && let Err(e) = session.flush()
@@ -1184,6 +1189,7 @@ impl HexagonLfmModel {
         let run_res = (|| -> Result<(), CeraError> {
             let session = &mut *session;
             for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let layer_start = session.pending_bytes();
                 let (cur_act, next_act, cur_normed) = self.layer_buffers(layer_idx);
                 let res_at = |c: &LongChunk| lay.res + c.first * row;
                 // The chunk's residual rows into the scratch activation.
@@ -1284,6 +1290,28 @@ impl HexagonLfmModel {
                             "DeltaNet layers have no bidirectional pass".into(),
                         ));
                     }
+                }
+                // Without a tensor cap every chunk of every layer would sit in one batch, past
+                // the staging buffer on a deep model and a long input: flush once it is half
+                // full, as the routed-expert loop does, at a layer boundary (where the debug
+                // barrier flushes, so no tensor index is reused across it). That bounds a batch only
+                // while one layer of every chunk fits in half the buffer, about 10 KB per chunk
+                // against 2 MiB for at most 32 chunks today; a smaller chunk or buffer must flush
+                // inside the layer instead.
+                debug_assert!(
+                    session.pending_bytes().saturating_sub(layer_start)
+                        <= session.staging_capacity() / 2,
+                    "one encoder layer of {} chunks queues more than half the staging buffer",
+                    chunks.len()
+                );
+                // A conv layer's state Cpy reads the shared window row with strided scalar loads;
+                // the next conv layer rewrites it at the same address (see `ScratchOffsets::conv_stage`).
+                if matches!(layer, HexagonLayer::Conv(_))
+                    || session.pending_bytes() > session.staging_capacity() / 2
+                {
+                    session.flush_capped().map_err(|e| {
+                        CeraError::Backend(format!("encoder layer {layer_idx} flush failed: {e}"))
+                    })?;
                 }
                 if self.debug_barriers
                     && let Err(e) = session.flush()
