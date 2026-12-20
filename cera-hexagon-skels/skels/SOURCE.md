@@ -84,8 +84,10 @@ vendoring them.
     up to the f16 grid with integer operations and inverted in f32 once, and each group's scale and
     reciprocal are broadcast back from it (`htp_quantize_q8_stage_vec` in `hvx-q8-scale.h`; the tiled
     quantizers in `hvx-mm-kernels-tiled.h` and the row quantizer in `hvx-quant.h` take the scales as
-    vectors). The rule is `0001`'s, except that `amax / 127` is formed as `amax * (1 / 127)`, which can
-    land one f32 ulp from the quotient, so in rare cases a scale is one f16 step above the smallest. The
+    vectors). The rule is `0001`'s, except that `amax / 127` is formed as `amax * (1 / 127)`, where
+    f32 `1.0f / 127.0f` (`0x3c010204`) is slightly below exact `1/127`, so on rare grid boundaries a
+    scale lands one f16 step below `0001` (with `amax / scale` up to about `127.0000076`, still
+    rounding to `127`). The
     full-vocabulary logits of LFM3 for a one-token and a five-token prompt (the HVX path) are bit for
     bit those of the scalar `0001` (cosine to the CPU 0.99971 and 0.99867, where upstream's quantizer
     gives 0.96477, with another top token, and 0.97839). Decode in `0008`'s mode 9: 64.7 and 64.8 tok/s
@@ -102,8 +104,11 @@ vendoring them.
     67.5 tok/s, chip energy 83.2 and 84.4 J against 127.4 and 122.4 J (the NPU rail 18.3 against 42 J);
     LFM2.5 44.3 to 44.4 against 45.5 to 45.8 tok/s, 135.9 and 124.2 J against 195.9 and 215.2 J (27.5
     against 66 J). The session start's DCVS request and the busy votes share one helper
-    (`dcvs_request`), and the vote helper becomes `busy_votes`. A skel from before it reads mode 9 as
-    out of range and runs burst.
+    (`dcvs_request`), and the vote helper becomes `busy_votes`, tracking DCVS and DDR vote state
+    independently (`dcvs_off` and `ddr_voted`) so each flag updates only when its `HAP_power_set`
+    call succeeds, failed idle releases back off for `HTP_DDR_VOTE_IDLE_USEC`, and
+    `htp_iface_stop` releases held votes and destroys `ddr_mutex` on a failed `dspqueue_close` in
+    non-callback mode. A skel from before it reads mode 9 as out of range and runs burst.
   - `0009`: the main thread polled its queue between batches with `qurt_sleep(100)`, and a QuRT
     sleep lasts at least about 100 us, so a decode step's batch, written a few hundred microseconds
     after the previous answer, waited about half that on average. After each batch the thread now
@@ -153,9 +158,8 @@ vendoring them.
     and the host follows;
   - the HVX matmuls take a fused RMS norm (`norm_w_idx`; not routed, K a multiple of 64), so a
     norm-fused `MUL_MAT` or `MUL_MAT_NX` that the HMX does not fit is solved for the HVX instead of
-    refused (cera fuses the norm into the HMX `MUL_MAT_NX_GLU`, and in decode into the HVX
-    `MUL_MAT` and `MUL_MAT_NX` that start a block: a conv layer's input projection, the attention's
-    Q, K and V with LFM3's head gate, and the FFN's gate and up). The norm weight's VTCM is sized from its length, so a weight shorter than
+    refused (cera fuses the norm into HMX `MUL_MAT_NX_GLU` and single-row HVX `MUL_MAT` decode;
+    HVX norm-fused `MUL_MAT_NX` dispatch is not yet wired up). The norm weight's VTCM is sized from its length, so a weight shorter than
     the activation (a grouped norm) takes only its own length;
   - `init_fastdiv_values(0)` returns `{0, 0}`, and a matmul broadcast ratio below one (a routed
     matmul with fewer tokens than experts) is taken as 1, which gives the divider of 1 the host
@@ -361,9 +365,14 @@ vendoring them.
   Nemotron-3 diarizer (identical outputs). Interleaved `cera bench --device hexagon --prompt-tokens
   512 --max-tokens 128 --runs 5 --warmup 2 --no-cache` on LFM3-1.7B Q4_0 (8 arms, thermal headroom
   <= 0.62): tg128 55.2 tok/s vs 48.3 tok/s (+14.3%), pp512 3,370 tok/s vs 3,510 tok/s (-4.0%).
-  `0006` has not run in these skels on a device either; its numbers above are from llama.cpp's own
-  skels with the same change. The v85 skel with `0007` to `0009` ran on device (the numbers above);
-  the v73 to v81 skels with them have not.
+  The v85 skel with `0007`, pre-amendment `0008`, and `0009` ran on device for the numbers above;
+  the v73 to v81 skels with `0007` to `0009`, and `0006` in these skels (its earlier numbers are
+  from llama.cpp's own skels), have not run on device. Patch `0008` was subsequently amended to
+  track DCVS and DDR vote state independently, back off failed idle releases, and release held votes
+  and destroy `ddr_mutex` on `dspqueue_close` failure in non-callback mode; the shipped `.so`
+  binaries and MD5s below still correspond to the pre-amendment build and require a Docker skel
+  rebuild. All seven on-device checks under Renaming below, against the `87fc32a54` skels, remain
+  unrun for the `0006` to `0009` skels and must pass before these ship.
 - License of the compiled sources: MIT (llama.cpp). Toolchain output
   is not SDK redistribution.
 
