@@ -145,16 +145,21 @@ impl Plan {
     }
 
     pub(super) fn conv(&mut self) -> HexagonLayer {
+        self.conv_taps(3)
+    }
+
+    /// A short-conv layer of `taps` taps (3 for `lfm2`, 7 for `lfm3`).
+    pub(super) fn conv_taps(&mut self, taps: usize) -> HexagonLayer {
         let attn_norm_offset = self.vec(HS);
         let in_proj = self.weight(HS, 3 * HS);
         let out_proj = self.weight(HS, HS);
         let conv_w0_offset = self.vec(HS);
         let conv_w1_offset = self.vec(HS);
         let conv_w2_offset = self.vec(HS);
-        let conv_ssm_offset = self.vec(3 * HS);
+        let conv_ssm_offset = self.vec(taps * HS);
         let ffn_norm_offset = self.vec(HS);
         let ffn = self.ffn(Extras::default());
-        let state_offset = self.kv(2 * ((HS * 4 + 255) & !255));
+        let state_offset = self.kv((taps - 1) * ((HS * 4 + 255) & !255));
         HexagonLayer::Conv(HexagonConvLayer {
             attn_norm_offset,
             in_proj,
@@ -166,13 +171,13 @@ impl Plan {
             state_offset,
             ffn_norm_offset,
             ffn,
-            d_conv: 3,
+            d_conv: taps,
             post_norm_offset: None,
             ffn_post_norm_offset: None,
         })
     }
 
-    fn deltanet(&mut self) -> HexagonLayer {
+    pub(super) fn deltanet(&mut self) -> HexagonLayer {
         let attn_norm_offset = self.vec(HS);
         let wqkv = self.weight(HS, DN_CONV);
         let wqkv_gate = self.weight(HS, DN_VALUE);
@@ -692,7 +697,9 @@ fn state_at(model: &HexagonLfmModel, seq_len: usize) -> InferenceState {
 }
 
 /// Recurrent (short-conv) state has no history ring, so a partial rewind
-/// must be refused; attention-only models rewind freely.
+/// that no verify forward's kept windows cover must be refused (see
+/// `conv_rewind_tests` for the ones they do); attention-only models rewind
+/// freely.
 #[test]
 fn partial_rewind_is_gated_on_recurrent_layers() {
     use crate::kv_cache::KvRewindError;
