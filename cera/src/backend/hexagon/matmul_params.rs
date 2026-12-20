@@ -23,8 +23,10 @@
 //!   that the HMX worker was racy on device, so a session from [`MmSession::new`] keeps the HMX
 //!   off there, for the `build_*` entry points and the `solve_*` solvers alike. The golden tests
 //!   build their sessions with upstream's floor (`hmx_min_rows`) to pin the unmodified solver.
-//! - The kernel preference (`opt_mm_select`) is a session field, [`MmSession::mm_select`];
-//!   cera's sessions take [`CERA_MM_SELECT`].
+//! - The kernel preference (`opt_mm_select`) and rotation rule (`opt_mm_fwht`) are session
+//!   fields, [`MmSession::mm_select`] and [`MmSession::mm_fwht`]; cera's sessions default to
+//!   [`CERA_MM_SELECT`] and `1`, overridable once per process via `CERA_HEXAGON_MM_SELECT` and
+//!   `CERA_HEXAGON_MM_FWHT` (see `docs/HEXAGON_NPU.md`).
 
 use super::params::{FastDivValues, init_fastdiv, wire_byte};
 use super::types::{HTP_TENSOR_TILED, HtpDataType, HtpTensor};
@@ -39,8 +41,9 @@ pub const HMX_MM_MIN_NROWS: usize = 8;
 /// HVX solver switches its weight prefetch depth at, whatever the HMX floor.
 const UPSTREAM_HMX_MIN_NROWS: u64 = 4;
 
-/// The kernel preference cera's sessions solve with (`opt_mm_select`): 2 = F16 HMX, then HVX.
-/// 3 (upstream's default) tries the W8A8 int8 HMX kernels first.
+/// The default kernel preference cera's sessions solve with (`opt_mm_select`): 2 = F16 HMX, then
+/// HVX. 3 (upstream's default) tries the W8A8 int8 HMX kernels first; `CERA_HEXAGON_MM_SELECT=3`
+/// opts in for measurement.
 pub const CERA_MM_SELECT: i32 = 2;
 
 // `enum htp_mm_kernel_type`
