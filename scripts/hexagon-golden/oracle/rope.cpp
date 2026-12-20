@@ -35,7 +35,7 @@ int n_cases = 0;
 void emit(const ggml_tensor & s, const ggml_tensor & pos, const ggml_tensor * ff, const ggml_tensor & d,
           const rope_args & a, uint32_t th, size_t vt) {
     ggml_hexagon_session sess;
-    sess.n_threads = th;
+    sess.n_hvx = th;
     sess.vtcm_size = vt;
 
     ggml_tensor op = d;

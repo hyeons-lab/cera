@@ -1,6 +1,7 @@
 // Case table for MUL_MAT_ID (routed experts) through the host's op-node path. Line format:
-//   <weight> | <act> | <ids> | <dst> | <prec> | <threads> <vtcm> <hmx> <mdev> => <params>
-// where <prec> is the op's `GGML_PREC_F32` request (op_params[3]) and every tensor is
+//   <weight> | <act> | <ids> | <dst> | <prec> | <hvx> <vtcm> <hmx> <mdev> <mm_select> => <params>
+// where <prec> is the op's accumulation precision (`ggml_prec_get_acc`, op_params[0]; an F32
+// request keeps the W8A8 kernels off) and every tensor is
 // "type ne0..3 nb0..3 flags". The weight is [k, n, n_expert], the activations [k, ne11, tokens],
 // the ids [n_used, tokens] (I32) and the output [n, n_used, tokens].
 #include "mm_common.h"
@@ -20,7 +21,7 @@ static void emit(const ggml_tensor & w, const ggml_tensor & x, const ggml_tensor
     dst.src[0] = &w0;
     dst.src[1] = &x0;
     dst.src[2] = &i0;
-    ((int32_t *) dst.op_params)[3] = prec;
+    ((int32_t *) dst.op_params)[0] = prec;
 
     htp_opnode node(htp_op_remap(&dst), &dst);
     const bool ok = htp_kparams_solve(&sess, node);

@@ -167,7 +167,7 @@ pub(super) fn f16_tiled_plan(ne0: usize, ne1: usize) -> Result<SlicePlan, CeraEr
 /// Whether the HMX path can run on `hw`: the device has an HMX and a VTCM large enough for the
 /// HMX parameter solvers, which size their chunks for `VTCM_BUDGET`.
 fn hmx_available(hw: &crate::backend::hexagon::HtpHwInfo) -> bool {
-    hw.n_hmx > 0 && hw.vtcm_size as usize >= crate::backend::hexagon::dispatch::VTCM_BUDGET
+    hw.n_hmx > 0 && hw.vtcm_size as usize >= crate::backend::hexagon::dispatch::VTCM_RAW
 }
 
 /// Pick the F16 policy of a decision model on a device: plain F16 where the HMX is available and
@@ -183,7 +183,7 @@ pub(super) fn decision_f16_policy(
 ) -> F16Weights {
     if use_hmx && decision_f16 && hmx_available(hw) {
         F16Weights::Plain {
-            vtcm_budget: hw.vtcm_size as usize,
+            vtcm_budget: crate::backend::hexagon::htp_vtcm_usable_size(hw.vtcm_size as usize),
             threads,
             tiled: f16_tiled,
         }

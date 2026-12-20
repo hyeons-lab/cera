@@ -39,7 +39,7 @@ void emit(const ggml_tensor & a, const ggml_tensor & b, const ggml_tensor & d, i
         return;
     }
     ggml_hexagon_session sess;
-    sess.n_threads = th;
+    sess.n_hvx = th;
     sess.vtcm_size = vt;
 
     ggml_tensor op = d;

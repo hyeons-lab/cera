@@ -11,9 +11,11 @@
 #include <string.h>
 
 // What the solvers read from a session (`ggml_hexagon_session` is opaque to them: see the
-// `htp_session_*` accessors in common.cpp). Defaults mirror a real S25 Ultra session.
+// `htp_session_*` accessors in common.cpp). Defaults mirror a real S25 Ultra session: 6 HVX
+// workers, 8 MB of VTCM. `vtcm_size` is the usable size the host's `htp_session_vtcm_size`
+// returns (the DSP keeps a 128-byte guard), which is what every solver budgets against.
 struct ggml_hexagon_session {
-    uint32_t n_threads  = 6;
+    uint32_t n_hvx      = 6;
     size_t   vtcm_size  = 8u << 20;
     uint32_t n_hmx      = 1;
     uint32_t mdev_count = 1;
