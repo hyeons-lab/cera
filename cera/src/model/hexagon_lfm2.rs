@@ -427,6 +427,11 @@ struct HexagonKnobs {
     /// state copies. Off restores those (and, with `CERA_HEXAGON_SSM_CONV=0`, the 3-tap manual
     /// chain, which this step needs SsmConv for).
     use_conv_step: bool,
+    /// `CERA_HEXAGON_MM_ADD` (default on): in decode, an attention output, conv output, or dense
+    /// FFN down projection whose output goes straight into the residual add (no bias, post-norm or
+    /// residual multiplier between) runs as one `MulMatAdd` (DeltaNet `ssm_out` stays unfused). Off
+    /// keeps the matmul and the `Add` apart.
+    use_mm_add: bool,
     /// `CERA_HEXAGON_HMX` (default on): HMX kernels for prefill.
     use_hmx: bool,
     /// `CERA_HEXAGON_DECISION_F16` (default on): a decision model's F16 matmuls run as plain F16
@@ -507,6 +512,7 @@ impl HexagonKnobs {
                 .unwrap_or(10_000_000),
             use_ssm_conv: default_on("CERA_HEXAGON_SSM_CONV"),
             use_conv_step: default_on("CERA_HEXAGON_CONV_STEP"),
+            use_mm_add: default_on("CERA_HEXAGON_MM_ADD"),
             use_hmx: default_on("CERA_HEXAGON_HMX"),
             decision_f16: default_on("CERA_HEXAGON_DECISION_F16"),
             f16_tiled: default_on("CERA_HEXAGON_F16_TILED"),
@@ -1485,6 +1491,9 @@ pub struct HexagonLfmModel {
     /// ADPF CPU hint session holding host clocks across DSP-bound waits.
     /// `None` when unavailable (non-Android, API < 33) or disabled.
     adpf: Mutex<Option<AdpfSession>>,
+    /// The last template decode step's wall time, reported to `adpf` while the DSP runs the
+    /// next step (0 when none is pending).
+    adpf_pending_ns: std::sync::atomic::AtomicI64,
     /// Route the short-conv recurrence through the fused SsmConv op.
     /// Default on; `CERA_HEXAGON_SSM_CONV=0` restores the manual
     /// Mul/Add/Cpy chain (decode only; prefill always uses SsmConv).
@@ -1492,6 +1501,9 @@ pub struct HexagonLfmModel {
     /// Decode a conv layer's short conv in one token-major SsmConv that also shifts the state
     /// (`CERA_HEXAGON_CONV_STEP`, default on).
     use_conv_step: bool,
+    /// Decode a projection and the residual add after it as one `MulMatAdd`
+    /// (`CERA_HEXAGON_MM_ADD`, default on).
+    use_mm_add: bool,
     /// Prefer HMX (matrix unit) matmul/attention kernels for prefill chunks
     /// with M >= 5, falling back to HVX when ineligible or when the solver
     /// finds no chunking. Default on; `CERA_HEXAGON_HMX=0` forces HVX.
@@ -1555,6 +1567,43 @@ enum PrefillInput<'a> {
 enum DecodeInput<'a> {
     Token(u32),
     Embedding(&'a [f32]),
+}
+
+/// `ban_ids` set to minus infinity, so no argmax picks them.
+fn ban_logits(logits: &mut [f32], ban_ids: &[u32]) {
+    for &id in ban_ids {
+        if let Some(slot) = logits.get_mut(id as usize) {
+            *slot = f32::NEG_INFINITY;
+        }
+    }
+}
+
+/// The greedy pick with `ban_ids` excluded, given the on-DSP argmax `token` of a pass that wrote
+/// its `vocab_size` logits at `logits` in `scratch`. The DSP's pick stands unless it is banned
+/// (excluding entries cannot move the first maximum of the rest); then the logits are read back,
+/// masked and argmaxed on the host, which is what the generic path does for every token.
+fn greedy_excluding(
+    token: u32,
+    scratch: &RpcmemBuffer,
+    logits: usize,
+    vocab_size: usize,
+    ban_ids: &[u32],
+) -> u32 {
+    if (token as usize) < vocab_size && !ban_ids.contains(&token) {
+        return token;
+    }
+    if (token as usize) >= vocab_size {
+        hexagon_warn!(
+            "DSP argmax returned out-of-range token {token} (vocab {vocab_size}); falling back to logits"
+        );
+    }
+    scratch.invalidate_cpu_cache(logits, vocab_size * 4);
+    let mut row = unsafe {
+        std::slice::from_raw_parts(scratch.as_ptr().add(logits) as *const f32, vocab_size)
+    }
+    .to_vec();
+    ban_logits(&mut row, ban_ids);
+    crate::sampler::argmax(&row)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1740,13 +1789,23 @@ impl HexagonLfmModel {
     /// of the last verify forward: no batch has run since, and one of its chunks
     /// covers `len`.
     fn conv_rewind_covers(&self, device: &HexagonDevice, len: usize) -> bool {
-        if !self.keeps_conv_windows() {
-            return false;
-        }
         let rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
-        rewind.buf.is_some()
-            && rewind.seq == device.queue_session().dispatch_attempts()
-            && rewind.locate(len).is_some()
+        self.covering_windows(&rewind, device, len).is_some()
+    }
+
+    /// The kept windows that cover a rewind to `len` (see [`Self::conv_rewind_covers`]): their
+    /// buffer, the chunk that covers `len` and the rows of it kept, read under the caller's lock.
+    fn covering_windows<'a>(
+        &self,
+        rewind: &'a ConvRewind,
+        device: &HexagonDevice,
+        len: usize,
+    ) -> Option<(&'a RpcmemBuffer, usize, usize)> {
+        if !self.keeps_conv_windows() || rewind.seq != device.queue_session().dispatch_attempts() {
+            return None;
+        }
+        let (chunk, kept) = rewind.locate(len)?;
+        Some((rewind.buf.as_ref()?, chunk, kept))
     }
 
     /// Restore every conv layer's state to what it was at length `len`, from the
@@ -1769,11 +1828,7 @@ impl HexagonLfmModel {
             )));
         }
         let rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((chunk, kept, buf)) = (rewind.seq == device.queue_session().dispatch_attempts())
-            .then(|| rewind.locate(len).zip(rewind.buf.as_ref()))
-            .flatten()
-            .map(|((chunk, kept), buf)| (chunk, kept, buf))
-        else {
+        let Some((buf, chunk, kept)) = self.covering_windows(&rewind, device, len) else {
             return Err(CeraError::Backend(format!(
                 "no kept short-conv window covers length {len}: a partial rewind of a model \
                  with recurrent layers is only exact inside the last verify forward"
@@ -1927,8 +1982,10 @@ impl HexagonLfmModel {
             has_deltanet: p.has_deltanet,
             debug_barriers: knobs.debug_barriers,
             adpf,
+            adpf_pending_ns: std::sync::atomic::AtomicI64::new(0),
             use_ssm_conv: knobs.use_ssm_conv,
             use_conv_step: knobs.use_conv_step,
+            use_mm_add: knobs.use_mm_add,
             use_hmx: knobs.use_hmx,
             dump_act: knobs.dump_act,
             decode_ops_cap: knobs.decode_ops,
@@ -3439,6 +3496,19 @@ impl HexagonLfmModel {
         pos: usize,
         state: &mut InferenceState,
     ) -> Result<DecodeResult, CeraError> {
+        self.try_forward_input_excluding(input, output, pos, state, &[])
+    }
+
+    /// [`Self::try_forward_input`], with `ban_ids` excluded from a [`DecodeOutput::Greedy`] pick
+    /// ([`greedy_excluding`]); the other outputs ignore it.
+    fn try_forward_input_excluding(
+        &self,
+        input: DecodeInput<'_>,
+        output: DecodeOutput,
+        pos: usize,
+        state: &mut InferenceState,
+        ban_ids: &[u32],
+    ) -> Result<DecodeResult, CeraError> {
         let fwd_start = std::time::Instant::now();
         let vocab_size = self.config.vocab_size;
         let hs = self.config.hidden_size;
@@ -3561,9 +3631,25 @@ impl HexagonLfmModel {
                     *guard = None;
                     return Err(e);
                 }
-                if let Err(e) =
-                    session.flush_staged_resident(tpl.resident_id, &tpl.staged, &tpl.patch_ranges)
-                {
+                // The power hint reports the previous step's wall time while the DSP runs this
+                // one: on the critical path the report cost about 70 us a token (a v85 phone).
+                let mut adpf = self.adpf.lock_or_recover();
+                let prev_ns = self.adpf_pending_ns.swap(0, Ordering::Relaxed);
+                let mut report_prev = || {
+                    if prev_ns > 0
+                        && let Some(hint) = adpf.as_mut()
+                    {
+                        hint.report(prev_ns);
+                    }
+                };
+                let r_fl = session.flush_staged_resident_then(
+                    tpl.resident_id,
+                    &tpl.staged,
+                    &tpl.patch_ranges,
+                    &mut report_prev,
+                );
+                drop(adpf);
+                if let Err(e) = r_fl {
                     // The pre-dispatch exits of a replay are the staging size
                     // check (unreachable with fixture-sized batches) and the
                     // drain of a pipelined batch that failed earlier (decode
@@ -3578,17 +3664,18 @@ impl HexagonLfmModel {
 
                 self.current_seq_len.store(pos + 1, Ordering::SeqCst);
                 state.seq_len = pos + 1;
-
-                let mut adpf = self.adpf.lock_or_recover();
-                if let Some(session) = adpf.as_mut() {
-                    session.report(fwd_start.elapsed().as_nanos().min(i64::MAX as u128) as i64);
-                }
+                self.adpf_pending_ns.store(
+                    fwd_start.elapsed().as_nanos().clamp(1, i64::MAX as u128) as i64,
+                    Ordering::Relaxed,
+                );
 
                 return match output {
                     DecodeOutput::Greedy => {
                         scratch.invalidate_cpu_cache(so.argmax, 4);
                         let token = unsafe { *(scratch.as_ptr().add(so.argmax) as *const u32) };
-                        Ok(DecodeResult::Greedy(token))
+                        Ok(DecodeResult::Greedy(greedy_excluding(
+                            token, scratch, so.logits, vocab_size, ban_ids,
+                        )))
                     }
                     DecodeOutput::Logits => {
                         scratch.invalidate_cpu_cache(so.logits, vocab_size * 4);
@@ -3749,7 +3836,9 @@ impl HexagonLfmModel {
             DecodeOutput::Greedy => {
                 scratch.invalidate_cpu_cache(so.argmax, 4);
                 let token = unsafe { *(scratch.as_ptr().add(so.argmax) as *const u32) };
-                DecodeResult::Greedy(token)
+                DecodeResult::Greedy(greedy_excluding(
+                    token, scratch, so.logits, vocab_size, ban_ids,
+                ))
             }
             DecodeOutput::Logits => {
                 scratch.invalidate_cpu_cache(so.logits, vocab_size * 4);
@@ -3838,27 +3927,63 @@ impl HexagonLfmModel {
         pos: usize,
         state: &mut InferenceState,
     ) -> Result<u32, CeraError> {
+        self.try_forward_greedy_excluding(tokens, pos, state, &[])
+    }
+
+    /// [`Self::try_forward_greedy`] with `ban_ids` never picked.
+    fn try_forward_greedy_excluding(
+        &self,
+        tokens: &[u32],
+        pos: usize,
+        state: &mut InferenceState,
+        ban_ids: &[u32],
+    ) -> Result<u32, CeraError> {
         if tokens.is_empty() {
             return Ok(0);
         }
         if tokens.len() > 1 {
             if !self.config.is_causal {
-                let logits = self.try_forward_prefill_chunk(tokens, pos, state)?;
+                let mut logits = self.try_forward_prefill_chunk(tokens, pos, state)?;
+                ban_logits(&mut logits, ban_ids);
                 // the same pick as every other backend: first index on a tie, NaN never wins
                 return Ok(crate::sampler::argmax(&logits));
             }
             self.prefill_head(tokens, pos, state)?;
-            return self.try_forward_greedy(
+            return self.try_forward_greedy_excluding(
                 &tokens[tokens.len() - 1..],
                 pos + tokens.len() - 1,
                 state,
+                ban_ids,
             );
         }
-        match self.try_forward_input(
+        // Softcap ties and non-positive logit scales can change argmax order relative to raw DSP
+        // logits, so route those models through the scaled/softcapped logits path.
+        let use_logits_for_greedy = self.final_logit_softcapping.is_some()
+            || self
+                .dense
+                .logit_scale
+                .is_some_and(|s| !(s.is_finite() && s > 0.0));
+        if use_logits_for_greedy {
+            return match self.try_forward_input_excluding(
+                DecodeInput::Token(tokens[0]),
+                DecodeOutput::Logits,
+                pos,
+                state,
+                ban_ids,
+            )? {
+                DecodeResult::Logits(mut logits) => {
+                    ban_logits(&mut logits, ban_ids);
+                    Ok(crate::sampler::argmax(&logits))
+                }
+                _ => unreachable!(),
+            };
+        }
+        match self.try_forward_input_excluding(
             DecodeInput::Token(tokens[0]),
             DecodeOutput::Greedy,
             pos,
             state,
+            ban_ids,
         )? {
             DecodeResult::Greedy(token) => Ok(token),
             _ => unreachable!(),
@@ -4165,6 +4290,26 @@ impl Model for HexagonLfmModel {
 
     fn forward_greedy(&self, tokens: &[u32], pos: usize, state: &mut InferenceState) -> u32 {
         match self.try_forward_greedy(tokens, pos, state) {
+            Ok(token) => token,
+            Err(e) => {
+                hexagon_error!("greedy decode failed, returning token 0: {e}");
+                record_first_fault(&self.decode_error, e);
+                0
+            }
+        }
+    }
+
+    /// The on-DSP argmax with `ban_ids` excluded. The default reads back every logit and
+    /// argmaxes on the host each token (a model whose vocabulary has the audio control tokens
+    /// bans them on every text step: 512 KB a token for a 128k vocabulary).
+    fn forward_greedy_excluding(
+        &self,
+        tokens: &[u32],
+        pos: usize,
+        state: &mut InferenceState,
+        ban_ids: &[u32],
+    ) -> u32 {
+        match self.try_forward_greedy_excluding(tokens, pos, state, ban_ids) {
             Ok(token) => token,
             Err(e) => {
                 hexagon_error!("greedy decode failed, returning token 0: {e}");
