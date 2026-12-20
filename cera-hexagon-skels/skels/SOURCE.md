@@ -121,9 +121,11 @@ vendoring them.
     sent before;
   - `htp_ssm_conv_kernel_params` gains three floats at the end (the epsilon and Q and K scales of
     an L2 norm fused into the token-major SSM_CONV) and two flags, and the token-major kernel now
-    writes its state output only when `HTP_SSM_CONV_FLAG_HAS_DST_STATE` says so. cera runs the
-    channel-major layout with one output, whose solver did not change (upstream's changes to the
-    kernel are in the token-major path), so it sends zeros there as before.
+    writes its state output only when `HTP_SSM_CONV_FLAG_HAS_DST_STATE` says so. Prefill runs the
+    channel-major layout with one output, whose solver did not change; conv decode defaults to the
+    token-major layout with `HTP_SSM_CONV_FLAG_HAS_DST_STATE` and an in-place state output
+    (requiring the `1c67757a4+` skel contract; `CERA_HEXAGON_CONV_STEP=0` restores the channel-major
+    windowed sequence).
 
   The golden files (`testdata/*_golden.txt`) were regenerated from the patched `1c67757a4` tree:
   only `matmul`, `matmul_id`, `mmnx` and `mmnx_norm` changed in their words (the tile size and

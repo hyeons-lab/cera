@@ -10,7 +10,7 @@ use super::eltwise::{derive_eltwise, eltwise_operand_counts, is_eltwise_opcode};
 use super::params::{
     CopyTensor, FLASH_ATTN_HVX_ONLY, FlashAttnHost, FlashAttnOp, build_concat_kernel_params,
     build_copy_kernel_params, build_flash_attn_kernel_params, build_set_rows_kernel_params,
-    build_ssm_conv_kernel_params,
+    build_ssm_conv_kernel_params, build_ssm_conv_token_kernel_params,
 };
 use super::rpcmem::RpcmemBuffer;
 use super::sys::FastRpcDriver;
@@ -1720,35 +1720,52 @@ where
         }
     }
     // `SsmConv` likewise: the window, taps and output decide the kernel, the channel tile and the
-    // VTCM plan (`htp_kparams_solve_ssm_conv`).
+    // VTCM plan (`htp_kparams_solve_ssm_conv`). Its token-major form takes the history, the taps
+    // and the new rows, and writes the output and, when a second output is given, the history
+    // after the new rows (`htp_kparams_solve_ssm_conv_token_major`).
     if opcode == HtpOpCode::SsmConv as u32 {
-        if src.len() != 2
-            || dst.len() != 1
-            || src[0] == 0xffff
-            || src[1] == 0xffff
-            || dst[0] == 0xffff
+        let token_major = src.len() == 3;
+        if !(src.len() == 2 && dst.len() == 1 || token_major && (1..=2).contains(&dst.len()))
+            || src.contains(&0xffff)
+            || dst.contains(&0xffff)
         {
             return Err(CeraError::Backend(
-                "enqueue_op SsmConv: needs two registered src tensors and one registered dst tensor"
+                "enqueue_op SsmConv: needs two registered src tensors and one registered dst tensor, \
+                 or three and one or two"
                     .into(),
             ));
         }
         if kernel_params == [0i32; 32] {
-            let (tx, tw, td) = (
-                &tensors[src[0] as usize],
-                &tensors[src[1] as usize],
-                &tensors[dst[0] as usize],
-            );
-            kernel_params = build_ssm_conv_kernel_params(
-                &tx.into(),
-                &tw.into(),
-                &td.into(),
-                dsp_threads,
-                vtcm_bytes,
-            )
-            .ok_or_else(|| {
+            let view = |i: u16| -> super::params::CopyTensor { (&tensors[i as usize]).into() };
+            let derived = if token_major {
+                let state_out = dst.get(1).map(|&i| view(i));
+                build_ssm_conv_token_kernel_params(
+                    &view(src[0]),
+                    &view(src[1]),
+                    &view(src[2]),
+                    &view(dst[0]),
+                    state_out.as_ref(),
+                    dsp_threads,
+                    vtcm_bytes,
+                )
+            } else {
+                build_ssm_conv_kernel_params(
+                    &view(src[0]),
+                    &view(src[1]),
+                    &view(dst[0]),
+                    dsp_threads,
+                    vtcm_bytes,
+                )
+            };
+            kernel_params = derived.ok_or_else(|| {
+                let shapes: Vec<String> = src
+                    .iter()
+                    .chain(dst)
+                    .map(|&i| format!("{:?}", tensors[i as usize]))
+                    .collect();
                 CeraError::Backend(format!(
-                    "enqueue_op SsmConv: the HTP ssm_conv kernel does not handle {tx:?} * {tw:?} -> {td:?} in {vtcm_bytes} bytes of VTCM"
+                    "enqueue_op SsmConv: the HTP ssm_conv kernel does not handle {} in {vtcm_bytes} bytes of VTCM",
+                    shapes.join(", ")
                 ))
             })?;
         }
@@ -3031,6 +3048,79 @@ mod tests {
             .to_string();
         assert!(err.contains("8192 bytes of VTCM"), "{err}");
         assert_pending_empty(&q, "ssm_conv vtcm");
+    }
+
+    /// A token-major `SsmConv` (history, taps, new rows; output and, optionally, the history after
+    /// the rows) gets the token-major words, with the state flag only when the second output is
+    /// there; an output the kernel would not write is refused.
+    #[test]
+    fn a_token_major_ssm_conv_gets_the_token_major_params() {
+        use super::super::params::{CopyTensor, build_ssm_conv_token_kernel_params};
+        fake::reset();
+        let buf = RpcmemBuffer::alloc(fake::driver(), 1 << 20, false).unwrap();
+        let f32_t = HtpDataType::F32 as u32;
+        let (d_conv, d_inner) = (7u32, 1024u32);
+        let taps = d_conv - 1;
+        let mut q = test_session();
+        let add = |q: &mut HexagonQueueSession, off: usize, ne: [u32; 4]| {
+            let nb = [4, ne[0] * 4, ne[0] * ne[1] * 4, ne[0] * ne[1] * ne[2] * 4];
+            q.add_tensor(&buf, off, nb[3] as usize, 0, f32_t, ne, nb)
+                .unwrap()
+        };
+        let state = add(&mut q, 0, [taps, d_inner, 1, 1]);
+        let w = add(&mut q, 1 << 16, [d_conv, d_inner, 1, 1]);
+        let x = add(&mut q, 1 << 17, [d_inner, 1, 1, 1]);
+        let y = add(&mut q, 1 << 18, [d_inner, 1, 1, 1]);
+        // the state output is the state itself: the kernel reads a tile before writing it
+        let state_out = add(&mut q, 0, [taps * d_inner, 1, 1, 1]);
+        let view = |q: &HexagonQueueSession, i: u16| CopyTensor::from(&q.tens[i as usize]);
+
+        q.enqueue_op(
+            HtpOpCode::SsmConv as u32,
+            &[state, w, x],
+            &[y, state_out],
+            [0; 16],
+            [0; 32],
+        )
+        .unwrap();
+        let want = build_ssm_conv_token_kernel_params(
+            &view(&q, state),
+            &view(&q, w),
+            &view(&q, x),
+            &view(&q, y),
+            Some(&view(&q, state_out)),
+            q.dsp_threads(),
+            q.dsp_vtcm_bytes(),
+        )
+        .unwrap();
+        assert_eq!(q.ops[0].kernel_params, want);
+        assert_eq!(want[7], 0b1010, "token-major with a state output");
+        assert_eq!(&q.ops[0].dst[..2], &[y, state_out]);
+
+        q.enqueue_op(
+            HtpOpCode::SsmConv as u32,
+            &[state, w, x],
+            &[y],
+            [0; 16],
+            [0; 32],
+        )
+        .unwrap();
+        assert_eq!(q.ops[1].kernel_params[7], 0b0010, "token-major without one");
+
+        // a history row too short for the taps
+        let wrong = add(&mut q, 0, [taps * d_inner - 1, 1, 1, 1]);
+        let err = q
+            .enqueue_op(
+                HtpOpCode::SsmConv as u32,
+                &[state, w, x],
+                &[y, wrong],
+                [0; 16],
+                [0; 32],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not handle"), "{err}");
+        assert_pending_empty(&q, "token-major ssm_conv state output");
     }
 
     /// An elementwise op (binary, unary, GLU) enqueued with empty kernel params gets them from the
