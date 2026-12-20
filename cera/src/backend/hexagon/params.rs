@@ -680,8 +680,9 @@ pub fn build_set_rows_kernel_params(
 /// fit), the divider of `d_inner_tile` (`mp, l`), then the epsilon and the Q and K scales of a
 /// fused L2 norm. `flags` carries llama.cpp's fused SiLU, its token-major layout and, for that
 /// layout only, the fused L2 norm and whether a state output follows (the token-major kernel
-/// writes the state only when that flag says so); cera applies its activations as separate ops
-/// and keeps the channel-major layout, so the flags and the L2 words stay 0. A session without
+/// writes the state only when that flag says so); this builder covers the channel-major layout
+/// (prefill and `CERA_HEXAGON_CONV_STEP=0`), where the flags and the L2 words stay 0, while
+/// decode defaults to [`build_ssm_conv_token_kernel_params`]. A session without
 /// workers divides by zero in the C and never reaches it, so it counts as one here.
 pub fn build_ssm_conv_kernel_params(
     src0: &CopyTensor,
@@ -927,18 +928,21 @@ pub fn build_ssm_conv_token_kernel_params(
     if nb(weight, 1) != u64::from(d_conv) * es_w {
         return None;
     }
-    if (d_inner > 1 && nb(state, 1) != u64::from(taps) * es_state)
-        || (n_s > 1 && nb(state, 2) < u64::from(d_inner) * nb(state, 1))
+    let state_min_row = u64::from(taps) * es_state;
+    if (d_inner > 1 && nb(state, 1) != state_min_row)
+        || (n_s > 1 && nb(state, 2) < u64::from(d_inner) * nb(state, 1).max(state_min_row))
     {
         return None;
     }
-    if (n_t > 1 && nb(x, 1) < u64::from(d_inner) * es_x)
-        || (n_s > 1 && nb(x, 2) < u64::from(n_t) * nb(x, 1))
+    let x_min_row = u64::from(d_inner) * es_x;
+    if (n_t > 1 && nb(x, 1) < x_min_row)
+        || (n_s > 1 && nb(x, 2) < u64::from(n_t) * nb(x, 1).max(x_min_row))
     {
         return None;
     }
-    if (n_t > 1 && nb(dst, 1) < u64::from(d_inner) * es_dst)
-        || (n_s > 1 && nb(dst, 2) < u64::from(n_t) * nb(dst, 1))
+    let dst_min_row = u64::from(d_inner) * es_dst;
+    if (n_t > 1 && nb(dst, 1) < dst_min_row)
+        || (n_s > 1 && nb(dst, 2) < u64::from(n_t) * nb(dst, 1).max(dst_min_row))
     {
         return None;
     }
@@ -959,44 +963,57 @@ pub fn build_ssm_conv_token_kernel_params(
     // 32-channel chunks spread over the workers, one 64-channel-aligned tile per worker
     let total_chunks = d_inner.div_ceil(32);
     let n_hvx = n_threads.min(total_chunks).max(1);
-    let d_inner_per_hvx = total_chunks.div_ceil(n_hvx) * 32;
-    let mut d_inner_tile = hex_round_up(d_inner_per_hvx, 64);
+    let d_inner_per_hvx = total_chunks.div_ceil(n_hvx).checked_mul(32)?;
+    let mut d_inner_tile = d_inner_per_hvx.checked_next_multiple_of(64)?;
     let mut n_t_tile = n_t.min(64);
-    // htp_ssm_conv_token_vtcm_layout_build
-    let layout_total = |n_t_tile: u32, d_inner_tile: u32| -> u64 {
-        let r = |n: u64| u64::from(hex_round_up(n as u32, 128));
-        let w_stride = u64::from(hex_round_up(d_inner_per_hvx, 64));
-        let c_stride = u64::from(hex_round_up(d_inner_tile, 64));
+    // htp_ssm_conv_token_vtcm_layout_build; `None` when a size would wrap the C's 32 bits
+    let layout_total = |n_t_tile: u32, d_inner_tile: u32| -> Option<u64> {
+        let r = |n: u64| {
+            u32::try_from(n)
+                .ok()?
+                .checked_next_multiple_of(128)
+                .map(u64::from)
+        };
+        let w_stride = u64::from(d_inner_per_hvx.checked_next_multiple_of(64)?);
+        let c_stride = u64::from(d_inner_tile.checked_next_multiple_of(64)?);
         let (d_conv, taps, n_t_tile) = (u64::from(d_conv), u64::from(taps), u64::from(n_t_tile));
-        let src1_raw = r(w_stride * d_conv * 4) + 128;
-        let src1_t = r(d_conv * w_stride * 4);
-        let x_row_stride = r(c_stride * es_x);
-        let x_tile_bytes = r(n_t_tile * x_row_stride);
-        let state_raw = r(c_stride * taps * 4) + 128;
-        let hist_bytes = r(taps * c_stride * 4);
-        let d_row_stride = r(c_stride * es_dst);
-        let d_tile_bytes = r(n_t_tile * d_row_stride);
-        let strip_bytes = r(n_t_tile * 64 * 4);
-        let src1_per = (src1_raw + src1_t) | 128;
-        let src0_per = (2 * x_tile_bytes + state_raw + hist_bytes) | 128;
-        let dst_per = (2 * d_tile_bytes + strip_bytes) | 128;
-        (src0_per + src1_per + dst_per) * u64::from(n_hvx)
+        let src1_raw = r(w_stride.checked_mul(d_conv)?.checked_mul(4)?)?.checked_add(128)?;
+        let src1_t = r(d_conv.checked_mul(w_stride)?.checked_mul(4)?)?;
+        let x_row_stride = r(c_stride.checked_mul(es_x)?)?;
+        let x_tile_bytes = r(n_t_tile.checked_mul(x_row_stride)?)?;
+        let state_raw = r(c_stride.checked_mul(taps)?.checked_mul(4)?)?.checked_add(128)?;
+        let hist_bytes = r(taps.checked_mul(c_stride)?.checked_mul(4)?)?;
+        let d_row_stride = r(c_stride.checked_mul(es_dst)?)?;
+        let d_tile_bytes = r(n_t_tile.checked_mul(d_row_stride)?)?;
+        let strip_bytes = r(n_t_tile.checked_mul(64)?.checked_mul(4)?)?;
+        let src1_per = src1_raw.checked_add(src1_t)? | 128;
+        let src0_per = x_tile_bytes
+            .checked_mul(2)?
+            .checked_add(state_raw)?
+            .checked_add(hist_bytes)?
+            | 128;
+        let dst_per = d_tile_bytes.checked_mul(2)?.checked_add(strip_bytes)? | 128;
+        src0_per
+            .checked_add(src1_per)?
+            .checked_add(dst_per)?
+            .checked_mul(u64::from(n_hvx))
     };
     let total = loop {
-        let total = layout_total(n_t_tile, d_inner_tile);
+        let total = layout_total(n_t_tile, d_inner_tile)?;
         if total <= vtcm_bytes as u64 {
             break total;
         }
         if n_t_tile > 8 {
             n_t_tile /= 2;
         } else if d_inner_tile > 64 {
-            d_inner_tile = hex_round_up(d_inner_tile / 2, 64);
+            d_inner_tile = (d_inner_tile / 2).checked_next_multiple_of(64)?;
         } else if n_t_tile > 1 {
             n_t_tile /= 2;
         } else {
             return None;
         }
     };
+    let total_u32 = u32::try_from(total).ok()?;
 
     let flags = SSM_CONV_FLAG_TOKEN_MAJOR
         | if dst_state.is_some() {
@@ -1012,7 +1029,7 @@ pub fn build_ssm_conv_token_kernel_params(
         n_t,
         n_s,
         d_inner_tile,
-        total as u32,
+        total_u32,
         flags,
         n_t_tile,
         n_t.div_ceil(n_t_tile),
@@ -3931,6 +3948,123 @@ mod tests {
                 .is_none()
             );
         }
+
+        // 32-bit VTCM/tile overflow must be refused rather than returning a wrapped layout
+        let f16t = HtpDataType::F16 as u32;
+        let big_d = 33_554_432u32;
+        let big_st = CopyTensor {
+            dtype: f16t,
+            ne: [31, big_d, 1, 1],
+            nb: [2, 62, 62 * big_d, 62 * big_d],
+        };
+        let big_w = CopyTensor {
+            dtype: f16t,
+            ne: [32, big_d, 1, 1],
+            nb: [2, 64, 64 * big_d, 64 * big_d],
+        };
+        let big_row = CopyTensor {
+            dtype: f16t,
+            ne: [big_d, 1, 1, 1],
+            nb: [2, 0, 0, 0],
+        };
+        assert!(
+            build_ssm_conv_token_kernel_params(
+                &big_st,
+                &big_w,
+                &big_row,
+                &big_row,
+                None,
+                1,
+                8 << 20
+            )
+            .is_none()
+        );
+        let max_st = CopyTensor {
+            dtype: f32t,
+            ne: [2, u32::MAX, 1, 1],
+            nb: [4, 8, 0, 0],
+        };
+        let max_w = CopyTensor {
+            dtype: f32t,
+            ne: [3, u32::MAX, 1, 1],
+            nb: [4, 12, 0, 0],
+        };
+        let max_row = CopyTensor {
+            dtype: f32t,
+            ne: [u32::MAX, 1, 1, 1],
+            nb: [4, 0, 0, 0],
+        };
+        assert!(
+            build_ssm_conv_token_kernel_params(
+                &max_st,
+                &max_w,
+                &max_row,
+                &max_row,
+                None,
+                1,
+                8 << 20
+            )
+            .is_none()
+        );
+
+        // Multi-sequence tensors with inner dim 1 and nb[1] = 0 must not allow nb[2] = 0 aliasing
+        let alias_st = CopyTensor {
+            dtype: f32t,
+            ne: [2, 1, 2, 1],
+            nb: [4, 0, 0, 0],
+        };
+        let ok_w = t([3, 1, 1, 1]);
+        let ok_row_s2 = CopyTensor {
+            dtype: f32t,
+            ne: [1, 1, 2, 1],
+            nb: [4, 4, 4, 8],
+        };
+        assert!(
+            build_ssm_conv_token_kernel_params(
+                &alias_st,
+                &ok_w,
+                &ok_row_s2,
+                &ok_row_s2,
+                None,
+                1,
+                8 << 20
+            )
+            .is_none()
+        );
+        let ok_st_s2 = CopyTensor {
+            dtype: f32t,
+            ne: [2, 1, 2, 1],
+            nb: [4, 8, 8, 16],
+        };
+        let alias_row = CopyTensor {
+            dtype: f32t,
+            ne: [1, 1, 2, 1],
+            nb: [4, 0, 0, 0],
+        };
+        assert!(
+            build_ssm_conv_token_kernel_params(
+                &ok_st_s2,
+                &ok_w,
+                &alias_row,
+                &ok_row_s2,
+                None,
+                1,
+                8 << 20
+            )
+            .is_none()
+        );
+        assert!(
+            build_ssm_conv_token_kernel_params(
+                &ok_st_s2,
+                &ok_w,
+                &ok_row_s2,
+                &alias_row,
+                None,
+                1,
+                8 << 20
+            )
+            .is_none()
+        );
     }
 
     /// Parse `ne0..3 nb0..3` after a type id, from a golden-file side.
