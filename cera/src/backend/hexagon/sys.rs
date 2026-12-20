@@ -894,6 +894,8 @@ pub(crate) mod fake {
         next_fd: i32,
         /// Status word the fake DSP answers batches with (`None` = Ok).
         pub rsp_status: Option<u32>,
+        /// `ddr_mbps` field captured from the last `htp_iface_start` (method 2) payload.
+        pub start_ddr_mbps: Option<u32>,
         last_seq: u64,
         /// Batches written and not answered yet, oldest first: a read answers the oldest
         /// (a read with none outstanding repeats the last write's seq).
@@ -970,6 +972,14 @@ pub(crate) mod fake {
     extern "C" fn invoke(_h: RemoteHandle64, scalars: u32, pra: *mut RemoteArg) -> i32 {
         let method = scalars >> 24;
         log(Event::Invoke(method));
+        if method == 2 && ((scalars >> 16) & 0xff) >= 1 && !pra.is_null() {
+            let buf = unsafe { &(*pra).buf };
+            if !buf.buf.is_null() && buf.len >= 48 {
+                let ptr = unsafe { (buf.buf as *const u8).add(44) };
+                let mbps = unsafe { ptr.cast::<u32>().read_unaligned() };
+                with(|s| s.start_ddr_mbps = Some(mbps));
+            }
+        }
         if method == 5 {
             // The one in-buffer argument is the u32 fd to release.
             let fd = unsafe { *((*pra).buf.buf as *const u32) };

@@ -1,0 +1,386 @@
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+index 39d5660..9024355 100644
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -1,6 +1,8 @@
+ #define _USE_MATH_DEFINES
+ 
+ #include <assert.h>
++#include <ctype.h>
++#include <errno.h>
+ #include <inttypes.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -95,6 +97,7 @@ int    opt_profile    = 0; // profiling mode (0-disabled, 1-basic, 2-pmu)
+ bool   opt_hostbuf    = true;
+ bool   opt_dma64      = false;
+ int    opt_power_mode = HTP_POWER_MODE_BURST; // DCVS/HMX power profile requested at session start
++uint32_t opt_ddr_mbps = 0; // DDR bandwidth the DSP votes for while it has work (MB/s; 0 votes none)
+ 
+ static const std::pair<const char *, int> htp_power_mode_names[] = {
+     { "low_power_saver",            HTP_POWER_MODE_LOW_POWER_SAVER },
+@@ -130,6 +133,43 @@ static const char * htp_power_mode_to_str(int mode) {
+     return "unknown";
+ }
+ 
++static uint32_t parse_ddr_mbps(const char * raw) {
++    if (!raw) {
++        return 0;
++    }
++    const char * value = raw;
++    while (isspace((unsigned char) *value)) {
++        value++;
++    }
++    if (*value == '\0') {
++        return 0;
++    }
++    const char * p = value;
++    while (*p != '\0' && !isspace((unsigned char) *p)) {
++        if (!isdigit((unsigned char) *p)) {
++            GGML_LOG_WARN("ggml-hex: invalid GGML_HEXAGON_DDR_MBPS '%s'; voting none\n", raw);
++            return 0;
++        }
++        p++;
++    }
++    const char * end_digits = p;
++    while (isspace((unsigned char) *p)) {
++        p++;
++    }
++    if (*p != '\0') {
++        GGML_LOG_WARN("ggml-hex: invalid GGML_HEXAGON_DDR_MBPS '%s'; voting none\n", raw);
++        return 0;
++    }
++    errno = 0;
++    char * end = NULL;
++    unsigned long parsed = strtoul(value, &end, 10);
++    if (errno == ERANGE || end != end_digits || parsed > UINT32_MAX) {
++        GGML_LOG_WARN("ggml-hex: invalid GGML_HEXAGON_DDR_MBPS '%s'; voting none\n", raw);
++        return 0;
++    }
++    return (uint32_t) parsed;
++}
++
+ size_t opt_mbuf_dyn    = 512ul * 1024 * 1024;      // max dynamic (compute) buffer size
+ size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buffer size
+ size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
+@@ -2534,13 +2574,14 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
+ 
+     // Start dspqueue/opbatch processing
+     err = htp_iface_start(this->handle, this->session_id, this->queue_id, this->n_hvx, opt_nhmx, opt_vtcm_size, this->max_vmem,
+-                          (uint32_t) opt_power_mode);
++                          (uint32_t) opt_power_mode, opt_ddr_mbps);
+     if (err != 0) {
+         GGML_LOG_ERROR("ggml-hex: %s failed to start session: 0x%08x\n", this->c_name(), (unsigned) err);
+         throw std::runtime_error("ggml-hex: iface start failed (see log for details)");
+     }
+     this->valid_iface = true;
+-    GGML_LOG_INFO("ggml-hex: %s power mode: %s\n", this->c_name(), htp_power_mode_to_str(opt_power_mode));
++    GGML_LOG_INFO("ggml-hex: %s power mode: %s, ddr vote %u MB/s while busy\n", this->c_name(),
++                  htp_power_mode_to_str(opt_power_mode), (unsigned) opt_ddr_mbps);
+ 
+     if (opt_profile) {
+         htp_iface_pmu_conf pmu_conf{};
+@@ -3754,6 +3795,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     const char * str_hostbuf  = getenv("GGML_HEXAGON_HOSTBUF");
+     const char * str_dma64    = getenv("GGML_HEXAGON_DMA64");
+     const char * str_power_mode = getenv("GGML_HEXAGON_POWER_MODE");
++    const char * str_ddr_mbps   = getenv("GGML_HEXAGON_DDR_MBPS");
+ 
+     // Init Arch first since it affects other defaults
+     int hw_arch = 0;
+@@ -3809,6 +3851,9 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+             opt_power_mode = m;
+         }
+     }
++    if (str_ddr_mbps) {
++        opt_ddr_mbps = parse_ddr_mbps(str_ddr_mbps);
++    }
+     opt_nhvx      = str_nhvx     ? strtoul(str_nhvx, NULL, 0)             : opt_nhvx;
+     opt_nhmx      = str_nhmx     ? atoi(str_nhmx)                         : opt_nhmx;
+     opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)                 : opt_vtcm_size;
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ctx.h b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+index 1bcdf36..88c17b5 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ctx.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+@@ -12,6 +12,7 @@
+ 
+ #include <assert.h>
+ #include <dspqueue.h>
++#include <qurt.h>
+ #include <stdatomic.h>
+ #include <stddef.h>
+ #include <stdint.h>
+@@ -70,6 +71,17 @@ struct htp_ops_context {
+ struct htp_context {
+     dspqueue_t             dsp_queue;
+ 
++    // The DDR bandwidth vote (ddr_mbps from htp_iface_start, 0 for none): made when a batch starts
++    // and dropped once no batch has run for HTP_DDR_VOTE_IDLE_USEC (with queue callbacks, when the
++    // last batch ends). Under ddr_mutex.
++    _Atomic uint32_t       ddr_mbps;
++    bool                   ddr_voted;
++    bool                   ddr_drop_early;  // queue callbacks: no main thread, drop at the last batch's end
++    bool                   ddr_mutex_init;
++    uint32_t               ddr_busy;
++    uint64_t               ddr_idle_since;
++    qurt_mutex_t           ddr_mutex;
++
+     struct htp_mmap        shm;
+     struct htp_mmap        mmap[HTP_MAX_MMAPS];
+     dma_queue_t            dma[HTP_MAX_NTHREADS];
+diff --git a/ggml/src/ggml-hexagon/htp/htp_iface.idl b/ggml/src/ggml-hexagon/htp/htp_iface.idl
+index 6e3390b..393094f 100644
+--- a/ggml/src/ggml-hexagon/htp/htp_iface.idl
++++ b/ggml/src/ggml-hexagon/htp/htp_iface.idl
+@@ -11,7 +11,7 @@ struct htp_iface_pmu_conf {
+ };
+ 
+ interface htp_iface : remote_handle64 {
+-    AEEResult start(in uint32 sess_id, in uint64 dsp_queue_id, in uint32 n_hvx, in uint32 n_hmx, in uint64 vtcm_size, in uint64 max_vmem, in uint32 power_mode);
++    AEEResult start(in uint32 sess_id, in uint64 dsp_queue_id, in uint32 n_hvx, in uint32 n_hmx, in uint64 vtcm_size, in uint64 max_vmem, in uint32 power_mode, in uint32 ddr_mbps);
+     AEEResult stop();
+     AEEResult mmap(in uint32 fd, in uint64 size);
+     AEEResult munmap(in uint32 fd);
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index 05f3c93..a083eac 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -183,6 +183,9 @@ AEEResult htp_iface_profiler(remote_handle64 handle, uint32_t mode, const htp_if
+     return AEE_SUCCESS;
+ }
+ 
++static void ddr_vote_disarm(struct htp_context * ctx);
++static void ddr_vote_cleanup(struct htp_context * ctx);
++
+ AEEResult htp_iface_close(remote_handle64 handle) {
+     struct htp_handle * h = (struct htp_handle *) handle;
+     if (!h) {
+@@ -215,6 +218,8 @@ AEEResult htp_iface_close(remote_handle64 handle) {
+             HAP_user_etm_disable();
+         }
+ 
++        ddr_vote_cleanup(ctx);
++
+         // Free the unified block (ctx is the base address of the block)
+         free(ctx);
+         h->ctx = NULL;
+@@ -376,6 +381,7 @@ static void vtcm_free(struct htp_context * ctx) {
+ static void htp_main_thread(void * context);
+ static void htp_packet_callback(dspqueue_t queue, int error, void * context);
+ static void htp_error_callback(dspqueue_t queue, int error, void * context);
++static bool ddr_vote(struct htp_context * ctx, uint32_t mbps);
+ 
+ // Non-BURST modes leave DCVS enabled and keep the HTP awake.
+ // BURST pins all corners to MAX and disables DCVS.
+@@ -458,7 +464,7 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
+ 
+ #undef HTP_POWER_PROFILE_ENTRY
+ 
+-AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
++AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode, uint32_t ddr_mbps) {
+     struct htp_handle * h = (struct htp_handle *) handle;
+     if (!h) {
+         return AEE_EBADPARM;
+@@ -589,6 +595,16 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+     ctx->max_vmem    = max_vmem;
+     ctx->dsp_queue   = dsp_queue;
+ 
++    // The DDR bandwidth vote is made per batch (ddr_vote_enter), not here. Set up before the first
++    // error path below, since each one calls htp_iface_stop, which destroys the mutex.
++    qurt_mutex_init(&ctx->ddr_mutex);
++    ctx->ddr_mutex_init = true;
++    ctx->ddr_drop_early = use_callbacks;
++    // Release pairs with acquire loads in ddr_vote_{enter,idle} so callbacks see initialized fields.
++    atomic_store_explicit(&ctx->ddr_mbps, ddr_mbps, memory_order_release);
++    FARF(ALWAYS, "ddr vote %u MB/s while busy%s", (unsigned) ddr_mbps,
++         use_callbacks ? ", dropped after each batch (queue callbacks)" : "");
++
+     err = vtcm_alloc(ctx, vtcm_size);
+     if (err != AEE_SUCCESS) {
+         FARF(ERROR, "Unable to allocate VTCM");
+@@ -771,6 +787,13 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
+     int err = dspqueue_close(ctx->dsp_queue); ctx->dsp_queue = NULL;
+     if (err != 0) {
+         FARF(ERROR, "Queue close failed with 0x%08x", (unsigned) err);
++        // Always disarm the vote on stop. In callback mode, leave ddr_mutex live here;
++        // htp_iface_close performs best-effort cleanup before free(ctx).
++        if (!ctx->ddr_drop_early) {
++            ddr_vote_cleanup(ctx);
++        } else {
++            ddr_vote_disarm(ctx);
++        }
+         return err;
+     }
+ 
+@@ -793,6 +816,9 @@ AEEResult htp_iface_stop(remote_handle64 handle) {
+ 
+     vtcm_free(ctx);
+ 
++    // The main thread and the queue are gone, so nothing votes after this.
++    ddr_vote_cleanup(ctx);
++
+     if (ctx->ddr_spad_base) {
+         free(ctx->ddr_spad_base);
+         ctx->ddr_spad_base = NULL;
+@@ -1503,12 +1529,111 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+ #define DSPQUEUE_POLL_TIMEOUT_USEC 100
+ #define DSPQUEUE_POLL_COUNT        100
+ 
++// The DDR bandwidth vote. Polling for the responses kept the CPU's own bus votes high, and with them DDR; a host that
++// sleeps instead leaves DDR at the CPU's idle vote, and decode, which is bound by DDR bandwidth, ran about 1.9x
++// slower (on a v85 device). The DSP votes for itself while it has work and drops the vote once it is idle, so an idle
++// session holds no bandwidth.
++#define HTP_DDR_VOTE_IDLE_USEC 40000
++
++static bool ddr_vote(struct htp_context * ctx, uint32_t mbps) {
++    HAP_power_request_t request;
++    memset(&request, 0, sizeof(request));
++    request.type                         = HAP_power_set_mips_bw;
++    request.mips_bw.set_bus_bw           = TRUE;
++    request.mips_bw.bwBytePerSec         = (uint64) mbps * 1000000ull;
++    request.mips_bw.busbwUsagePercentage = mbps ? 100 : 0;
++    int err = HAP_power_set((void *) ctx, &request);
++    if (err != 0) {
++        FARF(ERROR, "ddr vote %u MB/s failed: 0x%08x", (unsigned) mbps, (unsigned) err);
++        return false;
++    }
++    return true;
++}
++
++static void ddr_vote_disarm(struct htp_context * ctx) {
++    const bool locked = ctx->ddr_mutex_init;
++    if (locked) {
++        qurt_mutex_lock(&ctx->ddr_mutex);
++    }
++    atomic_store_explicit(&ctx->ddr_mbps, 0, memory_order_release);
++    if (ctx->ddr_voted && ddr_vote(ctx, 0)) {
++        ctx->ddr_voted = false;
++    }
++    if (locked) {
++        qurt_mutex_unlock(&ctx->ddr_mutex);
++    }
++}
++
++static void ddr_vote_cleanup(struct htp_context * ctx) {
++    ddr_vote_disarm(ctx);
++    if (ctx->ddr_mutex_init) {
++        qurt_mutex_destroy(&ctx->ddr_mutex);
++        ctx->ddr_mutex_init = false;
++    }
++}
++
++// A batch starts: vote, unless the vote still stands. Returns true iff ddr_busy was incremented.
++static bool ddr_vote_enter(struct htp_context * ctx) {
++    if (!atomic_load_explicit(&ctx->ddr_mbps, memory_order_acquire)) {
++        return false;
++    }
++    qurt_mutex_lock(&ctx->ddr_mutex);
++    uint32_t mbps = atomic_load_explicit(&ctx->ddr_mbps, memory_order_relaxed);
++    if (!mbps) {
++        qurt_mutex_unlock(&ctx->ddr_mutex);
++        return false;
++    }
++    ctx->ddr_busy++;
++    if (!ctx->ddr_voted && ddr_vote(ctx, mbps)) {
++        ctx->ddr_voted = true;
++    }
++    qurt_mutex_unlock(&ctx->ddr_mutex);
++    return true;
++}
++
++// A batch ends. With queue callbacks there is no main thread to drop the vote later, so the last
++// batch out drops it now rather than leave it standing until the session stops.
++static void ddr_vote_leave(struct htp_context * ctx, bool entered) {
++    if (!entered) {
++        return;
++    }
++    qurt_mutex_lock(&ctx->ddr_mutex);
++    if (ctx->ddr_busy > 0) {
++        ctx->ddr_busy--;
++    }
++    ctx->ddr_idle_since = HAP_perf_get_time_us();
++    if (ctx->ddr_drop_early && ctx->ddr_busy == 0 && ctx->ddr_voted && ddr_vote(ctx, 0)) {
++        ctx->ddr_voted = false;
++    }
++    qurt_mutex_unlock(&ctx->ddr_mutex);
++}
++
++// The main thread, between packets: drop the vote once nothing has run for HTP_DDR_VOTE_IDLE_USEC.
++static void ddr_vote_idle(struct htp_context * ctx) {
++    if (!atomic_load_explicit(&ctx->ddr_mbps, memory_order_acquire)) {
++        return;
++    }
++    qurt_mutex_lock(&ctx->ddr_mutex);
++    if (ctx->ddr_voted && ctx->ddr_busy == 0) {
++        uint64_t now = HAP_perf_get_time_us();
++        if (now - ctx->ddr_idle_since >= HTP_DDR_VOTE_IDLE_USEC) {
++            if (ddr_vote(ctx, 0)) {
++                ctx->ddr_voted = false;
++            } else {
++                ctx->ddr_idle_since = now;
++            }
++        }
++    }
++    qurt_mutex_unlock(&ctx->ddr_mutex);
++}
++
+ static void process_ops(struct htp_context * ctx) {
+     dspqueue_t queue = ctx->dsp_queue;
+     int err;
+ 
+     uint32_t poll_count = DSPQUEUE_POLL_COUNT;
+ 
++    const bool ddr_entered = ddr_vote_enter(ctx);
+     vtcm_acquire(ctx);
+ 
+     while (!atomic_load(&ctx->vtcm_needs_release) && !atomic_load(&ctx->killed)) {
+@@ -1545,6 +1670,7 @@ static void process_ops(struct htp_context * ctx) {
+     }
+ 
+     vtcm_release(ctx);
++    ddr_vote_leave(ctx, ddr_entered);
+ }
+ 
+ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
+@@ -1570,6 +1696,7 @@ static void htp_main_thread(void * context) {
+         if (err == 0) {
+             process_ops(ctx);
+         } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED) {
++            ddr_vote_idle(ctx);
+             continue;
+         } else {
+             FARF(ERROR, "dspqueue_peek failed: 0x%08x", (unsigned) err);
+diff --git a/ggml/src/ggml-hexagon/stub/htp-drv-stub.cpp b/ggml/src/ggml-hexagon/stub/htp-drv-stub.cpp
+index aef89a4..1258772 100644
+--- a/ggml/src/ggml-hexagon/stub/htp-drv-stub.cpp
++++ b/ggml/src/ggml-hexagon/stub/htp-drv-stub.cpp
+@@ -604,7 +604,7 @@ AEEResult htp_iface_close(remote_handle64 h) {
+     return remote_handle64_close(h);
+ }
+ 
+-AEEResult htp_iface_start(remote_handle64 h, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode) {
++AEEResult htp_iface_start(remote_handle64 h, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode, uint32_t ddr_mbps) {
+     GGML_UNUSED(h);
+     GGML_UNUSED(sess_id);
+     GGML_UNUSED(dsp_queue_id);
+@@ -613,6 +613,7 @@ AEEResult htp_iface_start(remote_handle64 h, uint32_t sess_id, uint64_t dsp_queu
+     GGML_UNUSED(vtcm_size);
+     GGML_UNUSED(max_vmem);
+     GGML_UNUSED(power_mode);
++    GGML_UNUSED(ddr_mbps);
+     return AEE_SUCCESS;
+ }
+ 
+diff --git a/ggml/src/ggml-hexagon/stub/htp_iface.h b/ggml/src/ggml-hexagon/stub/htp_iface.h
+index 02209b6..07c437b 100644
+--- a/ggml/src/ggml-hexagon/stub/htp_iface.h
++++ b/ggml/src/ggml-hexagon/stub/htp_iface.h
+@@ -15,7 +15,7 @@ struct htp_iface_pmu_conf {
+ 
+ AEEResult htp_iface_open(const char * uri, remote_handle64 * h);
+ AEEResult htp_iface_close(remote_handle64 h);
+-AEEResult htp_iface_start(remote_handle64 h, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode);
++AEEResult htp_iface_start(remote_handle64 h, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode, uint32_t ddr_mbps);
+ AEEResult htp_iface_stop(remote_handle64 h);
+ AEEResult htp_iface_mmap(remote_handle64 h, uint32_t fd, uint64_t size);
+ AEEResult htp_iface_munmap(remote_handle64 h, uint32_t fd);

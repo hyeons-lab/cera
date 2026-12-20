@@ -103,6 +103,29 @@ impl VoteCounter {
 
 static POWER_VOTES: VoteCounter = VoteCounter::new();
 
+/// The environment variable that sets the DDR bandwidth, in MB/s, a session's DSP votes for while it
+/// has work: it votes when a batch starts and drops the vote once no batch has run for 40 ms, so an
+/// idle session holds none. Unset, empty, `0` or unreadable means no vote, which is what every
+/// session has always done. No power mode's clock corners raise DDR, and decode is bound by DDR
+/// bandwidth: a host that polls for its responses (`CERA_HEXAGON_OPPOLL`, the default) keeps a CPU
+/// core spinning whose own bus votes hold DDR up, and a host that sleeps instead leaves DDR at the
+/// CPU's idle vote unless the DSP votes for itself.
+pub const DDR_MBPS_ENV: &str = "CERA_HEXAGON_DDR_MBPS";
+
+/// The DDR vote named by `value` (see [`DDR_MBPS_ENV`]); 0, no vote, when it names none.
+pub(crate) fn parse_ddr_mbps(value: Option<&str>) -> u32 {
+    let Some(v) = value.map(str::trim) else {
+        return 0;
+    };
+    if v.is_empty() {
+        return 0;
+    }
+    v.parse::<u32>().unwrap_or_else(|_| {
+        super::hexagon_warn!("{DDR_MBPS_ENV}={v:?} is not a bandwidth in MB/s; voting none");
+        0
+    })
+}
+
 /// RAII holder of the CDSP latency QoS and wakelock votes. Held from the top
 /// of [`HexagonDevice::new`], so every early-return path releases its share.
 struct PowerVote(Arc<FastRpcDriver>);
@@ -150,7 +173,7 @@ pub struct HexagonDevice {
 /// `htp_iface_start` (IDL Method 2) payload. QAIC packs the scalar arguments into one
 /// `uint64_t[6]` buffer with each field at its natural alignment, which is this struct's layout
 /// (48 bytes; `sess_id` at 0, `dsp_queue_id` 8, `n_hvx` 16, `n_hmx` 20, `vtcm_size` 24,
-/// `max_vmem` 32, `power_mode` 40).
+/// `max_vmem` 32, `power_mode` 40, `ddr_mbps` 44).
 #[repr(C)]
 struct HtpStartPayload {
     sess_id: u32,
@@ -162,7 +185,9 @@ struct HtpStartPayload {
     vtcm_size: u64,
     max_vmem: u64,
     power_mode: u32,
-    _pad1: u32,
+    /// The DDR bandwidth (MB/s) the DSP votes for while it has work; 0 votes none. A skel from
+    /// before the vote reads these four bytes as padding, so it ignores them.
+    ddr_mbps: u32,
 }
 
 /// `htp_iface_profiler` (IDL Method 6) payload: mode + 8 PMU event ids.
@@ -204,6 +229,22 @@ fn hw_info_from_dsp(n_threads: u32, n_hvx: u32, n_hmx: u32, vtcm_size: u64) -> H
 
 impl HexagonDevice {
     pub fn new(driver: Arc<FastRpcDriver>, arch: HexagonArch) -> Result<Self, CeraError> {
+        // Host tests run on the fake driver and keep the default, whatever the shell sets.
+        Self::new_with(driver, arch, |k| {
+            if cfg!(test) {
+                None
+            } else {
+                std::env::var(k).ok()
+            }
+        })
+    }
+
+    /// [`HexagonDevice::new`] with the env lookup injected (tests).
+    pub(crate) fn new_with(
+        driver: Arc<FastRpcDriver>,
+        arch: HexagonArch,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, CeraError> {
         // Enable Unsigned Process Domain (domain 3) for standard Android APK deployment
         driver.enable_unsigned_pd(3)?;
 
@@ -285,6 +326,9 @@ impl HexagonDevice {
             hw_info.vtcm_size / (1024 * 1024),
         );
 
+        let ddr_mbps = parse_ddr_mbps(get(DDR_MBPS_ENV).as_deref());
+        tracing::info!(target: "cera::hexagon", "ddr vote {ddr_mbps} MB/s while busy");
+
         // Start session on DSP via htp_iface_start (Method 2: 1 in, 0 out)
         let mut start_payload = HtpStartPayload {
             sess_id: 0,
@@ -299,7 +343,8 @@ impl HexagonDevice {
             // BURST pins every voltage corner to its maximum and disables DCVS, which is what the
             // session always did before the DSP took a power mode.
             power_mode: HTP_POWER_MODE_BURST,
-            _pad1: 0,
+            // No vote unless asked for (see [`DDR_MBPS_ENV`]).
+            ddr_mbps,
         };
 
         let mut in_args = [RemoteArg {
@@ -502,6 +547,26 @@ mod tests {
         assert_eq!(offset_of!(P, vtcm_size), 24);
         assert_eq!(offset_of!(P, max_vmem), 32);
         assert_eq!(offset_of!(P, power_mode), 40);
+        assert_eq!(offset_of!(P, ddr_mbps), 44);
+    }
+
+    #[test]
+    fn a_session_votes_no_ddr_bandwidth_unless_told_a_number() {
+        use super::parse_ddr_mbps;
+        assert_eq!(parse_ddr_mbps(None), 0);
+        assert_eq!(parse_ddr_mbps(Some("")), 0);
+        assert_eq!(parse_ddr_mbps(Some(" 20000 ")), 20000);
+        assert_eq!(parse_ddr_mbps(Some("0")), 0);
+        for bad in ["20GB", "-1", "1.5", "4294967296", "fast"] {
+            assert_eq!(parse_ddr_mbps(Some(bad)), 0, "{bad}");
+        }
+        fake::reset();
+        let dev = HexagonDevice::new_with(fake::driver(), HexagonArch::V79, |k| {
+            (k == DDR_MBPS_ENV).then(|| "20000".to_string())
+        })
+        .expect("fake device opens");
+        assert_eq!(fake::with(|s| s.start_ddr_mbps), Some(20000));
+        drop(dev);
     }
 
     use super::super::sys::fake;
