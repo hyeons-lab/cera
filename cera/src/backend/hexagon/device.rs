@@ -229,6 +229,22 @@ fn hw_info_from_dsp(n_threads: u32, n_hvx: u32, n_hmx: u32, vtcm_size: u64) -> H
 
 impl HexagonDevice {
     pub fn new(driver: Arc<FastRpcDriver>, arch: HexagonArch) -> Result<Self, CeraError> {
+        // Host tests run on the fake driver and keep the default, whatever the shell sets.
+        Self::new_with(driver, arch, |k| {
+            if cfg!(test) {
+                None
+            } else {
+                std::env::var(k).ok()
+            }
+        })
+    }
+
+    /// [`HexagonDevice::new`] with the env lookup injected (tests).
+    pub(crate) fn new_with(
+        driver: Arc<FastRpcDriver>,
+        arch: HexagonArch,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, CeraError> {
         // Enable Unsigned Process Domain (domain 3) for standard Android APK deployment
         driver.enable_unsigned_pd(3)?;
 
@@ -310,12 +326,7 @@ impl HexagonDevice {
             hw_info.vtcm_size / (1024 * 1024),
         );
 
-        // Host tests run on the fake driver and keep the default, whatever the shell sets.
-        let ddr_mbps = if cfg!(test) {
-            0
-        } else {
-            parse_ddr_mbps(std::env::var(DDR_MBPS_ENV).ok().as_deref())
-        };
+        let ddr_mbps = parse_ddr_mbps(get(DDR_MBPS_ENV).as_deref());
         tracing::info!(target: "cera::hexagon", "ddr vote {ddr_mbps} MB/s while busy");
 
         // Start session on DSP via htp_iface_start (Method 2: 1 in, 0 out)
@@ -549,6 +560,13 @@ mod tests {
         for bad in ["20GB", "-1", "1.5", "4294967296", "fast"] {
             assert_eq!(parse_ddr_mbps(Some(bad)), 0, "{bad}");
         }
+        fake::reset();
+        let dev = HexagonDevice::new_with(fake::driver(), HexagonArch::V79, |k| {
+            (k == DDR_MBPS_ENV).then(|| "20000".to_string())
+        })
+        .expect("fake device opens");
+        assert_eq!(fake::with(|s| s.start_ddr_mbps), Some(20000));
+        drop(dev);
     }
 
     use super::super::sys::fake;
