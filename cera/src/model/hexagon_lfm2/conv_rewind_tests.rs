@@ -11,6 +11,7 @@ use super::encoder_tests::interpret_conv_window_ops;
 use super::forward_golden_tests::{self as fx, HS};
 use super::*;
 use crate::backend::hexagon::op_capture;
+use crate::backend::hexagon::sys::fake;
 use crate::kv_cache::KvRewindError;
 use crate::tensor::DType;
 
@@ -173,6 +174,8 @@ fn verify_rewind_restores_the_seven_tap_conv_state() {
 #[test]
 fn verify_rewind_reaches_into_every_chunk() {
     check_rewinds(&[3, 7], MAX_ALL_LOGITS_TOKENS + 5);
+    // Single-row tail chunk hits the `d_conv == 3, m == 1` shift-and-insert writeback path.
+    check_rewinds(&[3], MAX_ALL_LOGITS_TOKENS + 1);
 }
 
 /// The windows describe the conv state only until the next batch: a rewind below
@@ -257,10 +260,74 @@ fn a_refused_verify_forward_keeps_the_last_windows() {
     }
 }
 
+/// Whether the DSP was told to let go of the buffer with `fd` (`htp_iface_munmap`) before the
+/// host unmapped it.
+fn released_before_unmap(events: &[fake::Event], fd: i32) -> bool {
+    let at = |want: fake::Event| events.iter().position(|e| *e == want);
+    matches!(
+        (at(fake::Event::Release(fd)), at(fake::Event::Unmap(fd))),
+        (Some(release), Some(unmap)) if release < unmap
+    )
+}
+
 /// A window buffer grown for a long all-logits call is given back once a call needs under a
-/// quarter of it, and the short call's windows still cover its rewinds.
+/// quarter of it, and the short call's windows still cover its rewinds. The DSP is told to let
+/// go of each window buffer before it is unmapped: the replaced one and the one the model
+/// drops.
 #[test]
 fn a_long_calls_window_buffer_shrinks_for_the_next_short_verify() {
+    let model = build(|p| vec![p.conv(), p.attention(fx::Extras::default())]);
+    let size = || {
+        let rewind = model.conv_rewind.lock().unwrap();
+        rewind.buf.as_ref().map_or(0, |b| b.size())
+    };
+    let fd = || model.conv_rewind.lock().unwrap().buf.as_ref().unwrap().fd();
+    let mut state = state_at(&model, START);
+    let long_rows = 2 * MAX_ALL_LOGITS_TOKENS + 12;
+    model.forward_prefill_logits_all(&tokens(long_rows), START, &mut state);
+    assert!(model.take_decode_error().is_none());
+    let long = size();
+    let long_fd = fd();
+    let before = fake::events().len();
+    model.forward_prefill_logits_all(&tokens(4), START + long_rows, &mut state);
+    assert!(model.take_decode_error().is_none());
+    let short = size();
+    assert!(short > 0 && short * 4 <= long, "{short} bytes after {long}");
+    assert!(model.check_kv_rewind(&state, START + long_rows + 2).is_ok());
+    assert!(
+        released_before_unmap(&fake::events()[before..], long_fd),
+        "the replaced buffer"
+    );
+
+    let short_fd = fd();
+    assert_ne!(short_fd, long_fd);
+    let before = fake::events().len();
+    drop(model);
+    assert!(
+        released_before_unmap(&fake::events()[before..], short_fd),
+        "the buffer the model drops"
+    );
+}
+
+/// Restores `fake::State.fail_mmap` on drop so an unwinding test cannot leak it.
+struct FailMmapGuard(bool);
+
+impl FailMmapGuard {
+    fn set(on: bool) -> Self {
+        Self(fake::with(|s| std::mem::replace(&mut s.fail_mmap, on)))
+    }
+}
+
+impl Drop for FailMmapGuard {
+    fn drop(&mut self) {
+        fake::with(|s| s.fail_mmap = self.0);
+    }
+}
+
+/// Giving the oversized buffer back is optional: when the smaller one cannot be
+/// allocated, the short verify keeps the big buffer and still runs and rewinds.
+#[test]
+fn a_failed_shrink_keeps_the_larger_window_buffer() {
     let model = build(|p| vec![p.conv(), p.attention(fx::Extras::default())]);
     let size = || {
         let rewind = model.conv_rewind.lock().unwrap();
@@ -271,11 +338,42 @@ fn a_long_calls_window_buffer_shrinks_for_the_next_short_verify() {
     model.forward_prefill_logits_all(&tokens(long_rows), START, &mut state);
     assert!(model.take_decode_error().is_none());
     let long = size();
-    model.forward_prefill_logits_all(&tokens(4), START + long_rows, &mut state);
-    assert!(model.take_decode_error().is_none());
-    let short = size();
-    assert!(short > 0 && short * 4 <= long, "{short} bytes after {long}");
+    let allocs_before = fake::with(|s| s.allocs);
+
+    {
+        let _fail = FailMmapGuard::set(true);
+        model.forward_prefill_logits_all(&tokens(4), START + long_rows, &mut state);
+    }
+    assert_eq!(
+        fake::with(|s| s.allocs),
+        allocs_before + 1,
+        "the shrink allocation should have been attempted"
+    );
+    let err = model.take_decode_error();
+    assert!(err.is_none(), "the short verify failed: {err:?}");
+    assert_eq!(size(), long, "the big buffer is kept");
+    assert_eq!(state.seq_len, START + long_rows + 4);
     assert!(model.check_kv_rewind(&state, START + long_rows + 2).is_ok());
+}
+
+/// A failed required growth allocates before clearing `chunks`, so the previous
+/// verify's windows still cover its rewinds.
+#[test]
+fn a_failed_grow_keeps_the_last_windows() {
+    let model = build(|p| vec![p.conv(), p.attention(fx::Extras::default())]);
+    let mut state = state_at(&model, START);
+    model.forward_prefill_logits_all(&tokens(4), START, &mut state);
+    assert!(model.take_decode_error().is_none());
+
+    let grow_rows = 2 * MAX_ALL_LOGITS_TOKENS;
+    let out = {
+        let _fail = FailMmapGuard::set(true);
+        model.forward_prefill_logits_all(&tokens(grow_rows), START + 4, &mut state)
+    };
+    assert!(model.take_decode_error().is_some());
+    assert!(out.iter().all(|&x| x == 0.0));
+    assert_eq!(state.seq_len, START + 4);
+    assert!(model.check_kv_rewind(&state, START + 2).is_ok());
 }
 
 /// A DeltaNet layer's SSM state keeps no history at all, so such a model never

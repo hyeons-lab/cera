@@ -1565,7 +1565,7 @@ impl Drop for HexagonLfmModel {
         let long = self.encoder_long.lock().unwrap_or_else(|e| e.into_inner());
         session.release_dsp_references(long.iter().collect::<Vec<_>>());
         let rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
-        session.release_dsp_references(rewind.buf.iter().collect::<Vec<_>>());
+        session.release_dsp_references(rewind.buf.iter());
     }
 }
 
@@ -1622,9 +1622,10 @@ impl HexagonLfmModel {
     /// the ones kept from the last: chunks of up to [`MAX_ALL_LOGITS_TOKENS`]
     /// rows, one window per conv layer each. The buffer is allocated on the first
     /// verify forward and grown on demand (the old one is released once the DSP
-    /// lets go of it). A call the forward would refuse (a token past the vocab, a
-    /// length past the context, torn state) is refused first, with the kept windows
-    /// and the buffer left as they were.
+    /// lets go of it); one over four times the size a call needs is replaced by a
+    /// smaller one, or kept when that allocation fails. A call the forward would
+    /// refuse (a token past the vocab, a length past the context, torn state) is
+    /// refused first, with the kept windows and the buffer left as they were.
     fn prepare_conv_rewind(&self, tokens: &[u32], start_pos: usize) -> Result<(), CeraError> {
         self.check_all_logits_input(tokens, start_pos)?;
         let rows = tokens.len();
@@ -1636,31 +1637,36 @@ impl HexagonLfmModel {
         let chunk_rows = rows.clamp(1, MAX_ALL_LOGITS_TOKENS);
         let stride = ConvRewind::stride_for(self.config.hidden_size, slots, chunk_rows);
         let bytes = rows.div_ceil(MAX_ALL_LOGITS_TOKENS).max(1) * n_conv * stride;
-        let idle = session.outstanding_batches() == 0;
+        // `ensure_state_intact` above refused any unanswered batch, and the device guard
+        // is held, so no batch can still read the buffer being replaced.
         let too_small = rewind.buf.as_ref().is_none_or(|b| b.size() < bytes);
         // A buffer grown for one long all-logits call is given back once a call needs under a
         // quarter of it, so the model does not keep that DSP mapping for its lifetime.
-        let oversized = idle && rewind.buf.as_ref().is_some_and(|b| b.size() / 4 > bytes);
+        let oversized = rewind.buf.as_ref().is_some_and(|b| b.size() / 4 > bytes);
         if too_small || oversized {
-            if rewind.buf.is_some() && !idle {
-                return Err(CeraError::Backend(
-                    "cannot replace the NPU conv rewind buffer while a DSP batch is still in flight"
-                        .to_string(),
-                ));
-            }
             // The new buffer first, so a failed allocation leaves the last windows usable.
             let driver = self.scratch_buf.driver();
             let started = std::time::Instant::now();
-            let buf = RpcmemBuffer::alloc(Arc::clone(driver), bytes, true).map_err(|e| {
-                CeraError::Backend(format!(
-                    "speculative verification over {rows} rows needs {} KiB of shared memory \
-                     for the conv windows: {e}",
+            match RpcmemBuffer::alloc(Arc::clone(driver), bytes, true) {
+                Ok(buf) => {
+                    encoder::trace_alloc("conv rewind buffer", buf.size(), started);
+                    if let Some(old) = rewind.buf.replace(buf) {
+                        session.release_dsp_reference(&old);
+                    }
+                }
+                // Giving memory back is optional: the buffer kept holds this call's windows.
+                Err(e) if !too_small => hexagon_warn!(
+                    "kept the {} KiB conv rewind buffer: a {} KiB one could not be allocated: {e}",
+                    rewind.buf.as_ref().map_or(0, |b| b.size() >> 10),
                     bytes >> 10
-                ))
-            })?;
-            encoder::trace_alloc("conv rewind buffer", buf.size(), started);
-            if let Some(old) = rewind.buf.replace(buf) {
-                session.release_dsp_reference(&old);
+                ),
+                Err(e) => {
+                    return Err(CeraError::Backend(format!(
+                        "speculative verification over {rows} rows needs {} KiB of shared memory \
+                         for the conv windows: {e}",
+                        bytes >> 10
+                    )));
+                }
             }
         }
         rewind.chunks.clear();
@@ -1714,16 +1720,24 @@ impl HexagonLfmModel {
                     .to_string(),
             ));
         }
-        if !self.conv_rewind_covers(device, len) {
+        if !self.keeps_conv_windows() {
             return Err(CeraError::Backend(format!(
                 "no kept short-conv window covers length {len}: a partial rewind of a model \
                  with recurrent layers is only exact inside the last verify forward"
             )));
         }
         let rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
-        let (chunk, kept) = rewind.locate(len).expect("covered above");
+        let Some((chunk, kept, buf)) = (rewind.seq == device.queue_session().dispatch_attempts())
+            .then(|| rewind.locate(len).zip(rewind.buf.as_ref()))
+            .flatten()
+            .map(|((chunk, kept), buf)| (chunk, kept, buf))
+        else {
+            return Err(CeraError::Backend(format!(
+                "no kept short-conv window covers length {len}: a partial rewind of a model \
+                 with recurrent layers is only exact inside the last verify forward"
+            )));
+        };
         let rows = rewind.chunks[chunk].rows;
-        let buf = rewind.buf.as_ref().expect("covered above");
         let (n_conv, _) = self.conv_window_shape();
         let hs = self.config.hidden_size;
         let convs = self.layers.iter().filter_map(|l| match l {
@@ -3026,7 +3040,10 @@ impl HexagonLfmModel {
                     rewind.window_offset(n_conv, chunk + 1, 0) <= b.size()
                         && ConvRewind::stride_for(hs, slots, m) <= rewind.stride
                 });
-                if chunk != rewind.chunks.len() || !fits {
+                if chunk != rewind.chunks.len()
+                    || (chunk > 0 && rewind.seq != device.queue_session().dispatch_attempts())
+                    || !fits
+                {
                     let kept = rewind.chunks.len();
                     rewind.chunks.clear();
                     return Err(CeraError::Backend(format!(
@@ -4282,7 +4299,7 @@ impl Model for HexagonLfmModel {
         // can only say "unsupported".
         self.truncate_kv_locked(&mut device, state, len)
             .map_err(|e| {
-                hexagon_error!("KV rewind to {len} failed, DSP not quiesced: {e}");
+                hexagon_error!("KV rewind to {len} failed: {e}");
                 crate::kv_cache::KvRewindError::BackendUnsupported
             })
     }
