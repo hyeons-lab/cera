@@ -229,8 +229,10 @@ same rule), a centred 3-tap gated convolution, and a pass that runs all rows at 
 feed-forward in chunks of the prefill buffers, attention and the convolution as one dispatch over
 every row. A loader refuses a bidirectional checkpoint where it has no such pass (the routed
 `lfm2moe` arch), so `--device auto` falls back instead of answering wrongly. The Hexagon NPU has
-the pass too, for the d1 trunk and any other bidirectional `lfm2` encoder (see "The public models on
-every backend"); such a model loads there without its LM head, so asking it to generate is a typed error.
+the pass too, for the d1 trunk and any bidirectional `lfm2` encoder that declares
+`lfm2.pooling_type` (`1..=4`, non-`NONE`, see "The public models on every backend"); such a model
+loads there without its LM head, so asking it to generate is a typed error, while unmarked
+bidirectional `lfm2` files (including tied exports) are refused so `--device auto` falls back.
 
 Against the reference, with identical token counts (Q8_0 over the whole corpus, F16 over ten
 requests that cover text, tiled images and speech):

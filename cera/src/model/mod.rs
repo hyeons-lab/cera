@@ -1418,29 +1418,30 @@ fn reject_bidirectional_lfm2(
 }
 
 /// Whether `gguf` is read on the Hexagon NPU only through the bidirectional hidden-state passes: a
-/// public `d1-omni` file, a cera-converted d1 file, or a bidirectional `lfm2` with no LM head of
-/// its own (an encoder such as an embedding model or a prompt router). Such a model has no use for a language-model
-/// head: the loader does not upload it, and the causal generation paths that would read it refuse
-/// with a typed error (`lm_head_weight`) instead of running a causal graph over a bidirectional
-/// model. A bidirectional `lfm3` d1 file is not one: it scores next-token logits in a single
-/// bidirectional prefill, so its head is planned.
+/// public `d1-omni` file, a cera-converted d1 file, or a bidirectional `lfm2` that declares a
+/// pooling type (`lfm2.pooling_type` in `1..=4`, matching `llama.cpp`'s `enum llama_pooling_type`).
+/// Such a model has no use for a language-model head: the loader does not upload it, and the
+/// causal generation paths that would read it refuse with a typed error (`lm_head_weight`) instead
+/// of running a causal graph over a bidirectional model. A bidirectional `lfm3` d1 file is not
+/// one: it scores next-token logits in a single bidirectional prefill, so its head is planned.
 #[cfg(feature = "hexagon")]
 pub(crate) fn is_encoder_trunk(gguf: &GgufFile) -> bool {
     crate::d1::public::is_head_based_omni(gguf)
         || crate::d1::head::Head::is_present(gguf)
-        || is_headless_bidirectional_lfm2(gguf)
+        || is_declared_lfm2_encoder(gguf)
 }
 
-/// A bidirectional `lfm2` with no LM head of its own (`output.weight`): an embedding model, a
-/// prompt router, or an `lfm2` d1 trunk. The encoder pass is the only way the NPU reads one, so the
-/// Hexagon loader refuses one the pass cannot run. A bidirectional `lfm2` that carries its own head
-/// is one used for its logits, which the NPU has no pass for: the loader refuses it as before, and
-/// `Auto` moves on to a backend that serves it.
+/// A bidirectional `lfm2` that declares itself an encoder via `llama.cpp`'s `lfm2.pooling_type`
+/// metadata (`1..=4`: `MEAN`, `CLS`, `LAST`, or `RANK`, excluding `NONE = 0` and
+/// `UNSPECIFIED = -1`). LFM2 ties its LM head to `token_embd.weight`, so the absence of
+/// `output.weight` cannot separate an encoder from a bidirectional logits model. An unmarked
+/// bidirectional `lfm2` (including a tied one) is refused at the gate, so `Auto` moves on to a
+/// backend that serves it.
 #[cfg(feature = "hexagon")]
-pub(crate) fn is_headless_bidirectional_lfm2(gguf: &GgufFile) -> bool {
+fn is_declared_lfm2_encoder(gguf: &GgufFile) -> bool {
     gguf.get_str("general.architecture") == Some("lfm2")
         && !lfm2::gguf_is_causal(gguf, "lfm2")
-        && !gguf.tensors.contains_key("output.weight")
+        && matches!(gguf.get_u32("lfm2.pooling_type"), Some(1..=4))
 }
 
 /// Load a model with GPU acceleration.
@@ -1559,10 +1560,12 @@ fn load_model_hexagon_impl(
         .get_str("general.architecture")
         .unwrap_or("unknown")
         .to_string();
-    // A bidirectional `lfm2` (a d1 trunk, or another encoder) runs on the NPU through the
-    // encoder pass (`hidden_states` / `hidden_states_with_prefix`), which reads the whole
-    // sequence. It is loaded without its LM head, so the generation graph, which is causal,
-    // refuses it rather than reading it causally. The routed `lfm2moe` has no encoder pass.
+    // A bidirectional `lfm2` that declares itself an encoder (a d1 trunk, or `lfm2.pooling_type`
+    // in `1..=4`) runs on the NPU through the encoder pass (`hidden_states` /
+    // `hidden_states_with_prefix`), which reads the whole sequence. It is loaded without its LM
+    // head, so the generation graph, which is causal, refuses it rather than reading it causally.
+    // Unmarked bidirectional `lfm2` files (including tied exports) and `lfm2moe` are refused here
+    // so `Auto` moves on to a backend that serves them.
     let encoder_trunk = arch == "lfm2" && is_encoder_trunk(&gguf);
     reject_bidirectional_lfm2(&gguf, &arch, "Hexagon NPU", encoder_trunk)?;
     if matches!(arch.as_str(), "lfm2" | "lfm2moe" | "lfm3")
@@ -1969,18 +1972,73 @@ mod tests {
         assert!(err.to_string().contains("bidirectional"), "{err}");
     }
 
-    /// Every bidirectional `lfm2` is read through the Hexagon encoder pass, so it loads without
-    /// its LM head; a causal one, the routed arch and a bidirectional `lfm3` keep the generation
-    /// path.
+    /// Only a bidirectional `lfm2` that declares a pooling type (`lfm2.pooling_type` in `1..=4`)
+    /// is read through the Hexagon encoder pass; unmarked (including tied), causal, unflagged,
+    /// `NONE`/`UNSPECIFIED`/out-of-range, routed, and `lfm3` files stay off the encoder-trunk path.
     #[cfg(feature = "hexagon")]
     #[test]
-    fn hexagon_reads_every_bidirectional_lfm2_as_an_encoder_trunk() {
-        let gguf = |arch: &str, causal: Option<bool>| bidir_test_gguf(arch, causal);
-        assert!(super::is_encoder_trunk(&gguf("lfm2", Some(false))));
-        assert!(!super::is_encoder_trunk(&gguf("lfm2", Some(true))));
-        assert!(!super::is_encoder_trunk(&gguf("lfm2", None)));
-        assert!(!super::is_encoder_trunk(&gguf("lfm2moe", Some(false))));
-        assert!(!super::is_encoder_trunk(&gguf("lfm3", Some(false))));
+    fn hexagon_reads_only_declared_bidirectional_lfm2_encoders_as_encoder_trunks() {
+        use crate::convert::writer::GgufWriter;
+        let with_pooling = |arch: &str, causal: Option<bool>, pooling: Option<u32>| {
+            let mut writer = GgufWriter::new();
+            writer.add_string("general.architecture", arch);
+            if let Some(c) = causal {
+                writer.add_bool(format!("{arch}.is_causal"), c);
+            }
+            if let Some(p) = pooling {
+                writer.add_u32(format!("{arch}.pooling_type"), p);
+            }
+            let mut bytes = Vec::new();
+            writer.write_header_and_tensor_info(&mut bytes).unwrap();
+            crate::gguf::GgufFile::from_bytes(bytes.into()).unwrap()
+        };
+        // Unmarked tied bidirectional `lfm2` (no `output.weight`, no `lfm2.pooling_type`) is refused.
+        let tied = super::lfm2::bidirectional_float_tests::bidirectional_gguf(false);
+        assert!(!tied.tensors.contains_key("output.weight"));
+        assert!(!super::is_encoder_trunk(&tied));
+        // Declared pooling types 1..=4 admit bidirectional `lfm2`.
+        for p in 1..=4 {
+            assert!(
+                super::is_encoder_trunk(&with_pooling("lfm2", Some(false), Some(p))),
+                "pooling_type={p}"
+            );
+        }
+        // NONE (0), UNSPECIFIED (u32::MAX), out-of-range (5), and absent are refused.
+        for p in [None, Some(0), Some(5), Some(u32::MAX)] {
+            assert!(
+                !super::is_encoder_trunk(&with_pooling("lfm2", Some(false), p)),
+                "pooling_type={p:?}"
+            );
+        }
+        // `lfm2.attention.causal = false` alias paired with `lfm2.pooling_type = 1` is admitted.
+        let mut writer = GgufWriter::new();
+        writer.add_string("general.architecture", "lfm2");
+        writer.add_bool("lfm2.attention.causal", false);
+        writer.add_u32("lfm2.pooling_type", 1);
+        let mut bytes = Vec::new();
+        writer.write_header_and_tensor_info(&mut bytes).unwrap();
+        let attn_causal = crate::gguf::GgufFile::from_bytes(bytes.into()).unwrap();
+        assert!(super::is_encoder_trunk(&attn_causal));
+        assert!(!super::is_encoder_trunk(&with_pooling(
+            "lfm2",
+            Some(true),
+            Some(1)
+        )));
+        assert!(!super::is_encoder_trunk(&with_pooling(
+            "lfm2",
+            None,
+            Some(1)
+        )));
+        assert!(!super::is_encoder_trunk(&with_pooling(
+            "lfm2moe",
+            Some(false),
+            Some(1)
+        )));
+        assert!(!super::is_encoder_trunk(&with_pooling(
+            "lfm3",
+            Some(false),
+            Some(1)
+        )));
     }
 
     // each loader's `reads_dense` literal pinned at the call site: flipping one ships silent
@@ -1988,7 +2046,7 @@ mod tests {
     // hand-passed flags
     #[cfg(feature = "hexagon")]
     #[test]
-    fn hexagon_loader_rejects_bidirectional_lfm2moe_and_reads_lfm2_as_an_encoder() {
+    fn hexagon_loader_rejects_unmarked_bidirectional_lfm2_and_admits_declared_encoder() {
         use crate::convert::writer::{GGML_TYPE_F32, GgufWriter};
 
         // `Box<dyn Model>` has no `Debug`, so `expect_err` is unavailable; match instead
@@ -1999,23 +2057,22 @@ mod tests {
         // The routed arch has no encoder pass: refused at the gate.
         let err = load_err(bidir_test_gguf("lfm2moe", Some(false)));
         assert!(err.to_string().contains("causal attention only"), "{err}");
-        // A dense `lfm2` gets past it (the encoder pass reads it, and its LM head is not
-        // loaded); this header-only file then fails on what it lacks, not on its attention.
+        // An unmarked bidirectional `lfm2` (no `lfm2.pooling_type`) is refused at the gate so
+        // `Auto` moves on to a backend that serves bidirectional logits.
         let err = load_err(bidir_test_gguf("lfm2", Some(false)));
-        assert!(!err.to_string().contains("causal attention only"), "{err}");
-        // One with its own LM head is used for its logits, which the NPU has no pass for: refused
-        // at the gate as before, so `Auto` moves on.
+        assert!(err.to_string().contains("causal attention only"), "{err}");
+        // A declared bidirectional `lfm2` encoder (`lfm2.pooling_type = 1`, MEAN) gets past the
+        // gate and fails on its missing config instead.
         let mut writer = GgufWriter::new();
         writer.add_string("general.architecture", "lfm2");
         writer.add_bool("lfm2.is_causal", false);
-        writer.add_tensor("output.weight", vec![2], GGML_TYPE_F32, 8);
+        writer.add_u32("lfm2.pooling_type", 1);
         let mut bytes = Vec::new();
         writer.write_header_and_tensor_info(&mut bytes).unwrap();
-        writer.write_tensor_data(&mut bytes, &[0u8; 8]).unwrap();
-        let headed = crate::gguf::GgufFile::from_bytes(bytes.into()).unwrap();
-        assert!(!super::is_encoder_trunk(&headed));
-        let err = load_err(headed);
-        assert!(err.to_string().contains("causal attention only"), "{err}");
+        let declared = crate::gguf::GgufFile::from_bytes(bytes.into()).unwrap();
+        assert!(super::is_encoder_trunk(&declared));
+        let err = load_err(declared);
+        assert!(!err.to_string().contains("causal attention only"), "{err}");
 
         for arch in ["lfm2", "lfm2moe"] {
             let mut writer = GgufWriter::new();

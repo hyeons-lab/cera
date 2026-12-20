@@ -1610,8 +1610,8 @@ impl HexagonLfmModel {
         } else {
             Err(CeraError::Backend(
                 "this model was loaded for bidirectional encoding only (a decision model or \
-                 another bidirectional encoder): its LM head is not on the NPU, so decode and \
-                 prefill logits are not available"
+                 another bidirectional encoder): its LM head is not on the NPU, so decode, \
+                 single-token hidden states, and prefill logits are not available"
                     .into(),
             ))
         }
@@ -2152,11 +2152,11 @@ impl HexagonLfmModel {
         if paged && !paging.allow_paged {
             return Err(paging_refused(gguf_bytes, kv_bytes, &paging));
         }
-        // An encoder trunk (a decision or d1 model, or another bidirectional `lfm2`) may run
-        // its encoder F16 matmuls on the HMX from the file's own bytes; generative models
-        // include single-token decode (no HMX F16 kernel), so F16 weights are requantized to
-        // Q8_0 at load time.
-        let encoder_trunk = crate::model::is_encoder_trunk(&gguf);
+        // An encoder trunk (a decision or d1 model, or a bidirectional `lfm2` declaring
+        // `lfm2.pooling_type`) may run its encoder F16 matmuls on the HMX from the file's own
+        // bytes; generative models include single-token decode (no HMX F16 kernel), so F16
+        // weights are requantized to Q8_0 at load time.
+        let encoder_trunk = config.architecture == "lfm2" && crate::model::is_encoder_trunk(&gguf);
         let f16_policy = if encoder_trunk {
             let threads = device.queue_session_mut().dsp_threads();
             decision_f16_policy(
@@ -2338,11 +2338,11 @@ impl HexagonLfmModel {
             return Err(CeraError::Backend("missing output_norm tensor".into()));
         };
         let output_norm_offset = plan.vector(output_norm_name, hidden_size);
-        // An encoder trunk (a decision or d1 model, or another bidirectional `lfm2`) is only
-        // ever run through the encoder pass: the embedding table is read on the host, any head
-        // is host-side, and no logits are computed. Its LM head (the tied embedding, 65536 rows)
-        // would be uploaded and never read, so it is not planned, and the causal paths that
-        // would read it refuse (`lm_head_weight`).
+        // An encoder trunk (a decision or d1 model, or a bidirectional `lfm2` declaring
+        // `lfm2.pooling_type`) is only ever run through the encoder pass: the embedding table is
+        // read on the host, any head is host-side, and no logits are computed. Its LM head (the
+        // tied embedding, 65536 rows) would be uploaded and never read, so it is not planned, and
+        // the causal paths that would read it refuse (`lm_head_weight`).
         let lm_head = if encoder_trunk {
             HexagonWeight::unplanned(hidden_size)
         } else {
@@ -2406,13 +2406,11 @@ impl HexagonLfmModel {
                 kv_dtype,
             },
         );
-        // A bidirectional `lfm2` without its own head was loaded for the encoder pass alone: one
-        // the pass cannot run has no path on the NPU, so it is refused here and `Auto` moves on.
-        if crate::model::is_headless_bidirectional_lfm2(&gguf)
-            && let Some(why) = model.encoder_blocker()
-        {
+        // An encoder trunk was loaded for the encoder pass alone: one the pass cannot run has
+        // no path on the NPU, so it is refused here and `Auto` moves on.
+        if encoder_trunk && let Some(why) = model.encoder_blocker() {
             return Err(CeraError::Backend(format!(
-                "the Hexagon encoder pass cannot run this bidirectional lfm2 model ({why})"
+                "the Hexagon encoder pass cannot run this encoder trunk ({why})"
             )));
         }
         Ok(model)
@@ -3440,15 +3438,9 @@ impl HexagonLfmModel {
                 pos.saturating_add(1),
             ));
         }
-        // Logits need the head. A model loaded for bidirectional encoding only (no head planned)
-        // refuses every single-token output, hidden states included, rather than running the
-        // causal graph over it.
-        if output == DecodeOutput::Logits
-            || output == DecodeOutput::Greedy
-            || !self.lm_head.is_planned()
-        {
-            let _ = self.lm_head_weight()?;
-        }
+        // Every single-token output runs the causal graph, so a model loaded for bidirectional
+        // encoding only (no head planned) refuses all of them, hidden states included.
+        let _ = self.lm_head_weight()?;
 
         let mut device = self.lock_device();
         self.ensure_state_intact(&device)?;

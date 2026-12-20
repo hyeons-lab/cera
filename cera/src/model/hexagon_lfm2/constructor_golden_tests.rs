@@ -417,14 +417,16 @@ fn lfm2_gguf_parts(moe: bool, n_layers: usize) -> (Vec<(String, KvValue)>, Vec<T
     (kv, t)
 }
 
-/// A plain bidirectional `lfm2` is loaded for the encoder pass alone (its LM head is not
-/// uploaded), so one the pass cannot run, a 4-tap conv here, is refused at load and `Auto`
-/// moves on to the next backend. The same file with the 3-tap conv loads.
+/// A declared bidirectional `lfm2` encoder (`lfm2.pooling_type = 1`, MEAN) is loaded for the
+/// encoder pass alone (its LM head is not uploaded), so one the pass cannot run, a 4-tap conv
+/// here, is refused at load and `Auto` moves on to the next backend. The same file with the
+/// 3-tap conv loads.
 #[test]
 fn a_bidirectional_lfm2_the_encoder_pass_cannot_run_is_refused_at_load() {
     let bidir = |taps: usize| {
         let (mut kv, mut t) = lfm2_gguf_parts(false, 2);
         set_kv(&mut kv, "lfm2.is_causal", Some(KvValue::Raw(7, vec![0])));
+        set_kv(&mut kv, "lfm2.pooling_type", Some(KvValue::U32(1)));
         set_kv(
             &mut kv,
             "lfm2.shortconv.l_cache",
