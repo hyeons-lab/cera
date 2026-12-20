@@ -976,6 +976,13 @@ impl HexagonLfmModel {
                         ));
                     }
                 }
+                // A conv layer's state Cpy reads the shared window row with strided scalar loads;
+                // the next conv layer rewrites it at the same address (see `ScratchOffsets::conv_stage`).
+                if matches!(layer, HexagonLayer::Conv(_)) {
+                    session.flush_capped().map_err(|e| {
+                        CeraError::Backend(format!("encoder layer {layer_idx} flush failed: {e}"))
+                    })?;
+                }
                 if self.debug_barriers
                     && let Err(e) = session.flush()
                 {
@@ -1297,7 +1304,11 @@ impl HexagonLfmModel {
                     "one encoder layer of {} chunks queues more than half the staging buffer",
                     chunks.len()
                 );
-                if session.pending_bytes() > session.staging_capacity() / 2 {
+                // A conv layer's state Cpy reads the shared window row with strided scalar loads;
+                // the next conv layer rewrites it at the same address (see `ScratchOffsets::conv_stage`).
+                if matches!(layer, HexagonLayer::Conv(_))
+                    || session.pending_bytes() > session.staging_capacity() / 2
+                {
                     session.flush_capped().map_err(|e| {
                         CeraError::Backend(format!("encoder layer {layer_idx} flush failed: {e}"))
                     })?;

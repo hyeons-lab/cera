@@ -950,10 +950,11 @@ const MAX_OPS_PER_FLUSH: usize = 24;
 /// and reuse it across the ops of a group, so the ops cap must never fire in the middle of a
 /// group: it would clear the tensor table under the later ops. The tensor cap ends a batch at
 /// a group boundary long before 24 ops accumulate, which keeps that cap from firing. A pass
-/// whose chunks all have `SMALL_M_FLUSH_CAP_ROWS` rows or more has no ops cap, so it runs
-/// uncapped like the generative paths: for a 350M bidirectional LFM2 F16 encoder at 125 and
-/// 92 tokens that was bit for bit the capped output on a v79 and a v85 DSP, and 1 to 2 ms
-/// faster per pass.
+/// whose chunks all have `SMALL_M_FLUSH_CAP_ROWS` rows or more has no ops cap and drops the
+/// tensor cap (conv layers still flush unconditionally via `flush_capped()` so two conv layers
+/// never share a batch around the shared window row): before per-conv-layer flushing was added,
+/// a 350M bidirectional LFM2 F16 encoder at 125 and 92 tokens was bit for bit the capped output
+/// on a v79 and a v85 DSP, and 1 to 2 ms faster per pass.
 const ENCODER_MAX_TENSORS_PER_FLUSH: usize = 32;
 
 pub const MAX_ALL_LOGITS_TOKENS: usize = 64;

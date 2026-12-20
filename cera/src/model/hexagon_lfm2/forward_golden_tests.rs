@@ -52,7 +52,11 @@ pub(super) struct Plan {
 impl Plan {
     pub(super) fn weight(&mut self, in_dim: usize, out_dim: usize) -> HexagonWeight {
         let (size, wire_dtype, block_bytes, tile_size) = if self.dtype == DType::F16 {
-            f16_plain_plan(in_dim, out_dim)
+            if TILED_F16.with(|t| t.get()) {
+                f16_tiled_plan(in_dim, out_dim).unwrap()
+            } else {
+                f16_plain_plan(in_dim, out_dim)
+            }
         } else {
             wire_plan(self.dtype, in_dim, out_dim, "w").unwrap()
         };
@@ -297,6 +301,24 @@ thread_local! {
     /// hands out one shared fd unless asked, and `fresh_device` resets it), for
     /// tests that follow a particular buffer through the fake's event log.
     pub(super) static DISTINCT_FDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Plan F16 weights in the DSP 32x32 tile layout (`f16_tiled_plan`) instead
+    /// of plain row-major F16.
+    pub(super) static TILED_F16: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Restores `TILED_F16` on drop so an unwinding test cannot leak tiling state.
+pub(super) struct TiledF16Guard(bool);
+
+impl TiledF16Guard {
+    pub(super) fn set(on: bool) -> Self {
+        Self(TILED_F16.with(|t| t.replace(on)))
+    }
+}
+
+impl Drop for TiledF16Guard {
+    fn drop(&mut self) {
+        TILED_F16.with(|t| t.set(self.0));
+    }
 }
 
 /// Restores `DISTINCT_FDS` on drop so an unwinding test cannot leak fd-isolation state.
