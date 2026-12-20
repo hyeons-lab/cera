@@ -2330,6 +2330,11 @@ pub fn solve_mmnx(
     norm_eps: Option<f32>,
 ) -> Option<MmKernelParams> {
     let n_w = weights.len();
+    // `norm_w_idx` sits after `n_w` weights and the activation; reject before `wire_byte(n_w + 1)`
+    // can panic in debug or saturate onto the activation index in release.
+    if norm_eps.is_some() && n_w >= usize::from(u8::MAX) {
+        return None;
+    }
     let w0 = weights.first()?;
     let out_of =
         |w: &MmTensor| MmTensor::f32_rows([w.ne[1], act.ne[1], act.ne[2], act.ne[3]], w.ne[1] * 4);
@@ -2463,7 +2468,6 @@ pub fn solve_mmnx(
     supported.then_some(kp)
 }
 
-/// `htp_kparams_solve_mmnx`: the fused-NX solve on one (representative) weight.
 /// `htp_kparams_solve_mmnx_glu`: the gate and up matmuls of an FFN with the GLU (`glu_op`, the
 /// GLU's `HtpOpCode`) applied in the HMX epilogue, so one F32 or F16 result `dst` (the GLU's
 /// output, `[ne01, rows]`) replaces the two matmul outputs and the separate GLU op. HMX only, 2D
@@ -2486,6 +2490,7 @@ pub fn solve_mmnx_glu(
         || w_gate.ne[1] != w_up.ne[1]
         || !is_matrix(w_gate)
         || !is_matrix(w_up)
+        || !w_gate.is_contiguous()
         || !w_up.is_contiguous()
         || w_gate.nb[1] != w_up.nb[1]
         || w_gate.tiled != w_up.tiled
@@ -2552,6 +2557,7 @@ pub fn solve_mmnx_glu(
         .then_some(kp)
 }
 
+/// `htp_kparams_solve_mmnx`: the fused-NX solve on one (representative) weight.
 fn solve_mmnx_impl(
     sess: &MmSession,
     src0: &MmTensor,
@@ -3690,8 +3696,8 @@ mod tests {
         let s1_hvx = MmSession::new(1, 8 << 20, 0);
         let x_nx = MmTensor::contiguous(F32, [1024, 1, 1, 1]);
         assert_eq!(
-            solve_mmnx(&s0_hvx, &[w_q8, w_q8], &x_nx),
-            solve_mmnx(&s1_hvx, &[w_q8, w_q8], &x_nx)
+            solve_mmnx(&s0_hvx, &[w_q8, w_q8], &x_nx, None),
+            solve_mmnx(&s1_hvx, &[w_q8, w_q8], &x_nx, None)
         );
     }
 
@@ -3709,5 +3715,30 @@ mod tests {
         let m = MmTensor::from(&t);
         assert!(m.tiled);
         assert_eq!(m.nb, [210, 840, 840 * 64, 840 * 64]);
+    }
+
+    #[test]
+    fn solve_mmnx_refuses_norm_index_overflow_and_glu_refuses_non_contiguous_gate() {
+        let sess = MmSession::new(6, 8 << 20, 1);
+        let w = MmTensor::tiled_weight(Q4_0, [256, 64, 1, 1]);
+        let act = MmTensor::f32_rows([256, 16, 1, 1], 256 * 4);
+        assert!(solve_mmnx(&sess, &vec![w; usize::from(u8::MAX)], &act, Some(1e-5)).is_none());
+
+        let w_up = MmTensor {
+            dtype: F16,
+            tiled: false,
+            ne: [64, 64, 1, 1],
+            nb: [2, 128, 8192, 8192],
+        };
+        let w_gate_strided = MmTensor {
+            nb: [4, 128, 8192, 8192],
+            ..w_up
+        };
+        let act_f16 = MmTensor::f32_rows([64, 16, 1, 1], 64 * 4);
+        let dst_f16 = MmTensor::f32_rows([64, 16, 1, 1], 64 * 4);
+        let glu = super::super::types::HtpOpCode::GluSwiglu as u8;
+        assert!(
+            solve_mmnx_glu(&sess, &w_gate_strided, &w_up, &act_f16, &dst_f16, glu, None).is_none()
+        );
     }
 }
