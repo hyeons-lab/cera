@@ -285,12 +285,19 @@ vendoring them.
   16 KB page rule applies to the app's `.so` files, not to these embedded blobs. The `1c67757a4`
   skels were built the same way, in the images' `linux/amd64` form under emulation on an arm64
   Mac: each target compiled all 44 objects with no compiler warning.
-- Device status of the `1c67757a4` skels: built and checked on the host only (the goldens above,
+- Device status of the `1c67757a4` skels: checked on host (the goldens above,
   `finalize.py --check`, ELF `e_flags` 0x73 to 0x85, `p_align` 0x1000, `NEEDED` `libc.so` and
-  `libgcc.so`). No device has run them yet; every device number in this file is from the
-  `87fc32a54` skels or earlier. The packed-tile HVX kernels are new DSP code on every decode
-  step (Q4_0 and Q8_0 weights with K a multiple of 64), so the checks under Rebuilding below,
-  against the `87fc32a54` skels, are what has to pass before these ship.
+  `libgcc.so`) and on a Galaxy S25 Ultra (SM8750, v79) against the `87fc32a54` skel (same binaries
+  otherwise): 13 device dispatch tests (`cera-libtest device_ --ignored`) pass with identical
+  numbers; logit parity on LFM3-1.7B Q4_0 (25 steps and 1,300-token prompt: min cosine
+  0.999499 / 0.997411, byte-identical output) and LFM2.5-350M Q8_0 (packed HVX path, short and
+  long: min cosine 0.998479 / 0.999190, byte-identical output); decode replay (64 steps x 40, both
+  models: 0 of 38 replays differ); ViT LFM2.5-VL-450M (8 grids from 8x8 to 32x24, identical
+  fingerprints); Whisper base (3 s and 30 s), Silero VAD, LFM2.5-Audio conformer, and Nemotron-3
+  diarizer (identical outputs). Interleaved `cera bench --device hexagon --prompt-tokens 512
+  --max-tokens 128 --runs 5 --warmup 2 --no-cache` on LFM3-1.7B Q4_0 (8 arms, thermal headroom
+  <= 0.62): tg128 55.2 tok/s vs 48.3 tok/s (+14.3%), pp512 3,370 tok/s vs 3,510 tok/s (-4.0%).
+  v73, v75, v81, and v85 have not run on hardware yet (no device available during rebuild).
 - License of the compiled sources: MIT (llama.cpp). Toolchain output
   is not SDK redistribution.
 

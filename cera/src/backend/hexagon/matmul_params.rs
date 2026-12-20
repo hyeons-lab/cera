@@ -3129,7 +3129,7 @@ pub fn build_mul_mat_f32_kernel_params(
     if !check_types(&src0, &src1, &dst, None) {
         return None;
     }
-    solve_matmul_impl(&sess, &src0, &src1, &dst, false, false, false, false)
+    solve_matmul_impl(&sess, &src0, &src1, &dst, false, false, 0, false)
         .as_ref()
         .map(words)
 }
