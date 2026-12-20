@@ -62,11 +62,12 @@
 //! one worker. A single-chunk pass whose `start_pos + m` slots span two blocks
 //! (65 to 191 slots) therefore attends over [`ENCODER_KV_PIPELINE_SLOTS`]
 //! slots instead (fewer when the cache is smaller). The extra mask columns are
-//! `-inf` like the padding rows' own, so they add nothing to any row. Those
-//! slots are not written by the pass, but they hold only zeros from the zeroed
-//! allocation or K/V an earlier pass of this model wrote (a torn state is
-//! zeroed at the next session's open), so they are finite and the mask weighs
-//! them exactly zero. A span of one block is left alone. On a v85 phone a
+//! `-inf` like the padding rows' own, so they add nothing to any row. The pass
+//! does not write those slots with attention projections; the host zeroes the
+//! tail `start_pos + m..kv_len` in each attention layer's K and V slabs before
+//! dispatch (at most 127 slots per layer), so stale non-finite values from a
+//! prior pass cannot enter the softmax or value sum. A span of one block is
+//! left alone. On a v85 phone a
 //! bidirectional LFM2 encoder's pass (121 slots, six attention layers) spent 488 us
 //! per attention op on one worker; llama.cpp, whose cache is padded to 256
 //! slots, 229 us.
@@ -969,6 +970,28 @@ impl HexagonLfmModel {
         }
         let resident =
             self.restore_encoder_state(prefix, device.queue_session_mut().dispatch_attempts());
+        let written = start_pos + m;
+        let kv_len = shape.kv_len();
+        if kv_len > written {
+            for layer in &self.layers {
+                if let HexagonLayer::Attention(attn) = layer {
+                    let row = kv_row_stride(self.kv_dtype, attn.kv_dim);
+                    let tail_off = written * row;
+                    let tail_bytes = (kv_len - written) * row;
+                    for base in [attn.k_offset, attn.v_offset] {
+                        let off = base + tail_off;
+                        unsafe {
+                            std::ptr::write_bytes(
+                                self.kv_state_buf.as_mut_ptr().add(off),
+                                0,
+                                tail_bytes,
+                            );
+                        }
+                        self.kv_state_buf.flush_cpu_cache(off, tail_bytes);
+                    }
+                }
+            }
+        }
         PassTrace::staged(&mut trace);
 
         let eps = self.config.rms_norm_eps;

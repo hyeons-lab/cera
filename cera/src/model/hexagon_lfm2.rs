@@ -4556,8 +4556,9 @@ impl HexagonLfmModel {
     }
 
     /// Move the position to `len`, quiescing any in-flight DSP batch and healing
-    /// `state_torn` on a full rewind (zeroing recurrent state when present), and
-    /// restoring the short-conv state on a partial one (see [`ConvRewind`]).
+    /// `state_torn` on a full rewind (zeroing the unified KV / recurrent buffer when
+    /// recurrent layers exist or the state is torn or in flight), and restoring the
+    /// short-conv state on a partial one (see [`ConvRewind`]).
     /// On error nothing about `state` or the position has changed.
     fn truncate_kv_locked(
         &self,
@@ -4566,13 +4567,11 @@ impl HexagonLfmModel {
         len: usize,
     ) -> Result<(), CeraError> {
         if len == 0 {
-            if self.has_recurrent_layers() {
-                self.reset_recurrent_state(device)?;
-            } else if self.state_torn.load(Ordering::SeqCst)
+            if self.has_recurrent_layers()
+                || self.state_torn.load(Ordering::SeqCst)
                 || device.queue_session().outstanding_batches() > 0
             {
-                self.quiesce_for_recovery(device)?;
-                self.state_torn.store(false, Ordering::SeqCst);
+                self.reset_recurrent_state(device)?;
             }
         } else if len < state.seq_len && self.has_recurrent_layers() {
             self.restore_conv_state(device, len)?;
