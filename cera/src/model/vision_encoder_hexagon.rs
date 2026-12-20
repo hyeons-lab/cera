@@ -974,6 +974,7 @@ impl HexagonVisionEncoder {
                     session.dsp_threads(),
                     vtcm_budget,
                     false,
+                    None,
                 )
                 .map(|kparams| (quant, kparams))
             });

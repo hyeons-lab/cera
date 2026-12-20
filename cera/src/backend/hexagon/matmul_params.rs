@@ -2327,8 +2327,14 @@ pub fn solve_mmnx(
     sess: &MmSession,
     weights: &[MmTensor],
     act: &MmTensor,
+    norm_eps: Option<f32>,
 ) -> Option<MmKernelParams> {
     let n_w = weights.len();
+    // `norm_w_idx` sits after `n_w` weights and the activation; reject before `wire_byte(n_w + 1)`
+    // can panic in debug or saturate onto the activation index in release.
+    if norm_eps.is_some() && n_w >= usize::from(u8::MAX) {
+        return None;
+    }
     let w0 = weights.first()?;
     let out_of =
         |w: &MmTensor| MmTensor::f32_rows([w.ne[1], act.ne[1], act.ne[2], act.ne[3]], w.ne[1] * 4);
@@ -2408,7 +2414,14 @@ pub fn solve_mmnx(
         d_solve
     };
 
-    let mut kp = solve_mmnx_impl(sess, &w_solve, &act, &d_solve, n_w as u32, false)?;
+    let mut kp = solve_mmnx_impl(
+        sess,
+        &w_solve,
+        &act,
+        &d_solve,
+        n_w as u32,
+        norm_eps.is_some(),
+    )?;
     if kp.n_hmx > 0
         && !is_hmx_w8a8_kernel(kp.kernel_type)
         && weights.iter().any(|w| needs_scale(w.dtype))
@@ -2447,7 +2460,101 @@ pub fn solve_mmnx(
                 MM_KERNEL_HVX_QUANT_ROW | MM_KERNEL_HVX_QUANT_BLOCK
             )
     };
+    if let Some(eps) = norm_eps {
+        // the fused RMS norm's weight follows the weights and the activation
+        kp.norm_w_idx = wire_byte(n_w + 1);
+        kp.norm_eps = eps;
+    }
     supported.then_some(kp)
+}
+
+/// `htp_kparams_solve_mmnx_glu`: the gate and up matmuls of an FFN with the GLU (`glu_op`, the
+/// GLU's `HtpOpCode`) applied in the HMX epilogue, so one F32 or F16 result `dst` (the GLU's
+/// output, `[ne01, rows]`) replaces the two matmul outputs and the separate GLU op. HMX only, 2D
+/// only, with gate and up of one type and shape; `None` where the C++ refuses.
+pub fn solve_mmnx_glu(
+    sess: &MmSession,
+    w_gate: &MmTensor,
+    w_up: &MmTensor,
+    act: &MmTensor,
+    dst: &MmTensor,
+    glu_op: u8,
+    norm_eps: Option<f32>,
+) -> Option<MmKernelParams> {
+    if sess.n_hmx == 0 || sess.mm_select < 2 {
+        return None;
+    }
+    let is_matrix = |t: &MmTensor| t.ne[2] == 1 && t.ne[3] == 1;
+    if w_gate.dtype != w_up.dtype
+        || w_gate.ne[0] != w_up.ne[0]
+        || w_gate.ne[1] != w_up.ne[1]
+        || !is_matrix(w_gate)
+        || !is_matrix(w_up)
+        || !w_gate.is_contiguous()
+        || !w_up.is_contiguous()
+        || w_gate.nb[1] != w_up.nb[1]
+        || w_gate.tiled != w_up.tiled
+    {
+        return None;
+    }
+    if !check_types(w_gate, act, dst, None) || !check_types(w_up, act, dst, None) {
+        return None;
+    }
+    let (ne00, ne01, ne02, ne03) = (w_gate.ne[0], w_gate.ne[1], w_gate.ne[2], w_gate.ne[3]);
+    let (ne11, ne12, ne13) = (act.ne[1], act.ne[2], act.ne[3]);
+    let is_tiled = w_gate.tiled;
+    let wtype = weight_type(w_gate);
+    let tk = tile_k(wtype);
+    let ne00_padded = if is_tiled {
+        hex_round_up(ne00, tk)
+    } else {
+        ne00
+    };
+    let ne11_padded = hex_round_up(ne11, 32);
+    let ne01_tiled = hex_round_up(ne01, 32);
+    let is_batched = ne02 * ne03 > 1 || ne12 * ne13 > 1;
+    let k_ok = if is_tiled {
+        tk > 0 && ne00.is_multiple_of(tk)
+    } else {
+        ne00.is_multiple_of(32)
+    };
+    if is_batched || !k_ok || !hmx_eligible(w_gate, act, false, false, false, sess.hmx_min_rows) {
+        return None;
+    }
+    let mut kp = solve_hmx_mm(
+        sess,
+        &HmxCase {
+            src0: w_gate,
+            dst: Some(dst),
+            acc_f32: false,
+            wtype,
+            ne00_padded,
+            ne01_padded: ne01_tiled,
+            ne02,
+            ne11,
+            ne12,
+            ne11_padded,
+            is_matmul_id: false,
+            is_batched: false,
+            is_glu: true,
+            has_norm: norm_eps.is_some(),
+        },
+    )?;
+    kp.n_weights = 2;
+    kp.glu_op = glu_op;
+    if let Some(eps) = norm_eps {
+        // gate, up, activation, then the fused RMS norm's weight
+        kp.norm_w_idx = 3;
+        kp.norm_eps = eps;
+    }
+    let fd = |d: u64| init_fastdiv(d as u32);
+    kp.div_ne12_ne1 = fd(ne12 * ne11);
+    kp.div_ne1 = fd(ne11);
+    kp.div_r2 = fd(ne12.checked_div(ne02).unwrap_or(1));
+    kp.div_r3 = fd(ne13.checked_div(ne03).unwrap_or(1));
+    kp.div_ne12 = fd(ne12);
+    (kp.n_hmx == 1 && is_hmx_2d_kernel(kp.kernel_type) && kp.vtcm_size as usize <= sess.vtcm_bytes)
+        .then_some(kp)
 }
 
 /// `htp_kparams_solve_mmnx`: the fused-NX solve on one (representative) weight.
@@ -2700,11 +2807,39 @@ pub fn mm_hmx_nb1(wtype: HtpDataType, k: usize) -> usize {
     tiled_row_size(wtype as u32, k as u64) as usize
 }
 
+/// The kernel params of a fused FFN gate/up matmul with its GLU (`MulMatNxGlu`): two tiled
+/// weights of `wtype`, `[ne00_padded, n0]` each, over `rows` F32 activation rows of `ne00`
+/// elements, into one F32 result `[n0, rows]` (`glu_op` is the GLU's `HtpOpCode`). HMX only:
+/// `None` without the HMX, under its row floor, or when the layout does not fit. With `norm_eps`
+/// the op applies the RMS norm to the activation itself (its weight after the activation).
+#[allow(clippy::too_many_arguments)]
+pub fn build_mul_mat_nx_glu_kernel_params(
+    wtype: HtpDataType,
+    ne00_padded: usize,
+    ne00: usize,
+    n0: usize,
+    rows: usize,
+    glu_op: u8,
+    n_hvx: u32,
+    vtcm_budget: usize,
+    norm_eps: Option<f32>,
+) -> Option<[i32; 32]> {
+    if [ne00_padded, ne00, n0, rows].contains(&0) || ne00 != ne00_padded {
+        return None;
+    }
+    let sess = builder_session(n_hvx, vtcm_budget, true);
+    let w = MmTensor::tiled_weight(wtype as u32, [ne00_padded as u64, n0 as u64, 1, 1]);
+    let act = MmTensor::f32_rows([ne00 as u64, rows as u64, 1, 1], ne00 as u64 * 4);
+    let dst = MmTensor::f32_rows([n0 as u64, rows as u64, 1, 1], n0 as u64 * 4);
+    solve_mmnx_glu(&sess, &w, &w, &act, &dst, glu_op, norm_eps).map(|kp| words(&kp))
+}
+
 /// The fused `MulMatNx` kernel params for `n_weights` tiled weights sharing one activation of
 /// `ne10` columns by `rows` rows: `ne00` x `n0` is the widest weight (the one with the most rows,
 /// which the params are sized for). HMX per `hmx` and the row floor, else the fused HVX kernel.
 /// `None` when the solver or the DSP's fused kernels do not take it; the caller then runs the
-/// weights as separate matmuls.
+/// weights as separate matmuls. With `norm_eps` the activation is the un-normed input and the op
+/// applies the RMS norm itself (HMX only), its weight registered after the activation.
 #[allow(clippy::too_many_arguments)]
 pub fn build_mul_mat_nx_kernel_params(
     wtype: HtpDataType,
@@ -2716,6 +2851,7 @@ pub fn build_mul_mat_nx_kernel_params(
     n_hvx: u32,
     vtcm_budget: usize,
     hmx: bool,
+    norm_eps: Option<f32>,
 ) -> Option<[i32; 32]> {
     if [ne00, ne10, n0, n_weights, rows].contains(&0) || ne10 != ne00 {
         return None;
@@ -2724,7 +2860,9 @@ pub fn build_mul_mat_nx_kernel_params(
     let w = MmTensor::tiled_weight(wtype as u32, [ne00 as u64, n0 as u64, 1, 1]);
     let weights = vec![w; n_weights];
     let act = MmTensor::f32_rows([ne10 as u64, rows as u64, 1, 1], ne10 as u64 * 4);
-    solve_mmnx(&sess, &weights, &act).as_ref().map(words)
+    solve_mmnx(&sess, &weights, &act, norm_eps)
+        .as_ref()
+        .map(words)
 }
 
 /// The most activation rows the fused HVX `MulMatNx` can take in `vtcm_budget` for a weight of
@@ -3088,7 +3226,7 @@ mod tests {
                 })
                 .collect();
             let want = want_words(r);
-            assert_params(line, solve_mmnx(&sess, &weights, &x), want);
+            assert_params(line, solve_mmnx(&sess, &weights, &x, None), want);
             reach.note(&want);
         }
         assert!(
@@ -3100,6 +3238,108 @@ mod tests {
         assert!(reach.has(MM_KERNEL_HMX_F16_2D, 1) > 1000);
         assert!(reach.has(MM_KERNEL_HMX_W8A8_2D, 1) > 1000);
         assert!(reach.has(MM_KERNEL_HVX_QUANT_ROW, 0) > 1000);
+    }
+
+    /// Every case of `testdata/mmnx_glu_golden.txt` (`gen.py mmnx_glu`): the FFN gate/up matmuls
+    /// with the GLU in the HMX epilogue, solved as llama.cpp's node path solves a
+    /// `MUL_MAT_NX_GLU` node; the builder agrees with the solver on cera's shapes.
+    #[test]
+    fn fused_mul_mat_nx_glu_params_match_the_llama_cpp_host_code() {
+        let mut reach = Reach::default();
+        for line in golden(include_str!("testdata/mmnx_glu_golden.txt")) {
+            let (l, r) = line.split_once("=>").unwrap();
+            let mut sides = l.split('|');
+            let w = tensor(sides.next().unwrap());
+            let x = tensor(sides.next().unwrap());
+            let glu_op = nums(sides.next().unwrap())[0] as u8;
+            let sess = session(sides.next().unwrap());
+            let d = MmTensor::f32_rows([w.ne[1], x.ne[1], x.ne[2], x.ne[3]], w.ne[1] * 4);
+            let want = want_words(r);
+            assert_params(
+                line,
+                solve_mmnx_glu(&sess, &w, &w, &x, &d, glu_op, None),
+                want,
+            );
+            reach.note(&want);
+        }
+        assert!(
+            reach.cases > 2000 && reach.unsupported > 500,
+            "golden file looks truncated: {} cases, {} unsupported",
+            reach.cases,
+            reach.unsupported
+        );
+        assert!(reach.has(MM_KERNEL_HMX_F16_2D, 1) > 200);
+        assert!(reach.has(MM_KERNEL_HMX_W8A8_2D, 1) > 200);
+        // cera's builder: an LFM3-sized FFN over a prefill chunk takes the F16 HMX kernel
+        let glu = super::super::types::HtpOpCode::GluSwiglu as u8;
+        let k = build_mul_mat_nx_glu_kernel_params(
+            HtpDataType::Q4_0,
+            2048,
+            2048,
+            8192,
+            256,
+            glu,
+            6,
+            8 << 20,
+            None,
+        )
+        .expect("an FFN prefill chunk fuses");
+        let kp = MmKernelParams::from_words(&k);
+        assert_eq!(
+            (kp.kernel_type, kp.n_hmx, kp.n_weights, kp.glu_op),
+            (MM_KERNEL_HMX_F16_2D, 1, 2, glu)
+        );
+        // under the HMX floor there is no fused GLU kernel
+        assert!(
+            build_mul_mat_nx_glu_kernel_params(
+                HtpDataType::Q4_0,
+                2048,
+                2048,
+                8192,
+                4,
+                glu,
+                6,
+                8 << 20,
+                None
+            )
+            .is_none()
+        );
+    }
+
+    /// Every case of `testdata/mmnx_norm_golden.txt` (`gen.py mmnx_norm`): fused NX and NX-GLU
+    /// matmuls with the preceding RMS norm folded in (`norm_w_idx`, `norm_eps`), as llama.cpp's
+    /// node path solves them after its fusion pass.
+    #[test]
+    fn norm_fused_mul_mat_nx_params_match_the_llama_cpp_host_code() {
+        let mut reach = Reach::default();
+        for line in golden(include_str!("testdata/mmnx_norm_golden.txt")) {
+            let (l, r) = line.split_once("=>").unwrap();
+            let mut sides = l.split('|');
+            let head = nums(sides.next().unwrap());
+            let (kind, n_weights) = (head[0], head[1] as usize);
+            let w = tensor(sides.next().unwrap());
+            let x = tensor(sides.next().unwrap());
+            let eps = f32::from_bits(nums(sides.next().unwrap())[0] as u32);
+            let sess = session(sides.next().unwrap());
+            let want = want_words(r);
+            let got = if kind == 1 {
+                let d = MmTensor::f32_rows([w.ne[1], x.ne[1], x.ne[2], x.ne[3]], w.ne[1] * 4);
+                let glu = super::super::types::HtpOpCode::GluSwiglu as u8;
+                solve_mmnx_glu(&sess, &w, &w, &x, &d, glu, Some(eps))
+            } else {
+                solve_mmnx(&sess, &vec![w; n_weights], &x, Some(eps))
+            };
+            assert_params(line, got, want);
+            reach.note(&want);
+        }
+        assert!(
+            reach.cases > 2500 && reach.unsupported > 500,
+            "golden file looks truncated: {} cases, {} unsupported",
+            reach.cases,
+            reach.unsupported
+        );
+        assert!(reach.has(MM_KERNEL_HMX_F16_2D, 1) > 300);
+        assert!(reach.has(MM_KERNEL_HMX_W8A8_2D, 1) > 300);
     }
 
     /// Every case of `testdata/hmx_chunks_golden.txt`: llama.cpp's `htp_mm_hmx_compute_chunks`
@@ -3341,8 +3581,9 @@ mod tests {
         ] {
             for vt in [256usize << 10, 310_000, 345_000, 1 << 20, 8 << 20] {
                 let max = mm_hvx_fused_nx_max_rows(wtype, k, n0, 6, vt);
-                let at =
-                    |rows| build_mul_mat_nx_kernel_params(wtype, k, k, n0, 3, rows, 6, vt, false);
+                let at = |rows| {
+                    build_mul_mat_nx_kernel_params(wtype, k, k, n0, 3, rows, 6, vt, false, None)
+                };
                 if max > 0 {
                     assert!(
                         at(max).is_some(),
@@ -3364,8 +3605,19 @@ mod tests {
         assert!(build_mul_mat_kernel_params(HtpDataType::Q4_0, 0, 1, 1, 4096, 6, vt).is_none());
         assert!(build_mul_mat_kernel_params(HtpDataType::Q4_0, 1024, 0, 1, 4096, 6, vt).is_none());
         assert!(
-            build_mul_mat_nx_kernel_params(HtpDataType::Q4_0, 1024, 1024, 0, 3, 1, 6, vt, false)
-                .is_none()
+            build_mul_mat_nx_kernel_params(
+                HtpDataType::Q4_0,
+                1024,
+                1024,
+                0,
+                3,
+                1,
+                6,
+                vt,
+                false,
+                None
+            )
+            .is_none()
         );
         let shape = MulMatF32Shape {
             ne00: 64,
@@ -3444,8 +3696,8 @@ mod tests {
         let s1_hvx = MmSession::new(1, 8 << 20, 0);
         let x_nx = MmTensor::contiguous(F32, [1024, 1, 1, 1]);
         assert_eq!(
-            solve_mmnx(&s0_hvx, &[w_q8, w_q8], &x_nx),
-            solve_mmnx(&s1_hvx, &[w_q8, w_q8], &x_nx)
+            solve_mmnx(&s0_hvx, &[w_q8, w_q8], &x_nx, None),
+            solve_mmnx(&s1_hvx, &[w_q8, w_q8], &x_nx, None)
         );
     }
 
@@ -3463,5 +3715,30 @@ mod tests {
         let m = MmTensor::from(&t);
         assert!(m.tiled);
         assert_eq!(m.nb, [210, 840, 840 * 64, 840 * 64]);
+    }
+
+    #[test]
+    fn solve_mmnx_refuses_norm_index_overflow_and_glu_refuses_non_contiguous_gate() {
+        let sess = MmSession::new(6, 8 << 20, 1);
+        let w = MmTensor::tiled_weight(Q4_0, [256, 64, 1, 1]);
+        let act = MmTensor::f32_rows([256, 16, 1, 1], 256 * 4);
+        assert!(solve_mmnx(&sess, &vec![w; usize::from(u8::MAX)], &act, Some(1e-5)).is_none());
+
+        let w_up = MmTensor {
+            dtype: F16,
+            tiled: false,
+            ne: [64, 64, 1, 1],
+            nb: [2, 128, 8192, 8192],
+        };
+        let w_gate_strided = MmTensor {
+            nb: [4, 128, 8192, 8192],
+            ..w_up
+        };
+        let act_f16 = MmTensor::f32_rows([64, 16, 1, 1], 64 * 4);
+        let dst_f16 = MmTensor::f32_rows([64, 16, 1, 1], 64 * 4);
+        let glu = super::super::types::HtpOpCode::GluSwiglu as u8;
+        assert!(
+            solve_mmnx_glu(&sess, &w_gate_strided, &w_up, &act_f16, &dst_f16, glu, None).is_none()
+        );
     }
 }
