@@ -4,7 +4,7 @@
 //! by consuming precomputed integer division constants (Granlund and Montgomery FastDiv)
 //! and layout descriptors generated on the host.
 
-use super::matmul_params::{row_size, tile_k, tile_size, type_info};
+use super::matmul_params::{tile_k, tile_size, type_info};
 use super::types::{HtpDataType, HtpOpCode};
 
 /// A value for one of the one-byte fields of the matmul params. Out-of-contract counts
@@ -242,34 +242,58 @@ const GET_ROWS_SAMETYPE: u32 = 0;
 const GET_ROWS_TILED: u32 = 1;
 const GET_ROWS_FLAT: u32 = 2;
 
+/// Checked row size in bytes for `get_rows` and `set_rows` operands without 32-bit truncation.
+fn checked_row_size_u64(dtype: u32, ne00: u32) -> Option<u64> {
+    use HtpDataType as T;
+    let n = u64::from(ne00);
+    match dtype {
+        d if d == T::F32 as u32 || d == T::I32 as u32 => n.checked_mul(4),
+        d if d == T::F16 as u32 || d == T::Bf16 as u32 => n.checked_mul(2),
+        d if d == T::Q8_0 as u32 => (n / 32).checked_mul(34),
+        d if d == T::Q4_0 as u32 => (n / 32).checked_mul(18),
+        d if d == T::Q2_0 as u32 => (n / 64).checked_mul(18),
+        d if d == T::Q4K as u32 => (n / 256).checked_mul(144),
+        d if d == T::Q5K as u32 => (n / 256).checked_mul(176),
+        d if d == T::Q6K as u32 => (n / 256).checked_mul(210),
+        d if d == T::Q1_0 as u32 => (n / 128).checked_mul(18),
+        _ => None,
+    }
+}
+
 /// `htp_get_rows_vtcm_layout_build(...).total_bytes`: two row buffers per HVX worker on each side
 /// (none for the same-type kernel, which copies DDR to DDR). The staging row is F16 where the kernel
 /// writes F16 straight from the source, else F32.
-fn get_rows_vtcm_total(kernel: u32, src0_type: u32, dst_type: u32, ne00: u32, n_hvx: u32) -> u64 {
+fn get_rows_vtcm_total(
+    kernel: u32,
+    src0_type: u32,
+    dst_type: u32,
+    ne00: u32,
+    n_hvx: u32,
+) -> Option<u64> {
     use HtpDataType as T;
-    let align = |x: u64| (x + 255) & !255;
+    let align = |x: u64| x.checked_next_multiple_of(256);
     if kernel == GET_ROWS_SAMETYPE {
-        return 0;
+        return Some(0);
     }
     let src0_row = if kernel == GET_ROWS_TILED {
-        let tile_stride = (htp_tile_size(src0_type) + 127) & !127;
+        let tile_stride = htp_tile_size(src0_type).checked_next_multiple_of(128)?;
         let n_k_tiles = u64::from(ne00 / htp_tile_k(src0_type));
         if n_k_tiles > 0 {
-            n_k_tiles * tile_stride
+            n_k_tiles.checked_mul(tile_stride)?
         } else {
             tile_stride
         }
     } else {
-        u64::from(htp_tensor_row_size(src0_type, ne00))
+        checked_row_size_u64(src0_type, ne00)?
     };
     let direct_f16 =
         (kernel == GET_ROWS_TILED && src0_type == T::F16 as u32 && dst_type == T::F16 as u32)
             || (kernel == GET_ROWS_FLAT && src0_type == T::F32 as u32 && dst_type == T::F16 as u32);
-    let dst_row = u64::from(htp_tensor_row_size(
-        if direct_f16 { dst_type } else { T::F32 as u32 },
-        ne00,
-    ));
-    (2 * align(src0_row) + 2 * align(dst_row)) * u64::from(n_hvx)
+    let dst_row = checked_row_size_u64(if direct_f16 { dst_type } else { T::F32 as u32 }, ne00)?;
+    align(src0_row)?
+        .checked_mul(2)?
+        .checked_add(align(dst_row)?.checked_mul(2)?)?
+        .checked_mul(u64::from(n_hvx))
 }
 
 /// Kernel parameters for a `GetRows` gather of rows of `src0` chosen by `src1` into `dst`: port of
@@ -360,19 +384,19 @@ pub fn build_get_rows_kernel_params(
     let total = |n: u32| get_rows_vtcm_total(kernel, wtype, dst.dtype, ne00, n);
     let mut total_bytes = 0u64;
     while threads > 0 {
-        total_bytes = total(threads);
+        total_bytes = total(threads)?;
         if total_bytes <= vtcm_bytes as u64 {
             break;
         }
         threads -= 1;
     }
     if threads == 0 && total_tasks > 0 {
-        total_bytes = total(1);
+        total_bytes = total(1)?;
     }
     let vtcm_size = if total_tasks == 0 {
         0
     } else {
-        total_bytes as u32
+        u32::try_from(total_bytes).ok()?
     };
 
     let div = |d: u32| if d > 0 { fastdiv_words(d) } else { [0, 0] };
@@ -538,16 +562,24 @@ pub fn build_rope_kernel_params(
     let threads = n_threads.min(src0_nrows);
     let n_freq_factors = freq_factors.map_or(0, |ff| ff.ne[0]);
     // htp_rope_vtcm_layout_build
-    let src0_row_aligned = u64::from(hex_round_up(
-        (u64::from(src0.ne[0]) * u64::from(elem)) as u32,
-        128,
-    ));
-    let theta_aligned = u64::from(hex_round_up((u64::from(src0.ne[0]) * 4) as u32, 256));
-    let ff_aligned = u64::from(hex_round_up((u64::from(n_freq_factors) * 4) as u32, 256));
+    let src0_row_aligned = u64::from(src0.ne[0])
+        .checked_mul(u64::from(elem))?
+        .checked_next_multiple_of(128)?;
+    let theta_aligned = u64::from(src0.ne[0])
+        .checked_mul(4)?
+        .checked_next_multiple_of(256)?;
+    let ff_aligned = if n_freq_factors > 0 {
+        u64::from(n_freq_factors)
+            .checked_mul(4)?
+            .checked_next_multiple_of(256)?
+    } else {
+        0
+    };
     // HTP_ROPE_SPAD_NROWS = HTP_ROPE_SPAD_BLOCK (8) * HTP_ROPE_SPAD_NSLOTS (4)
-    let bytes_per_thread = theta_aligned + 32 * src0_row_aligned;
-    let total =
-        bytes_per_thread * u64::from(threads) + if n_freq_factors > 0 { ff_aligned } else { 0 };
+    let bytes_per_thread = theta_aligned.checked_add(src0_row_aligned.checked_mul(32)?)?;
+    let total = bytes_per_thread
+        .checked_mul(u64::from(threads))?
+        .checked_add(ff_aligned)?;
     if total > vtcm_bytes as u64 {
         return None;
     }
@@ -574,7 +606,7 @@ pub fn build_rope_kernel_params(
 
     let mut k = [0i32; 32];
     k[0] = threads as i32;
-    k[1] = total as u32 as i32;
+    k[1] = u32::try_from(total).ok()? as i32;
     k[2] = theta_scale.to_bits() as i32;
     k[3] = theta_scale_32.to_bits() as i32;
     k[4] = corr0.to_bits() as i32;
@@ -584,13 +616,6 @@ pub fn build_rope_kernel_params(
     ));
     k[8..10].copy_from_slice(&fastdiv_words(dst.ne[1]));
     Some(k)
-}
-
-/// Bytes in one row of `ne00` elements of wire type `dtype`: port of `htp_tensor_get_row_size`
-/// (`htp-tensor.h`), 0 for a type it does not know. Held in 32 bits like the C, so an out-of-range
-/// row wraps the same way.
-pub(crate) fn htp_tensor_row_size(dtype: u32, ne00: u32) -> u32 {
-    row_size(dtype, u64::from(ne00)) as u32
 }
 
 /// Kernel parameters for a `SetRows` that scatters `src0` (F32 value rows, `ne[1]` of them) into
@@ -624,15 +649,21 @@ pub fn build_set_rows_kernel_params(
     let nr = src0.ne[1];
     let threads = n_threads.min(nr);
     // htp_set_rows_vtcm_layout_build: double-buffered value and cache rows, 256-aligned, per HVX
-    let align256 = |n: u64| (n + 255) & !255;
-    let src0_row = align256(u64::from(htp_tensor_row_size(src0.dtype, ne00)));
-    let dst_row = align256(u64::from(htp_tensor_row_size(dst.dtype, ne00)));
-    let total = (src0_row * 2 + dst_row * 2) * u64::from(threads);
+    let align256 = |n: u64| n.checked_next_multiple_of(256);
+    let src0_row = align256(checked_row_size_u64(src0.dtype, ne00)?)?;
+    let dst_row = align256(checked_row_size_u64(dst.dtype, ne00)?)?;
+    let total = src0_row
+        .checked_mul(2)?
+        .checked_add(dst_row.checked_mul(2)?)?
+        .checked_mul(u64::from(threads))?;
+    if total > vtcm_bytes as u64 {
+        return None;
+    }
     let mut k = [0i32; 32];
     k[0] = threads as i32;
     k[1] = nr as i32;
-    k[2] = total as u32 as i32;
-    (total <= vtcm_bytes as u64).then_some(k)
+    k[2] = u32::try_from(total).ok()? as i32;
+    Some(k)
 }
 
 /// Kernel parameters for an `SsmConv` (depthwise 1-D convolution, `y[c, t] = sum_j x[t + j, c] *
@@ -683,66 +714,86 @@ pub fn build_ssm_conv_kernel_params(
     if nb(src1, 1) != u64::from(src1.ne[0]) * es1 {
         return None;
     }
-    if (d_inner > 1 && nb(src0, 1) < u64::from(src0.ne[0]) * es0)
-        || (n_s > 1 && nb(src0, 2) < u64::from(d_inner) * nb(src0, 1))
-    {
+    let src0_row_bytes = u64::from(src0.ne[0]) * es0;
+    let src0_seq_min = if d_inner > 1 {
+        u64::from(d_inner) * nb(src0, 1)
+    } else {
+        src0_row_bytes
+    };
+    if (d_inner > 1 && nb(src0, 1) < src0_row_bytes) || (n_s > 1 && nb(src0, 2) < src0_seq_min) {
         return None;
     }
-    if (n_t > 1 && nb(dst, 1) < u64::from(d_inner) * esd)
-        || (n_s > 1 && nb(dst, 2) < u64::from(n_t) * nb(dst, 1))
-    {
+    let dst_row_bytes = u64::from(d_inner) * esd;
+    let dst_seq_min = if n_t > 1 {
+        u64::from(n_t) * nb(dst, 1)
+    } else if n_t == 1 {
+        dst_row_bytes
+    } else {
+        0
+    };
+    if (n_t > 1 && nb(dst, 1) < dst_row_bytes) || (n_s > 1 && nb(dst, 2) < dst_seq_min) {
         return None;
     }
 
     let n_threads = n_threads.min(d_inner.div_ceil(32)).max(1);
     let raw_rpt = d_inner.div_ceil(n_threads);
-    let d_inner_per_thread = hex_round_up(raw_rpt, 32);
+    let d_inner_per_thread = raw_rpt.checked_next_multiple_of(32)?;
     // `htp_ssm_conv_raw_stride_bytes`: one channel's staged window, plus a lane of slack
-    let raw_stride = |ncs: u32| {
+    let raw_stride = |ncs: u32| -> Option<u64> {
         if es0 == 2 {
-            u64::from(hex_round_up(ncs, 2)) * 2 + 4
+            u64::from(ncs)
+                .checked_next_multiple_of(2)?
+                .checked_mul(2)?
+                .checked_add(4)
         } else {
-            u64::from(ncs) * 4 + 4
+            u64::from(ncs).checked_mul(4)?.checked_add(4)
         }
     };
-    let src1_per_thread = u64::from(hex_round_up(
-        (u64::from(d_inner_per_thread) * u64::from(d_conv) * 4) as u32,
-        128,
-    )) + 128
-        + u64::from(hex_round_up(
-            (u64::from(d_conv) * u64::from(d_inner_per_thread) * 4) as u32,
-            128,
-        ));
+    let round128_u64 = |v: u64| v.checked_next_multiple_of(128);
+    let src1_per_thread = round128_u64(
+        u64::from(d_inner_per_thread)
+            .checked_mul(u64::from(d_conv))?
+            .checked_mul(4)?,
+    )?
+    .checked_add(128)?
+    .checked_add(round128_u64(
+        u64::from(d_conv)
+            .checked_mul(u64::from(d_inner_per_thread))?
+            .checked_mul(4)?,
+    )?)?;
     // htp_ssm_conv_vtcm_layout_build
-    let layout_total = |n_t: u32, d_inner_tile: u32| -> u64 {
+    let layout_total = |n_t: u32, d_inner_tile: u32| -> Option<u64> {
         let (src0_per, dst_per);
         if n_t == 1 {
             let stride = if es0 == 2 {
-                u64::from(hex_round_up(d_conv, 2)) * 2
+                u64::from(d_conv.checked_next_multiple_of(2)?).checked_mul(2)?
             } else {
-                u64::from(d_conv) * 4
+                u64::from(d_conv).checked_mul(4)?
             };
-            let raw = u64::from(hex_round_up((u64::from(d_inner_tile) * stride) as u32, 128));
-            let t = u64::from(hex_round_up(
-                (u64::from(d_conv) * u64::from(d_inner_tile) * 4) as u32,
-                128,
-            ));
-            src0_per = 2 * raw + t;
-            dst_per = 2 * u64::from(hex_round_up((u64::from(d_inner_tile) * 4) as u32, 128));
+            let raw = round128_u64(u64::from(d_inner_tile).checked_mul(stride)?)?;
+            let t = round128_u64(
+                u64::from(d_conv)
+                    .checked_mul(u64::from(d_inner_tile))?
+                    .checked_mul(4)?,
+            )?;
+            src0_per = raw.checked_mul(2)?.checked_add(t)?;
+            dst_per = round128_u64(u64::from(d_inner_tile).checked_mul(4)?)?.checked_mul(2)?;
         } else {
-            let ncs = d_conv - 1 + n_t;
-            let block_t = u64::from(hex_round_up((u64::from(ncs) * 32 * 4) as u32, 128));
-            let raw = u64::from(hex_round_up(
-                (u64::from(d_inner_tile) * raw_stride(ncs)) as u32,
-                128,
-            ));
-            src0_per = 2 * raw + block_t;
-            dst_per = 2 * u64::from(hex_round_up(
-                (u64::from(d_inner_tile) * u64::from(n_t) * 4) as u32,
-                128,
-            ));
+            let ncs = d_conv.checked_sub(1)?.checked_add(n_t)?;
+            let block_t = round128_u64(u64::from(ncs).checked_mul(32 * 4)?)?;
+            let raw = round128_u64(u64::from(d_inner_tile).checked_mul(raw_stride(ncs)?)?)?;
+            src0_per = raw.checked_mul(2)?.checked_add(block_t)?;
+            dst_per = round128_u64(
+                u64::from(d_inner_tile)
+                    .checked_mul(u64::from(n_t))?
+                    .checked_mul(4)?,
+            )?
+            .checked_mul(2)?;
         }
-        (src0_per + src1_per_thread + dst_per) * u64::from(n_threads)
+        src0_per
+            .checked_add(src1_per_thread)?
+            .checked_add(dst_per)?
+            .checked_mul(u64::from(n_threads))
     };
 
     let (d_inner_tile, n_t_tile, n_t_blocks, total);
@@ -750,35 +801,32 @@ pub fn build_ssm_conv_kernel_params(
         d_inner_tile = d_inner_per_thread;
         n_t_tile = 1;
         n_t_blocks = 1;
-        total = layout_total(1, d_inner_tile);
+        total = layout_total(1, d_inner_tile)?;
     } else {
         let vtcm_budget = vtcm_bytes as u64 / u64::from(n_threads);
         let target_max_tile =
             hex_round_up(d_inner_per_thread.wrapping_add(3) / 4, 32).clamp(32, 128);
         let mut tile_t = n_t;
         loop {
-            let ncs = d_conv - 1 + tile_t;
-            let block_t = u64::from(hex_round_up(ncs.wrapping_mul(32 * 4), 128));
-            let fixed = (src1_per_thread as u32 as u64) + block_t;
+            let ncs = d_conv.checked_sub(1)?.checked_add(tile_t)?;
+            let block_t = round128_u64(u64::from(ncs).checked_mul(32 * 4)?)?;
+            let fixed = src1_per_thread.checked_add(block_t)?;
             let avail = if vtcm_budget > fixed {
                 vtcm_budget - fixed
             } else {
                 128 * 1024
             };
-            let per_channel = 2 * (raw_stride(ncs) + u64::from(tile_t) * 4);
+            let per_channel = raw_stride(ncs)?
+                .checked_add(u64::from(tile_t).checked_mul(4)?)?
+                .checked_mul(2)?;
             let tile = ((avail / per_channel) as u32 / 32 * 32).max(32);
             let tile = tile.min(target_max_tile).min(d_inner_per_thread);
-            let t = layout_total(tile_t, tile);
+            let t = layout_total(tile_t, tile)?;
             if t <= vtcm_bytes as u64 || tile_t <= 2 {
                 d_inner_tile = tile;
                 n_t_tile = tile_t;
-                // an empty token range divides by zero in the C; the aarch64 `udiv` the goldens
-                // ran on yields 0
-                n_t_blocks = n_t
-                    .wrapping_add(tile_t)
-                    .wrapping_sub(1)
-                    .checked_div(tile_t)
-                    .unwrap_or(0);
+                // an empty token range yields 0 blocks, matching the golden's aarch64 `udiv`
+                n_t_blocks = if tile_t == 0 { 0 } else { n_t.div_ceil(tile_t) };
                 total = t;
                 break;
             }
@@ -787,6 +835,7 @@ pub fn build_ssm_conv_kernel_params(
     }
 
     let div = init_fastdiv(d_inner_tile);
+    let total_u32 = u32::try_from(total).ok()?;
     let mut k = [0i32; 32];
     for (i, v) in [
         n_threads,
@@ -795,7 +844,7 @@ pub fn build_ssm_conv_kernel_params(
         n_t,
         n_s,
         d_inner_tile,
-        total as u32,
+        total_u32,
         0, // flags: no fused SiLU, channel-major
         n_t_tile,
         n_t_blocks,
@@ -1051,11 +1100,6 @@ fn fa_gcd(mut a: u32, mut b: u32) -> u32 {
     a
 }
 
-/// `hex_round_up`: 32-bit like the C, so an oversized operand wraps the same way.
-fn fa_round_up(n: u32, m: u32) -> u32 {
-    m.wrapping_mul(n.wrapping_add(m - 1) / m)
-}
-
 /// `init_fastdiv_values` as the solver calls it on tensor extents: a zero divides by zero in the
 /// C, which the aarch64 host the goldens ran on answers with 0 (`mp = 1`).
 fn fa_fastdiv(d: u64) -> FastDivValues {
@@ -1085,120 +1129,173 @@ struct FaHmxLayout {
     has_sinks: bool,
 }
 
+/// Checked row size in bytes for flash-attention Q operands (F32 or F16 only).
+fn checked_fa_q_row_size(dtype: u32, ne0: u64) -> Option<u64> {
+    let elem = if dtype == HtpDataType::F32 as u32 {
+        4u64
+    } else if dtype == HtpDataType::F16 as u32 {
+        2u64
+    } else {
+        return None;
+    };
+    ne0.checked_mul(elem)
+}
+
 /// Exact HMX FA VTCM footprint (`hmx_fa_vtcm_layout_build`, its `total_bytes`). `dk`/`dv` are the
-/// head dims padded to 64.
-fn fa_hmx_layout_total(p: &FaHmxLayout) -> usize {
+/// head dims padded to 64. Returns `None` if any intermediate size overflows `usize`.
+fn fa_hmx_layout_total(p: &FaHmxLayout) -> Option<usize> {
     let (g, dk, dv, br, bc, n_hvx) = (p.g, p.dk, p.dv, p.br, p.bc, p.n_hvx);
     let tile = FA_HMX_TILE_BYTES;
-    let align = |v: usize, a: usize| v.next_multiple_of(a);
+    let align = |v: usize, a: usize| v.checked_next_multiple_of(a);
     let g_br = align(
-        g * br,
+        g.checked_mul(br)?,
         if p.w8a8 {
             FA_W8A8_ACT_ROWS
         } else {
             FA_TILE_ROWS
         },
-    );
+    )?;
     let n_row_tiles_64 = g_br / FA_W8A8_ACT_ROWS;
     let n_col_tiles = bc / FA_W8A8_COLS;
     let n_k_tiles = dk / FA_W8A8_COLS;
     let n_v_tiles = dv / FA_W8A8_COLS;
     let (q_tile, o_tile, k_tile, v_tile, s_tile, p_tile);
     if p.w8a8 {
-        q_tile = n_row_tiles_64 * n_k_tiles * FA_W8A8_ACT_TILE;
+        q_tile = n_row_tiles_64
+            .checked_mul(n_k_tiles)?
+            .checked_mul(FA_W8A8_ACT_TILE)?;
         o_tile = 0;
-        k_tile = align(n_col_tiles * n_k_tiles * FA_W8A8_WT_TILE, tile);
-        v_tile = align(n_v_tiles * n_col_tiles * FA_W8A8_WT_TILE, tile);
-        s_tile = n_row_tiles_64 * n_col_tiles * 2 * FA_W8A8_ACT_TILE;
-        p_tile = n_row_tiles_64 * n_col_tiles * FA_W8A8_ACT_TILE;
+        k_tile = align(
+            n_col_tiles
+                .checked_mul(n_k_tiles)?
+                .checked_mul(FA_W8A8_WT_TILE)?,
+            tile,
+        )?;
+        v_tile = align(
+            n_v_tiles
+                .checked_mul(n_col_tiles)?
+                .checked_mul(FA_W8A8_WT_TILE)?,
+            tile,
+        )?;
+        s_tile = n_row_tiles_64
+            .checked_mul(n_col_tiles)?
+            .checked_mul(2 * FA_W8A8_ACT_TILE)?;
+        p_tile = n_row_tiles_64
+            .checked_mul(n_col_tiles)?
+            .checked_mul(FA_W8A8_ACT_TILE)?;
     } else {
-        q_tile = align(g_br * dk * 2, tile);
-        o_tile = align(g_br * dv * 2, tile);
-        k_tile = align(bc * dk * 2, tile);
-        v_tile = align(bc * dv * 2, tile);
-        s_tile = align(g_br * bc * 2, tile);
+        q_tile = align(g_br.checked_mul(dk)?.checked_mul(2)?, tile)?;
+        o_tile = align(g_br.checked_mul(dv)?.checked_mul(2)?, tile)?;
+        k_tile = align(bc.checked_mul(dk)?.checked_mul(2)?, tile)?;
+        v_tile = align(bc.checked_mul(dv)?.checked_mul(2)?, tile)?;
+        s_tile = align(g_br.checked_mul(bc)?.checked_mul(2)?, tile)?;
         p_tile = s_tile;
     }
     // the rescale matrices are diagonal: only the g_br/32 diagonal tiles exist, one tile apart
     let d_tile = if p.w8a8 {
         0
     } else {
-        (g_br / FA_TILE_ROWS) * tile
+        (g_br / FA_TILE_ROWS).checked_mul(tile)?
     };
-    let o_f32 = align(g_br * dv * 4, 128);
-    let do_tile = n_row_tiles_64 * n_v_tiles * 2 * FA_W8A8_ACT_TILE;
+    let o_f32 = align(g_br.checked_mul(dv)?.checked_mul(4)?, 128)?;
+    let do_tile = n_row_tiles_64
+        .checked_mul(n_v_tiles)?
+        .checked_mul(2 * FA_W8A8_ACT_TILE)?;
     let (k_raw_row, v_raw_row) = if p.w8a8 {
         (
-            fa_round_up(((dk / 32) * 34) as u32, 128) as usize,
-            fa_round_up(((dv / 32) * 34) as u32, 128) as usize,
+            align((dk / 32).checked_mul(34)?, 128)?,
+            align((dv / 32).checked_mul(34)?, 128)?,
         )
     } else {
         (
-            fa_round_up((dk * 2) as u32, 128) as usize,
-            fa_round_up((dv * 2) as u32, 128) as usize,
+            align(dk.checked_mul(2)?, 128)?,
+            align(dv.checked_mul(2)?, 128)?,
         )
     };
-    let q_row = htp_tensor_row_size(p.q_type, dk as u32) as usize;
-    let q_dma = align(g_br * q_row, 128);
-    let k_dma = align(bc * k_raw_row, 128);
-    let v_dma = align(bc * v_raw_row, 128);
-    let col_vec = align(g_br * 4, 256);
-    let row_vec = align(bc * 2, 256);
-    let m_line = align(bc * 2, 128);
-    let m_slot = align(br * m_line, 256);
-    let m_buf = m_slot
-        * if p.mask_broadcast {
-            FA_HMX_DMA_CACHE
-        } else {
-            g
-        };
-    let slopes = align(g_br * 2, 128);
-    let sinks = fa_round_up((p.n_heads * 4) as u32, 128) as usize;
-    let q_scales = align(g_br * 4, 128);
-    let k_scales = align(bc * 4, 128);
-    let k_bias = align(n_col_tiles * 2 * FA_W8A8_BIAS_BANK, FA_W8A8_BIAS_BANK);
-    let v_scales = align(dv * 4, 128);
-    let v_bias = align(n_v_tiles * 2 * FA_W8A8_BIAS_BANK, FA_W8A8_BIAS_BANK);
-    let p_scales = align(g_br * 4, 128);
-    let exp_mdiff = align(g_br * 4, 128);
+    let q_row = usize::try_from(checked_fa_q_row_size(p.q_type, u64::try_from(dk).ok()?)?).ok()?;
+    let q_dma = align(g_br.checked_mul(q_row)?, 128)?;
+    let k_dma = align(bc.checked_mul(k_raw_row)?, 128)?;
+    let v_dma = align(bc.checked_mul(v_raw_row)?, 128)?;
+    let col_vec = align(g_br.checked_mul(4)?, 256)?;
+    let row_vec = align(bc.checked_mul(2)?, 256)?;
+    let m_line = align(bc.checked_mul(2)?, 128)?;
+    let m_slot = align(br.checked_mul(m_line)?, 256)?;
+    let m_buf = m_slot.checked_mul(if p.mask_broadcast {
+        FA_HMX_DMA_CACHE
+    } else {
+        g
+    })?;
+    let slopes = align(g_br.checked_mul(2)?, 128)?;
+    let sinks = align(p.n_heads.checked_mul(4)?, 128)?;
+    let q_scales = align(g_br.checked_mul(4)?, 128)?;
+    let k_scales = align(bc.checked_mul(4)?, 128)?;
+    let k_bias = align(
+        n_col_tiles.checked_mul(2 * FA_W8A8_BIAS_BANK)?,
+        FA_W8A8_BIAS_BANK,
+    )?;
+    let v_scales = align(dv.checked_mul(4)?, 128)?;
+    let v_bias = align(
+        n_v_tiles.checked_mul(2 * FA_W8A8_BIAS_BANK)?,
+        FA_W8A8_BIAS_BANK,
+    )?;
+    let p_scales = align(g_br.checked_mul(4)?, 128)?;
+    let exp_mdiff = align(g_br.checked_mul(4)?, 128)?;
     let (pl, w) = (p.pipeline, p.w8a8);
     let n = |b: bool| usize::from(b);
 
     // Group A, part 1: the HMX-tiled buffers (Q, two O and the rescale tiles for F16)
     let mut off = q_tile;
     if !w {
-        off += 2 * o_tile + d_tile + n(pl) * d_tile;
+        off = off
+            .checked_add(o_tile.checked_mul(2)?)?
+            .checked_add(d_tile)?
+            .checked_add(n(pl).checked_mul(d_tile)?)?;
     }
     // Groups B (compute-only buffers) and C (the Q fetch buffer) overlap from a 2 KiB boundary
-    let base = align(off, tile);
+    let base = align(off, tile)?;
     let copies = 1 + n(pl);
-    let mut b = copies * (k_tile + v_tile + s_tile + p_tile);
+    let mut b = copies.checked_mul(
+        k_tile
+            .checked_add(v_tile)?
+            .checked_add(s_tile)?
+            .checked_add(p_tile)?,
+    )?;
     if w {
-        b += do_tile;
+        b = b.checked_add(do_tile)?;
     }
-    b += 2 * col_vec + row_vec * 4 * n_hvx;
+    b = b
+        .checked_add(col_vec.checked_mul(2)?)?
+        .checked_add(row_vec.checked_mul(4)?.checked_mul(n_hvx)?)?;
     if w {
-        b += copies * (k_scales + v_scales + p_scales + exp_mdiff);
-        b = align(base + b, FA_W8A8_BIAS_BANK) - base;
-        b += copies * (k_bias + v_bias);
+        let sc = k_scales
+            .checked_add(v_scales)?
+            .checked_add(p_scales)?
+            .checked_add(exp_mdiff)?;
+        b = b.checked_add(copies.checked_mul(sc)?)?;
+        b = align(base.checked_add(b)?, FA_W8A8_BIAS_BANK)?.checked_sub(base)?;
+        b = b.checked_add(copies.checked_mul(k_bias.checked_add(v_bias)?)?)?;
     }
-    off = base + b.max(q_dma);
+    off = base.checked_add(b.max(q_dma))?;
     // Group A, part 2: K/V staging rows, running max and sum, scales, mask, slopes, sinks
     if w {
-        off += o_f32;
+        off = off.checked_add(o_f32)?;
     }
-    off += 2 * k_dma + 2 * v_dma + 2 * col_vec + 256 + 256;
+    off = off
+        .checked_add(k_dma.checked_mul(2)?)?
+        .checked_add(v_dma.checked_mul(2)?)?
+        .checked_add(col_vec.checked_mul(2)?)?
+        .checked_add(256 + 256)?;
     if p.has_mask {
-        off += m_buf;
+        off = off.checked_add(m_buf)?;
     }
-    off += slopes;
+    off = off.checked_add(slopes)?;
     if w {
-        off += q_scales;
+        off = off.checked_add(q_scales)?;
     }
     if p.has_sinks {
-        off += sinks;
+        off = off.checked_add(sinks)?;
     }
-    off
+    Some(off)
 }
 
 /// HVX FA VTCM footprint (`hvx_fa_vtcm_layout_build`, its `total_bytes`): per worker one Q block,
@@ -1211,26 +1308,32 @@ fn fa_hvx_layout_total(
     has_sinks: bool,
     n_heads: usize,
     n_hvx: usize,
-) -> usize {
-    let q_row = fa_round_up(htp_tensor_row_size(q_type, dk as u32), 128) as usize;
-    let k_row = fa_round_up((dk * 2) as u32, 128) as usize;
-    let v_row = fa_round_up((dv * 2) as u32, 128) as usize;
-    let q_block = q_row * FA_HVX_G_MAX;
-    let k_block = k_row * FA_HVX_BLOCK_SIZE;
-    let v_block = v_row * FA_HVX_BLOCK_SIZE;
-    let m_block = fa_round_up((FA_HVX_BLOCK_SIZE * 2) as u32, 128) as usize;
-    let vkq_acc = fa_round_up((dv * 4) as u32, 256) as usize * FA_HVX_G_MAX;
-    let sinks = fa_round_up((n_heads * 4) as u32, 128) as usize;
-    q_block * n_hvx
-        + k_block * 2 * n_hvx
-        + v_block * 2 * n_hvx
-        + if has_mask {
-            m_block * FA_HVX_DMA_CACHE * n_hvx
-        } else {
-            0
-        }
-        + vkq_acc * n_hvx
-        + if has_sinks { sinks } else { 0 }
+) -> Option<usize> {
+    let q_row = usize::try_from(checked_fa_q_row_size(q_type, u64::try_from(dk).ok()?)?)
+        .ok()?
+        .checked_next_multiple_of(128)?;
+    let k_row = dk.checked_mul(2)?.checked_next_multiple_of(128)?;
+    let v_row = dv.checked_mul(2)?.checked_next_multiple_of(128)?;
+    let q_block = q_row.checked_mul(FA_HVX_G_MAX)?;
+    let k_block = k_row.checked_mul(FA_HVX_BLOCK_SIZE)?;
+    let v_block = v_row.checked_mul(FA_HVX_BLOCK_SIZE)?;
+    let m_block = (FA_HVX_BLOCK_SIZE * 2).next_multiple_of(128);
+    let vkq_acc = dv
+        .checked_mul(4)?
+        .checked_next_multiple_of(256)?
+        .checked_mul(FA_HVX_G_MAX)?;
+    let sinks = n_heads.checked_mul(4)?.checked_next_multiple_of(128)?;
+    let mut total = q_block.checked_mul(n_hvx)?;
+    total = total.checked_add(k_block.checked_mul(2)?.checked_mul(n_hvx)?)?;
+    total = total.checked_add(v_block.checked_mul(2)?.checked_mul(n_hvx)?)?;
+    if has_mask {
+        total = total.checked_add(m_block.checked_mul(FA_HVX_DMA_CACHE)?.checked_mul(n_hvx)?)?;
+    }
+    total = total.checked_add(vkq_acc.checked_mul(n_hvx)?)?;
+    if has_sinks {
+        total = total.checked_add(sinks)?;
+    }
+    Some(total)
 }
 
 /// HMX FA (Br, Bc) solver (`hmx_fa_find_chunk_size`): the cost-minimal tiling whose VTCM layout
@@ -1280,7 +1383,7 @@ fn fa_hmx_find_chunk_size(
         let mut bc = bc_limit;
         while bc >= bc_unit {
             cand.bc = bc;
-            if fa_hmx_layout_total(&cand) <= vtcm_budget {
+            if fa_hmx_layout_total(&cand).is_some_and(|t| t <= vtcm_budget) {
                 let q_blocks = qo_len.div_ceil(br);
                 let kv_blocks = kv_len.div_ceil(bc);
                 let actual = if kv_blocks >= FA_MIN_KV_BLOCKS && n_hvx >= 2 {
@@ -1411,6 +1514,22 @@ fn solve_flash_attn(host: &FlashAttnHost, op: &FlashAttnOp<'_>) -> Option<FaKern
     if n_kv_heads == 0 || neq2 / n_kv_heads == 0 {
         return None;
     }
+    // A K, V or mask without planes (or Q/K/V without rows, heads or dims) divides by zero in
+    // the C too, and with `mp = 1` the DSP's `fastmodulo(iq2, 0)` is `iq2`: it would read planes
+    // the operand does not have. ggml never builds such a node; refuse it, as the softmax solver
+    // does for its mask.
+    if dk == 0
+        || dv == 0
+        || neq1 == 0
+        || q.ne[3] == 0
+        || nek1 == 0
+        || k.ne[3] == 0
+        || v.ne[2] == 0
+        || v.ne[3] == 0
+        || op.mask.is_some_and(|m| m.ne[2] == 0 || m.ne[3] == 0)
+    {
+        return None;
+    }
     let g = neq2 / n_kv_heads;
     let n_head = neq2;
 
@@ -1467,10 +1586,13 @@ fn solve_flash_attn(host: &FlashAttnHost, op: &FlashAttnOp<'_>) -> Option<FaKern
     let log2_heads = kp.n_head_log2 as f32;
     kp.m0 = 2.0f32.powf(-op.max_bias / log2_heads);
     kp.m1 = 2.0f32.powf(-(op.max_bias / 2.0) / log2_heads);
+    if q.ne[3] < k.ne[3] || q.ne[2] < v.ne[2] || q.ne[3] < v.ne[3] {
+        return None;
+    }
     kp.broadcast_rk2 = fa_fastdiv(u64::from(q.ne[2] / k.ne[2]));
-    kp.broadcast_rk3 = fa_fastdiv(u64::from(q.ne[3].checked_div(k.ne[3]).unwrap_or(0)));
-    kp.broadcast_rv2 = fa_fastdiv(u64::from(q.ne[2].checked_div(v.ne[2]).unwrap_or(0)));
-    kp.broadcast_rv3 = fa_fastdiv(u64::from(q.ne[3].checked_div(v.ne[3]).unwrap_or(0)));
+    kp.broadcast_rk3 = fa_fastdiv(u64::from(q.ne[3] / k.ne[3]));
+    kp.broadcast_rv2 = fa_fastdiv(u64::from(q.ne[2] / v.ne[2]));
+    kp.broadcast_rv3 = fa_fastdiv(u64::from(q.ne[3] / v.ne[3]));
     let mask_divs = |kp: &mut FaKernelParams| {
         if let Some(m) = op.mask {
             kp.src3_div2 = fa_fastdiv(u64::from(m.ne[2]));
@@ -1491,8 +1613,8 @@ fn solve_flash_attn(host: &FlashAttnHost, op: &FlashAttnOp<'_>) -> Option<FaKern
             w8a8,
             q_type: q.dtype,
             g: g as usize,
-            dk: fa_round_up(dk, 64) as usize,
-            dv: fa_round_up(dv, 64) as usize,
+            dk: usize::try_from(dk.checked_next_multiple_of(64)?).ok()?,
+            dv: usize::try_from(dv.checked_next_multiple_of(64)?).ok()?,
             br: 0,
             bc: 0,
             n_hvx: n_hvx as usize,
@@ -1546,7 +1668,13 @@ fn solve_flash_attn(host: &FlashAttnHost, op: &FlashAttnOp<'_>) -> Option<FaKern
             lp.bc = bc;
             lp.n_hvx = usize::from(kp.n_hvx);
             lp.pipeline = pipeline;
-            kp.vtcm_size = fa_hmx_layout_total(&lp) as u32;
+            // Upstream searches with raw `n_hvx` (so `n_hvx == 0` can bump to 1 and overrun
+            // `vtcm_bytes` by up to `4 * row_vec`; golden lines 3283, 3343) and with `can_pipeline` requiring
+            // `kv_len >= 192` while post-search `pipeline` turns on at `n_kv_blocks >= 3`
+            // (`kv_len >= 129` at `bc == 64`), which overruns `vtcm_bytes` on `n_hvx >= 2`
+            // (golden lines 6423, 6432, 6433, 6435). Kept here for golden parity; `queue.rs`
+            // guards production dispatch so an over-budget HMX plan never reaches the DSP.
+            kp.vtcm_size = u32::try_from(fa_hmx_layout_total(&lp)?).ok()?;
             kp.tail = FaKernelUnion::Hmx {
                 g_br: (g as usize * br).next_multiple_of(if w8a8 {
                     FA_W8A8_ACT_ROWS
@@ -1569,7 +1697,7 @@ fn solve_flash_attn(host: &FlashAttnHost, op: &FlashAttnOp<'_>) -> Option<FaKern
     kp.bc = FA_HVX_BLOCK_SIZE as u16;
     kp.n_kv_blocks = n_kv_blocks as u16;
     kp.n_hvx = wire_byte(n_hvx as usize);
-    kp.vtcm_size = fa_hvx_layout_total(
+    let hvx_vtcm = fa_hvx_layout_total(
         q.dtype,
         dk as usize,
         dv as usize,
@@ -1577,14 +1705,24 @@ fn solve_flash_attn(host: &FlashAttnHost, op: &FlashAttnOp<'_>) -> Option<FaKern
         has_sinks,
         n_head as usize,
         n_hvx as usize,
-    ) as u32;
+    )?;
+    kp.vtcm_size = u32::try_from(hvx_vtcm).ok()?;
     if kp.vtcm_size as usize > host.vtcm_bytes {
         return None;
     }
+    let size_q_row_padded = u32::try_from(checked_fa_q_row_size(q.dtype, u64::from(q.ne[0]))?)
+        .ok()?
+        .checked_next_multiple_of(128)?;
+    let size_k_row_padded = u32::try_from(u64::from(k.ne[0]).checked_mul(2)?)
+        .ok()?
+        .checked_next_multiple_of(128)?;
+    let size_v_row_padded = u32::try_from(u64::from(v.ne[0]).checked_mul(2)?)
+        .ok()?
+        .checked_next_multiple_of(128)?;
     kp.tail = FaKernelUnion::Hvx {
-        size_q_row_padded: fa_round_up(htp_tensor_row_size(q.dtype, q.ne[0]), 128),
-        size_k_row_padded: fa_round_up((u64::from(k.ne[0]) * 2) as u32, 128),
-        size_v_row_padded: fa_round_up((u64::from(v.ne[0]) * 2) as u32, 128),
+        size_q_row_padded,
+        size_k_row_padded,
+        size_v_row_padded,
         src0_div21: fa_fastdiv(u64::from(q.ne[2]) * u64::from(q.ne[1])),
         src0_div1: fa_fastdiv(u64::from(q.ne[1])),
     };
@@ -1942,13 +2080,24 @@ pub fn build_sum_rows_kernel_params(
         let total = layout(chunk_elems, n_hvx);
         (total <= vtcm).then_some((chunk_elems, n_hvx, total))
     };
-    let first_chunk = |n: u32| 4096u32.min(hex_round_up(n.max(1), elems_per_vec));
+    let first_chunk = |n: u32| {
+        if n >= 4096 {
+            4096
+        } else {
+            n.max(1).next_multiple_of(elems_per_vec)
+        }
+    };
 
     let one_row = |n: u32| -> Option<(u32, u32, u32, u64)> {
         let n_hvx = if n >= 1024 { sess_n_hvx } else { 1 };
         let (chunk, n_hvx, total) = fit(first_chunk(n), n_hvx)?;
-        let raw_chunk = n.wrapping_add(n_hvx.wrapping_sub(1)).checked_div(n_hvx)?;
-        Some((n_hvx, hex_round_up(raw_chunk, elems_per_vec), chunk, total))
+        let raw_chunk = n.checked_div(n_hvx).map(|_| n.div_ceil(n_hvx))?;
+        Some((
+            n_hvx,
+            raw_chunk.checked_next_multiple_of(elems_per_vec)?,
+            chunk,
+            total,
+        ))
     };
     let (n_hvx, elems, chunk, total) = if is_sum {
         one_row(rows_u32(&src0.ne))?
@@ -1995,8 +2144,8 @@ impl SortLayout {
         n_slots: u32,
         k: u32,
         is_top_k: bool,
-    ) -> Self {
-        let align = |x: u64, to: u64| (x + to - 1) & !(to - 1);
+    ) -> Option<Self> {
+        let align = |x: u64, to: u64| x.checked_next_multiple_of(to);
         let mut l = Self {
             chunk_elems,
             n_chunks,
@@ -2007,10 +2156,10 @@ impl SortLayout {
         };
         // a top-k that keeps every element: only the index rows, a batch of them per thread
         if is_top_k && k >= ne00 {
-            let idx_size = align(u64::from(k) * 4, 128);
-            let mut batch_rows = if idx_size << 4 <= 65536 {
+            let idx_size = align(u64::from(k).checked_mul(4)?, 128)?;
+            let mut batch_rows = if idx_size <= 65536 >> 4 {
                 16
-            } else if idx_size << 2 <= 65536 {
+            } else if idx_size <= 65536 >> 2 {
                 4
             } else {
                 1
@@ -2019,8 +2168,8 @@ impl SortLayout {
                 batch_rows = total_rows;
             }
             l.batch_rows = batch_rows;
-            l.total_bytes = align(idx_size * u64::from(batch_rows), 256);
-            return l;
+            l.total_bytes = align(idx_size.checked_mul(u64::from(batch_rows))?, 256)?;
+            return Some(l);
         }
 
         let mut indices_elems = chunk_elems;
@@ -2033,33 +2182,40 @@ impl SortLayout {
         }
         let mut batch_rows = 1u32;
         if total_rows > 1 && chunk_elems <= 256 {
-            if total_rows > 7u32.wrapping_mul(n_hvx) {
+            if total_rows > 7u32.saturating_mul(n_hvx) {
                 batch_rows = 8;
-            } else if total_rows > 3u32.wrapping_mul(n_hvx) {
+            } else if total_rows > 3u32.saturating_mul(n_hvx) {
                 batch_rows = 4;
             }
         }
-        let row_values_size = align(u64::from(chunk_elems) * 4, 128);
-        let row_indices_size = align(u64::from(indices_elems) * 4, 128);
-        let off_cand = (row_values_size + row_indices_size) * u64::from(batch_rows);
+        let row_values_size = align(u64::from(chunk_elems).checked_mul(4)?, 128)?;
+        let row_indices_size = align(u64::from(indices_elems).checked_mul(4)?, 128)?;
+        let off_cand = row_values_size
+            .checked_add(row_indices_size)?
+            .checked_mul(u64::from(batch_rows))?;
         let cand_size = if is_top_k && chunk_elems > 256 {
             512
         } else {
             0
         };
         l.batch_rows = batch_rows;
-        let phase1_slot_size = align(off_cand + cand_size, 256);
+        let phase1_slot_size = align(off_cand.checked_add(cand_size)?, 256)?;
         l.total_bytes = if total_rows > 1 {
-            phase1_slot_size * u64::from(n_slots) * u64::from(n_hvx)
+            phase1_slot_size
+                .checked_mul(u64::from(n_slots))?
+                .checked_mul(u64::from(n_hvx))?
         } else {
-            let mut total = phase1_slot_size * u64::from(n_chunks) * u64::from(n_slots);
+            let mut total = phase1_slot_size
+                .checked_mul(u64::from(n_chunks))?
+                .checked_mul(u64::from(n_slots))?;
             if n_chunks > 1 {
                 // the merge buffers: values, then indices
-                total += 2 * align(u64::from(merge_elems) * 4, 128);
+                let merge_buf = align(u64::from(merge_elems).checked_mul(4)?, 128)?;
+                total = total.checked_add(merge_buf.checked_mul(2)?)?;
             }
             total
         };
-        l
+        Some(l)
     }
 
     /// `htp_sort_solve_layout`: `None` when even the smallest layout exceeds `budget`.
@@ -2071,41 +2227,46 @@ impl SortLayout {
         budget: u64,
         is_top_k: bool,
     ) -> Option<Self> {
-        let fits = |l: Self| (l.total_bytes <= budget).then_some(l);
+        let fits = |l: Option<Self>| l.filter(|l| l.total_bytes <= budget);
         if is_top_k && k >= ne00 {
-            let l = Self::build(ne00, total_rows, ne00, 1, 0, 1, 1, k, true);
+            let l = Self::build(ne00, total_rows, ne00, 1, 0, 1, 1, k, true)?;
             if l.total_bytes > budget {
                 return None;
             }
             let mut n_hvx = 1u32;
-            if total_rows > 1 && u64::from(total_rows) * u64::from(k) * 4 > 16384 {
+            if total_rows > 1
+                && u64::from(total_rows)
+                    .saturating_mul(u64::from(k))
+                    .saturating_mul(4)
+                    > 16384
+            {
                 let b = l.batch_rows.max(1);
-                let max_w = total_rows.wrapping_add(b - 1) / b;
+                let max_w = total_rows.div_ceil(b);
                 n_hvx = max_w.min(n_hvx_max);
             }
             return fits(Self::build(ne00, total_rows, ne00, 1, 0, n_hvx, 1, k, true));
         }
 
-        let n_vec = ne00.wrapping_add(31) >> 5;
+        let n_vec = ne00.div_ceil(32);
         let mut n_vec_pow2 = 1u32;
         while n_vec_pow2 < n_vec {
-            n_vec_pow2 <<= 1;
+            n_vec_pow2 = n_vec_pow2.checked_mul(2)?;
         }
 
         if total_rows > 1 {
             let mut n_hvx = total_rows.min(n_hvx_max);
             if ne00 <= 128 {
                 let cap = if total_rows >= 4 {
-                    total_rows.wrapping_add(3) >> 2
+                    total_rows.div_ceil(4)
                 } else {
                     1
                 };
                 n_hvx = n_hvx.min(cap);
             }
             let ne00_padded = if is_top_k && ne00 > 256 {
-                ne00.wrapping_add(31) & !31
+                ne00.checked_next_multiple_of(32)?
             } else {
-                n_vec_pow2.wrapping_mul(32)
+                n_vec_pow2.checked_mul(32)?
             };
             let build = |n_hvx, n_slots| {
                 Self::build(
@@ -2121,15 +2282,15 @@ impl SortLayout {
                 )
             };
             let mut n_slots = 2;
-            if build(1, n_slots).total_bytes > budget {
+            if build(1, n_slots).is_none_or(|b| b.total_bytes > budget) {
                 n_slots = 1;
             }
             let mut l = build(n_hvx, n_slots);
-            while n_hvx > 1 && l.total_bytes > budget {
+            while n_hvx > 1 && l.is_none_or(|b| b.total_bytes > budget) {
                 n_hvx -= 1;
                 l = build(n_hvx, n_slots);
             }
-            if l.total_bytes > budget && n_slots > 1 {
+            if l.is_none_or(|b| b.total_bytes > budget) && n_slots > 1 {
                 l = build(n_hvx, 1);
             }
             return fits(l);
@@ -2139,48 +2300,57 @@ impl SortLayout {
         if is_top_k {
             let mut n_chunks = 1u32;
             if ne00 > 2048 {
-                while n_chunks * 2 <= n_hvx_max && n_chunks * 2 * 32 <= n_vec {
+                while n_chunks
+                    .checked_mul(2)
+                    .is_some_and(|next| next <= n_hvx_max && next.saturating_mul(32) <= n_vec)
+                {
                     n_chunks *= 2;
                 }
             }
             while n_chunks > 1 {
-                let chunk_elems = n_vec.div_ceil(n_chunks).wrapping_mul(32);
+                let chunk_elems = n_vec.div_ceil(n_chunks).checked_mul(32)?;
                 let local_k = k.min(chunk_elems);
-                let merge_elems = n_chunks.wrapping_mul(local_k).wrapping_add(31) & !31;
-                let l = Self::build(
-                    ne00,
-                    1,
-                    chunk_elems,
-                    n_chunks,
-                    merge_elems,
-                    n_chunks,
-                    1,
-                    k,
-                    true,
-                );
-                if l.total_bytes <= budget {
+                if let Some(merge_elems) = n_chunks
+                    .checked_mul(local_k)
+                    .and_then(|v| v.checked_next_multiple_of(32))
+                    && let Some(l) = Self::build(
+                        ne00,
+                        1,
+                        chunk_elems,
+                        n_chunks,
+                        merge_elems,
+                        n_chunks,
+                        1,
+                        k,
+                        true,
+                    )
+                    && l.total_bytes <= budget
+                {
                     return Some(l);
                 }
                 n_chunks >>= 1;
             }
             let chunk_elems = if ne00 > 256 {
-                n_vec.wrapping_mul(32)
+                n_vec.checked_mul(32)?
             } else {
-                n_vec_pow2.wrapping_mul(32)
+                n_vec_pow2.checked_mul(32)?
             };
             return fits(Self::build(ne00, 1, chunk_elems, 1, 0, 1, 1, k, true));
         }
 
         let mut n_chunks = 1u32;
         if ne00 > 1024 {
-            while n_chunks * 2 <= n_hvx_max && n_chunks * 2 <= n_vec_pow2 {
+            while n_chunks
+                .checked_mul(2)
+                .is_some_and(|next| next <= n_hvx_max && next <= n_vec_pow2)
+            {
                 n_chunks *= 2;
             }
         }
         while n_chunks > 1 {
-            let chunk_elems = (n_vec_pow2 / n_chunks).wrapping_mul(32);
-            let merge_elems = n_vec_pow2.wrapping_mul(32);
-            let l = Self::build(
+            let chunk_elems = (n_vec_pow2 / n_chunks).checked_mul(32)?;
+            let merge_elems = n_vec_pow2.checked_mul(32)?;
+            if let Some(l) = Self::build(
                 ne00,
                 1,
                 chunk_elems,
@@ -2190,8 +2360,8 @@ impl SortLayout {
                 1,
                 k,
                 false,
-            );
-            if l.total_bytes <= budget {
+            ) && l.total_bytes <= budget
+            {
                 return Some(l);
             }
             n_chunks >>= 1;
@@ -2199,7 +2369,7 @@ impl SortLayout {
         fits(Self::build(
             ne00,
             1,
-            n_vec_pow2.wrapping_mul(32),
+            n_vec_pow2.checked_mul(32)?,
             1,
             0,
             1,
@@ -2475,15 +2645,20 @@ fn gather_rows_solve_layout(
     let max_es = src_es.max(dst_es);
     let fixed = 3u32.wrapping_mul(vg).wrapping_mul(128);
     // bytes of source rows one output row needs: the `a` row plus the `b` row (or its columns)
-    let region_row = a_nb1.wrapping_add(if nb == 0 {
-        0
+    let b_row_bytes = if nb == 0 {
+        0u64
     } else if b_dense {
-        b_nb1
+        u64::from(b_nb1)
     } else {
-        nb.wrapping_mul(b_nb1)
-    });
-    let per_row = region_row.wrapping_add(ne.wrapping_mul(max_es));
-    if slice <= fixed.wrapping_add(2u32.wrapping_mul(per_row)) {
+        u64::from(nb).checked_mul(u64::from(b_nb1))?
+    };
+    let region_row = u32::try_from(u64::from(a_nb1).checked_add(b_row_bytes)?).ok()?;
+    let per_row = u32::try_from(
+        u64::from(region_row).checked_add(u64::from(ne).checked_mul(u64::from(max_es))?)?,
+    )
+    .ok()?;
+    let min_slice = u64::from(fixed).checked_add(2u64.checked_mul(u64::from(per_row))?)?;
+    if u64::from(slice) <= min_slice {
         return None;
     }
 
@@ -2497,25 +2672,31 @@ fn gather_rows_solve_layout(
         nr_max = (nr_max / rg) * rg;
     }
 
+    let round128 = |v: u64| u32::try_from(v.checked_next_multiple_of(128)?).ok();
     let (mut v1, mut span1, mut region_size) = (0u32, 0u32, 0u32);
     while nr_max > 0 {
-        v1 = hex_round_up(
-            (nr_max - 1)
-                .wrapping_mul(a_nb1)
-                .wrapping_add(na.wrapping_mul(src_es)),
-            128,
-        );
+        let rows_span = u64::from(nr_max - 1);
+        v1 = round128(
+            rows_span
+                .checked_mul(u64::from(a_nb1))?
+                .checked_add(u64::from(na).checked_mul(u64::from(src_es))?)?,
+        )?;
         if nb == 0 {
             span1 = 0;
             region_size = v1;
         } else if b_dense {
             span1 = src_es;
-            region_size = v1
-                .wrapping_add((nr_max - 1).wrapping_mul(b_nb1))
-                .wrapping_add(nb.wrapping_mul(src_es));
+            let rs = u64::from(v1)
+                .checked_add(rows_span.checked_mul(u64::from(b_nb1))?)?
+                .checked_add(u64::from(nb).checked_mul(u64::from(src_es))?)?;
+            region_size = u32::try_from(rs).ok()?;
         } else {
-            span1 = (nr_max - 1).wrapping_mul(b_nb1).wrapping_add(src_es);
-            region_size = v1.wrapping_add(nb.wrapping_mul(span1));
+            let s1 = rows_span
+                .checked_mul(u64::from(b_nb1))?
+                .checked_add(u64::from(src_es))?;
+            span1 = u32::try_from(s1).ok()?;
+            region_size =
+                u32::try_from(u64::from(v1).checked_add(u64::from(nb).checked_mul(s1)?)?).ok()?;
         }
         let total = gather_rows_slice_bytes(vg, region_size, nr_max, ne, src_es, dst_es);
         if (src_es != 2 || region_size <= 32768) && total <= u64::from(slice) {
@@ -3031,29 +3212,35 @@ pub fn build_copy_kernel_params(
     }
 
     // htp_copy_convert_solve_layout
-    let src_row_stride = hex_round_up((src.ne[0] as u64 * src_ts) as u32, 256);
-    let dst_row_stride = hex_round_up((src.ne[0] as u64 * dst_ts) as u32, 256);
-    let mut blk_rows = COPY_VTCM_BLK_BYTES
+    let src_row_stride = u64::from(src.ne[0])
+        .checked_mul(src_ts)?
+        .checked_next_multiple_of(256)?;
+    let dst_row_stride = u64::from(src.ne[0])
+        .checked_mul(dst_ts)?
+        .checked_next_multiple_of(256)?;
+    let mut blk_rows = u64::from(COPY_VTCM_BLK_BYTES)
         .checked_div(src_row_stride.max(dst_row_stride))
         .unwrap_or(0);
-    if blk_rows > src.ne[1] {
-        blk_rows = src.ne[1];
+    if blk_rows > u64::from(src.ne[1]) {
+        blk_rows = u64::from(src.ne[1]);
     }
     if blk_rows == 0 {
         blk_rows = 1;
     }
     // htp_copy_convert_vtcm_layout_build: two buffers per HVX worker on each side
-    let spad0 = 2u32.wrapping_mul(blk_rows.wrapping_mul(src_row_stride));
-    let spad1 = 2u32.wrapping_mul(blk_rows.wrapping_mul(dst_row_stride));
-    let total = u64::from(n_threads) * u64::from(spad0) + u64::from(n_threads) * u64::from(spad1);
+    let spad0 = blk_rows.checked_mul(src_row_stride)?.checked_mul(2)?;
+    let spad1 = blk_rows.checked_mul(dst_row_stride)?.checked_mul(2)?;
+    let total = u64::from(n_threads)
+        .checked_mul(spad0)?
+        .checked_add(u64::from(n_threads).checked_mul(spad1)?)?;
     if total > vtcm_size {
         return None;
     }
 
     k[0] = pack(COPY_KERNEL_SAMESHAPE_CONVERT, n_threads);
     k[2] = rows as i32;
-    k[3] = total as u32 as i32;
-    k[COPY_HEADER_WORDS] = blk_rows as i32;
+    k[3] = u32::try_from(total).ok()? as i32;
+    k[COPY_HEADER_WORDS] = u32::try_from(blk_rows).ok()? as i32;
     let div_ne01 = init_fastdiv(src.ne[1]);
     let div_ne02_ne01 = init_fastdiv((u64::from(src.ne[2]) * u64::from(src.ne[1])) as u32);
     k[5] = div_ne01.mp as i32;
@@ -3161,22 +3348,27 @@ pub fn build_concat_kernel_params(
     }
 
     // `HTP_CONCAT_REG_BLK_BYTES` staging buffers, four per HVX worker
-    let reg_vtcm = n_threads.wrapping_mul(4 * 32 * 1024);
+    let reg_vtcm = u64::from(n_threads).checked_mul(4 * 32 * 1024)?;
     if nb0(src0) == es0 && nb0(src1) == es1 && nb0(dst) == es {
         if all_same {
             k[0] = pack(CONCAT_KERNEL_REGULAR, 1);
             return Some(k);
         }
-        if u64::from(reg_vtcm) > vtcm {
+        let src0_n12 = src0.ne[1].checked_mul(src0.ne[2])?;
+        let src1_n12 = src1.ne[1].checked_mul(src1.ne[2])?;
+        if src0.ne[1] == 0 || src0_n12 == 0 || src1.ne[1] == 0 || src1_n12 == 0 {
+            return None;
+        }
+        if reg_vtcm > vtcm {
             return None;
         }
         k[0] = pack(CONCAT_KERNEL_REGULAR, n_threads);
-        k[1] = reg_vtcm as i32;
+        k[1] = u32::try_from(reg_vtcm).ok()? as i32;
         let divs = [
             init_fastdiv(src0.ne[1]),
-            init_fastdiv(src0.ne[1].wrapping_mul(src0.ne[2])),
+            init_fastdiv(src0_n12),
             init_fastdiv(src1.ne[1]),
-            init_fastdiv(src1.ne[1].wrapping_mul(src1.ne[2])),
+            init_fastdiv(src1_n12),
         ];
         for (i, v) in divs.iter().enumerate() {
             k[2 + 2 * i] = v.mp as i32;
@@ -3201,28 +3393,34 @@ pub fn build_concat_kernel_params(
         && nb0(dst) == es
         && float(dst.dtype)
     {
+        let src1_n12 = src1.ne[1].checked_mul(src1.ne[2])?;
+        if dst.ne[2] == 0 || src1.ne[1] == 0 || src1_n12 == 0 {
+            return None;
+        }
         let (e0, e1, ed) = (es0 as u32, es1 as u32, es as u32);
         let mut req = if !src0_transposed && src1_transposed {
-            concat_transposed_vtcm(src0.ne[0], src1.ne[0], e0, e1, ed, n_threads)
+            concat_transposed_vtcm(src0.ne[0], src1.ne[0], e0, e1, ed, n_threads)?
         } else {
-            concat_transposed_vtcm(0, src0.ne[0], ed, e0, ed, n_threads)
+            concat_transposed_vtcm(0, src0.ne[0], ed, e0, ed, n_threads)?
         };
         if src0_transposed {
             if src1_transposed {
-                req = req.max(concat_transposed_vtcm(0, src1.ne[0], ed, e1, ed, n_threads));
+                req = req.max(concat_transposed_vtcm(
+                    0, src1.ne[0], ed, e1, ed, n_threads,
+                )?);
             } else if e1 != ed {
                 req = req.max(reg_vtcm);
             }
         }
-        if u64::from(req) > vtcm {
+        if req > vtcm {
             return None;
         }
         k[0] = pack(CONCAT_KERNEL_TRANSPOSED, n_threads);
-        k[1] = req as i32;
+        k[1] = u32::try_from(req).ok()? as i32;
         let divs = [
             init_fastdiv(dst.ne[2]),
             init_fastdiv(src1.ne[1]),
-            init_fastdiv(src1.ne[1].wrapping_mul(src1.ne[2])),
+            init_fastdiv(src1_n12),
         ];
         for (i, v) in divs.iter().enumerate() {
             k[2 + 2 * i] = v.mp as i32;
@@ -3243,30 +3441,41 @@ fn concat_transposed_vtcm(
     es1: u32,
     ed: u32,
     n_hvx: u32,
-) -> u32 {
-    let block_rows = 128u32;
-    let block_cols = if es1 == 2 && ed == 2 { 512u32 } else { 256 };
-    let col_align = if es1 == 2 || ed == 2 { 64 } else { 32 };
-    let spad1_stride = (block_rows * es1).wrapping_add(es1);
-    let block_cols_padded = hex_round_up(src1_ne0, col_align).min(block_cols);
-    let dst_src0_row = hex_round_up(src0_ne0.wrapping_mul(ed), 128);
+) -> Option<u64> {
+    let block_rows = 128u64;
+    let block_cols = if es1 == 2 && ed == 2 { 512u64 } else { 256 };
+    let col_align = if es1 == 2 || ed == 2 { 64u64 } else { 32 };
+    let (es0, es1, ed) = (u64::from(es0), u64::from(es1), u64::from(ed));
+    let spad1_stride = block_rows.checked_mul(es1)?.checked_add(es1)?;
+    let block_cols_padded = u64::from(src1_ne0)
+        .checked_next_multiple_of(col_align)
+        .map_or(block_cols, |v| v.min(block_cols));
+    let dst_src0_row = u64::from(src0_ne0)
+        .checked_mul(ed)?
+        .checked_next_multiple_of(128)?;
     let raw_src0_row = if es0 != ed {
-        hex_round_up(src0_ne0.wrapping_mul(es0), 128)
+        u64::from(src0_ne0)
+            .checked_mul(es0)?
+            .checked_next_multiple_of(128)?
     } else {
         0
     };
     let spad0_row = dst_src0_row
-        .wrapping_add(block_cols_padded.wrapping_mul(ed))
+        .checked_add(block_cols_padded.checked_mul(ed)?)?
         .max(raw_src0_row);
-    let cvt1 = if es1 != ed { block_rows * 64 * es1 } else { 0 };
+    let cvt1 = if es1 != ed {
+        block_rows.checked_mul(64)?.checked_mul(es1)?
+    } else {
+        0
+    };
     let cvt0 = if es0 != ed { dst_src0_row } else { 0 };
-    let spad0 = 2u32.wrapping_mul(block_rows).wrapping_mul(spad0_row);
-    let spad1 = 2u32
-        .wrapping_mul(block_cols_padded)
-        .wrapping_mul(spad1_stride);
-    let cvt = hex_round_up(cvt1.max(cvt0), 128);
-    let n = u64::from(n_hvx);
-    (n * u64::from(spad0) + n * u64::from(spad1) + n * u64::from(cvt)) as u32
+    let spad0 = block_rows.checked_mul(2)?.checked_mul(spad0_row)?;
+    let spad1 = block_cols_padded
+        .checked_mul(2)?
+        .checked_mul(spad1_stride)?;
+    let cvt = cvt1.max(cvt0).checked_next_multiple_of(128)?;
+    let per_hvx = spad0.checked_add(spad1)?.checked_add(cvt)?;
+    per_hvx.checked_mul(u64::from(n_hvx))
 }
 
 /// `htp_concat_gather_rows_vtcm_layout_build(...).total_per_hvx`.
@@ -3339,8 +3548,8 @@ fn concat_gather_rows_solve_layout(
     if !a_nb1.is_multiple_of(es0) || !b_nb1.is_multiple_of(es1) {
         return None;
     }
-    let a_reg_nb1 = (a_nb1 / es0).wrapping_mul(ed);
-    let b_reg_nb1 = (b_nb1 / es1).wrapping_mul(ed);
+    let a_reg_nb1 = u32::try_from(u64::from(a_nb1 / es0).checked_mul(u64::from(ed))?).ok()?;
+    let b_reg_nb1 = u32::try_from(u64::from(b_nb1 / es1).checked_mul(u64::from(ed))?).ok()?;
     let v_lanes = 128 / ed;
     let (mut x, mut y) = (ne, v_lanes);
     while y != 0 {
@@ -3357,7 +3566,7 @@ fn concat_gather_rows_solve_layout(
         if b_dense {
             b_reg_nb1
         } else {
-            nb.wrapping_mul(b_reg_nb1)
+            nb.checked_mul(b_reg_nb1)?
         }
     } else {
         0
@@ -3367,38 +3576,43 @@ fn concat_gather_rows_solve_layout(
         if b_dense {
             b_nb1
         } else {
-            nb.wrapping_mul(b_nb1)
+            nb.checked_mul(b_nb1)?
         }
     } else {
         0
     };
-    let per_row = per_row_reg_a
-        .wrapping_add(per_row_reg_b)
-        .wrapping_add(per_row_raw_a)
-        .wrapping_add(per_row_raw_b)
-        .wrapping_add(ne.wrapping_mul(ed));
-    if slice <= fixed.wrapping_add(2u32.wrapping_mul(per_row).wrapping_mul(rg)) {
+    let per_row_u64 = u64::from(per_row_reg_a)
+        .checked_add(u64::from(per_row_reg_b))?
+        .checked_add(u64::from(per_row_raw_a))?
+        .checked_add(u64::from(per_row_raw_b))?
+        .checked_add(u64::from(ne).checked_mul(u64::from(ed))?)?;
+    let per_row = u32::try_from(per_row_u64).ok()?;
+    let min_slice =
+        u64::from(fixed).checked_add(2u64.checked_mul(per_row_u64)?.checked_mul(u64::from(rg))?)?;
+    if u64::from(slice) <= min_slice {
         return None;
     }
     let avail_per_buf = slice.wrapping_sub(fixed) / 2;
     let mut nr_max = avail_per_buf.checked_div(per_row)?.min(rows_per_hvx);
     if ed == 2 {
-        let region = per_row_reg_a.wrapping_add(per_row_reg_b);
+        let region = u64::from(per_row_reg_a).checked_add(u64::from(per_row_reg_b))?;
+        let region = u32::try_from(region).ok()?;
         if let Some(cap) = (32768u32 - 256).checked_div(region) {
             nr_max = nr_max.min(cap);
         }
     }
     nr_max = (nr_max / rg) * rg;
 
+    let round128 = |v: u64| u32::try_from(v.checked_next_multiple_of(128)?).ok();
     let (mut v1, mut span1, mut region_size) = (0u32, 0u32, 0u32);
     while nr_max > 0 {
+        let rows_span = u64::from(nr_max - 1);
         v1 = if na > 0 {
-            hex_round_up(
-                (nr_max - 1)
-                    .wrapping_mul(a_reg_nb1)
-                    .wrapping_add(na.wrapping_mul(ed)),
-                128,
-            )
+            round128(
+                rows_span
+                    .checked_mul(u64::from(a_reg_nb1))?
+                    .checked_add(u64::from(na).checked_mul(u64::from(ed))?)?,
+            )?
         } else {
             0
         };
@@ -3407,12 +3621,17 @@ fn concat_gather_rows_solve_layout(
             region_size = v1;
         } else if b_dense {
             span1 = ed;
-            region_size = v1
-                .wrapping_add((nr_max - 1).wrapping_mul(b_reg_nb1))
-                .wrapping_add(nb.wrapping_mul(ed));
+            let rs = u64::from(v1)
+                .checked_add(rows_span.checked_mul(u64::from(b_reg_nb1))?)?
+                .checked_add(u64::from(nb).checked_mul(u64::from(ed))?)?;
+            region_size = u32::try_from(rs).ok()?;
         } else {
-            span1 = (nr_max - 1).wrapping_mul(b_reg_nb1).wrapping_add(ed);
-            region_size = v1.wrapping_add(nb.wrapping_mul(span1));
+            let s1 = rows_span
+                .checked_mul(u64::from(b_reg_nb1))?
+                .checked_add(u64::from(ed))?;
+            span1 = u32::try_from(s1).ok()?;
+            region_size =
+                u32::try_from(u64::from(v1).checked_add(u64::from(nb).checked_mul(s1)?)?).ok()?;
         }
         let total = concat_gather_rows_slice_bytes(
             vg,
@@ -3530,6 +3749,538 @@ mod tests {
             dense([d_conv, d_inner, 1, 1]),
             dense([d_inner, n_t, n_s, 1]),
         ]
+    }
+
+    #[test]
+    fn ssm_conv_refuses_aliased_sequences() {
+        let [s0, s1, d] = ssm_conv_tensors(4, 1, 1, 2);
+        assert!(build_ssm_conv_kernel_params(&s0, &s1, &d, 4, 8 << 20).is_some());
+
+        let mut bad_s0 = s0;
+        bad_s0.nb[1] = 0;
+        bad_s0.nb[2] = 0;
+        assert_eq!(
+            build_ssm_conv_kernel_params(&bad_s0, &s1, &d, 4, 8 << 20),
+            None
+        );
+
+        let mut bad_d = d;
+        bad_d.nb[1] = 0;
+        bad_d.nb[2] = 0;
+        assert_eq!(
+            build_ssm_conv_kernel_params(&s0, &s1, &bad_d, 4, 8 << 20),
+            None
+        );
+    }
+
+    #[test]
+    fn concat_and_copy_gather_rows_refuse_wrapping_strides() {
+        assert!(
+            concat_gather_rows_solve_layout(
+                1,
+                0xffff_fffe,
+                1,
+                4,
+                true,
+                [2, 4, 2],
+                100,
+                1,
+                8 << 20,
+            )
+            .is_none()
+        );
+        assert!(
+            gather_rows_solve_layout(1, 0xffff_fffe, 0, 0, true, 2, 2, 100, 1, 1, 8 << 20)
+                .is_none()
+        );
+
+        let f16t = HtpDataType::F16 as u32;
+        let f32t = HtpDataType::F32 as u32;
+        let src0 = CopyTensor {
+            dtype: f16t,
+            ne: [1, 100, 1, 1],
+            nb: [2, 0xffff_fffe, 0, 0],
+        };
+        let src1 = CopyTensor {
+            dtype: f32t,
+            ne: [1, 100, 1, 1],
+            nb: [4, 4, 400, 400],
+        };
+        let dst = CopyTensor {
+            dtype: f16t,
+            ne: [2, 100, 1, 1],
+            nb: [2, 4, 400, 400],
+        };
+        if let Some(k) = build_concat_kernel_params(&src0, &src1, &dst, 0, 1, 8 << 20) {
+            assert_ne!((k[0] & 0xff) as u32, CONCAT_KERNEL_GATHER_ROWS);
+        }
+        let copy_dst = CopyTensor {
+            dtype: f16t,
+            ne: [1, 100, 1, 1],
+            nb: [2, 2, 200, 200],
+        };
+        if let Some(k) = build_copy_kernel_params(&src0, &copy_dst, 1, 8 << 20) {
+            assert_ne!((k[0] & 0xff) as u32, COPY_KERNEL_GATHER_ROWS);
+        }
+    }
+
+    #[test]
+    fn fa_hmx_and_sort_layout_return_none_on_overflow() {
+        let lp = FaHmxLayout {
+            w8a8: false,
+            q_type: HtpDataType::F32 as u32,
+            g: usize::MAX / 4,
+            dk: 1024,
+            dv: 1024,
+            br: 64,
+            bc: 64,
+            n_hvx: 4,
+            n_heads: 16,
+            pipeline: true,
+            has_mask: true,
+            mask_broadcast: false,
+            has_sinks: false,
+        };
+        assert_eq!(fa_hmx_layout_total(&lp), None);
+        assert!(
+            SortLayout::build(0x4000_0000, 2, 0x8000_0000, 1, 0, u32::MAX, 2, 16, false).is_none()
+        );
+        // SortLayout::solve must refuse wrapping u32 ne00 math.
+        assert!(SortLayout::solve(0x8000_0001, 1, 16, 4, 8 << 20, false).is_none());
+        assert!(SortLayout::solve(0xFFFF_FFE1, 1, 16, 4, 8 << 20, true).is_none());
+        // HVX flash-attention must refuse wrapping dk/dv/n_hvx past u32::MAX.
+        let q_big = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0x8000_0000, 1, 16, 1],
+            nb: [4, 0, 0, 0],
+        };
+        let kv_big = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [0x8000_0000, 64, 8, 1],
+            nb: [2, 0, 0, 0],
+        };
+        let dst_big = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0x8000_0000, 16, 1, 1],
+            nb: [4, 0, 0, 0],
+        };
+        let hvx_host = FlashAttnHost {
+            select: 1,
+            ..FlashAttnHost::new(8, 0, 0)
+        };
+        assert_eq!(
+            build_flash_attn_kernel_params(
+                &hvx_host,
+                &FlashAttnOp {
+                    q: &q_big,
+                    k: &kv_big,
+                    v: &kv_big,
+                    mask: None,
+                    sinks: None,
+                    dst: &dst_big,
+                    scale: 0.125,
+                    max_bias: 0.0,
+                    logit_softcap: 0.0,
+                },
+            ),
+            None
+        );
+        // build_ssm_conv_kernel_params must tile accurately (not wrap to 640) and refuse overflow.
+        let ssm_s0 = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0x0200_0000, 32, 1, 1],
+            nb: [4, 0x0800_0000, 0, 0],
+        };
+        let ssm_s1 = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [1, 32, 1, 1],
+            nb: [4, 4, 128, 128],
+        };
+        let ssm_d = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [32, 0x0200_0000, 1, 1],
+            nb: [4, 128, 0, 0],
+        };
+        let ssm_k = build_ssm_conv_kernel_params(&ssm_s0, &ssm_s1, &ssm_d, 1, 8 << 20).unwrap();
+        assert!(ssm_k[8] < 0x0200_0000 && ssm_k[6] > 640, "{ssm_k:?}");
+        // d_inner wrapping hex_round_up(raw_rpt, 32) must return None.
+        let ssm_wrap_d = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [1, 0xFFFF_FFE1, 1, 1],
+            nb: [4, 4, 0, 0],
+        };
+        let ssm_wrap_s1 = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [1, 0xFFFF_FFE1, 1, 1],
+            nb: [4, 4, 0, 0],
+        };
+        let ssm_wrap_out = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0xFFFF_FFE1, 1, 1, 1],
+            nb: [4, 0, 0, 0],
+        };
+        assert_eq!(
+            build_ssm_conv_kernel_params(&ssm_wrap_d, &ssm_wrap_s1, &ssm_wrap_out, 1, 8 << 20),
+            None
+        );
+        // n_t = u32::MAX must not wrap n_t_blocks to 0 (d_inner = 1 skips unused src0.nb[1]).
+        let ssm_max_t_s0 = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0xFFFF_FFFF, 1, 1, 1],
+            nb: [4, 0, 0, 0],
+        };
+        let ssm_max_t_s1 = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [1, 1, 1, 1],
+            nb: [4, 4, 4, 4],
+        };
+        let ssm_max_t_d = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [1, 0xFFFF_FFFF, 1, 1],
+            nb: [4, 4, 0, 0],
+        };
+        let ssm_max_k =
+            build_ssm_conv_kernel_params(&ssm_max_t_s0, &ssm_max_t_s1, &ssm_max_t_d, 1, 8 << 20)
+                .unwrap();
+        assert!(ssm_max_k[8] >= 2);
+        assert_eq!(
+            ssm_max_k[9] as u32,
+            0xFFFF_FFFFu32.div_ceil(ssm_max_k[8] as u32)
+        );
+        // HVX FA with n_hvx = 0 and F32 dk = 0x4000_0000 must not truncate q_row to 0.
+        let hvx_zero_host = FlashAttnHost {
+            select: 1,
+            ..FlashAttnHost::new(0, 8 << 20, 0)
+        };
+        let q_wrap = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0x4000_0000, 1, 16, 1],
+            nb: [4, 0, 0, 0],
+        };
+        let kv_wrap = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [0x4000_0000, 64, 8, 1],
+            nb: [2, 0, 0, 0],
+        };
+        let dst_wrap = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0x4000_0000, 16, 1, 1],
+            nb: [4, 0, 0, 0],
+        };
+        assert_eq!(
+            build_flash_attn_kernel_params(
+                &hvx_zero_host,
+                &FlashAttnOp {
+                    q: &q_wrap,
+                    k: &kv_wrap,
+                    v: &kv_wrap,
+                    mask: None,
+                    sinks: None,
+                    dst: &dst_wrap,
+                    scale: 0.125,
+                    max_bias: 0.0,
+                    logit_softcap: 0.0,
+                },
+            ),
+            None
+        );
+        let ssm_f16_s0 = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [1, 0x4000_0000, 1, 1],
+            nb: [2, 2, 0, 0],
+        };
+        let ssm_f16_s1 = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [1, 0x4000_0000, 1, 1],
+            nb: [2, 2, 0, 0],
+        };
+        let ssm_f16_d = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [0x4000_0000, 1, 1, 1],
+            nb: [2, 0x8000_0000, 0, 0],
+        };
+        assert_eq!(
+            build_ssm_conv_kernel_params(&ssm_f16_s0, &ssm_f16_s1, &ssm_f16_d, 1, 8 << 20),
+            None
+        );
+        // build_sum_rows_kernel_params (Argmax) must refuse wrapping raw_chunk rounding.
+        let am_s0 = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [0xFFFF_FFE0, 1, 1, 1],
+            nb: [2, 0, 0, 0],
+        };
+        let am_d = CopyTensor {
+            dtype: HtpDataType::I32 as u32,
+            ne: [1, 1, 1, 1],
+            nb: [4, 4, 4, 4],
+        };
+        assert_eq!(
+            build_sum_rows_kernel_params(HtpOpCode::Argmax as u32, &am_s0, &am_d, 1, 8 << 20),
+            None
+        );
+        // solve_flash_attn must refuse dk/dv values where fa_round_up(d, 64) would wrap to 0.
+        let hmx_host = FlashAttnHost::new(4, 8 << 20, 1);
+        let q_hmx_wrap = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0xFFFF_FFC8, 1, 16, 1],
+            nb: [4, 0, 0, 0],
+        };
+        let kv_hmx_wrap = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [0xFFFF_FFC8, 64, 8, 1],
+            nb: [2, 0, 0, 0],
+        };
+        let dst_hmx_wrap = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0xFFFF_FFC8, 16, 1, 1],
+            nb: [4, 0, 0, 0],
+        };
+        assert_eq!(
+            build_flash_attn_kernel_params(
+                &hmx_host,
+                &FlashAttnOp {
+                    q: &q_hmx_wrap,
+                    k: &kv_hmx_wrap,
+                    v: &kv_hmx_wrap,
+                    mask: None,
+                    sinks: None,
+                    dst: &dst_hmx_wrap,
+                    scale: 0.125,
+                    max_bias: 0.0,
+                    logit_softcap: 0.0,
+                },
+            ),
+            None
+        );
+        // build_rope_kernel_params must refuse F16 row sizes and freq_factors that wrap to 0.
+        let mut rope_params = [0i32; 16];
+        rope_params[5] = 10_000.0f32.to_bits() as i32;
+        let rope_f16 = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [0x7FFF_FFC1, 1, 1, 1],
+            nb: [2, 0xFFFF_FF82, 0, 0],
+        };
+        let rope_pos = CopyTensor {
+            dtype: HtpDataType::I32 as u32,
+            ne: [1, 1, 1, 1],
+            nb: [4, 4, 4, 4],
+        };
+        assert_eq!(
+            build_rope_kernel_params(
+                &RopeOperands {
+                    src0: &rope_f16,
+                    positions: &rope_pos,
+                    freq_factors: None,
+                    dst: &rope_f16,
+                },
+                &rope_params,
+                1,
+                8 << 20,
+            ),
+            None
+        );
+        let rope_small = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [16, 1, 1, 1],
+            nb: [4, 64, 64, 64],
+        };
+        let rope_ff_wrap = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0x4000_0000, 1, 1, 1],
+            nb: [4, 0, 0, 0],
+        };
+        assert_eq!(
+            build_rope_kernel_params(
+                &RopeOperands {
+                    src0: &rope_small,
+                    positions: &rope_pos,
+                    freq_factors: Some(&rope_ff_wrap),
+                    dst: &rope_small,
+                },
+                &rope_params,
+                1,
+                8 << 20,
+            ),
+            None
+        );
+        // build_get_rows_kernel_params must refuse row sizes that truncate to 0 in u32.
+        let gr_src0 = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0x8000_0000, 1, 1, 1],
+            nb: [4, 0, 0, 0],
+        };
+        let gr_idx = CopyTensor {
+            dtype: HtpDataType::I32 as u32,
+            ne: [1, 1, 1, 1],
+            nb: [4, 4, 4, 4],
+        };
+        let gr_dst = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [0x8000_0000, 1, 1, 1],
+            nb: [2, 2, 2, 2],
+        };
+        assert_eq!(
+            build_get_rows_kernel_params(&gr_src0, &gr_idx, &gr_dst, false, 1, 8 << 20),
+            None
+        );
+        // build_set_rows_kernel_params must refuse F32/F16 row sizes that truncate to 0 in u32.
+        let sr_f32 = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0x4000_0000, 1, 1, 1],
+            nb: [4, 0, 0, 0],
+        };
+        let sr_f16 = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [0x8000_0000, 1, 1, 1],
+            nb: [2, 0, 0, 0],
+        };
+        assert_eq!(
+            build_set_rows_kernel_params(&sr_f32, &gr_idx, &sr_f32, 1, 8 << 20),
+            None
+        );
+        assert_eq!(
+            build_set_rows_kernel_params(&sr_f16, &gr_idx, &sr_f16, 1, 8 << 20),
+            None
+        );
+        // build_copy_kernel_params convert path must refuse wrapping row stride and spad bytes.
+        let cpy_f32_i32_src = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0x2000_0000, 1, 1, 1],
+            nb: [4, 0x8000_0000, 0x8000_0000, 0x8000_0000],
+        };
+        let cpy_f32_i32_dst = CopyTensor {
+            dtype: HtpDataType::I32 as u32,
+            ne: [0x2000_0000, 1, 1, 1],
+            nb: [4, 0x8000_0000, 0x8000_0000, 0x8000_0000],
+        };
+        assert_eq!(
+            build_copy_kernel_params(&cpy_f32_i32_src, &cpy_f32_i32_dst, 1, 8 << 20),
+            None
+        );
+        let cpy_f32_f16_src = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0x3FFF_FFC1, 1, 1, 1],
+            nb: [4, 0xFFFF_FF04, 0xFFFF_FF04, 0xFFFF_FF04],
+        };
+        let cpy_f32_f16_dst = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [0x3FFF_FFC1, 1, 1, 1],
+            nb: [2, 0x7FFF_FF82, 0x7FFF_FF82, 0x7FFF_FF82],
+        };
+        assert_eq!(
+            build_copy_kernel_params(&cpy_f32_f16_src, &cpy_f32_f16_dst, 1, 8 << 20),
+            None
+        );
+        // solve_flash_attn must refuse KV head/batch extents larger than Q (avoids fa_fastdiv(0)).
+        let q_small = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [64, 1, 8, 1],
+            nb: [4, 256, 256, 2048],
+        };
+        let k_ok = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [64, 64, 8, 1],
+            nb: [2, 128, 8192, 65536],
+        };
+        let v_wider = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [64, 64, 16, 1],
+            nb: [2, 128, 8192, 131072],
+        };
+        assert_eq!(
+            build_flash_attn_kernel_params(
+                &hvx_zero_host,
+                &FlashAttnOp {
+                    q: &q_small,
+                    k: &k_ok,
+                    v: &v_wider,
+                    mask: None,
+                    sinks: None,
+                    dst: &q_small,
+                    scale: 0.125,
+                    max_bias: 0.0,
+                    logit_softcap: 0.0,
+                },
+            ),
+            None
+        );
+        // build_concat_kernel_params must refuse wrapping transposed/regular VTCM and zero divisors.
+        let cc_t_s0 = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0x0040_0000, 1, 1, 1],
+            nb: [4, 4, 4, 4],
+        };
+        let cc_t_s1 = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [1, 1, 1, 1],
+            nb: [8, 4, 4, 4],
+        };
+        let cc_t_d = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [0x0040_0001, 1, 1, 1],
+            nb: [4, 4, 4, 4],
+        };
+        assert_eq!(
+            build_concat_kernel_params(&cc_t_s0, &cc_t_s1, &cc_t_d, 0, 1, 8 << 20),
+            None
+        );
+        let cc_reg_s0 = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [1, 1, 1, 1],
+            nb: [4, 4, 4, 4],
+        };
+        let cc_reg_s1 = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [1, 1, 1, 1],
+            nb: [2, 2, 2, 2],
+        };
+        let cc_reg_d = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [2, 1, 1, 1],
+            nb: [4, 8, 8, 8],
+        };
+        assert_eq!(
+            build_concat_kernel_params(&cc_reg_s0, &cc_reg_s1, &cc_reg_d, 0, 0x8000, 0),
+            None
+        );
+        let cc_z_s0 = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [1, 0, 1, 1],
+            nb: [4, 4, 4, 4],
+        };
+        let cc_z_s1 = CopyTensor {
+            dtype: HtpDataType::F16 as u32,
+            ne: [1, 0, 1, 1],
+            nb: [2, 2, 2, 2],
+        };
+        let cc_z_d = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [2, 0, 1, 1],
+            nb: [4, 8, 8, 8],
+        };
+        assert_eq!(
+            build_concat_kernel_params(&cc_z_s0, &cc_z_s1, &cc_z_d, 0, 1, 8 << 20),
+            None
+        );
+        let cc_tz_s0 = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [1, 1, 0, 1],
+            nb: [4, 4, 4, 4],
+        };
+        let cc_tz_s1 = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [1, 1, 0, 1],
+            nb: [8, 4, 4, 4],
+        };
+        let cc_tz_d = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [2, 1, 0, 1],
+            nb: [4, 4, 4, 4],
+        };
+        assert_eq!(
+            build_concat_kernel_params(&cc_tz_s0, &cc_tz_s1, &cc_tz_d, 0, 1, 8 << 20),
+            None
+        );
     }
 
     /// Every case of `testdata/concat_golden.txt`: llama.cpp's real `htp_kparams_solve` for a
@@ -4571,6 +5322,62 @@ mod tests {
                 "{n_heads}/{n_kv_heads}"
             );
         }
+        // Operands without planes (or Q without rows) must be refused instead of emitting
+        // `fa_fastdiv(0)` = {1, 0}, which makes the DSP index planes past the buffer.
+        let dense = |dtype: u32, ne: [u32; 4]| {
+            let es = if dtype == HtpDataType::F32 as u32 {
+                4
+            } else {
+                2
+            };
+            CopyTensor {
+                dtype,
+                ne,
+                nb: [
+                    es,
+                    es * ne[0],
+                    es * ne[0] * ne[1],
+                    es * ne[0] * ne[1] * ne[2],
+                ],
+            }
+        };
+        let (f32t, f16t) = (HtpDataType::F32 as u32, HtpDataType::F16 as u32);
+        let q = dense(f32t, [64, 1, 16, 1]);
+        let kv = dense(f16t, [64, 256, 8, 1]);
+        let dst = dense(f32t, [64, 16, 1, 1]);
+        let solve = |q: &CopyTensor, k: &CopyTensor, v: &CopyTensor, mask: Option<&CopyTensor>| {
+            build_flash_attn_kernel_params(
+                &host,
+                &FlashAttnOp {
+                    q,
+                    k,
+                    v,
+                    mask,
+                    sinks: None,
+                    dst: &dst,
+                    scale: 0.125,
+                    max_bias: 0.0,
+                    logit_softcap: 0.0,
+                },
+            )
+        };
+        assert!(solve(&q, &kv, &kv, Some(&dense(f16t, [256, 1, 1, 1]))).is_some());
+        assert_eq!(solve(&dense(f32t, [0, 1, 16, 1]), &kv, &kv, None), None);
+        assert_eq!(solve(&dense(f32t, [64, 0, 16, 1]), &kv, &kv, None), None);
+        assert_eq!(solve(&dense(f32t, [64, 1, 16, 0]), &kv, &kv, None), None);
+        assert_eq!(solve(&q, &dense(f16t, [64, 0, 8, 1]), &kv, None), None);
+        assert_eq!(solve(&q, &kv, &dense(f16t, [0, 256, 8, 1]), None), None);
+        assert_eq!(
+            solve(&q, &kv, &kv, Some(&dense(f16t, [256, 1, 0, 1]))),
+            None
+        );
+        assert_eq!(
+            solve(&q, &kv, &kv, Some(&dense(f16t, [256, 1, 1, 0]))),
+            None
+        );
+        assert_eq!(solve(&q, &dense(f16t, [64, 256, 8, 0]), &kv, None), None);
+        assert_eq!(solve(&q, &kv, &dense(f16t, [64, 256, 0, 1]), None), None);
+        assert_eq!(solve(&q, &kv, &dense(f16t, [64, 256, 8, 0]), None), None);
     }
 
     /// `flash_attn_hmx_rows_ok` is the one flash-attention rule that differs from upstream's solver

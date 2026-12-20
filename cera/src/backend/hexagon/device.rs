@@ -177,7 +177,7 @@ struct HtpProfilerPayload {
 
 /// `htp_iface_hwinfo` failure defaults, as llama.cpp's host takes them: 8 threads, of which 4
 /// run HVX work, one HMX unit, 8 MB of VTCM.
-const HW_INFO_FALLBACK: HtpHwInfo = HtpHwInfo {
+pub(super) const HW_INFO_FALLBACK: HtpHwInfo = HtpHwInfo {
     n_threads: 8,
     n_hvx: 4,
     n_hmx: 1,

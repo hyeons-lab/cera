@@ -157,6 +157,10 @@ impl Gg {
         self.ne.iter().fold(1u64, |a, &n| a.wrapping_mul(n))
     }
 
+    fn checked_nelements(&self) -> Option<u64> {
+        self.ne.iter().try_fold(1u64, |a, &n| a.checked_mul(n))
+    }
+
     /// Whether the tensor, from its first byte to its last, fits the `u32` size of a registered
     /// descriptor (`add_tensor` refuses a larger one). The solvers hold row and plane sizes in 32
     /// bits like the C, so an operand past that would be planned on wrapped, smaller sizes.
@@ -246,6 +250,12 @@ fn can_repeat(t0: &Gg, t1: &Gg) -> bool {
 fn round_up(n: u64, m: u32) -> u32 {
     let (n, m) = (n as u32, m);
     m.wrapping_mul(n.wrapping_add(m).wrapping_sub(1) / m)
+}
+
+/// Checked 128-byte round-up that refuses values overflowing `u32` instead of wrapping to 0.
+fn checked_round_up_128_u32(n: u64) -> Option<u32> {
+    n.checked_next_multiple_of(128)
+        .and_then(|v| u32::try_from(v).ok())
 }
 
 fn align_down(v: u64, a: u64) -> u64 {
@@ -455,10 +465,10 @@ pub fn solve_binary(
     let (s0, s1, d) = (Gg::from(src0), Gg::from(src1), Gg::from(dst));
     let is_add_id = opcode == HtpOpCode::AddId as u32;
     let s2 = src2.map(Gg::from);
-    if ![&s0, &s1, &d]
+    if [&s0, &s1, &d]
         .into_iter()
         .chain(s2.as_ref())
-        .all(|t| t.fits_descriptor())
+        .any(|t| t.is_empty() || !t.fits_descriptor())
     {
         return None;
     }
@@ -500,12 +510,12 @@ pub fn solve_binary(
     let max_hvx_sess = n_threads.max(1);
     let all_f16 = s0.is(T::F16) && s1.is(T::F16) && d.is(T::F16);
     let table_es = if all_f16 { 2 } else { 4 };
-    let src0_row_size = s0.ne[0].wrapping_mul(es0);
-    let src1_row_size = s1.ne[0].wrapping_mul(es1);
-    let dst_row_size = d.ne[0].wrapping_mul(esd);
-    let src0_ra = round_up(src0_row_size, 128);
-    let src1_ra = round_up(src1_row_size, 128);
-    let dst_ra = round_up(dst_row_size, 128);
+    let src0_row_size = s0.ne[0].checked_mul(es0)?;
+    let src1_row_size = s1.ne[0].checked_mul(es1)?;
+    let dst_row_size = d.ne[0].checked_mul(esd)?;
+    let src0_ra = checked_round_up_128_u32(src0_row_size)?;
+    let src1_ra = checked_round_up_128_u32(src1_row_size)?;
+    let dst_ra = checked_round_up_128_u32(dst_row_size)?;
 
     if !binary_strides_safe(&s0, &d, es0, esd) {
         return None;
@@ -524,8 +534,8 @@ pub fn solve_binary(
     if is_add_id {
         let s2 = s2.as_ref()?;
         kernel_type = HTP_BINARY_KERNEL_ADD_ID;
-        src1_size = round_up(s1.ne[1].wrapping_mul(u64::from(src1_ra)), 128);
-        src2_size = round_up(s2.nelements().wrapping_mul(4), 128);
+        src1_size = checked_round_up_128_u32(s1.ne[1].checked_mul(u64::from(src1_ra))?)?;
+        src2_size = checked_round_up_128_u32(s2.checked_nelements()?.checked_mul(4)?)?;
         if u64::from(src1_size) + u64::from(src2_size) > vtcm {
             return None;
         }
@@ -562,12 +572,12 @@ pub fn solve_binary(
             && (s1.ne[3] == s0.ne[3] || s1.ne[3] == 1);
         if is_row_bcast {
             kernel_type = HTP_BINARY_KERNEL_ROW_BCAST;
-            src1_size = round_up(s1.ne[0].wrapping_mul(table_es), 128);
+            src1_size = checked_round_up_128_u32(s1.ne[0].checked_mul(table_es)?)?;
             if s1.nb[0] != es1 {
                 k.flags |= BINARY_FLAG_SRC1_STRIDED;
             }
         } else if is_scalar {
-            src1_size = round_up(s1.nelements().wrapping_mul(table_es), 128);
+            src1_size = checked_round_up_128_u32(s1.checked_nelements()?.checked_mul(table_es)?)?;
             if u64::from(src1_size) > vtcm {
                 return None;
             }
@@ -578,7 +588,9 @@ pub fn solve_binary(
         } else if is_same_shape {
             kernel_type = HTP_BINARY_KERNEL_SAME_SHAPE;
         } else {
-            src1_size = round_up(s1.nelements().wrapping_mul(es1).wrapping_add(128), 128);
+            src1_size = checked_round_up_128_u32(
+                s1.checked_nelements()?.checked_mul(es1)?.checked_add(128)?,
+            )?;
             if u64::from(src1_size) > vtcm {
                 return None;
             }
@@ -1010,11 +1022,16 @@ fn contiguous_m_n(t: &Gg, m: usize, n: usize, ts: u64) -> bool {
 }
 
 /// `htp_kparams_solve_unary_impl` for one op over `src0`, the multiplier `src1` of the fused norms
-/// and the addend `src2` of `RmsNormMulAdd`. `None` where the C++ answers unsupported: another
-/// element type than F32 (F16 for the ops that have F16 kernels; the norms take F32 or F16 on
-/// each operand), a destination that is not contiguous, a `src0` with strided elements, shapes
-/// that differ, a multiplier that neither broadcasts nor matches, or no room in the VTCM budget
-/// for even one row or column tile.
+/// and the addend `src2` of `RmsNormMulAdd` or up-projection of `RmsNormMulGlu`. `None` where the
+/// C++ answers unsupported: another element type than F32 (F16 for the ops that have F16 kernels;
+/// the norms take F32 or F16 on each operand), a destination that is not contiguous, a `src0` with
+/// strided elements, shapes that differ, a multiplier that neither broadcasts nor matches, a fused
+/// GLU row too wide for one block (`col_tile > 0`), or no room in the VTCM budget for even one row
+/// or column tile.
+///
+/// For `RmsNormMulGlu`, this solver leaves `glu_op` (word 6) at 0; callers must patch a supported
+/// `HtpOpCode::Glu*` wire value into the returned blob because the DSP rejects `glu_op == 0` with
+/// `HtpStatus::NoSupport`.
 ///
 /// The tensors are solved as given: the real host solves the collapsed tensors
 /// ([`collapse_unary`]) and registers those. `Hadamard` has no wire form and is refused.
@@ -1034,11 +1051,11 @@ pub fn solve_unary(
     }
     let (s0, d) = (Gg::from(src0), Gg::from(dst));
     let (s1, s2) = (src1.map(Gg::from), src2.map(Gg::from));
-    if ![&s0, &d]
+    if [&s0, &d]
         .into_iter()
         .chain(s1.as_ref())
         .chain(s2.as_ref())
-        .all(|t| t.fits_descriptor())
+        .any(|t| t.is_empty() || !t.fits_descriptor())
     {
         return None;
     }
@@ -1284,6 +1301,11 @@ pub fn solve_unary(
     k.div_ne012 = init_fastdiv(s0.ne[1].wrapping_mul(s0.ne[2]) as u32);
 
     let rpt32 = rpt as u32;
+    // htp_kparams_solve_unary_impl: the DSP runs the fused GLU through the row-block task only
+    // (no tiled variant), so a row too wide for one block is refused, not tiled.
+    if opcode == O::RmsNormMulGlu as u32 && col_tile > 0 {
+        return None;
+    }
     ((col_tile > 0 || rpt32 > 0) && total <= vtcm).then(|| k.to_words())
 }
 
@@ -1311,10 +1333,10 @@ pub fn solve_glu(
     if (!s0.is(HtpDataType::F32) && !s0.is(HtpDataType::F16)) || d.dtype != s0.dtype {
         return None;
     }
-    if ![&s0, &d]
+    if [&s0, &d]
         .into_iter()
         .chain(src1.map(Gg::from).as_ref())
-        .all(|t| t.fits_descriptor())
+        .any(|t| t.is_empty() || !t.fits_descriptor())
     {
         return None;
     }
@@ -1489,6 +1511,152 @@ mod tests {
             nb: [4, 256, 1024, 1024],
         };
         assert_eq!(derive_eltwise(op, &[t, t, t], &t, 4, 8 << 20), None);
+    }
+
+    #[test]
+    fn binary_refuses_wrapping_src1_and_src2_vtcm_sizes() {
+        let vtcm = (8 << 20) - 128;
+        let f32_t = HtpDataType::F32 as u32;
+        let f16_t = HtpDataType::F16 as u32;
+        let i32_t = HtpDataType::I32 as u32;
+
+        // AddId src1: 64 MiB F16 tensor whose ne[1] * src1_ra == 0x1_0000_0000.
+        let one_f32 = CopyTensor {
+            dtype: f32_t,
+            ne: [1, 1, 1, 1],
+            nb: [4, 4, 4, 4],
+        };
+        let s1_add_id = CopyTensor {
+            dtype: f16_t,
+            ne: [1, 0x0200_0000, 1, 1],
+            nb: [2, 2, 0x0400_0000, 0x0400_0000],
+        };
+        let s2_one = CopyTensor {
+            dtype: i32_t,
+            ne: [1, 1, 1, 1],
+            nb: [4, 4, 4, 4],
+        };
+        assert_eq!(
+            solve_binary(
+                HtpOpCode::AddId as u32,
+                &one_f32,
+                &s1_add_id,
+                Some(&s2_one),
+                &one_f32,
+                4,
+                vtcm,
+            ),
+            None
+        );
+
+        // AddId src2: nelements * 4 == 0xffff_ffc0 wraps to 0 on 128-byte round-up.
+        let s0_add_id2 = CopyTensor {
+            dtype: f16_t,
+            ne: [1, 0x3fff_fff0, 1, 1],
+            nb: [2, 2, 0x7fff_ffe0, 0x7fff_ffe0],
+        };
+        let s1_one_f16 = CopyTensor {
+            dtype: f16_t,
+            ne: [1, 1, 1, 1],
+            nb: [2, 2, 2, 2],
+        };
+        let s2_wrap = CopyTensor {
+            dtype: i32_t,
+            ne: [0x3fff_fff0, 1, 1, 1],
+            nb: [4, 0xffff_ffc0, 0xffff_ffc0, 0xffff_ffc0],
+        };
+        assert_eq!(
+            solve_binary(
+                HtpOpCode::AddId as u32,
+                &s0_add_id2,
+                &s1_one_f16,
+                Some(&s2_wrap),
+                &s0_add_id2,
+                4,
+                vtcm,
+            ),
+            None
+        );
+
+        // SCALAR src1: nelements * table_es == 0xffff_ffc0 wraps to 0.
+        let s0_scalar = CopyTensor {
+            dtype: f16_t,
+            ne: [2, 0x3fff_fff0, 1, 1],
+            nb: [2, 4, 0xffff_ffc0, 0xffff_ffc0],
+        };
+        let s1_scalar = CopyTensor {
+            dtype: f32_t,
+            ne: [1, 0x3fff_fff0, 1, 1],
+            nb: [4, 4, 0xffff_ffc0, 0xffff_ffc0],
+        };
+        assert_eq!(
+            solve_binary(
+                HtpOpCode::Add as u32,
+                &s0_scalar,
+                &s1_scalar,
+                None,
+                &s0_scalar,
+                4,
+                vtcm,
+            ),
+            None
+        );
+
+        // COMPLEX src1: nelements * es1 + 128 == 0xffff_ffc0 wraps to 0.
+        let s0_complex = CopyTensor {
+            dtype: f16_t,
+            ne: [2, 0x3fff_ffd0, 1, 1],
+            nb: [2, 4, 0xffff_ff40, 0xffff_ff40],
+        };
+        let s1_complex = CopyTensor {
+            dtype: f32_t,
+            ne: [2, 0x1fff_ffe8, 1, 1],
+            nb: [4, 8, 0xffff_ff40, 0xffff_ff40],
+        };
+        assert_eq!(
+            solve_binary(
+                HtpOpCode::Add as u32,
+                &s0_complex,
+                &s1_complex,
+                None,
+                &s0_complex,
+                4,
+                vtcm,
+            ),
+            None
+        );
+
+        // REPEAT src1: nelements * es1 + 128 == 0xffff_ffc0 wraps to 0.
+        let s0_repeat = CopyTensor {
+            dtype: f16_t,
+            ne: [4, 0x1fff_ffe8, 1, 1],
+            nb: [2, 8, 0xffff_ff40, 0xffff_ff40],
+        };
+        assert_eq!(
+            solve_binary(
+                HtpOpCode::Add as u32,
+                &s0_repeat,
+                &s1_complex,
+                None,
+                &s0_repeat,
+                4,
+                vtcm,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn rms_norm_mul_glu_refuses_a_column_tiled_layout() {
+        let t = CopyTensor {
+            dtype: HtpDataType::F32 as u32,
+            ne: [1 << 20, 1, 1, 1],
+            nb: [4, 4 << 20, 4 << 20, 4 << 20],
+        };
+        let vtcm = (8 << 20) - 128;
+        let tiled = |op: HtpOpCode| solve_unary(op as u32, &t, Some(&t), Some(&t), &t, 6, vtcm);
+        assert!(tiled(HtpOpCode::RmsNormMulAdd).is_some_and(|k| k[1] > 0));
+        assert_eq!(tiled(HtpOpCode::RmsNormMulGlu), None);
     }
 
     /// Parse `type ne0..3 nb0..3` from a golden-file side.
@@ -1700,6 +1868,55 @@ mod tests {
             ..none
         };
         assert!(derive(HtpOpCode::Add, &[one_col, one_col], &one_col, 6).is_some());
+
+        // contiguous zero-extent tensors must be refused by all three solvers
+        let zero_col = CopyTensor {
+            dtype: x.dtype,
+            ne: [0, 1, 1, 1],
+            nb: [4, 4, 4, 4],
+        };
+        let zero_row = CopyTensor {
+            dtype: x.dtype,
+            ne: [8, 0, 1, 1],
+            nb: [4, 32, 32, 32],
+        };
+        for empty in [zero_col, zero_row] {
+            assert_eq!(
+                solve_binary(
+                    HtpOpCode::Add as u32,
+                    &empty,
+                    &empty,
+                    None,
+                    &empty,
+                    4,
+                    8 << 20
+                ),
+                None
+            );
+            assert_eq!(
+                solve_unary(
+                    HtpOpCode::UnarySilu as u32,
+                    &empty,
+                    None,
+                    None,
+                    &empty,
+                    4,
+                    8 << 20
+                ),
+                None
+            );
+            assert_eq!(
+                solve_glu(
+                    HtpOpCode::GluSwiglu as u32,
+                    &empty,
+                    Some(&empty),
+                    &empty,
+                    4,
+                    8 << 20
+                ),
+                None
+            );
+        }
     }
 
     #[test]

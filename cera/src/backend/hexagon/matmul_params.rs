@@ -1597,7 +1597,7 @@ fn solve_smallk(
     } else {
         return None;
     };
-    let n_hvx = u64::from(sess.n_hvx);
+    let n_hvx = u64::from(sess.hvx());
     let n_batch = (src1.ne[2] * src1.ne[3]) as u32 as u64;
     // `htp_mm_smallk_solve`: the widest column block that fits and still gives every worker two
     // units
@@ -1715,7 +1715,7 @@ fn solve_hmx_mm(sess: &MmSession, c: &HmxCase<'_>) -> Option<MmKernelParams> {
     } else {
         0
     };
-    let n_hvx = sess.n_hvx as i32;
+    let n_hvx = sess.hvx() as i32;
     let mdev = u64::from(sess.mdev_count);
 
     let mut m_for_solver = c.ne11;
@@ -2084,6 +2084,7 @@ fn weight_type(src0: &MmTensor) -> u32 {
 
 /// `htp_kparams_solve_matmul_impl` (no bias, no fused scale): small-K, then HMX when eligible
 /// and a chunking fits, else HVX. `None` when no kernel takes the shapes within the VTCM budget.
+#[allow(clippy::too_many_arguments)]
 fn solve_matmul_impl(
     sess: &MmSession,
     src0: &MmTensor,
@@ -2092,6 +2093,7 @@ fn solve_matmul_impl(
     is_matmul_id: bool,
     acc_f32: bool,
     has_norm: bool,
+    try_smallk: bool,
 ) -> Option<MmKernelParams> {
     let (ne00, ne01, ne02, ne03) = (src0.ne[0], src0.ne[1], src0.ne[2], src0.ne[3]);
     let (ne11, ne12, ne13) = (src1.ne[1], src1.ne[2], src1.ne[3]);
@@ -2112,7 +2114,7 @@ fn solve_matmul_impl(
     let hmx_enabled = sess.n_hmx > 0 && sess.mm_select >= 2;
 
     let mut kp = None;
-    if !is_matmul_id && !is_tiled && !has_norm {
+    if try_smallk && !is_matmul_id && !is_tiled && !has_norm {
         kp = solve_smallk(sess, src0, src1, dst);
     }
     if kp.is_none()
@@ -2297,7 +2299,7 @@ pub fn solve_mul_mat(
     if !check_types(src0, src1, dst, None) {
         return None;
     }
-    solve_matmul_impl(sess, src0, src1, dst, false, false, false)
+    solve_matmul_impl(sess, src0, src1, dst, false, false, false, true)
 }
 
 /// Kernel params of a `MulMatId` over `src0` `[k, n, n_expert]`, activations `src1`, expert
@@ -2314,7 +2316,7 @@ pub fn solve_mul_mat_id(
     if !check_types(src0, src1, dst, Some(ids)) {
         return None;
     }
-    solve_matmul_impl(sess, src0, src1, dst, true, acc_f32, false)
+    solve_matmul_impl(sess, src0, src1, dst, true, acc_f32, false, true)
 }
 
 /// The node-level solve of a fused `MulMatNx` (`htp_kparams_solve_mm_node`'s `MUL_MAT_NX` case,
@@ -2506,7 +2508,7 @@ fn solve_mmnx_impl(
         }
         let n_hvx = u64::from(sess.hvx());
         let act_nrows = (ne11 * ne12 * ne13) as u32 as u64;
-        let ktype = if (act_nrows as i32) < sess.n_hvx as i32 {
+        let ktype = if (act_nrows as i32) < sess.hvx() as i32 {
             MM_KERNEL_HVX_QUANT_BLOCK
         } else {
             MM_KERNEL_HVX_QUANT_ROW
@@ -2725,17 +2727,21 @@ pub fn build_mul_mat_nx_kernel_params(
     solve_mmnx(&sess, &weights, &act).as_ref().map(words)
 }
 
-/// The most activation rows the fused HVX `MulMatNx` can take in `vtcm_budget`. That kernel has
-/// no row chunking, so a caller with more rows runs the projections separately (each chunks
-/// itself). The deepest weight prefetch is the one that fits the most rows, so this is the
-/// layout at prefetch 2.
+/// The most activation rows the fused HVX `MulMatNx` can take in `vtcm_budget` for a weight of
+/// `ne10` columns and `ne01` output rows. That kernel has no row chunking, so a caller with more
+/// rows runs the projections separately (each chunks itself). The deepest weight prefetch is the
+/// one that fits the most rows, so this is the layout at prefetch 2. For wide outputs, a single
+/// row's output scratch can exceed the constant floor used from two rows up, so two rows are
+/// checked separately from one.
 pub(crate) fn mm_hvx_fused_nx_max_rows(
     wtype: HtpDataType,
     ne10: usize,
+    ne01: usize,
     n_hvx: u32,
     vtcm_budget: usize,
 ) -> usize {
     let n_hvx = u64::from(n_hvx.max(1));
+    let dst_row_size = (ne01 as u64) * 4;
     let fits = |rows: u64| {
         hvx_layout(
             MM_KERNEL_HVX_QUANT_ROW,
@@ -2743,7 +2749,7 @@ pub(crate) fn mm_hvx_fused_nx_max_rows(
             ne10 as u64,
             rows,
             n_hvx,
-            0,
+            dst_row_size,
             0,
             4,
             0,
@@ -2756,16 +2762,21 @@ pub(crate) fn mm_hvx_fused_nx_max_rows(
             <= vtcm_budget as u64
     };
     let row_q = tiled_act_row_size(wtype as u32, ne10 as u64).max(1);
-    let (mut lo, mut hi) = (0u64, vtcm_budget as u64 / row_q);
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if fits(mid) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+    let hi_cap = vtcm_budget as u64 / row_q;
+    let mut best = u64::from(fits(1));
+    if hi_cap >= 2 && fits(2) {
+        let (mut lo, mut hi) = (2u64, hi_cap);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
         }
+        best = lo;
     }
-    lo as usize
+    best as usize
 }
 
 /// Shape of an F32 x F32 matmul, in the strides the host solver reads. `ne0x` are the weight-side
@@ -2827,10 +2838,14 @@ pub fn build_mul_mat_f32_kernel_params(
     );
     let src1 = MmTensor::f32_rows([u(ne00), u(ne11), u(ne12), u(ne13)], u(ne00) * 4);
     let dst = MmTensor::f32_rows([u(ne01), u(ne11), u(ne12), u(ne13)], u(dst_nb1));
-    let kp = solve_mul_mat(&sess, &src0, &src1, &dst)?;
     // the small-K kernel is for tiny contractions with a long operand; these callers want the
-    // flat kernel (attention scores), which is what they always got
-    (kp.kernel_type != MM_KERNEL_HVX_SMALLK).then(|| words(&kp))
+    // flat kernel (attention scores), which is what they got before the small-K kernel
+    if !check_types(&src0, &src1, &dst, None) {
+        return None;
+    }
+    solve_matmul_impl(&sess, &src0, &src1, &dst, false, false, false, false)
+        .as_ref()
+        .map(words)
 }
 
 /// The HVX kernel params of a `MulMatId` over the given operands (`src0` `[k, n, n_expert]`
@@ -3317,19 +3332,27 @@ mod tests {
     /// count the fused solve still takes (with the HMX off), for every shape and budget.
     #[test]
     fn the_fused_nx_row_limit_is_the_largest_that_fits() {
-        for (wtype, k) in [
-            (HtpDataType::Q4_0, 1024usize),
-            (HtpDataType::Q8_0, 2048),
-            (HtpDataType::Q6K, 4608),
+        for (wtype, k, n0) in [
+            (HtpDataType::Q4_0, 1024usize, 1024usize),
+            (HtpDataType::Q8_0, 2048, 1024),
+            (HtpDataType::Q6K, 4608, 1024),
+            (HtpDataType::Q4_0, 1024, 8192),
+            (HtpDataType::Q4_0, 1024, 16384),
         ] {
-            for vt in [256usize << 10, 1 << 20, 8 << 20] {
-                let max = mm_hvx_fused_nx_max_rows(wtype, k, 6, vt);
+            for vt in [256usize << 10, 310_000, 345_000, 1 << 20, 8 << 20] {
+                let max = mm_hvx_fused_nx_max_rows(wtype, k, n0, 6, vt);
                 let at =
-                    |rows| build_mul_mat_nx_kernel_params(wtype, k, k, 1024, 3, rows, 6, vt, false);
+                    |rows| build_mul_mat_nx_kernel_params(wtype, k, k, n0, 3, rows, 6, vt, false);
                 if max > 0 {
-                    assert!(at(max).is_some(), "{wtype:?} k={k} vt={vt} max={max}");
+                    assert!(
+                        at(max).is_some(),
+                        "{wtype:?} k={k} n0={n0} vt={vt} max={max}"
+                    );
                 }
-                assert!(at(max + 1).is_none(), "{wtype:?} k={k} vt={vt} max={max}");
+                assert!(
+                    at(max + 1).is_none(),
+                    "{wtype:?} k={k} n0={n0} vt={vt} max={max}"
+                );
             }
         }
     }
@@ -3357,6 +3380,73 @@ mod tests {
             dst_nb1: 4,
         };
         assert!(build_mul_mat_f32_kernel_params(shape, 6, vt).is_none());
+    }
+
+    /// Tiny-K shapes that `solve_mul_mat` sends to the small-K kernel still get the flat F32
+    /// HVX kernel from `build_mul_mat_f32_kernel_params`, matching the doc and base behavior.
+    #[test]
+    fn the_f32_builder_returns_flat_kernel_for_tiny_k_shapes() {
+        let shape = |k: usize, ne01: usize, ne11: usize| MulMatF32Shape {
+            ne00: k,
+            ne01,
+            ne02: 1,
+            ne03: 1,
+            src0_nb0: 4,
+            src0_nb1: k * 4,
+            ne11,
+            ne12: 1,
+            ne13: 1,
+            dst_nb1: ne01 * 4,
+        };
+        let vt = 8 << 20;
+        let tiny = build_mul_mat_f32_kernel_params(shape(4, 4, 64), 6, vt).unwrap();
+        assert_eq!(tiny[0] & 0xff, i32::from(MM_KERNEL_HVX_F32_F32_VTCM));
+        let swapped = build_mul_mat_f32_kernel_params(shape(4, 64, 4), 6, vt).unwrap();
+        assert_eq!(swapped[0] & 0xff, i32::from(MM_KERNEL_HVX_F32_F32_VTCM));
+        let wide = build_mul_mat_f32_kernel_params(shape(32, 4, 64), 6, vt).unwrap();
+        assert_eq!(wide[0] & 0xff, i32::from(MM_KERNEL_HVX_F32_F32_VTCM));
+    }
+
+    /// A zero-worker `MmSession` normalizes through `hvx()` and solves identically to one worker
+    /// on HMX, small-K, and fused-NX paths.
+    #[test]
+    fn a_zero_hvx_session_solves_as_one_worker() {
+        let s0 = MmSession::new(0, 8 << 20, 1);
+        let s1 = MmSession::new(1, 8 << 20, 1);
+
+        // 64-row Q8_0 tiled matmul (HMX F16 2-D vs HVX row kernel).
+        let mut w_q8 = MmTensor::contiguous(Q8_0, [1024, 128, 1, 1]);
+        w_q8.tiled = true;
+        let x_q8 = MmTensor::contiguous(F32, [1024, 64, 1, 1]);
+        let d_q8 = MmTensor::contiguous(F32, [128, 64, 1, 1]);
+        assert_eq!(
+            solve_mul_mat(&s0, &w_q8, &x_q8, &d_q8),
+            solve_mul_mat(&s1, &w_q8, &x_q8, &d_q8)
+        );
+        assert_eq!(
+            solve_mul_mat(&s0, &w_q8, &x_q8, &d_q8).unwrap().kernel_type,
+            MM_KERNEL_HMX_F16_2D
+        );
+
+        // Small-K shape (VTCM layout must match the declared 1 worker, never 0).
+        let w_sk = MmTensor::contiguous(F32, [4, 4, 1, 1]);
+        let x_sk = MmTensor::contiguous(F32, [4, 64, 1, 1]);
+        let d_sk = MmTensor::contiguous(F32, [4, 64, 1, 1]);
+        let kp_sk0 = solve_mul_mat(&s0, &w_sk, &x_sk, &d_sk).unwrap();
+        let kp_sk1 = solve_mul_mat(&s1, &w_sk, &x_sk, &d_sk).unwrap();
+        assert_eq!(kp_sk0, kp_sk1);
+        assert_eq!(kp_sk0.kernel_type, MM_KERNEL_HVX_SMALLK);
+        assert!(kp_sk0.vtcm_size > 0);
+
+        // Fused-NX HVX path (1 activation row exercises sess.hvx() in hvx_layout and selects
+        // QUANT_ROW identically to 1 worker, avoiding div_ceil(0) on raw n_hvx = 0).
+        let s0_hvx = MmSession::new(0, 8 << 20, 0);
+        let s1_hvx = MmSession::new(1, 8 << 20, 0);
+        let x_nx = MmTensor::contiguous(F32, [1024, 1, 1, 1]);
+        assert_eq!(
+            solve_mmnx(&s0_hvx, &[w_q8, w_q8], &x_nx),
+            solve_mmnx(&s1_hvx, &[w_q8, w_q8], &x_nx)
+        );
     }
 
     /// A tiled weight's registered descriptor carries the tiled strides; the solver wants the

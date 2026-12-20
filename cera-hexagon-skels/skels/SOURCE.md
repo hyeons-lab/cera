@@ -147,8 +147,8 @@ vendoring them.
   quantization step (0.58% of the block maximum) after it. The tiled quantizers were only
   refactored onto the shared helper: full-logit cosines against the CPU are unchanged to six digits
   on four models (including a 1,300-token context), and decode replays stay bit-identical.
-  v73, v75 and v81 are the same C code rebuilt and have not been run on hardware; v79 (Galaxy S25
-  Ultra) and v85 (an SM8975, below) have.
+  On that previous series, v73, v75 and v81 are the same C code rebuilt and have not been run on
+  hardware; v79 (Galaxy S25 Ultra) and v85 (an SM8975, below) have.
   Upstream `87fc32a54` still computes the scale and its reciprocal in f16, and has since added
   quantizers for F16 activations (tiled Q8_0, Q8_1 and the Q2_K `sums16` path) and an F16 row
   quantizer. The re-cut `0001` puts all of them on the same rule (an F16 input is widened to f32
@@ -211,10 +211,11 @@ vendoring them.
   CPU the full-logit cosine is 0.9997 or better over 12 decode steps of LFM2-700M, 0.9985 at a
   1,300-token context and 0.9985 for LFM3, with the argmax agreeing on every step and decode
   replays bit-identical.
-  The v85 skel is built with the newer toolchain below, so the same sources were also built for
-  v79 with it and run on the same device: Q8_0 SetRows test, full-logit cosines against the CPU
-  (four models, including a 1,300-token context), decode replays and throughput all match the v0.7
-  build (cosines identical to six digits, decode replays bit-identical, throughput within noise).
+  On that previous series, the v85 skel was built with the newer toolchain below, so the same
+  sources were also built for v79 with it and run on the same device: Q8_0 SetRows test, full-logit
+  cosines against the CPU (four models, including a 1,300-token context), decode replays and
+  throughput all match the v0.7 build (cosines identical to six digits, decode replays
+  bit-identical, throughput within noise).
 - Build: Hexagon SDK 6.6.0.0 with Hexagon Tools 19.0.07 (hexagon-clang with
   whole-program LTO), compiling `libggml-htp-v{73,75,79,81}.so` targets with
   `-DDSP_VERSION`. Upstream's CMake then runs `htp-swiv.py`, which appends a SWIV (software image
