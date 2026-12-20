@@ -1603,14 +1603,15 @@ impl Drop for HexagonLfmModel {
 
 impl HexagonLfmModel {
     /// The LM head, or a typed error for a model loaded for bidirectional encoding only (a
-    /// decision model, whose head is never uploaded).
+    /// decision model or another bidirectional encoder, whose head is never uploaded).
     fn lm_head_weight(&self) -> Result<&HexagonWeight, CeraError> {
         if self.lm_head.is_planned() {
             Ok(&self.lm_head)
         } else {
             Err(CeraError::Backend(
-                "this model was loaded for bidirectional encoding only (a decision model): \
-                 its LM head is not on the NPU, so decode and prefill logits are not available"
+                "this model was loaded for bidirectional encoding only (a decision model or \
+                 another bidirectional encoder): its LM head is not on the NPU, so decode, \
+                 single-token hidden states, and prefill logits are not available"
                     .into(),
             ))
         }
@@ -2151,10 +2152,12 @@ impl HexagonLfmModel {
         if paged && !paging.allow_paged {
             return Err(paging_refused(gguf_bytes, kv_bytes, &paging));
         }
-        // A decision or d1 model's trunk may run its encoder F16 matmuls on the HMX
-        // from the file's own bytes; generative models include single-token decode
-        // (no HMX F16 kernel), so F16 weights are requantized to Q8_0 at load time.
-        let f16_policy = if crate::model::is_encoder_trunk(&gguf) {
+        // An encoder trunk (a decision or d1 model, or a bidirectional `lfm2` declaring
+        // `lfm2.pooling_type`) may run its encoder F16 matmuls on the HMX from the file's own
+        // bytes; generative models include single-token decode (no HMX F16 kernel), so F16
+        // weights are requantized to Q8_0 at load time.
+        let encoder_trunk = config.architecture == "lfm2" && crate::model::is_encoder_trunk(&gguf);
+        let f16_policy = if encoder_trunk {
             let threads = device.queue_session_mut().dsp_threads();
             decision_f16_policy(
                 knobs.use_hmx,
@@ -2335,11 +2338,12 @@ impl HexagonLfmModel {
             return Err(CeraError::Backend("missing output_norm tensor".into()));
         };
         let output_norm_offset = plan.vector(output_norm_name, hidden_size);
-        // A decision or d1 model is only ever run through the encoder pass: the embedding table
-        // is read on the host, the head is host-side, and no logits are computed. Its LM head
-        // (the tied embedding, 65536 rows) would be uploaded and never read, so it is not
-        // planned, and the causal paths that would read it refuse (`lm_head_weight`).
-        let lm_head = if crate::model::is_encoder_trunk(&gguf) {
+        // An encoder trunk (a decision or d1 model, or a bidirectional `lfm2` declaring
+        // `lfm2.pooling_type`) is only ever run through the encoder pass: the embedding table is
+        // read on the host, any head is host-side, and no logits are computed. Its LM head (the
+        // tied embedding, 65536 rows) would be uploaded and never read, so it is not planned, and
+        // the causal paths that would read it refuse (`lm_head_weight`).
+        let lm_head = if encoder_trunk {
             HexagonWeight::unplanned(hidden_size)
         } else {
             plan.weight(lm_head_name, hidden_size, vocab_size)?
@@ -2371,7 +2375,7 @@ impl HexagonLfmModel {
             Some(pager)
         };
 
-        Ok(Self::from_parts(
+        let model = Self::from_parts(
             device,
             &knobs,
             adpf,
@@ -2401,7 +2405,15 @@ impl HexagonLfmModel {
                 has_deltanet: false,
                 kv_dtype,
             },
-        ))
+        );
+        // An encoder trunk was loaded for the encoder pass alone: one the pass cannot run has
+        // no path on the NPU, so it is refused here and `Auto` moves on.
+        if encoder_trunk && let Some(why) = model.encoder_blocker() {
+            return Err(CeraError::Backend(format!(
+                "the Hexagon encoder pass cannot run this encoder trunk ({why})"
+            )));
+        }
+        Ok(model)
     }
 
     /// Load a dense transformer model (LLaMA, Qwen2, Qwen3, Granite, Mistral, Phi, etc.)
@@ -3426,9 +3438,9 @@ impl HexagonLfmModel {
                 pos.saturating_add(1),
             ));
         }
-        if output == DecodeOutput::Logits || output == DecodeOutput::Greedy {
-            let _ = self.lm_head_weight()?;
-        }
+        // Every single-token output runs the causal graph, so a model loaded for bidirectional
+        // encoding only (no head planned) refuses all of them, hidden states included.
+        let _ = self.lm_head_weight()?;
 
         let mut device = self.lock_device();
         self.ensure_state_intact(&device)?;
@@ -3992,10 +4004,11 @@ impl Model for HexagonLfmModel {
     fn acquire_session(&self) -> Result<Option<ModelSessionLease>, CeraError> {
         let lease = self.session_gate.try_acquire()?;
         let mut device = self.lock_device();
-        // An encoder trunk (no LM head: a d1 or decision model) needs no reset here: every
-        // encoder pass puts in place what it reads (`restore_encoder_state`), and its callers
-        // open a session per request, so zeroing the whole KV and state buffer on the CPU
-        // (about 190 MiB at a 16k context) cost every request and dropped the resident prefix.
+        // An encoder trunk (no LM head: a d1, decision or other bidirectional `lfm2` model)
+        // needs no reset here: every encoder pass puts in place what it reads
+        // (`restore_encoder_state`), and its callers open a session per request, so zeroing the
+        // whole KV and state buffer on the CPU (about 190 MiB at a 16k context) cost every
+        // request and dropped the resident prefix.
         // A torn state, or a batch still in flight, is still reset.
         let encoder_only = !self.lm_head.is_planned();
         let intact = !self.state_torn.load(Ordering::SeqCst)
