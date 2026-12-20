@@ -822,7 +822,8 @@ pub fn build_ssm_conv_kernel_params(
             let per_channel = raw_stride(ncs)?
                 .checked_add(u64::from(tile_t).checked_mul(4)?)?
                 .checked_mul(2)?;
-            let tile = ((avail / per_channel) as u32 / 32 * 32).max(32);
+            let tile =
+                ((avail / per_channel).min(u64::from(target_max_tile)) as u32 / 32 * 32).max(32);
             let tile = tile.min(target_max_tile).min(d_inner_per_thread);
             let t = layout_total(tile_t, tile)?;
             if t <= vtcm_bytes as u64 || tile_t <= 2 {
@@ -1532,13 +1533,22 @@ fn fa_hmx_find_chunk_size(
     let n_hvx = p.n_hvx;
     let br_unit = FA_TILE_ROWS.div_ceil(g);
     let bc_unit = FA_TILE_COLS * 2;
+    let u16_max = usize::from(u16::MAX);
+    if br_unit > u16_max || bc_unit > u16_max {
+        return None;
+    }
+    let br_cap = u16_max / br_unit * br_unit;
+    let bc_cap = u16_max / bc_unit * bc_unit;
     let can_pipeline =
         kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_hvx >= 2 && (!p.has_mask || p.mask_broadcast);
-    let br_max = if qo_len >= br_unit {
+    let mut br_max = if qo_len >= br_unit {
         qo_len / br_unit * br_unit
     } else {
         br_unit
     };
+    if br_max > br_cap {
+        br_max = br_cap;
+    }
     // cap Bc so there are enough blocks to pipeline, unless the KV is too short for that
     let mut bc_limit = if can_pipeline {
         kv_len / FA_MIN_KV_BLOCKS / bc_unit * bc_unit
@@ -1547,6 +1557,9 @@ fn fa_hmx_find_chunk_size(
     } else {
         bc_unit
     };
+    if bc_limit > bc_cap {
+        bc_limit = bc_cap;
+    }
     // small-Q sliding-window-sized caches keep Bc at 256 for block-skipping granularity
     if qo_len <= 16 && kv_len <= 2048 && bc_limit > 256 {
         bc_limit = 256;
@@ -1555,9 +1568,17 @@ fn fa_hmx_find_chunk_size(
     if p.w8a8 && bc_limit > 2048 {
         bc_limit = 2048;
     }
+    // bail out immediately if even the smallest tile overflows or exceeds the budget
+    let mut min_cand = *p;
+    min_cand.br = br_unit;
+    min_cand.bc = bc_unit;
+    min_cand.pipeline = false;
+    if fa_hmx_layout_total(&min_cand).is_none_or(|t| t > vtcm_budget) {
+        return None;
+    }
     let mut cand = *p;
     cand.pipeline = can_pipeline;
-    let mut best_cost = usize::MAX;
+    let mut best_cost = u128::MAX;
     let mut best_mn = 0;
     let mut best = (0, 0);
     let mut br = br_max;
@@ -1579,7 +1600,8 @@ fn fa_hmx_find_chunk_size(
                 let vpt = if n_use > 0 { cnt.div_ceil(n_use) } else { 1 };
                 let iter = FA_C_ITER_BASE + FA_C_SOFTMAX * vpt;
                 let q_blocks_split = q_blocks.div_ceil(q_split.max(1));
-                let cost = q_blocks_split * (FA_C_Q_FIXED + kv_blocks * iter);
+                let cost = (q_blocks_split as u128)
+                    * ((FA_C_Q_FIXED as u128) + (kv_blocks as u128) * (iter as u128));
                 let mn = br * bc;
                 if cost < best_cost || (cost == best_cost && mn > best_mn) {
                     best_cost = cost;
@@ -1792,7 +1814,7 @@ fn solve_flash_attn(host: &FlashAttnHost, op: &FlashAttnOp<'_>) -> Option<FaKern
             && dv.is_multiple_of(32)
             && dk <= 768;
         let mask_broadcast = op.mask.is_some_and(|m| m.ne[2] == 1);
-        let mut lp = FaHmxLayout {
+        let lp = FaHmxLayout {
             w8a8,
             q_type: q.dtype,
             g: g as usize,
@@ -1811,63 +1833,76 @@ fn solve_flash_attn(host: &FlashAttnHost, op: &FlashAttnOp<'_>) -> Option<FaKern
             &lp,
             neq1 as usize,
             nek1 as usize,
-            host.vtcm_bytes,
+            host.vtcm_bytes.min(u32::MAX as usize),
             team_size,
         ) && (nek1 as usize).div_ceil(bc) <= FA_MAX_KV_BLOCKS
         {
-            use std::f32::consts::LOG2_E;
-            kp.kernel_type = if w8a8 {
-                FA_KERNEL_HMX_W8A8
-            } else {
-                FA_KERNEL_HMX_F16
-            };
-            // the HMX kernels work in the log2 domain: log2(e) goes into the scale, or into the
-            // soft cap when there is one
-            if op.logit_softcap == 0.0 {
-                kp.scale = scale * LOG2_E;
-                kp.logit_softcap = 0.0;
-            } else {
-                kp.scale = scale;
-                kp.logit_softcap = op.logit_softcap * LOG2_E;
-            }
-            kp.br = br as u16;
-            kp.bc = bc as u16;
-            kp.n_kv_blocks = (nek1 as usize).div_ceil(bc) as u16;
-            kp.n_hvx = if kp.n_kv_blocks >= 3 && n_hvx >= 2 {
+            let br_u16 = u16::try_from(br).ok()?;
+            let bc_u16 = u16::try_from(bc).ok()?;
+            let n_kv_blocks = (nek1 as usize).div_ceil(bc) as u16;
+            let kp_n_hvx = if n_kv_blocks >= 3 && n_hvx >= 2 {
                 wire_byte(n_hvx as usize)
             } else {
                 1
             };
-            if mask_broadcast {
-                kp.flags |= FA_FLAG_MASK_BCAST;
-            }
             // a mask per head is single-buffered, so no block pipelining then
-            let pipeline =
-                kp.n_kv_blocks >= 3 && n_hvx >= 2 && (op.mask.is_none() || mask_broadcast);
-            if pipeline {
-                kp.flags |= FA_FLAG_PIPELINE;
-            }
-            lp.br = br;
-            lp.bc = bc;
-            lp.n_hvx = usize::from(kp.n_hvx);
-            lp.pipeline = pipeline;
+            let pipeline = n_kv_blocks >= 3 && n_hvx >= 2 && (op.mask.is_none() || mask_broadcast);
+            let mut hmx_lp = lp;
+            hmx_lp.br = br;
+            hmx_lp.bc = bc;
+            hmx_lp.n_hvx = usize::from(kp_n_hvx);
+            hmx_lp.pipeline = pipeline;
+            let g_br_opt = (g as usize)
+                .checked_mul(br)
+                .and_then(|v| {
+                    v.checked_next_multiple_of(if w8a8 { FA_W8A8_ACT_ROWS } else { FA_TILE_ROWS })
+                })
+                .and_then(|v| u32::try_from(v).ok());
             // Upstream searches with raw `n_hvx` (so `n_hvx == 0` can bump to 1 and overrun
             // `vtcm_bytes` by up to `4 * row_vec`; golden lines 3283, 3343) and with `can_pipeline` requiring
             // `kv_len >= 192` while post-search `pipeline` turns on at `n_kv_blocks >= 3`
             // (`kv_len >= 129` at `bc == 64`), which overruns `vtcm_bytes` on `n_hvx >= 2`
             // (golden lines 6423, 6432, 6433, 6435). Kept here for golden parity; `queue.rs`
             // guards production dispatch so an over-budget HMX plan never reaches the DSP.
-            kp.vtcm_size = u32::try_from(fa_hmx_layout_total(&lp)?).ok()?;
-            kp.tail = FaKernelUnion::Hmx {
-                g_br: (g as usize * br).next_multiple_of(if w8a8 {
-                    FA_W8A8_ACT_ROWS
+            // If the post-search flip pushes total past `u32::MAX` (or `g_br` overflows `u32`),
+            // fall through cleanly to HVX without mutating `kp`.
+            if let (Some(hmx_vtcm), Some(g_br)) = (
+                fa_hmx_layout_total(&hmx_lp).and_then(|v| u32::try_from(v).ok()),
+                g_br_opt,
+            ) {
+                use std::f32::consts::LOG2_E;
+                kp.kernel_type = if w8a8 {
+                    FA_KERNEL_HMX_W8A8
                 } else {
-                    FA_TILE_ROWS
-                }) as u32,
-                div_g: fa_fastdiv(u64::from(g)),
-            };
-            mask_divs(&mut kp);
-            return Some(kp);
+                    FA_KERNEL_HMX_F16
+                };
+                // the HMX kernels work in the log2 domain: log2(e) goes into the scale, or into the
+                // soft cap when there is one
+                if op.logit_softcap == 0.0 {
+                    kp.scale = scale * LOG2_E;
+                    kp.logit_softcap = 0.0;
+                } else {
+                    kp.scale = scale;
+                    kp.logit_softcap = op.logit_softcap * LOG2_E;
+                }
+                kp.br = br_u16;
+                kp.bc = bc_u16;
+                kp.n_kv_blocks = n_kv_blocks;
+                kp.n_hvx = kp_n_hvx;
+                if mask_broadcast {
+                    kp.flags |= FA_FLAG_MASK_BCAST;
+                }
+                if pipeline {
+                    kp.flags |= FA_FLAG_PIPELINE;
+                }
+                kp.vtcm_size = hmx_vtcm;
+                kp.tail = FaKernelUnion::Hmx {
+                    g_br,
+                    div_g: fa_fastdiv(u64::from(g)),
+                };
+                mask_divs(&mut kp);
+                return Some(kp);
+            }
         }
     }
 
@@ -2465,6 +2500,10 @@ impl SortLayout {
                 )
             };
             let mut n_slots = 2;
+            if ne00_padded > 256 && n_hvx > 0 && build(1, 1).is_none_or(|b| b.total_bytes > budget)
+            {
+                return None;
+            }
             if build(1, n_slots).is_none_or(|b| b.total_bytes > budget) {
                 n_slots = 1;
             }
@@ -6581,5 +6620,122 @@ mod tests {
 
         let p_custom = build_elu_params(0.5);
         assert_eq!(p_custom[0], 0.5f32.to_bits() as i32);
+    }
+
+    #[test]
+    fn pr579_narrowing_and_overflow_guards() {
+        let mk = |dtype: HtpDataType, ne: [u32; 4], nb: [u32; 4]| CopyTensor {
+            dtype: dtype as u32,
+            ne,
+            nb,
+        };
+        // row_size_u64 must not truncate at 32 bits
+        assert_eq!(
+            crate::backend::hexagon::matmul_params::row_size_u64(HtpDataType::F32 as u32, 1 << 31),
+            8u64 << 30
+        );
+        // ssm_conv: avail / per_channel must clamp in u64 before narrowing to u32
+        if usize::BITS > 32 {
+            let sc_s = mk(HtpDataType::F32, [4, 512, 1, 1], [4, 16, 8192, 8192]);
+            let sc_w = mk(HtpDataType::F32, [1, 512, 1, 1], [4, 4, 2048, 2048]);
+            let sc_d = mk(HtpDataType::F32, [512, 4, 1, 1], [4, 2048, 8192, 8192]);
+            let sc_big =
+                build_ssm_conv_kernel_params(&sc_s, &sc_w, &sc_d, 1, 72 * (1 << 32) + 4_736)
+                    .expect("large vtcm clamps tile cleanly");
+            assert_eq!(sc_big[5], 128);
+        }
+        // HMX budget cap and post-search pipeline=true HVX fallback
+        #[cfg(target_pointer_width = "64")]
+        {
+            let fa_cap_host = FlashAttnHost {
+                n_threads: 1,
+                vtcm_bytes: 5usize << 30,
+                n_hmx: 1,
+                mdev_count: 1,
+                select: 2,
+                split: false,
+            };
+            let fa_cap_t = dense(HtpDataType::F16, [64, 32_768, 1, 1]);
+            let fa_cap_op = FlashAttnOp {
+                q: &fa_cap_t,
+                k: &fa_cap_t,
+                v: &fa_cap_t,
+                mask: None,
+                sinks: None,
+                dst: &fa_cap_t,
+                scale: 1.0,
+                max_bias: 0.0,
+                logit_softcap: 0.0,
+            };
+            let kp_cap = build_flash_attn_kernel_params(&fa_cap_host, &fa_cap_op)
+                .expect("HMX search caps budget to u32::MAX");
+            assert_eq!(kp_cap[0] & 0xff, FA_KERNEL_HMX_F16 as i32);
+
+            let fa_pipe_host = FlashAttnHost {
+                n_threads: 2,
+                vtcm_bytes: 5usize << 30,
+                n_hmx: 1,
+                mdev_count: 1,
+                select: 2,
+                split: false,
+            };
+            let fa_pipe_q = mk(
+                HtpDataType::F16,
+                [8192, 65_536, 4, 1],
+                [2, 16_384, 1 << 30, 0],
+            );
+            let fa_pipe_k = dense(HtpDataType::F16, [8192, 129, 1, 1]);
+            let fa_pipe_op = FlashAttnOp {
+                q: &fa_pipe_q,
+                k: &fa_pipe_k,
+                v: &fa_pipe_k,
+                mask: None,
+                sinks: None,
+                dst: &fa_pipe_q,
+                scale: 1.0,
+                max_bias: 0.0,
+                logit_softcap: 0.0,
+            };
+            let kp_pipe = build_flash_attn_kernel_params(&fa_pipe_host, &fa_pipe_op)
+                .expect("post-search HMX > u32::MAX falls back to HVX");
+            assert_eq!(kp_pipe[0] & 0xff, FA_KERNEL_HVX as i32);
+            assert_eq!((kp_pipe[0] >> 8) & 0xff, 0);
+        }
+        // HMX br/bc u16 cap and u128 cost overflow on normal 8 MiB VTCM
+        let hmx_lp = FaHmxLayout {
+            w8a8: false,
+            q_type: HtpDataType::F16 as u32,
+            g: 1,
+            dk: 64,
+            dv: 64,
+            br: 0,
+            bc: 0,
+            n_hvx: 1,
+            n_heads: 1,
+            pipeline: false,
+            has_mask: false,
+            mask_broadcast: false,
+            has_sinks: false,
+        };
+        let (br, bc) = fa_hmx_find_chunk_size(&hmx_lp, 65_536, 64, 60 << 20, 1)
+            .expect("60 MiB br tiling fits within u16");
+        assert!(br > 0 && br <= usize::from(u16::MAX) && bc > 0 && bc <= usize::from(u16::MAX));
+        let (br2, bc2) = fa_hmx_find_chunk_size(&hmx_lp, 64, 65_536, 128 << 20, 1)
+            .expect("128 MiB bc tiling fits within u16");
+        assert!(br2 > 0 && br2 <= usize::from(u16::MAX) && bc2 > 0 && bc2 <= usize::from(u16::MAX));
+        let fa_lp_cost = FaHmxLayout { g: 32, ..hmx_lp };
+        assert!(
+            fa_hmx_find_chunk_size(
+                &fa_lp_cost,
+                u32::MAX as usize,
+                u32::MAX as usize,
+                8 << 20,
+                1
+            )
+            .is_some()
+        );
+        // SortLayout: ne00_padded <= 256 must not bail early when shrinking n_hvx grows batch_rows
+        assert!(SortLayout::solve(256, 8, 256, 4, 8192, false).is_some());
+        assert!(SortLayout::solve(256, 8, 1, 4, 5120, true).is_some());
     }
 }
