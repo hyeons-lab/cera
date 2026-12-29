@@ -1,6 +1,7 @@
 // Case table for SSM_CONV through the real `htp_kparams_solve`. Line format:
 //   <src0 window> | <src1 taps> | <dst> | <session threads> <session vtcm bytes> => <words | unsupported>
-// The words are the 10 of `htp_ssm_conv_kernel_params`.
+// The words are the 13 of `htp_ssm_conv_kernel_params` (the last three, the fused L2 norm's
+// epsilon and scales, are 0 for the channel-major layout these cases solve).
 #include "common.h"
 
 namespace {

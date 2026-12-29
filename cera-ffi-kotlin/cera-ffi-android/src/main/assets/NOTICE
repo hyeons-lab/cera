@@ -11,7 +11,7 @@ mapping-reuse mask, and an uncapped high-power-saver power mode; in the cera rep
 
   Copyright (c) 2023-2026 The ggml authors
   License: MIT (full text below)
-  Source: https://github.com/ggml-org/llama.cpp at 87fc32a54,
+  Source: https://github.com/ggml-org/llama.cpp at 1c67757a4,
   ggml/src/ggml-hexagon/htp/
 
 --------------------------------------------------------------------------------
