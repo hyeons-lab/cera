@@ -178,6 +178,161 @@ fn verify_rewind_reaches_into_every_chunk() {
     check_rewinds(&[3], MAX_ALL_LOGITS_TOKENS + 1);
 }
 
+/// Multi-chunk `forward_prefill_logits_all` supports `try_truncate_kv` into chunk 1, chunk 0,
+/// the `kept == 0` boundary (`START`), and full reset (`0`).
+#[test]
+fn multi_chunk_verify_try_truncate_kv_hits_every_boundary() {
+    let model = build(|p| vec![p.conv(), p.attention(fx::Extras::default())]);
+    let rows = MAX_ALL_LOGITS_TOKENS + 5;
+    for target in [START + MAX_ALL_LOGITS_TOKENS + 2, START + 3, START, 0] {
+        let mut state = state_at(&model, START);
+        model.forward_prefill_logits_all(&tokens(rows), START, &mut state);
+        assert!(model.take_decode_error().is_none(), "target={target}");
+        assert_eq!(state.seq_len, START + rows, "target={target}");
+        model
+            .try_truncate_kv(&mut state, target)
+            .unwrap_or_else(|e| panic!("target={target}: {e:?}"));
+        assert_eq!(state.seq_len, target);
+        assert_eq!(model.current_seq_len.load(Ordering::SeqCst), target);
+        assert!(!model.state_torn.load(Ordering::SeqCst));
+    }
+}
+
+/// A pre-dispatch failure on a subsequent verify chunk 0 (even when `prepare_conv_rewind` did
+/// not replace the buffer, or when `try_forward_prefill_logits_all` is invoked directly with an
+/// oversized `Some(0)` chunk) leaves the previous verify pass's kept windows intact.
+#[test]
+fn pre_dispatch_chunk0_failure_preserves_prior_windows() {
+    let model = build(|p| vec![p.conv(), p.attention(fx::Extras::default())]);
+    let mut state = state_at(&model, START);
+    model.forward_prefill_logits_all(&tokens(4), START, &mut state);
+    assert!(model.take_decode_error().is_none());
+    let prev_stride = model.conv_rewind.lock().unwrap().stride;
+    let prev_buf_size = model
+        .conv_rewind
+        .lock()
+        .unwrap()
+        .buf
+        .as_ref()
+        .unwrap()
+        .size();
+
+    // Pick a row count larger than what fits in `prev_buf_size` for chunk 0.
+    let err = model
+        .try_forward_prefill_logits_all(
+            &tokens(MAX_ALL_LOGITS_TOKENS),
+            START + 4,
+            &mut state,
+            Some(0),
+        )
+        .expect_err("oversized chunk 0 must fail before dispatch");
+    assert!(err.to_string().contains("no prepared conv window"), "{err}");
+    assert_eq!(model.conv_rewind.lock().unwrap().stride, prev_stride);
+    assert!(
+        model.check_kv_rewind(&state, START + 2).is_ok(),
+        "prior verify windows must remain intact (buf={prev_buf_size})"
+    );
+}
+
+/// Refusing `Some(0)` at `start_pos == 0` must not zero recurrent conv slabs before returning.
+#[test]
+fn refused_chunk0_at_start_pos_zero_keeps_conv_state() {
+    let model = build(|p| vec![p.conv(), p.attention(fx::Extras::default())]);
+    let conv = convs(&model)[0];
+    let sentinel = vec![1.25f32; HS * (conv.d_conv - 1)];
+    slab(&model, &conv).copy_from_slice(&sentinel);
+    let mut state = state_at(&model, 0);
+    let err = model
+        .try_forward_prefill_logits_all(&tokens(4), 0, &mut state, Some(0))
+        .expect_err("unprepared chunk 0 at start_pos=0 must fail");
+    assert!(err.to_string().contains("no prepared conv window"), "{err}");
+    assert_eq!(
+        slab(&model, &conv).to_vec(),
+        sentinel,
+        "refused chunk 0 at start_pos=0 must not zero conv state"
+    );
+}
+
+/// A pre-dispatch failure inside `run_res` on a `Some(0)` chunk that fits in `rewind.buf`
+/// restores both `rewind.chunks` and `rewind.stride`; a failure after dispatch clears them.
+#[test]
+fn chunk0_run_res_failure_restores_before_dispatch_and_clears_after() {
+    struct FailReadGuard(bool);
+    impl Drop for FailReadGuard {
+        fn drop(&mut self) {
+            fake::with(|s| s.fail_read = self.0);
+        }
+    }
+
+    let model = build(|p| vec![p.conv(), p.attention(fx::Extras::default())]);
+    let mut state = state_at(&model, START);
+    // Size `rewind.buf` for 32 rows, then run a 2-row verify so a 20-row retry fits in the
+    // existing buffer with a strictly different stride.
+    model.forward_prefill_logits_all(&tokens(32), START, &mut state);
+    assert!(model.take_decode_error().is_none());
+    let (_, slots) = model.conv_window_shape();
+    let stride_2 = ConvRewind::stride_for(HS, slots, 2);
+    let stride_20 = ConvRewind::stride_for(HS, slots, 20);
+    assert_ne!(
+        stride_2, stride_20,
+        "test requires distinct strides to verify rollback restores stride"
+    );
+    let prev_buf_size = model
+        .conv_rewind
+        .lock()
+        .unwrap()
+        .buf
+        .as_ref()
+        .unwrap()
+        .size();
+    {
+        let _fail = FailMmapGuard::set(true);
+        model.forward_prefill_logits_all(&tokens(2), START + 32, &mut state);
+    }
+    assert!(model.take_decode_error().is_none());
+    let prev_stride = model.conv_rewind.lock().unwrap().stride;
+    assert_eq!(prev_stride, stride_2);
+    assert!(prev_buf_size >= ConvRewind::stride_for(HS, slots, 20));
+
+    let attempts = || model.lock_device().queue_session().dispatch_attempts();
+    let seq_before = attempts();
+    model
+        .lock_device()
+        .queue_session_mut()
+        .set_staging_capacity_for_test(Some(64));
+    let err = model
+        .try_forward_prefill_logits_all(&tokens(20), START + 34, &mut state, Some(0))
+        .expect_err("tiny staging must fail inside run_res before dispatch");
+    model
+        .lock_device()
+        .queue_session_mut()
+        .set_staging_capacity_for_test(None);
+    assert!(err.to_string().contains("exceeds staging buffer"), "{err}");
+    assert_eq!(attempts(), seq_before, "failure must occur pre-dispatch");
+    assert_eq!(
+        model.conv_rewind.lock().unwrap().stride,
+        prev_stride,
+        "pre-dispatch rollback must restore prior stride"
+    );
+    assert!(
+        model.check_kv_rewind(&state, START + 33).is_ok(),
+        "pre-dispatch rollback must restore prior chunks"
+    );
+
+    let prev_fail_read = fake::with(|s| std::mem::replace(&mut s.fail_read, true));
+    let _fail_read = FailReadGuard(prev_fail_read);
+    let err = model
+        .try_forward_prefill_logits_all(&tokens(2), START + 34, &mut state, Some(0))
+        .expect_err("fail_read must fail after dispatch");
+    drop(_fail_read);
+    assert!(attempts() > seq_before, "failure must occur post-dispatch");
+    assert!(
+        model.conv_rewind.lock().unwrap().chunks.is_empty(),
+        "post-dispatch failure must clear kept windows (err={err})"
+    );
+    assert!(model.check_kv_rewind(&state, START + 33).is_err());
+}
+
 /// The windows describe the conv state only until the next batch: a rewind below
 /// them, or after any other forward, is refused (and the infallible rewind marks
 /// the state torn and records the fault instead of decoding from a stale state).

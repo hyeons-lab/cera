@@ -502,6 +502,19 @@ impl HexagonKnobs {
                 v == "0" || v.eq_ignore_ascii_case("false")
             })
         };
+        let (batch_tensors, encoder_batch_tensors) = match get("CERA_HEXAGON_BATCH_TENSORS") {
+            None => (None, EncoderTensorCap::SmallM),
+            Some(raw) => match raw.trim().parse::<usize>() {
+                Ok(0) => (None, EncoderTensorCap::Fixed(None)),
+                Ok(n) => (Some(n), EncoderTensorCap::Fixed(Some(n))),
+                Err(_) => {
+                    hexagon_warn!(
+                        "CERA_HEXAGON_BATCH_TENSORS={raw:?} is not an unsigned integer; keeping the default"
+                    );
+                    (None, EncoderTensorCap::SmallM)
+                }
+            },
+        };
         Self {
             cpu_rope: opt_in("CERA_HEXAGON_CPU_ROPE"),
             debug_barriers: opt_in("CERA_HEXAGON_BARRIERS"),
@@ -521,27 +534,8 @@ impl HexagonKnobs {
             decode_ops: get("CERA_HEXAGON_DECODE_OPS")
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .filter(|&v| v > 0),
-            batch_tensors: match get("CERA_HEXAGON_BATCH_TENSORS") {
-                None => None,
-                Some(raw) => match raw.trim().parse::<usize>() {
-                    Ok(0) => None,
-                    Ok(n) => Some(n),
-                    Err(_) => {
-                        hexagon_warn!(
-                            "CERA_HEXAGON_BATCH_TENSORS={raw:?} is not an unsigned integer; keeping the default"
-                        );
-                        None
-                    }
-                },
-            },
-            encoder_batch_tensors: match get("CERA_HEXAGON_BATCH_TENSORS") {
-                None => EncoderTensorCap::SmallM,
-                Some(raw) => match raw.trim().parse::<usize>() {
-                    Ok(0) => EncoderTensorCap::Fixed(None),
-                    Ok(n) => EncoderTensorCap::Fixed(Some(n)),
-                    Err(_) => EncoderTensorCap::SmallM,
-                },
-            },
+            batch_tensors,
+            encoder_batch_tensors,
         }
     }
 
@@ -1744,6 +1738,9 @@ impl HexagonLfmModel {
                     if let Some(old) = rewind.buf.replace(buf) {
                         session.release_dsp_reference(&old);
                     }
+                    // The old buffer was replaced, so prior windows are gone.
+                    rewind.chunks.clear();
+                    rewind.stride = stride;
                 }
                 // Giving memory back is optional: the buffer kept holds this call's windows.
                 Err(e) if !too_small => hexagon_warn!(
@@ -1760,8 +1757,6 @@ impl HexagonLfmModel {
                 }
             }
         }
-        rewind.chunks.clear();
-        rewind.stride = stride;
         Ok(())
     }
 
@@ -2091,6 +2086,17 @@ impl HexagonLfmModel {
                     .to_string(),
             ));
         }
+        // An encoder trunk (a decision or d1 model, or a bidirectional `lfm2` declaring
+        // `lfm2.pooling_type`) may run its encoder F16 matmuls on the HMX from the file's own
+        // bytes; generative models include single-token decode (no HMX F16 kernel), so F16
+        // weights are requantized to Q8_0 at load time. Refuse config-level blockers before
+        // allocating rpcmem buffers or repacking weights so `Auto` falls back cheaply.
+        let encoder_trunk = config.architecture == "lfm2" && crate::model::is_encoder_trunk(&gguf);
+        if encoder_trunk && let Some(why) = encoder::encoder_config_blocker(&config) {
+            return Err(CeraError::Backend(format!(
+                "the Hexagon encoder pass cannot run this encoder trunk ({why})"
+            )));
+        }
         let hidden_size = config.hidden_size;
         let intermediate_size = config.intermediate_size;
         let n_heads = config.n_heads;
@@ -2221,11 +2227,6 @@ impl HexagonLfmModel {
         if paged && !paging.allow_paged {
             return Err(paging_refused(gguf_bytes, kv_bytes, &paging));
         }
-        // An encoder trunk (a decision or d1 model, or a bidirectional `lfm2` declaring
-        // `lfm2.pooling_type`) may run its encoder F16 matmuls on the HMX from the file's own
-        // bytes; generative models include single-token decode (no HMX F16 kernel), so F16
-        // weights are requantized to Q8_0 at load time.
-        let encoder_trunk = config.architecture == "lfm2" && crate::model::is_encoder_trunk(&gguf);
         let f16_policy = if encoder_trunk {
             let threads = device.queue_session_mut().dsp_threads();
             decision_f16_policy(
@@ -3142,9 +3143,6 @@ impl HexagonLfmModel {
 
         let mut device = self.lock_device();
         self.ensure_state_intact(&device)?;
-        if start_pos == 0 {
-            self.zero_recurrent_layers();
-        }
 
         let so = self.scratch_offsets;
         let scratch = &self.scratch_buf;
@@ -3153,14 +3151,37 @@ impl HexagonLfmModel {
         // forward, the shared scratch otherwise.
         let mut rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
         let (n_conv, slots) = self.conv_window_shape();
+        let mut prev_rewind = None;
         let kept_windows = match window_chunk {
+            Some(0) => {
+                let chunk0_stride = ConvRewind::stride_for(hs, slots, m);
+                let fits = rewind.buf.as_ref().is_some_and(|b| {
+                    n_conv
+                        .checked_mul(chunk0_stride)
+                        .is_some_and(|need| need <= b.size())
+                });
+                if !fits {
+                    return Err(CeraError::Backend(format!(
+                        "verify chunk 0 of {m} rows has no prepared conv window \
+                         ({} kept)",
+                        rewind.chunks.len()
+                    )));
+                }
+                prev_rewind = Some((std::mem::take(&mut rewind.chunks), rewind.stride));
+                rewind.stride = chunk0_stride;
+                Some(0)
+            }
             Some(chunk) => {
                 let fits = rewind.buf.as_ref().is_some_and(|b| {
-                    rewind.window_offset(n_conv, chunk + 1, 0) <= b.size()
+                    chunk
+                        .checked_add(1)
+                        .and_then(|c| c.checked_mul(n_conv))
+                        .and_then(|w| w.checked_mul(rewind.stride))
+                        .is_some_and(|end| end <= b.size())
                         && ConvRewind::stride_for(hs, slots, m) <= rewind.stride
                 });
                 if chunk != rewind.chunks.len()
-                    || (chunk > 0 && rewind.seq != device.queue_session().dispatch_attempts())
+                    || rewind.seq != device.queue_session().dispatch_attempts()
                     || !fits
                 {
                     let kept = rewind.chunks.len();
@@ -3177,6 +3198,9 @@ impl HexagonLfmModel {
                 None
             }
         };
+        if start_pos == 0 {
+            self.zero_recurrent_slabs();
+        }
 
         // Ingest token embeddings or raw float embeddings, positions, and causal mask.
         unsafe {
@@ -3361,7 +3385,14 @@ impl HexagonLfmModel {
             session.drop_pending_batch();
             self.mark_state_torn_if_dispatched(session, dispatches_before);
             // The windows kept before this chunk stay usable when none of it reached the DSP.
-            if kept_windows.is_none() || session.dispatch_attempts() != dispatches_before {
+            if session.dispatch_attempts() == dispatches_before {
+                if let Some((chunks, stride)) = prev_rewind {
+                    rewind.chunks = chunks;
+                    rewind.stride = stride;
+                } else if kept_windows.is_none() {
+                    rewind.chunks.clear();
+                }
+            } else {
                 rewind.chunks.clear();
             }
             return Err(e);
@@ -3633,13 +3664,13 @@ impl HexagonLfmModel {
                 }
                 // The power hint reports the previous step's wall time while the DSP runs this
                 // one: on the critical path the report cost about 70 us a token (a v85 phone).
-                let mut adpf = self.adpf.lock_or_recover();
                 let prev_ns = self.adpf_pending_ns.swap(0, Ordering::Relaxed);
                 let mut report_prev = || {
-                    if prev_ns > 0
-                        && let Some(hint) = adpf.as_mut()
-                    {
-                        hint.report(prev_ns);
+                    if prev_ns > 0 {
+                        let mut adpf = self.adpf.lock_or_recover();
+                        if let Some(hint) = adpf.as_mut() {
+                            hint.report(prev_ns);
+                        }
                     }
                 };
                 let r_fl = session.flush_staged_resident_then(
@@ -3648,7 +3679,6 @@ impl HexagonLfmModel {
                     &tpl.patch_ranges,
                     &mut report_prev,
                 );
-                drop(adpf);
                 if let Err(e) = r_fl {
                     // The pre-dispatch exits of a replay are the staging size
                     // check (unreachable with fixture-sized batches) and the
@@ -4675,13 +4705,19 @@ impl HexagonLfmModel {
     /// Does not quiesce: the callers have just passed `ensure_state_intact`, so no timed-out batch
     /// can still be writing (the full reset, `reset_recurrent_state`, quiesces for that case).
     fn zero_recurrent_layers(&self) {
+        self.drop_conv_windows();
+        self.zero_recurrent_slabs();
+    }
+
+    /// Clear `encoder_resident` and zero every conv and DeltaNet state slab without locking
+    /// `conv_rewind` (callers that already hold the `conv_rewind` lock call this directly).
+    fn zero_recurrent_slabs(&self) {
         // The conv slabs hold the resident encoder prefix's left neighbour: zeroing them makes
         // that resident copy stale, as in `reset_recurrent_state`.
         *self
             .encoder_resident
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        self.drop_conv_windows();
         let zero = |offset: usize, len: usize| unsafe {
             std::ptr::write_bytes(self.kv_state_buf.as_mut_ptr().add(offset), 0, len);
             self.kv_state_buf.flush_cpu_cache(offset, len);

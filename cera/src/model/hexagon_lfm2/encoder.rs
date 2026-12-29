@@ -761,19 +761,37 @@ pub(super) struct EncoderOutput {
     pub prefix: Option<HexagonEncoderPrefix>,
 }
 
+/// Config-level reasons a model cannot run the bidirectional encoder pass, or `None` when the
+/// config passes. Checked before allocating rpcmem buffers or repacking weights in
+/// `from_gguf_on_with` so unsupported encoder trunks fail fast.
+pub(super) fn encoder_config_blocker(config: &ModelConfig) -> Option<&'static str> {
+    if config.is_causal {
+        return Some("the model is causal");
+    }
+    if config.architecture == "lfm3" {
+        return Some("lfm3 uses causal short-conv and per-head gated attention");
+    }
+    if config.conv_kernel_size.unwrap_or(3) != 3 {
+        return Some("the symmetric conv kernel has 3 taps");
+    }
+    if config.block_types.contains(&BlockType::DeltaNet)
+        || config
+            .moe
+            .as_ref()
+            .is_some_and(|m| m.is_moe_layer.iter().any(|&b| b))
+    {
+        return Some("DeltaNet and routed-expert layers have no bidirectional pass");
+    }
+    None
+}
+
 impl HexagonLfmModel {
     /// Why this model cannot run the bidirectional pass, or `None` when it can.
     /// The pass is the decision model's trunk: a non-causal LFM2 with dense FFNs
     /// and none of the dense-path extras the shared emitters also serve.
     pub(super) fn encoder_blocker(&self) -> Option<&'static str> {
-        if self.config.is_causal {
-            return Some("the model is causal");
-        }
-        if self.config.architecture == "lfm3" {
-            return Some("lfm3 uses causal short-conv and per-head gated attention");
-        }
-        if self.config.conv_kernel_size.unwrap_or(3) != 3 {
-            return Some("the symmetric conv kernel has 3 taps");
+        if let Some(why) = encoder_config_blocker(&self.config) {
+            return Some(why);
         }
         if self.has_deltanet || self.has_moe {
             return Some("DeltaNet and routed-expert layers have no bidirectional pass");
@@ -1255,8 +1273,17 @@ impl HexagonLfmModel {
         let save_state = capture == Capture::Prefix;
         let run_res = (|| -> Result<(), CeraError> {
             let session = &mut *session;
+            let flush_if_half_full = |session: &mut HexagonQueueSession,
+                                      layer_idx: usize|
+             -> Result<(), CeraError> {
+                if session.pending_bytes() > session.staging_capacity() / 2 {
+                    session.flush_capped().map_err(|e| {
+                        CeraError::Backend(format!("encoder layer {layer_idx} flush failed: {e}"))
+                    })?;
+                }
+                Ok(())
+            };
             for (layer_idx, layer) in self.layers.iter().enumerate() {
-                let layer_start = session.pending_bytes();
                 let (cur_act, next_act, cur_normed) = self.layer_buffers(layer_idx);
                 let res_at = |c: &LongChunk| lay.res + c.first * row;
                 // The chunk's residual rows into the scratch activation.
@@ -1296,6 +1323,7 @@ impl HexagonLfmModel {
                                 attn.q_dim,
                                 c.rows,
                             )?;
+                            flush_if_half_full(session, layer_idx)?;
                         }
                         // Sweep 2: attention over every slot .. FFN.
                         for c in &chunks {
@@ -1328,12 +1356,14 @@ impl HexagonLfmModel {
                                 hs,
                                 c.rows,
                             )?;
+                            flush_if_half_full(session, layer_idx)?;
                         }
                     }
                     HexagonLayer::Conv(conv) => {
                         for c in &chunks {
                             load(session, c)?;
                             self.emit_conv_long_front(session, conv, cur_act, cur_normed, c, &lb)?;
+                            flush_if_half_full(session, layer_idx)?;
                         }
                         for c in &chunks {
                             load(session, c)?;
@@ -1350,6 +1380,7 @@ impl HexagonLfmModel {
                                 hs,
                                 c.rows,
                             )?;
+                            flush_if_half_full(session, layer_idx)?;
                         }
                     }
                     HexagonLayer::DeltaNet(_) => {
@@ -1359,21 +1390,14 @@ impl HexagonLfmModel {
                     }
                 }
                 // Without a tensor cap every chunk of every layer would sit in one batch, past
-                // the staging buffer on a deep model and a long input: flush once it is half
-                // full, as the routed-expert loop does, at a layer boundary (where the debug
-                // barrier flushes, so no tensor index is reused across it). That bounds a batch only
-                // while one layer of every chunk fits in half the buffer, about 10 KB per chunk
-                // against 2 MiB for at most 32 chunks today; a smaller chunk or buffer must flush
-                // inside the layer instead.
-                debug_assert!(
-                    session.pending_bytes().saturating_sub(layer_start)
-                        <= session.staging_capacity() / 2,
-                    "one encoder layer of {} chunks queues more than half the staging buffer",
-                    chunks.len()
-                );
+                // the staging buffer on a deep model and a long input: long layers also flush
+                // mid-layer between chunks once staging is half full (each chunk loads its input
+                // from `long_buf` and stores its outputs back before the next chunk runs; this
+                // assumes each single chunk's descriptors fit in `staging_capacity() / 2`), and
+                // we flush again at layer boundaries when needed.
                 // A conv layer's state Cpy reads the shared window row with strided scalar loads;
                 // the next conv layer rewrites it at the same address (see `ScratchOffsets::conv_stage`).
-                if matches!(layer, HexagonLayer::Conv(_))
+                if (matches!(layer, HexagonLayer::Conv(_)) && session.pending_bytes() > 0)
                     || session.pending_bytes() > session.staging_capacity() / 2
                 {
                     session.flush_capped().map_err(|e| {
