@@ -65,13 +65,21 @@ fn vit_hmx(session: &HexagonQueueSession) -> Option<dispatch::HmxMm> {
 /// Whether `n_tokens` rows fit the fused Q/K/V kernel's VTCM layout. That
 /// kernel cannot chunk its activation rows, so past this the three projections
 /// run on their own, each chunking itself.
-fn qkv_fits_fused(dtype: HtpDataType, cols: usize, n_tokens: usize, threads: u32) -> bool {
+fn qkv_fits_fused(
+    dtype: HtpDataType,
+    cols: usize,
+    rows: usize,
+    n_tokens: usize,
+    threads: u32,
+    vtcm_budget: usize,
+) -> bool {
     n_tokens
         <= crate::backend::hexagon::mm_hvx_fused_nx_max_rows(
             dtype,
             cols,
+            rows,
             threads,
-            dispatch::VTCM_BUDGET,
+            vtcm_budget,
         )
 }
 
@@ -921,8 +929,16 @@ impl HexagonVisionEncoder {
         // The fused kernel cannot chunk its activation rows, so past what its
         // VTCM layout holds the three projections run on their own (each
         // chunks itself): a few hundred tokens of a large image.
+        let vtcm_budget = session.dsp_vtcm_bytes();
         let fits_fused = fused_quant.is_some_and(|(fused_dtype, _, _)| {
-            qkv_fits_fused(fused_dtype, q_w.cols, n_tokens, session.dsp_threads())
+            qkv_fits_fused(
+                fused_dtype,
+                q_w.cols,
+                q_w.rows,
+                n_tokens,
+                session.dsp_threads(),
+                vtcm_budget,
+            )
         });
         // The HMX matmul beats the fused HVX kernel once there are rows to feed it.
         let hmx_matmul = vit_hmx(session).is_some()
@@ -956,7 +972,7 @@ impl HexagonVisionEncoder {
                     3,
                     n_tokens,
                     session.dsp_threads(),
-                    dispatch::VTCM_BUDGET,
+                    vtcm_budget,
                     false,
                 )
                 .map(|kparams| (quant, kparams))
@@ -1925,12 +1941,23 @@ mod tests {
             let max = crate::backend::hexagon::mm_hvx_fused_nx_max_rows(
                 dtype,
                 cols,
+                cols,
                 6,
                 dispatch::VTCM_BUDGET,
             );
             assert!(max > 1, "{dtype:?} {cols}");
-            assert!(qkv_fits_fused(dtype, cols, max, 6), "at the limit");
-            assert!(!qkv_fits_fused(dtype, cols, max + 1, 6), "one past it");
+            assert!(
+                qkv_fits_fused(dtype, cols, cols, max, 6, dispatch::VTCM_BUDGET),
+                "at the limit"
+            );
+            assert!(
+                !qkv_fits_fused(dtype, cols, cols, max + 1, 6, dispatch::VTCM_BUDGET),
+                "one past it"
+            );
+            assert!(
+                !qkv_fits_fused(dtype, cols, cols, max, 6, dispatch::VTCM_BUDGET / 2),
+                "smaller session VTCM rejects the 8 MiB limit"
+            );
         }
     }
 

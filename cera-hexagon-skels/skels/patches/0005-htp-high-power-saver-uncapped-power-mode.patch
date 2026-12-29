@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
-index 40ae198a1..1a744a6fc 100644
+index d4b5fb535..95481469d 100644
 --- a/ggml/src/ggml-hexagon/htp/htp-ops.h
 +++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
-@@ -222,6 +222,10 @@ enum htp_power_mode {
+@@ -249,6 +249,10 @@ enum htp_power_mode {
      HTP_POWER_MODE_HIGH_PERFORMANCE           = 5,
      HTP_POWER_MODE_SUSTAINED_HIGH_PERFORMANCE = 6,
      HTP_POWER_MODE_BURST                      = 7,
@@ -14,10 +14,10 @@ index 40ae198a1..1a744a6fc 100644
      HTP_POWER_MODE_COUNT
  };
 diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
-index b9f36f66f..199ce274a 100644
+index 6568cfecb..05f3c9382 100644
 --- a/ggml/src/ggml-hexagon/htp/main.c
 +++ b/ggml/src/ggml-hexagon/htp/main.c
-@@ -443,6 +443,20 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
+@@ -440,6 +440,20 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
          .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_MAX,
          .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
      },
@@ -38,3 +38,14 @@ index b9f36f66f..199ce274a 100644
  };
  
  #undef HTP_POWER_PROFILE_ENTRY
+@@ -618,7 +632,9 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+ 
+ #if (__HEXAGON_ARCH__ >= 79)
+         HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
+-        if (power_mode >= HTP_POWER_MODE_HIGH_PERFORMANCE) {
++        // the DDR performance vote belongs to the high-performance modes only; a mode numbered
++        // after BURST (the uncapped saver) is not one of them
++        if (power_mode >= HTP_POWER_MODE_HIGH_PERFORMANCE && power_mode <= HTP_POWER_MODE_BURST) {
+             HAP_set_ddr_perf_mode(&request, 1);
+         }
+ #endif

@@ -1,5 +1,6 @@
 // Case grid for htp_mm_hmx_compute_chunks (matmul-ops.h), the HMX (M, N) chunk search; one line per
 // case: <vtcm> <overhead> <per_n> <per_m> <per_mn> <m> <n> <m_block_cost> <n_block_cost> => <rc> <mc> <nc> <total>
+// (the M alignment is one HMX tile of rows, 32, as the batched solver passes it)
 #include "common.h"
 
 int main() {
@@ -17,7 +18,7 @@ int main() {
     for (size_t pmn : per_mns) for (size_t m : ms) for (size_t nn : ns) for (auto & c : costs) {
         if (ov != overheads[0] && (pm != per_ms[0] || m == 96)) continue;  // the pipelined overhead on a thinner grid
         size_t mc = 0, nc = 0, total = 0;
-        const int rc = htp_mm_hmx_compute_chunks(vt, ov, pn, pm, pmn, m, nn, c[0], c[1], &mc, &nc, &total);
+        const int rc = htp_mm_hmx_compute_chunks(vt, ov, pn, pm, pmn, m, nn, HTP_MM_HMX_TILE_N_ROWS, c[0], c[1], &mc, &nc, &total);
         printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu => %d %zu %zu %zu\n", vt, ov, pn, pm, pmn, m, nn, c[0], c[1], rc,
                rc == 0 ? mc : 0, rc == 0 ? nc : 0, rc == 0 ? total : 0);
         n++;
@@ -29,7 +30,7 @@ int main() {
                               { 8u << 20, 8448, 1u << 30, 1024, 2, 64, 1024, 1, 1 } };
     for (auto & b : bad) {
         size_t mc = 0, nc = 0, total = 0;
-        const int rc = htp_mm_hmx_compute_chunks(b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], &mc, &nc, &total);
+        const int rc = htp_mm_hmx_compute_chunks(b[0], b[1], b[2], b[3], b[4], b[5], b[6], HTP_MM_HMX_TILE_N_ROWS, b[7], b[8], &mc, &nc, &total);
         printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu => %d %zu %zu %zu\n", b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], rc,
                rc == 0 ? mc : 0, rc == 0 ? nc : 0, rc == 0 ? total : 0);
         n++;

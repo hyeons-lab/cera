@@ -327,13 +327,14 @@ pub struct HexagonQueueSession {
     /// gets its own region, so the DSP can still be reading one while the host writes
     /// the next.
     stage_cursor: usize,
-    /// DSP worker threads from `htp_iface_hwinfo` (llama's `sess->n_threads`).
-    /// kparams thread counts derive from this; the default is llama's
-    /// hwinfo-failure fallback until `HexagonDevice` overwrites it.
+    /// HVX worker count from `htp_iface_hwinfo` (llama's `sess->n_hvx`).
+    /// kparams worker counts derive from this; the default is `HW_INFO_FALLBACK.n_hvx`
+    /// until `HexagonDevice` overwrites it.
     dsp_threads: u32,
     /// HMX units reported by `htp_iface_hwinfo` (0 until the device probe records them).
     dsp_hmx: u32,
-    /// VTCM bytes reported by `htp_iface_hwinfo`.
+    /// Usable post-guard VTCM bytes derived from `htp_iface_hwinfo`
+    /// (`htp_vtcm_usable_size`), defaulting to [`super::dispatch::VTCM_BUDGET`].
     dsp_vtcm_bytes: usize,
     resident_staged_id: Option<u64>,
     /// Sleep in the kernel for each batch response instead of polling for it,
@@ -405,9 +406,9 @@ impl HexagonQueueSession {
             pipelined: false,
             inflight: VecDeque::new(),
             stage_cursor: 0,
-            dsp_threads: 8,
+            dsp_threads: super::device::HW_INFO_FALLBACK.n_hvx,
             dsp_hmx: 0,
-            dsp_vtcm_bytes: 8 * 1024 * 1024,
+            dsp_vtcm_bytes: super::dispatch::VTCM_BUDGET,
             resident_staged_id: None,
             blocking_wait: false,
             nap_us: 0,
@@ -418,7 +419,7 @@ impl HexagonQueueSession {
         })
     }
 
-    /// DSP worker threads for kparams (from `htp_iface_hwinfo`).
+    /// HVX worker count for kparams (derived from `htp_iface_hwinfo`).
     pub fn dsp_threads(&self) -> u32 {
         self.dsp_threads.max(1)
     }
@@ -428,12 +429,12 @@ impl HexagonQueueSession {
         self.dsp_hmx
     }
 
-    /// VTCM bytes on the DSP, the budget an op's kernel params are sized against.
+    /// Usable post-guard VTCM bytes on the DSP, the budget an op's kernel params are sized against.
     pub fn dsp_vtcm_bytes(&self) -> usize {
         self.dsp_vtcm_bytes
     }
 
-    /// Record the `htp_iface_hwinfo` HMX count and VTCM size (0 keeps the defaults).
+    /// Record the capped HMX count and usable post-guard VTCM size (0 keeps the default VTCM budget).
     pub fn set_dsp_hw(&mut self, n_hmx: u32, vtcm_bytes: usize) {
         self.dsp_hmx = n_hmx;
         if vtcm_bytes > 0 {
@@ -441,7 +442,7 @@ impl HexagonQueueSession {
         }
     }
 
-    /// Record the `htp_iface_hwinfo` thread count (0 keeps the default).
+    /// Record the HVX worker count for kparams (0 keeps the default).
     pub fn set_dsp_threads(&mut self, n: u32) {
         if n > 0 {
             self.dsp_threads = n;
@@ -1828,21 +1829,28 @@ where
                 host = host.hvx_only();
             }
             let f = |i: usize| f32::from_bits(params[i] as u32);
-            kernel_params = build_flash_attn_kernel_params(
-                &host,
-                &FlashAttnOp {
-                    q: &q,
-                    k: &k,
-                    v: &v,
-                    mask: mask.as_ref(),
-                    sinks: sinks.as_ref(),
-                    dst: &d,
-                    scale: f(0),
-                    max_bias: f(1),
-                    logit_softcap: f(2),
-                },
-            )
-            .ok_or_else(|| {
+            let fa_op = FlashAttnOp {
+                q: &q,
+                k: &k,
+                v: &v,
+                mask: mask.as_ref(),
+                sinks: sinks.as_ref(),
+                dst: &d,
+                scale: f(0),
+                max_bias: f(1),
+                logit_softcap: f(2),
+            };
+            // Upstream's HMX solver can overrun `vtcm_bytes` after enabling pipelining for
+            // `n_kv_blocks >= 3` with `kv_len < 192` (or bumping `n_hvx` 0 to 1); never dispatch
+            // an over-budget HMX layout to the DSP, falling back to HVX instead.
+            let solved = build_flash_attn_kernel_params(&host, &fa_op).and_then(|kp| {
+                if (kp[7] as u32 as usize) > vtcm_bytes {
+                    build_flash_attn_kernel_params(&host.hvx_only(), &fa_op)
+                } else {
+                    Some(kp)
+                }
+            });
+            kernel_params = solved.ok_or_else(|| {
                 CeraError::Backend(format!(
                     "enqueue_op FlashAttnExt: the HTP flash-attention kernels do not handle q {q:?}, \
                      k {k:?}, v {v:?}, mask {mask:?}, sinks {sinks:?} -> {d:?} within {vtcm_bytes} \
@@ -1916,7 +1924,7 @@ where
                     dsp_threads,
                     vtcm_bytes,
                 ),
-                _ => p::build_sum_rows_kernel_params(opcode, &first, &out, dsp_threads),
+                _ => p::build_sum_rows_kernel_params(opcode, &first, &out, dsp_threads, vtcm_bytes),
             };
             kernel_params = derived.ok_or_else(|| {
                 let operands: Vec<&T> = src
@@ -2550,7 +2558,7 @@ mod tests {
         q.enqueue_op(HtpOpCode::FlashAttnExt as u32, &src, &[dt], capped, [0; 32])
             .unwrap();
         assert_eq!(
-            q.ops[2].kernel_params[5],
+            q.ops[2].kernel_params[6],
             (50.0f32 * std::f32::consts::LOG2_E).to_bits() as i32
         );
 
@@ -2598,7 +2606,7 @@ mod tests {
         let no_mask = build_flash_attn_kernel_params(&host, &flash_op(None, None)).unwrap();
         assert_eq!(q.ops[4].kernel_params, no_mask);
         assert_eq!(q.ops[4].kernel_params[0] & 0xff, 2);
-        assert_eq!(q.ops[4].kernel_params[10..12], [0, 0]);
+        assert_eq!(q.ops[4].kernel_params[11..13], [0, 0]);
         assert_ne!(q.ops[4].kernel_params, q.ops[0].kernel_params);
 
         // the attention sinks (a fifth source) reach the solver
@@ -2780,7 +2788,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(q.ops[2].kernel_params, want);
-        assert_eq!(f32::from_bits(want[7] as u32), 0.25);
+        assert_eq!(f32::from_bits(want[5] as u32), 0.25); // scale
 
         // Argmax over a vocabulary row, and Argsort descending over expert scores.
         let logits = q
@@ -2811,7 +2819,8 @@ mod tests {
                 HtpOpCode::Argmax as u32,
                 &view(&q, logits),
                 &view(&q, tok),
-                threads
+                threads,
+                vtcm
             )
             .unwrap()
         );
@@ -2897,7 +2906,9 @@ mod tests {
             assert_pending_empty(&q, "refused op");
         };
         refuse(HtpOpCode::Softmax, &[f32_row; 3], &[0, 1, 2], 0);
-        refuse(HtpOpCode::Rope, &[f16_act, positions], &[0, 1], 0);
+        // a Rope over F16 with an F32 destination (the kernels take F32 or F16 throughout)
+        let f32_act: Operand = (f32_t, [64, 8, 1, 1], [4, 256, 2048, 2048]);
+        refuse(HtpOpCode::Rope, &[f16_act, positions, f32_act], &[0, 1], 2);
         refuse(HtpOpCode::Argsort, &[f32_vec, f32_vec], &[0], 1);
         refuse(
             HtpOpCode::Rope,
@@ -3012,13 +3023,13 @@ mod tests {
         q.drop_pending_batch();
 
         // A VTCM too small for the plan: the error names the budget, and the batch is dropped.
-        q.set_dsp_hw(0, 64 * 1024);
+        q.set_dsp_hw(0, 8 * 1024);
         let (x, w, y) = register(&mut q);
         let err = q
             .enqueue_op(HtpOpCode::SsmConv as u32, &[x, w], &[y], [0; 16], [0; 32])
             .unwrap_err()
             .to_string();
-        assert!(err.contains("65536 bytes of VTCM"), "{err}");
+        assert!(err.contains("8192 bytes of VTCM"), "{err}");
         assert_pending_empty(&q, "ssm_conv vtcm");
     }
 
@@ -3100,7 +3111,16 @@ mod tests {
         );
         assert_eq!(
             q.ops[2].kernel_params,
-            solve_unary(HtpOpCode::UnarySilu as u32, &tx, None, &ty, threads, vtcm).unwrap()
+            solve_unary(
+                HtpOpCode::UnarySilu as u32,
+                &tx,
+                None,
+                None,
+                &ty,
+                threads,
+                vtcm
+            )
+            .unwrap()
         );
         assert_eq!(
             q.ops[3].kernel_params,
@@ -3108,6 +3128,7 @@ mod tests {
                 HtpOpCode::RmsNormMul as u32,
                 &tx,
                 Some(&tr),
+                None,
                 &ty,
                 threads,
                 vtcm
@@ -3636,5 +3657,21 @@ mod tests {
         );
         assert_eq!(htp_opcode_name(HtpOpCode::UnaryElu as u32), "UnaryElu");
         assert_eq!(htp_opcode_name(9999), "unknown");
+    }
+
+    #[test]
+    fn queue_session_defaults_match_hw_info_fallback() {
+        fake::reset();
+        let mut q = test_session();
+        assert_eq!(
+            q.dsp_threads(),
+            super::super::device::HW_INFO_FALLBACK.n_hvx
+        );
+        assert_eq!(q.dsp_vtcm_bytes(), super::super::dispatch::VTCM_BUDGET);
+        q.set_dsp_threads(0);
+        assert_eq!(
+            q.dsp_threads(),
+            super::super::device::HW_INFO_FALLBACK.n_hvx
+        );
     }
 }

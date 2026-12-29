@@ -587,32 +587,32 @@ fn forward_op_sequences_are_pinned() {
         (
             "dense",
             dense_spec,
-            (32, 8869652289627336829),
-            (32, 3763999611626278258),
+            (32, 10935756802308736200),
+            (32, 18272180613193179791),
         ),
         (
             "conv",
             conv_spec,
-            (33, 439997489579468378),
-            (32, 15421880075439186786),
+            (33, 15707476601137466067),
+            (32, 18333934799607376689),
         ),
         (
             "deltanet",
             deltanet_spec,
-            (32, 14001998924406809113),
-            (94, 3312936139267892230),
+            (32, 10424020090175850730),
+            (94, 16404004563755073411),
         ),
         (
             "extras_dsp",
             extras_dsp_spec,
-            (53, 16178507010475849948),
-            (53, 6881173537588109138),
+            (53, 6089409528335598875),
+            (53, 8425956366010765349),
         ),
         (
             "extras_host",
             extras_host_spec,
-            (22, 16570920656904817224),
-            (22, 4560576524901617856),
+            (22, 15290494531763016051),
+            (22, 1398590854940214146),
         ),
     ];
     for (label, spec, decode, prefill) in cases {
@@ -622,7 +622,7 @@ fn forward_op_sequences_are_pinned() {
         assert_pinned(&format!("fwd_{label}_prefill"), &p, prefill);
     }
     let greedy = decode_capture(dense_spec(), DecodeOutput::Greedy);
-    assert_pinned("fwd_dense_greedy", &greedy, (33, 16313879222070177891));
+    assert_pinned("fwd_dense_greedy", &greedy, (33, 3262842429835561906));
 }
 
 /// The Qwen 3.5 attention gate (`attn_out * sigmoid(gate)`) must see one row
@@ -668,7 +668,7 @@ fn small_m_capped_prefill_is_pinned() {
             "flush {i} carries {n} ops, above the {MAX_OPS_PER_FLUSH} cap"
         );
     }
-    assert_pinned("fwd_dense_small_m_prefill", &p, (32, 13420716391065619589));
+    assert_pinned("fwd_dense_small_m_prefill", &p, (32, 11897065574895854135));
 }
 
 /// The dense-path semantics add exactly the ops the CPU reference performs:
@@ -891,7 +891,7 @@ fn flash_attn_words(text: &str, key: &str) -> Vec<i32> {
 }
 
 /// The logit soft cap is op param 2 of the flash-attention op, and the queue hands it to the
-/// kernel in word 5 (the HVX kernel a decode step runs takes it as it is; the HMX one takes it
+/// kernel in word 6 (the HVX kernel a decode step runs takes it as it is; the HMX one takes it
 /// folded with log2(e)). Every other Hexagon fixture builds its model without one.
 #[test]
 fn the_attention_soft_cap_reaches_the_flash_attention_op() {
@@ -904,7 +904,7 @@ fn the_attention_soft_cap_reaches_the_flash_attention_op() {
         let text = capture().batches.join("");
         (
             flash_attn_words(&text, "params")[2],
-            flash_attn_words(&text, "kparams")[5],
+            flash_attn_words(&text, "kparams")[6],
         )
     };
     let (param, kernel) = words(Some(50.0));

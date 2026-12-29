@@ -16,7 +16,7 @@ ggml_tensor f32(const int64_t * ne, size_t row_pad = 0) {
 
 void emit_tensors(const ggml_tensor & s0, const ggml_tensor & s1, const ggml_tensor & d, uint32_t th, size_t vt) {
     ggml_hexagon_session sess;
-    sess.n_threads = th;
+    sess.n_hvx = th;
     sess.vtcm_size = vt;
 
     ggml_tensor op = d;

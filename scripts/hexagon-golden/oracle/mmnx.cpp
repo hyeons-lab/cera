@@ -1,26 +1,44 @@
-// Case table for the fused matmuls sharing one activation (MUL_MAT_NX: a fused Q/K/V or gate/up):
-// `htp_kparams_solve_mmnx` on the first weight and the activation, then the DSP-kernel check the
-// fusion pass applies (`is_supported_mul_mat_nx_kernel` in `htp-fusion.cpp`, mirrored here; gen.py fails
-// when the upstream text drifts: the HMX 2-D kernel or the row-parallel tiled HVX one). Line format:
-//   <weight0> | <act> | <n_weights> | <threads> <vtcm> <hmx> <mdev> => <supported 0|1> <params> | unsupported
+// Case table for the fused matmuls sharing one activation (MUL_MAT_NX: a fused Q/K/V or gate/up)
+// through the host's op-node path: a MUL_MAT_NX node with `n_weights` weights (the first `n0`
+// outputs wide, the rest `n1`), the activation, and one F32 output per weight, solved by
+// `htp_kparams_solve(sess, node)` (the node-level solve also refuses kernels the DSP's fused path
+// does not have). Line format:
+//   <weight0> | <act> | <n_weights> <n1> | <hvx> <vtcm> <hmx> <mdev> <mm_select> => <params>
 #include "mm_common.h"
+
+#include <vector>
 
 static int n_cases = 0;
 
-static void emit(const ggml_tensor & w, const ggml_tensor & x, int n_weights, const MmCfg & c) {
+static void emit(const ggml_tensor & w, const ggml_tensor & x, int n_weights, const MmCfg & c, int64_t n1 = 0) {
     ggml_hexagon_session sess = mm_sess(c);
-    ggml_tensor w0 = w, x0 = x;
-    htp_mm_kernel_params kp;
-    const bool ok = htp_kparams_solve_mmnx(&sess, &w0, &x0, n_weights, &kp);
-
-    mm_print_t(w0); printf(" | "); mm_print_t(x0); printf(" | %d | ", n_weights); mm_print_cfg(c); printf(" =>");
-    if (ok) {
-        const bool tiled = ggml_hexagon_tensor_is_tiled(&w0);
-        const bool supported = kp.n_hmx ? kp.kernel_type == HTP_MM_KERNEL_HMX_2D
-                                        : tiled && kp.kernel_type == HTP_MM_KERNEL_HVX_QUANT_ROW;
-        printf(" %d", supported ? 1 : 0);
+    ggml_tensor x0 = x;
+    std::vector<ggml_tensor> ws(n_weights, w), ds(n_weights);
+    for (int i = 0; i < n_weights; i++) {
+        if (i > 0 && n1 > 0) {
+            const int64_t ne[4] = { w.ne[0], n1, w.ne[2], w.ne[3] };
+            ws[i] = oracle_tensor(w.type, ne, 0, ggml_hexagon_tensor_is_tiled(&w));
+        }
+        const int64_t dne[4] = { ws[i].ne[1], x.ne[1], x.ne[2], x.ne[3] };
+        ds[i]        = oracle_tensor(GGML_TYPE_F32, dne);
+        ds[i].op     = GGML_OP_MUL_MAT;
+        ds[i].src[0] = &ws[i];
+        ds[i].src[1] = &x0;
     }
-    mm_print_words(ok, kp);
+    htp_opnode node(HTP_OP_MUL_MAT_NX, &ds[0]);
+    node.inputs.clear();
+    node.outputs.clear();
+    for (int i = 0; i < n_weights; i++) {
+        node.inputs.push_back(&ws[i]);
+    }
+    node.inputs.push_back(&x0);
+    for (int i = 0; i < n_weights; i++) {
+        node.outputs.push_back(&ds[i]);
+    }
+    const bool ok = htp_kparams_solve(&sess, node);
+
+    mm_print_t(ws[0]); printf(" | "); mm_print_t(x0); printf(" | %d %lld | ", n_weights, (long long) n1); mm_print_cfg(c); printf(" =>");
+    mm_print_words(ok, *node.kparams<htp_mm_kernel_params>());
     printf("\n");
     n_cases++;
 }
@@ -36,8 +54,13 @@ int main() {
             if (!kq && k == 768) continue;
             for (int64_t n : { 96, 512, 1024, 2048, 4608, 8192 })
             for (int64_t rows : { 1, 2, 4, 5, 8, 16, 33, 130, 512, 1000, 2048 })
-            for (int nw : { 2, 3, 4 }) {
-                emit(mm_w(t, k, n), mm_f(k, rows), nw, MM_BASE);
+            for (int nw : { 2, 3, 4 }) for (int sel : { 3, 2 }) {
+                MmCfg c = MM_BASE;
+                c.sel = sel;
+                emit(mm_w(t, k, n), mm_f(k, rows), nw, c);
+                if (nw == 3 && n >= 512) {
+                    emit(mm_w(t, k, n), mm_f(k, rows), nw, c, n / 4);  // fused Q/K/V: K and V narrower
+                }
             }
         }
     }
@@ -48,7 +71,9 @@ int main() {
     for (ggml_type t : types) for (const auto & s : SESSION_SHAPES)
     for (int64_t rows : { 1, 5, 33, 130, 512 }) for (uint32_t th : { 1, 4, 6 }) for (size_t vt : MM_VTCMS)
     for (uint32_t hmx : { 0u, 1u }) for (uint32_t mdev : { 1u, 2u }) {
-        emit(mm_w(t, s[0], s[1]), mm_f(s[0], rows), 3, { th, vt, hmx, mdev });
+        for (int sel : { 3, 2 }) {
+            emit(mm_w(t, s[0], s[1]), mm_f(s[0], rows), 3, { th, vt, hmx, mdev, sel });
+        }
     }
 
     // 3. Other tiled types and plain F16 weights.

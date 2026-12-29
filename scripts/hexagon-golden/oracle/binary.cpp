@@ -11,7 +11,7 @@ static int n_cases = 0;
 static void emit(uint32_t htp_op, ggml_op gop, const ggml_tensor & s0, const ggml_tensor & s1,
                  const ggml_tensor * s2, const ggml_tensor & d, uint32_t th, size_t vt) {
     ggml_hexagon_session sess;
-    sess.n_threads = th;
+    sess.n_hvx = th;
     sess.vtcm_size = vt;
 
     ggml_tensor op = d;

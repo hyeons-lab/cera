@@ -1,6 +1,7 @@
 // Case table for the GLU family through the host's op-node path (`htp_opnode`, then
-// `htp_kparams_solve(sess, node)`, which collapses a two-source node before solving), and through
-// the exported `htp_kparams_solve_unary_mul_glu` directly. Line format:
+// `htp_kparams_solve(sess, node)`, which collapses a two-source node before solving). The cases
+// marked "direct" used to call `htp_kparams_solve_unary_mul_glu` without the collapse; that solver is
+// no longer exported, so they take the node path as well. Line format:
 //   <src0> | <src1 or -> | <dst> | <op name> <opcode> <node|direct> <session threads> <vtcm bytes> => <src0 after collapse> | <src1 after collapse or -> | <dst after collapse> | <words | unsupported>
 // A node with no src1 is the single-source form: src0 holds both halves of each row and dst is
 // half as wide. It is never collapsed.
@@ -33,7 +34,7 @@ static const GOp GEGLU  = GLU_OPS[3];
 static void emit(const GOp & u, const ggml_tensor & s0, const ggml_tensor * s1, const ggml_tensor & d,
                  bool direct, uint32_t th, size_t vt) {
     ggml_hexagon_session sess;
-    sess.n_threads = th;
+    sess.n_hvx = th;
     sess.vtcm_size = vt;
 
     ggml_tensor op = d;
@@ -51,13 +52,8 @@ static void emit(const GOp & u, const ggml_tensor & s0, const ggml_tensor * s1, 
     oracle_print_tensor(s0); printf(" | "); print_tensor_or_dash(s1); printf(" | "); oracle_print_tensor(d);
     printf(" | %s %u %s %u %zu => ", eltwise_op_name(u.op), (unsigned) u.op, direct ? "direct" : "node", th, vt);
 
-    if (direct) {
-        htp_glu_kernel_params k;
-        memset(&k, 0xAA, sizeof(k));
-        const bool ok = htp_kparams_solve_unary_mul_glu(&sess, u.op, &s0, s1, &d, &k);
-        oracle_print_tensor(s0); printf(" | "); print_tensor_or_dash(s1); printf(" | "); oracle_print_tensor(d); printf(" |");
-        oracle_print_words(ok, &k, sizeof(k));
-    } else {
+    // the direct solver is no longer exported: a "direct" case runs the node path too
+    {
         htp_opnode node(u.op, &op);
         const bool ok = htp_kparams_solve(&sess, node);
         if (u.glu >= 0) {
@@ -69,6 +65,8 @@ static void emit(const GOp & u, const ggml_tensor & s0, const ggml_tensor * s1, 
                 abort();
             }
         }
+        // the tensors after `htp_lower_opnode`'s collapse (htp_kparams_solve lowers a copy)
+        htp_lower_opnode(&sess, node, nullptr);
         oracle_print_tensor(*node.inputs[0]); printf(" | ");
         print_tensor_or_dash(node.inputs.size() > 1 ? node.inputs[1] : nullptr); printf(" | ");
         oracle_print_tensor(*node.outputs[0]); printf(" |");
@@ -178,24 +176,13 @@ int main() {
         }
     }
 
-    // 7. direct calls (no collapse) on the cera shapes and the unsupported opcodes
+    // 7. the cera shapes once more (formerly the direct, uncollapsed calls)
     for (const GOp & u : GLU_OPS) for (ggml_type t : types)
         for (const S4 & sh : std::vector<S4>{ { 2048, 1, 1, 1 }, { 2048, 512, 1, 1 }, { 64, 32, 1, 1 }, { 8192, 4, 1, 1 }, { 100, 3, 2, 2 } })
             for (const Run & ru : std::vector<Run>{ { 6, 8u << 20 }, { 8, 1u << 20 }, { 4, 64u << 10 }, { 6, 0 } }) {
                 emit_dual(u, t, sh[0], sh[1], sh[2], sh[3], 0, 0, 0, true, ru.th, ru.vt);
                 emit_single(u, t, sh[0], sh[1], sh[2], sh[3], 0, 0, true, ru.th, ru.vt);
             }
-    {
-        ggml_hexagon_session sess;
-        ggml_tensor s = mk(GGML_TYPE_F32, 64, 4, 1, 1), d = s;
-        htp_glu_kernel_params k;
-        // an opcode outside the GLU family is rejected whatever the operands are
-        if (htp_kparams_solve_unary_mul_glu(&sess, HTP_OP_ADD, &s, &s, &d, &k)) {
-            fprintf(stderr, "oracle bug: a non-GLU opcode was accepted\n");
-            abort();
-        }
-    }
-
     fprintf(stderr, "%d cases\n", n_cases);
     return 0;
 }

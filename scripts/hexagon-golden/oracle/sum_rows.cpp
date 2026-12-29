@@ -1,7 +1,9 @@
 // Case table for SUM, SUM_ROWS and ARGMAX through the real `htp_kparams_solve` (they share one
 // solver). Line format:
-//   <op: 0 SUM, 1 SUM_ROWS, 2 ARGMAX> <src0> | <dst> | <session threads> => <2 words | unsupported>
-// The words are `htp_sum_rows_kernel_params`: n_threads, elems_per_thread.
+//   <op: 0 SUM, 1 SUM_ROWS, 2 ARGMAX> <src0> | <dst> | <session threads> <session vtcm bytes>
+//   => <12 words | unsupported>
+// The words are `htp_sum_rows_kernel_params`: n_hvx, elems_per_hvx, block, chunk_elems,
+// src0_contig, vtcm_size, then div_ne01, div_ne02 and div_ne012 {mp, l}.
 //
 // Session thread count 0 is only emitted where the solver does not divide by it (a zero-thread
 // session divides by zero for a SUM of 1024 or more elements and an ARGMAX over one long row).
@@ -13,13 +15,14 @@ int n_cases = 0;
 
 enum { OP_SUM = 0, OP_SUM_ROWS = 1, OP_ARGMAX = 2 };
 
-void emit(int which, const ggml_tensor & s, const ggml_tensor & d, uint32_t th) {
+void emit(int which, const ggml_tensor & s, const ggml_tensor & d, uint32_t th, size_t vt = 8u << 20) {
     const int64_t n = s.ne[0] * s.ne[1] * s.ne[2] * s.ne[3];
     if (th == 0 && ((which == OP_SUM && n >= 1024) || (which == OP_ARGMAX && s.ne[1] * s.ne[2] * s.ne[3] <= 1 && s.ne[0] >= 1024))) {
         return;
     }
     ggml_hexagon_session sess;
-    sess.n_threads = th;
+    sess.n_hvx = th;
+    sess.vtcm_size = vt;
 
     ggml_tensor op = d;
     op.op     = which == OP_SUM ? GGML_OP_SUM : which == OP_SUM_ROWS ? GGML_OP_SUM_ROWS : GGML_OP_ARGMAX;
@@ -31,16 +34,17 @@ void emit(int which, const ggml_tensor & s, const ggml_tensor & d, uint32_t th) 
 
     printf("%d ", which);
     oracle_print_tensor(s); printf(" | "); oracle_print_tensor(d);
-    printf(" | %u =>", th);
+    printf(" | %u %zu =>", th, vt);
     oracle_print_words(ok, &k, sizeof(k), sizeof(k) / 4);
     n_cases++;
 }
 
 // SUM reduces to one element, SUM_ROWS to [1, ne1, ne2, ne3], ARGMAX to one I32 per row.
-void emit_shape(int which, ggml_type st, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, int kind, uint32_t th) {
+void emit_shape(int which, ggml_type st, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, int kind, uint32_t th,
+                size_t vt = 8u << 20, ggml_type dt_rows = GGML_TYPE_F32) {
     const int64_t s_ne[4] = { ne0, ne1, ne2, ne3 };
     int64_t d_ne[4];
-    ggml_type dt = GGML_TYPE_F32;
+    ggml_type dt = dt_rows;
     switch (which) {
         case OP_SUM:      d_ne[0] = 1; d_ne[1] = 1; d_ne[2] = 1; d_ne[3] = 1; break;
         case OP_SUM_ROWS: d_ne[0] = 1; d_ne[1] = ne1; d_ne[2] = ne2; d_ne[3] = ne3; break;
@@ -48,7 +52,7 @@ void emit_shape(int which, ggml_type st, int64_t ne0, int64_t ne1, int64_t ne2, 
     }
     ggml_tensor s = oracle_tensor(st, s_ne, kind);
     ggml_tensor d = oracle_tensor(dt, d_ne);
-    emit(which, s, d, th);
+    emit(which, s, d, th, vt);
 }
 
 }  // namespace
@@ -76,6 +80,28 @@ int main() {
         for (int64_t ne0 : { 250, 255, 256, 257, 260 }) for (int64_t ne1 : { 8, 64, 640 }) for (uint32_t th : { 4u, 8u }) {
             emit_shape(which, GGML_TYPE_F32, ne0, ne1, 1, 1, 0, th);
         }
+    }
+
+    // VTCM budgets: the SUM chunk halves and then the thread count drops; SUM_ROWS blocks shrink.
+    for (int which : { OP_SUM, OP_SUM_ROWS, OP_ARGMAX })
+    for (int64_t ne0 : { 32, 1000, 4096, 65536 }) for (int64_t ne1 : { 1, 64, 700 })
+    for (size_t vt : { (size_t) (1u << 20), (size_t) (64u << 10), (size_t) (16u << 10), (size_t) (4u << 10), (size_t) 1024, (size_t) 0 })
+    for (uint32_t th : { 1u, 6u }) {
+        if (ne0 * ne1 > 20 * 1000 * 1000) continue;
+        emit_shape(which, GGML_TYPE_F32, ne0, ne1, 1, 1, 0, th, vt);
+    }
+
+    // F16 sources and results.
+    for (int which : { OP_SUM, OP_SUM_ROWS, OP_ARGMAX })
+    for (int64_t ne0 : { 1, 64, 1000, 4096, 151936 }) for (int64_t ne1 : { 1, 40 }) for (int kind : { 0, 1 })
+    for (ggml_type dt : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        if (which == OP_ARGMAX && dt == GGML_TYPE_F16) continue;
+        emit_shape(which, GGML_TYPE_F16, ne0, ne1, 1, 1, kind, 6, 8u << 20, which == OP_ARGMAX ? GGML_TYPE_I32 : dt);
+    }
+
+    // SUM_ROWS over strided rows: a row stride wider than the row, planes a gap apart.
+    for (int64_t ne0 : { 64, 300 }) for (int kind : { 1, 2, 3 }) {
+        emit_shape(OP_SUM_ROWS, GGML_TYPE_F32, ne0, 33, 3, 1, kind, 6);
     }
 
     // Refusals: a non-F32 source, a destination of the wrong type, and non-contiguous operands.

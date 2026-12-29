@@ -10,20 +10,24 @@
 #include "common.h"
 
 extern int opt_rt_repack;
+extern int opt_mm_select;
 
-// One session: DSP threads, VTCM bytes, HMX units, devices.
+// One session: HVX workers, VTCM bytes, HMX units, devices, and the host's matmul kernel
+// preference `opt_mm_select` (3 = W8A8 int HMX first, upstream's default; 2 = F16 HMX first).
 struct MmCfg {
     uint32_t th;
     size_t   vt;
     uint32_t hmx;
     uint32_t mdev;
+    int      sel = 3;
 };
 
-static const MmCfg MM_BASE = { 8, 8u << 20, 1, 1 };
+static const MmCfg MM_BASE = { 8, 8u << 20, 1, 1, 3 };
 
 static inline ggml_hexagon_session mm_sess(const MmCfg & c) {
+    opt_mm_select = c.sel;
     ggml_hexagon_session s;
-    s.n_threads  = c.th;
+    s.n_hvx      = c.th;
     s.vtcm_size  = c.vt;
     s.n_hmx      = c.hmx;
     s.mdev_count = c.mdev;
@@ -31,7 +35,7 @@ static inline ggml_hexagon_session mm_sess(const MmCfg & c) {
 }
 
 static inline void mm_print_cfg(const MmCfg & c) {
-    printf("%u %zu %u %u", c.th, c.vt, c.hmx, c.mdev);
+    printf("%u %zu %u %u %d", c.th, c.vt, c.hmx, c.mdev, c.sel);
 }
 
 // "type ne0 ne1 ne2 ne3 nb0 nb1 nb2 nb3 flags"
@@ -55,7 +59,7 @@ static inline void mm_print_t_or_same(const ggml_tensor & t, const ggml_tensor &
     }
 }
 
-// The 23 words of `htp_mm_kernel_params` (the rest of the blob is zero), or "unsupported".
+// The 32 words of `htp_mm_kernel_params` (the whole 128-byte blob), or "unsupported".
 static inline void mm_print_words(bool ok, const htp_mm_kernel_params & kp) {
     if (!ok) {
         printf(" unsupported");
