@@ -157,8 +157,9 @@ mod tests {
     use super::*;
     use crate::gguf::GgufBuilder;
 
-    /// Only the head-based `lfm2-d1-omni` trunk is an encoder without a language-model head. The
-    /// `lfm3-d1-omni` file is prompt-based and scores next-token logits, so its head must be planned.
+    /// Among the public d1 files, only the head-based `lfm2-d1-omni` trunk is an encoder without a
+    /// language-model head. The `lfm3-d1-omni` file is prompt-based and scores next-token logits,
+    /// so its head must be planned.
     #[cfg(feature = "hexagon")]
     #[test]
     fn only_the_lfm2_omni_file_is_an_encoder_trunk() {
