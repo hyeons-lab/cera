@@ -774,10 +774,11 @@ pub(super) fn encoder_config_blocker(config: &ModelConfig) -> Option<&'static st
     if config.conv_kernel_size.unwrap_or(3) != 3 {
         return Some("the symmetric conv kernel has 3 taps");
     }
-    if config
-        .moe
-        .as_ref()
-        .is_some_and(|m| m.is_moe_layer.iter().any(|&b| b))
+    if config.block_types.contains(&BlockType::DeltaNet)
+        || config
+            .moe
+            .as_ref()
+            .is_some_and(|m| m.is_moe_layer.iter().any(|&b| b))
     {
         return Some("DeltaNet and routed-expert layers have no bidirectional pass");
     }
@@ -1391,11 +1392,12 @@ impl HexagonLfmModel {
                 // Without a tensor cap every chunk of every layer would sit in one batch, past
                 // the staging buffer on a deep model and a long input: long layers also flush
                 // mid-layer between chunks once staging is half full (each chunk loads its input
-                // from `long_buf` and stores its outputs back before the next chunk runs), and
+                // from `long_buf` and stores its outputs back before the next chunk runs; this
+                // assumes each single chunk's descriptors fit in `staging_capacity() / 2`), and
                 // we flush again at layer boundaries when needed.
                 // A conv layer's state Cpy reads the shared window row with strided scalar loads;
                 // the next conv layer rewrites it at the same address (see `ScratchOffsets::conv_stage`).
-                if matches!(layer, HexagonLayer::Conv(_))
+                if (matches!(layer, HexagonLayer::Conv(_)) && session.pending_bytes() > 0)
                     || session.pending_bytes() > session.staging_capacity() / 2
                 {
                     session.flush_capped().map_err(|e| {

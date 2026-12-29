@@ -601,44 +601,150 @@ fn a_long_pass_flushes_mid_layer_when_one_layer_exceeds_half_staging() {
     );
 }
 
+/// Under tight staging on a mixed conv + attention model, mid-layer flushes fire inside both
+/// attention and conv sweeps without repeating any state-slab `Cpy` source within a batch.
+#[test]
+fn a_mixed_long_pass_flushes_mid_layer_without_repeating_state_cpy_source() {
+    let rows = 2 * PREFILL_MAX_ROWS + 3;
+    let mut spec = fx::spec_with(
+        |p| {
+            (0..4)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        p.conv()
+                    } else {
+                        p.attention(fx::Extras::default())
+                    }
+                })
+                .collect()
+        },
+        false,
+        rows + 8,
+        crate::tensor::DType::Q4_0,
+    );
+    spec.config.is_causal = false;
+    let model = {
+        let _fds = fx::DistinctFdsGuard::set(true);
+        fx::build(spec)
+    };
+    model
+        .device
+        .lock()
+        .unwrap()
+        .queue_session_mut()
+        .set_staging_capacity_for_test(Some(16 * 1024));
+    let kv_fd = model.kv_state_buf.fd() as u32;
+    let mut state = text_state(&model);
+    let repeated = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(usize, u32, u64)>::new()));
+    let repeated_cb = std::rc::Rc::clone(&repeated);
+    let seen_state_cpys = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let seen_cb = std::rc::Rc::clone(&seen_state_cpys);
+    let batch_idx = std::cell::Cell::new(0usize);
+    struct ExecutorGuard;
+    impl Drop for ExecutorGuard {
+        fn drop(&mut self) {
+            op_capture::set_executor(None);
+        }
+    }
+    let _guard = ExecutorGuard;
+    op_capture::set_executor(Some(Box::new(move |bufs, tens, ops| {
+        let b = batch_idx.get();
+        batch_idx.set(b + 1);
+        let mut seen = std::collections::HashSet::new();
+        for op in ops {
+            if HtpOpCode::from_u32(op.opcode) != Some(HtpOpCode::Cpy) {
+                continue;
+            }
+            let src = &tens[op.src[0] as usize];
+            let dst = &tens[op.dst[0] as usize];
+            if bufs[dst.bi as usize].fd != kv_fd {
+                continue;
+            }
+            seen_cb.set(seen_cb.get() + 1);
+            let key = (bufs[src.bi as usize].fd, src.data);
+            if !seen.insert(key) {
+                repeated_cb.borrow_mut().push((b, key.0, key.1));
+            }
+        }
+    })));
+    let tokens: Vec<u32> = (0..rows).map(|i| (i % fx::VOCAB) as u32).collect();
+    op_capture::take();
+    let out = model
+        .encode_rows(EncoderInput::Tokens(&tokens), None, &mut state)
+        .expect("mixed long pass with tiny staging must flush mid-layer cleanly");
+    drop(_guard);
+    assert_eq!(out.len(), rows * HS);
+    assert!(seen_state_cpys.get() >= 2);
+    assert!(
+        repeated.borrow().is_empty(),
+        "repeated state-slab Cpy sources in one batch: {:?}",
+        repeated.borrow()
+    );
+    let batches = op_capture::take();
+    assert!(
+        batches.len() > 4,
+        "expected mid-layer flushes across 4 mixed layers, got {} batches",
+        batches.len()
+    );
+}
+
 /// An unsupported bidirectional `lfm2` encoder trunk (here `shortconv.l_cache = 4`) is refused
 /// at load time before any rpcmem buffers are allocated.
 #[test]
 fn unsupported_encoder_trunk_is_refused_before_allocating_buffers() {
-    use crate::convert::writer::GgufWriter;
-    let mut writer = GgufWriter::new();
-    writer.add_string("general.architecture", "lfm2");
-    writer.add_bool("lfm2.attention.causal", false);
-    writer.add_u32("lfm2.pooling_type", 1);
-    writer.add_u32("lfm2.block_count", 1);
-    writer.add_u32("lfm2.embedding_length", HS as u32);
-    writer.add_u32("lfm2.feed_forward_length", (HS * 2) as u32);
-    writer.add_u32("lfm2.attention.head_count", 2);
-    writer.add_i32_array("lfm2.attention.head_count_kv", vec![0]);
-    writer.add_u32("lfm2.context_length", 64);
-    writer.add_u32("lfm2.vocab_size", fx::VOCAB as u32);
-    writer.add_f32("lfm2.attention.layer_norm_rms_epsilon", 1e-5);
-    writer.add_u32("lfm2.shortconv.l_cache", 4);
-    let mut bytes = Vec::new();
-    writer.write_header_and_tensor_info(&mut bytes).unwrap();
-    let gguf = GgufFile::from_bytes(bytes.into()).unwrap();
-    let (driver, device) = op_capture::fresh_device();
-    let allocs_before = crate::backend::hexagon::sys::fake::with(|s| s.allocs);
-    let backend = Backend::with_device(driver, device, fx::golden_knobs());
-    let err = match HexagonLfmModel::from_gguf_on(backend, gguf, 64) {
-        Ok(_) => panic!("d_conv=4 bidirectional encoder trunk must be refused"),
-        Err(e) => e.to_string(),
+    use crate::convert::writer::{GGML_TYPE_F32, GgufWriter};
+    let base = || {
+        let mut writer = GgufWriter::new();
+        writer.add_string("general.architecture", "lfm2");
+        writer.add_bool("lfm2.attention.causal", false);
+        writer.add_u32("lfm2.pooling_type", 1);
+        writer.add_u32("lfm2.block_count", 1);
+        writer.add_u32("lfm2.embedding_length", HS as u32);
+        writer.add_u32("lfm2.feed_forward_length", (HS * 2) as u32);
+        writer.add_u32("lfm2.attention.head_count", 2);
+        writer.add_i32_array("lfm2.attention.head_count_kv", vec![0]);
+        writer.add_u32("lfm2.context_length", 64);
+        writer.add_u32("lfm2.vocab_size", fx::VOCAB as u32);
+        writer.add_f32("lfm2.attention.layer_norm_rms_epsilon", 1e-5);
+        writer
     };
-    assert!(
-        err.contains("the Hexagon encoder pass cannot run this encoder trunk")
-            && err.contains("3 taps"),
-        "{err}"
-    );
-    assert_eq!(
-        crate::backend::hexagon::sys::fake::with(|s| s.allocs),
-        allocs_before,
-        "unsupported encoder trunk must fail before allocating rpcmem buffers"
-    );
+    let check_refused = |writer: GgufWriter, extra_data: &[u8], expected: &str| {
+        let mut bytes = Vec::new();
+        writer.write_header_and_tensor_info(&mut bytes).unwrap();
+        if !extra_data.is_empty() {
+            writer.write_tensor_data(&mut bytes, extra_data).unwrap();
+        }
+        let gguf = GgufFile::from_bytes(bytes.into()).unwrap();
+        let (driver, device) = op_capture::fresh_device();
+        let allocs_before = crate::backend::hexagon::sys::fake::with(|s| s.allocs);
+        let backend = Backend::with_device(driver, device, fx::golden_knobs());
+        let err = match HexagonLfmModel::from_gguf_on(backend, gguf, 64) {
+            Ok(_) => panic!("unsupported bidirectional encoder trunk must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("the Hexagon encoder pass cannot run this encoder trunk")
+                && err.contains(expected),
+            "{err}"
+        );
+        assert_eq!(
+            crate::backend::hexagon::sys::fake::with(|s| s.allocs),
+            allocs_before,
+            "unsupported encoder trunk must fail before allocating rpcmem buffers"
+        );
+    };
+
+    let mut bad_conv = base();
+    bad_conv.add_u32("lfm2.shortconv.l_cache", 4);
+    check_refused(bad_conv, &[], "3 taps");
+
+    let mut moe = base();
+    moe.add_u32("lfm2.expert_gating_func", 2);
+    moe.add_u32("lfm2.expert_count", 2);
+    moe.add_u32("lfm2.expert_used_count", 1);
+    moe.add_u32("lfm2.expert_feed_forward_length", 64);
+    moe.add_tensor("blk.0.ffn_gate_exps.weight", vec![1], GGML_TYPE_F32, 4);
+    check_refused(moe, &[0u8; 4], "DeltaNet and routed-expert layers");
 }
 
 /// A non-causal conv/attention model on the fake device, one fd per buffer so

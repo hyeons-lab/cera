@@ -35,6 +35,8 @@ pub const TILE_SIZE_F16: usize = 2048;
 const TILE_QUANTS_Q8_0: usize = 1024;
 /// Quant bytes per Q4_0 tile (32 rows x 16 packed bytes).
 const TILE_QUANTS_Q4_0: usize = 512;
+/// Quant bytes per Q4_1 tile (32 rows x 16 packed bytes).
+const TILE_QUANTS_Q4_1: usize = 512;
 /// Quant bytes per Q4_K tile (16 pairs x 32 column-interleaved bytes).
 const TILE_QUANTS_Q4_K: usize = 512;
 /// Low-nibble bytes per Q6_K tile (4 vectors x 128 bytes).
@@ -383,7 +385,7 @@ pub fn repack_q4_1(
         .for_each(|(ct, ct_dst)| {
             for kt in 0..n_k_tiles {
                 let tile_dst = &mut ct_dst[kt * TILE_SIZE_Q4_1..][..TILE_SIZE_Q4_1];
-                let (tile_quants, tile_scales) = tile_dst.split_at_mut(TILE_QUANTS_Q4_K);
+                let (tile_quants, tile_scales) = tile_dst.split_at_mut(TILE_QUANTS_Q4_1);
 
                 for row in 0..32 {
                     let r = ct * 32 + row;

@@ -3143,9 +3143,6 @@ impl HexagonLfmModel {
 
         let mut device = self.lock_device();
         self.ensure_state_intact(&device)?;
-        if start_pos == 0 {
-            self.zero_recurrent_layers();
-        }
 
         let so = self.scratch_offsets;
         let scratch = &self.scratch_buf;
@@ -3176,7 +3173,11 @@ impl HexagonLfmModel {
             }
             Some(chunk) => {
                 let fits = rewind.buf.as_ref().is_some_and(|b| {
-                    rewind.window_offset(n_conv, chunk + 1, 0) <= b.size()
+                    chunk
+                        .checked_add(1)
+                        .and_then(|c| c.checked_mul(n_conv))
+                        .and_then(|w| w.checked_mul(rewind.stride))
+                        .is_some_and(|end| end <= b.size())
                         && ConvRewind::stride_for(hs, slots, m) <= rewind.stride
                 });
                 if chunk != rewind.chunks.len()
@@ -3197,6 +3198,9 @@ impl HexagonLfmModel {
                 None
             }
         };
+        if start_pos == 0 {
+            self.zero_recurrent_slabs();
+        }
 
         // Ingest token embeddings or raw float embeddings, positions, and causal mask.
         unsafe {
@@ -4701,13 +4705,19 @@ impl HexagonLfmModel {
     /// Does not quiesce: the callers have just passed `ensure_state_intact`, so no timed-out batch
     /// can still be writing (the full reset, `reset_recurrent_state`, quiesces for that case).
     fn zero_recurrent_layers(&self) {
+        self.drop_conv_windows();
+        self.zero_recurrent_slabs();
+    }
+
+    /// Clear `encoder_resident` and zero every conv and DeltaNet state slab without locking
+    /// `conv_rewind` (callers that already hold the `conv_rewind` lock call this directly).
+    fn zero_recurrent_slabs(&self) {
         // The conv slabs hold the resident encoder prefix's left neighbour: zeroing them makes
         // that resident copy stale, as in `reset_recurrent_state`.
         *self
             .encoder_resident
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
-        self.drop_conv_windows();
         let zero = |offset: usize, len: usize| unsafe {
             std::ptr::write_bytes(self.kv_state_buf.as_mut_ptr().add(offset), 0, len);
             self.kv_state_buf.flush_cpu_cache(offset, len);
