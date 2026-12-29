@@ -33,11 +33,12 @@ vendoring them.
 
 ## Provenance
 
-- Source: llama.cpp at upstream commit `e95426f16` (2026-11-07) plus the ten patches in `patches/`,
+- Source: llama.cpp at upstream commit `e95426f16` (2026-11-07) plus the eleven patches in `patches/`,
   applied in filename order with `git apply`. `0001` to `0007` are exported from eight commits of a
   local, unpublished llama.cpp branch (`feat/hexagon-nov-rebase`), and `0008` to `0010` from three
   further commits on top of that tree (local branch `fix/htp-skel-upstream`); the ten applied to a
-  bare `e95426f16` give exactly that branch's tree (compared by tree hash, `d9a8e67b`):
+  bare `e95426f16` give exactly that branch's tree (compared by tree hash, `d9a8e67b`), and `0011` is one
+  further commit on top (`307d0c880`, tree `fc85ff83`):
   - `0001` is the quantizer patch below (`93b1163c9` and `b5d25b652`, as one combined diff);
   - `0002` adds the Conv1D op and the Snake activation (`ead90bfd3`);
   - `0003` adds ConvTranspose1D, Sin, Cos, HardSigmoid, HardSwish and ELU, with the op-remap
@@ -55,11 +56,14 @@ vendoring them.
     (`b264156b0`): see "VTCM handover and mapping slots" below;
   - `0009` tracks all 64 DSP mapping slots in `prep_op_bufs`' reuse mask (`ca5943b38`): same
     section;
-  - `0010` makes each worker-pool job run exactly once (`cb29a0777`): see "Worker pool" below.
+  - `0010` makes each worker-pool job run exactly once (`cb29a0777`): see "Worker pool" below;
+  - `0011` adds the `HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED` power mode (8) (`307d0c880`): see
+    "Power modes (`0011`)" below.
 
   `0001` shares no file with the others, so its place in the order does not matter; `0002` to
   `0007` all touch `conv1d-ops.c` or `unary-ops.c` and must stay in order; `0008` and `0009` touch
-  only `htp/main.c`, `0010` only `htp/work-queue.c`, and they apply after them. The previous skels were
+  only `htp/main.c`, `0010` only `htp/work-queue.c`, and they apply after them. `0011` touches
+  `htp/htp-ops.h` and `htp/main.c` and applies last. The previous skels were
   built from upstream `de7fa0a3c` with the same extensions.
 - Host contract: every op's `kernel_params` come from the host, and every layout changed with the
   refresh (the FastRPC `start` call also gained `vtcm_size` and `power_mode`; `HtpOpCode` is
@@ -182,20 +186,21 @@ vendoring them.
 
 ## Integrity (md5)
 
-- v73: 7b46530d510f9dfa90a6be977dd23437
-- v75: 0b94f35c59953e808a681565f26c7780
-- v79: 0680a4a8f39a9ca8c5cdb5f53494085c
-- v81: f0a2284b9c7c6415b7e7b39735379b8d
-- v85: 097ce52cc4ae037a86ea23f8462aedd3
+- v73: 529816a9b2307d51cf6260afbfbf347a
+- v75: bd1648c70ec8061ae3e276b8b622a675
+- v79: a9a6aec3434dd0db13a4ae328f5e405a
+- v81: 51ff18422a3b1e9d1e5e3af112f6883f
+- v85: 865d44ff202412c4673af0d224d14702
 
 These are the md5s of the shipped, renamed files. The unrenamed build outputs were
-v73 13b31353fa3ae0c63f972a37b6aa2307, v75 11e810dad4d33d647dd41472574f96e3,
-v79 06ce704624daad0ff0727d2d4b189db5, v81 47e75eae38e45b441f3feca4c9cdbe0d and
-v85 1b3f1cbcebcae3a9e06651a0dcda873c. The same build of the series without `0008` to `0010`
-reproduces the previous v79 and v85 skels byte for byte (unrenamed v79
-d6ff8c37af1094ffeb18476596d894c7 and v85 d188dbd182bc6978e0d7ee046b9d100a, finalized v79
-06b17ec6e60dabdbb2ec2135d16c2c65), so the difference between the old and new files is the three
-patches. `scripts/hexagon-skels/finalize.py --check <skel>` verifies a
+v73 1f6d7ce62aed97235e71631dc2c32c52, v75 63c2acfe9e8741425014525853f31229,
+v79 a9cf38dbdace620f670b585506600094, v81 db50a3e88bc64dc5b2215656f9d72340 and
+v85 a31415b711ea21df7a6d4ec2eeb9bad0. The same build of the series without `0011` reproduces all
+five previous skels byte for byte (unrenamed v73 13b31353fa3ae0c63f972a37b6aa2307, v75
+11e810dad4d33d647dd41472574f96e3, v79 06ce704624daad0ff0727d2d4b189db5, v81
+47e75eae38e45b441f3feca4c9cdbe0d and v85 1b3f1cbcebcae3a9e06651a0dcda873c; finalized, the previous
+shipped files), so the difference between the old and new files is `0011`. Before that, the series
+without `0008` to `0010` reproduced the v79 and v85 skels from before those three patches the same way. `scripts/hexagon-skels/finalize.py --check <skel>` verifies a
 file's SWIV CRC and lists the SONAME inside.
 
 ## VTCM handover and mapping slots (`0008`, `0009`)
@@ -244,6 +249,38 @@ load ran for 60 minutes on the S25 Ultra without a fault: 1,119 language-model t
 Upstream replaced this queue in "ggml-hexagon 2.0" (`e0f884d40`, 2026-11-25: one job in flight and
 a barrier that every worker decrements on every `seqn`), but that rewrite changes every op's callback,
 so `0010` keeps the queue and its API.
+
+## Power modes (`0011`)
+
+The FastRPC `start` call takes a power mode (`enum htp_power_mode` in `htp-ops.h`), an index into
+`htp_power_profiles` in `htp/main.c`. The host asks for `HTP_POWER_MODE_BURST` (7): DCVS off, every
+corner at its maximum. The saver and balanced profiles leave DCVS on and set a floor, a ceiling and
+a target per clock (bus, core, HMX), with the target at the ceiling. A ceiling is not private to the
+session that sets it: on a v85 device, with one process holding a session in `high_power_saver`
+(`SVS_PLUS` to `NOM`, HMX at `SVS_L2`) for an always-on audio pipeline (voice activity and Whisper)
+and another process decoding LFM3-1.7B Q4_0 through llama.cpp's ggml-hexagon backend in burst, the
+decode ran at 60.6 and 51.5 tok/s after 2,700 and 8,000 prompt tokens, against 63.4 and 55.9 with the
+audio session in burst (A B B A, 128 decoded tokens each). Dropping the audio session's CPU latency
+and wakelock votes moved nothing; the profile did it all.
+
+`0011` adds `HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED` (8, `types.rs`
+`HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED`): `high_power_saver`'s floors (`SVS_PLUS`, HMX `SVS_L2`)
+and targets (`NOM`, HMX `SVS_L2`) with every ceiling at the maximum. The existing modes are unchanged.
+With the audio session on it, the same decode ran at 63.3 to 63.5 and 55.9 to 56.0 tok/s, burst's
+numbers, while the NSP temperature with the audio session alone (the mean of the 18 `nsp*` thermal
+zones over minutes 3 to 6 after a restart) was 35.4 and 34.8 C against 36.2 and 34.5 C for
+`high_power_saver` in the same A B B A run, a difference inside the board's cooling drift. With the
+audio session alone transcribing speech (a 38 s six-sentence clip fed eight times per arm, A B B A),
+the time from the end of a speech segment to its transcript was 655 ms median against 596 ms for
+`high_power_saver` (175 segments each; Mann-Whitney p 0.12, and the two arms of one mode differed by
+77 to 89 ms), and the NSP temperature was 38.2 against 38.7 C: no measurable cost to the session that
+asks for little, and no gain either. With DCVS on and no ceiling, such a session's own load can
+still raise its clocks past `NOM`; the temperatures above are what that came to in these runs. The index
+is after `BURST`, so a skel from before `0011` reads 8 as out of range (`>= HTP_POWER_MODE_COUNT`) and
+runs burst; this base has no `power_mode >= HIGH_PERFORMANCE` test that 8 would trip (llama.cpp's
+later `main.c` has one, for the DDR performance mode, which a port of `0011` must exclude it from).
+A mode that upstream adds after `BURST` would take index 8 when the series moves to it, so the port
+must renumber this one and `types.rs` with it.
 
 ## Rebuilding
 
