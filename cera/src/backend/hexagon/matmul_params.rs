@@ -259,34 +259,37 @@ fn tile_padded_size(dtype: u32) -> u64 {
     (tile_size(dtype) + scratch + 127) & !127
 }
 
+/// Bytes of one row of `ne00` elements without 32-bit truncation, 0 for an unknown type.
+pub(super) fn row_size_u64(dtype: u32, ne00: u64) -> u64 {
+    match dtype {
+        F32 | I32 => ne00.saturating_mul(4),
+        F16 | BF16 => ne00.saturating_mul(2),
+        F8_E4M3 => ne00,
+        Q8_0 => (ne00 / 32).saturating_mul(34),
+        Q4_0 | IQ4_NL => (ne00 / 32).saturating_mul(18),
+        Q4_1 => (ne00 / 32).saturating_mul(20),
+        Q5_0 => (ne00 / 32).saturating_mul(22),
+        Q5_1 => (ne00 / 32).saturating_mul(24),
+        MXFP4 => (ne00 / 32).saturating_mul(17),
+        NVFP4 => (ne00 / 64).saturating_mul(36),
+        IQ2_XXS => (ne00 / 256).saturating_mul(66),
+        Q2_K => (ne00 / 256).saturating_mul(84),
+        Q2_0 => (ne00 / 64).saturating_mul(18),
+        Q3_K => (ne00 / 256).saturating_mul(110),
+        Q4_K => (ne00 / 256).saturating_mul(144),
+        Q5_K => (ne00 / 256).saturating_mul(176),
+        Q6_K => (ne00 / 256).saturating_mul(210),
+        IQ4_XS => (ne00 / 256).saturating_mul(136),
+        Q1_0 => (ne00 / 128).saturating_mul(18),
+        I64 => ne00.saturating_mul(8),
+        _ => 0,
+    }
+}
+
 /// `htp_tensor_get_row_size`: bytes of one row of `ne00` elements, 0 for an unknown type.
 pub(super) fn row_size(dtype: u32, ne00: u64) -> u64 {
-    let ne00 = ne00 as u32 as u64;
-    let v = match dtype {
-        F32 | I32 => ne00 * 4,
-        F16 | BF16 => ne00 * 2,
-        F8_E4M3 => ne00,
-        Q8_0 => (ne00 / 32) * 34,
-        Q4_0 | IQ4_NL => (ne00 / 32) * 18,
-        Q4_1 => (ne00 / 32) * 20,
-        Q5_0 => (ne00 / 32) * 22,
-        Q5_1 => (ne00 / 32) * 24,
-        MXFP4 => (ne00 / 32) * 17,
-        NVFP4 => (ne00 / 64) * 36,
-        IQ2_XXS => (ne00 / 256) * 66,
-        Q2_K => (ne00 / 256) * 84,
-        Q2_0 => (ne00 / 64) * 18,
-        Q3_K => (ne00 / 256) * 110,
-        Q4_K => (ne00 / 256) * 144,
-        Q5_K => (ne00 / 256) * 176,
-        Q6_K => (ne00 / 256) * 210,
-        IQ4_XS => (ne00 / 256) * 136,
-        Q1_0 => (ne00 / 128) * 18,
-        I64 => ne00 * 8,
-        _ => 0,
-    };
     // the C returns a `uint32_t`
-    v as u32 as u64
+    row_size_u64(dtype, ne00 as u32 as u64) as u32 as u64
 }
 
 /// `htp_tiled_row_size` (`htp-repack.h`): bytes of one row of the tiled layout, which is the
