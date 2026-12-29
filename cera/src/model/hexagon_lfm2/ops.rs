@@ -1256,8 +1256,8 @@ impl HexagonLfmModel {
         out_act: &RpcmemBuffer,
         out_offset: usize,
     ) -> Result<(), CeraError> {
-        if w.is_plain_f16() {
-            return Err(plain_f16_needs_rows());
+        if w.wire_dtype == HtpDataType::F16 {
+            return Err(f16_needs_hmx_rows(w.out_dim, w.in_dim, 1));
         }
         let in_dim = w.in_dim;
         let out_dim = w.out_dim;
@@ -1368,9 +1368,10 @@ impl HexagonLfmModel {
         // the dim-1 stride differs: HVX walks N rows of K tiles while HMX
         // addresses N-tile starts as `nc * nb[1]`, so HMX needs the
         // tiled row size (`ggml_hexagon_tiled_row_size`).
-        let hmx_kparams = if self.use_hmx && mm_is_hmx_eligible(wtype, ne0, ne1, n_rows) {
-            build_hmx_mm_kernel_params(
+        let hmx_kparams = if self.use_hmx && mm_is_hmx_eligible_for(wtype, true, ne0, ne1, n_rows) {
+            build_hmx_mm_kernel_params_for(
                 wtype,
+                true,
                 ne0,
                 ne1,
                 n_rows,
@@ -1380,6 +1381,17 @@ impl HexagonLfmModel {
         } else {
             None
         };
+        // A tiled F16 weight is planned only where every chunk takes the HMX
+        // (`f16_matmul_plans_exist`; the encoder pads chunks to `HMX_MM_MIN_NROWS`), so refuse
+        // with a typed error instead of taking the HVX row kernel.
+        if wtype == HtpDataType::F16 && hmx_kparams.is_none() {
+            if !self.use_hmx || n_rows < crate::backend::hexagon::HMX_MM_MIN_NROWS {
+                return Err(f16_needs_hmx_rows(out_dim, in_dim, n_rows));
+            }
+            return Err(CeraError::Backend(format!(
+                "F16 matmul {out_dim}x{in_dim} over {n_rows} rows has no HMX plan"
+            )));
+        }
         let tiled_row_bytes = (ne0 / 32) * w.tile_size;
         let w_nb1 = if hmx_kparams.is_some() {
             mm_hmx_nb1(wtype, ne0)
@@ -1495,14 +1507,20 @@ impl HexagonLfmModel {
         let pad32 = |d: usize| d.div_ceil(32) * 32;
         let wtype = w0.wire_dtype;
         let k = w0.in_dim;
-        let hmx0 = self.use_hmx && mm_is_hmx_eligible(wtype, pad32(k), pad32(w0.out_dim), n_rows);
+        let hmx0 = self.use_hmx
+            && mm_is_hmx_eligible_for(wtype, true, pad32(k), pad32(w0.out_dim), n_rows);
+        // As in `dispatch_mul_mat_m`: tiled F16 weights run only on the HMX; fall through to
+        // separate matmuls so `dispatch_mul_mat_m` returns its typed error.
+        if wtype == HtpDataType::F16 && w0.is_tiled() && !hmx0 {
+            return unfused(self, session);
+        }
         let fusable = (2..=4).contains(&n)
             && out_offsets.len() == n
-            && !w0.is_plain_f16() // plain F16 weights have no fused kernel
-            && ws.iter().all(|w| w.in_dim == k && w.wire_dtype == wtype)
+            && ws.iter().all(|w| w.in_dim == k && w.wire_dtype == wtype && w.is_tiled()) // untiled (plain F16) weights have no fused kernel
             && ws.iter().all(|w| w.out_dim <= w0.out_dim)
             && ws.iter().all(|w| {
-                (self.use_hmx && mm_is_hmx_eligible(wtype, pad32(k), pad32(w.out_dim), n_rows))
+                (self.use_hmx
+                    && mm_is_hmx_eligible_for(wtype, true, pad32(k), pad32(w.out_dim), n_rows))
                     == hmx0
             });
         if !fusable {
@@ -1535,6 +1553,9 @@ impl HexagonLfmModel {
             return Ok(());
         };
         let hmx_path = MmKernelParams::from_words(&kparams).n_hmx == 1;
+        if wtype == HtpDataType::F16 && !hmx_path {
+            return unfused(self, session);
+        }
         let tiled_row_bytes = (pad32(k) / 32) * w0.tile_size;
         let w_nb1 = if hmx_path {
             mm_hmx_nb1(wtype, pad32(k))
@@ -2351,12 +2372,11 @@ fn no_matmul_kernel(rows: usize, cols: usize, n_rows: usize) -> CeraError {
     ))
 }
 
-fn plain_f16_needs_rows() -> CeraError {
-    CeraError::Backend(
-        "a plain F16 weight runs only as a batched HMX matmul (the decision model's encoder \
-         passes), not as a single-row or routed matmul"
-            .into(),
-    )
+fn f16_needs_hmx_rows(rows: usize, cols: usize, n_rows: usize) -> CeraError {
+    CeraError::Backend(format!(
+        "F16 matmul {rows}x{cols} over {n_rows} rows: needs the HMX and at least {} rows",
+        crate::backend::hexagon::HMX_MM_MIN_NROWS
+    ))
 }
 
 /// `out[rows, w.out_dim] = in[rows, w.in_dim] . W` with `w` a plain row-major F16 matrix on the
@@ -2380,10 +2400,7 @@ pub(super) fn dispatch_f16_matmul(
 ) -> Result<(), CeraError> {
     let (rows, cols) = (w.out_dim, w.in_dim);
     if !use_hmx || n_rows < crate::backend::hexagon::HMX_MM_MIN_NROWS {
-        return Err(CeraError::Backend(format!(
-            "F16 matmul {rows}x{cols} over {n_rows} rows: needs the HMX and at least {} rows",
-            crate::backend::hexagon::HMX_MM_MIN_NROWS
-        )));
+        return Err(f16_needs_hmx_rows(rows, cols, n_rows));
     }
     let kparams =
         dispatch::f16_mm_kernel_params_in(rows, cols, n_rows, session.dsp_threads(), vtcm_budget)

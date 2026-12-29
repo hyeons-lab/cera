@@ -367,6 +367,50 @@ fn encoder_spec(n_layers: usize) -> fx::Spec {
     s
 }
 
+/// A long pass (more rows than one chunk) runs layer-outer and, with no tensor cap, would
+/// queue every chunk of every layer in one batch. With the staging buffer pretended small it
+/// still runs, in several batches, each flushed at a layer boundary once half the buffer is
+/// used.
+#[test]
+fn a_long_pass_flushes_at_layer_boundaries_before_the_staging_buffer_fills() {
+    let rows = 2 * PREFILL_MAX_ROWS + 3;
+    let mut spec = fx::spec_with(
+        // Attention-only so per-conv-layer flushes cannot mask the staging-half byte threshold.
+        |p| (0..8).map(|_| p.attention(fx::Extras::default())).collect(),
+        false,
+        rows + 8,
+        crate::tensor::DType::Q4_0,
+    );
+    spec.config.is_causal = false;
+    let model = {
+        let _fds = fx::DistinctFdsGuard::set(true);
+        fx::build(spec)
+    };
+    model
+        .device
+        .lock()
+        .unwrap()
+        .queue_session_mut()
+        .set_staging_capacity_for_test(Some(LONG_PASS_TEST_STAGING));
+    let mut state = text_state(&model);
+    let tokens: Vec<u32> = (0..rows).map(|i| (i % fx::VOCAB) as u32).collect();
+    op_capture::take();
+    let out = model
+        .encode_rows(EncoderInput::Tokens(&tokens), None, &mut state)
+        .expect("a long pass flushes before the staging buffer fills");
+    assert_eq!(out.len(), rows * HS);
+    let batches = op_capture::take();
+    assert!(
+        batches.len() > 2,
+        "expected several batches, got {}",
+        batches.len()
+    );
+}
+
+/// Small enough that the whole long pass above cannot fit one batch, large enough for half of
+/// it plus one layer of every chunk.
+const LONG_PASS_TEST_STAGING: usize = 160 * 1024;
+
 /// A non-causal conv/attention model on the fake device, one fd per buffer so
 /// the interpreter can tell them apart.
 fn build_encoder(n_layers: usize) -> HexagonLfmModel {
@@ -1059,7 +1103,7 @@ fn encoder_op_sequence_is_pinned() {
     op_capture::assert_golden("hexagon_encoder_two_pass", key, GOLDEN, &batches);
 }
 
-const GOLDEN: (usize, u64) = (115, 15325767978308504901);
+const GOLDEN: (usize, u64) = (115, 12158251217522103488);
 
 /// A real LFM2 GGUF (full-size scratch: hidden 1024, 16 layers) through both
 /// encoder passes on the fake device, with the config flipped to non-causal:
@@ -1317,4 +1361,116 @@ fn encoder_plan_overflow_saturates_by_to_u32_max() {
             by: u32::MAX,
         })
     ));
+}
+
+/// A tiled F16 weight has no single-row kernel, so a hidden-state decode on a non-causal F16
+/// encoder trunk returns a typed error instead of panicking on a debug assertion or dispatching
+/// an HVX tiled-F16 kernel in release.
+#[test]
+fn tiled_f16_single_row_hidden_decode_returns_typed_error() {
+    let mut spec = {
+        let _tiled = fx::TiledF16Guard::set(true);
+        fx::spec_with(
+            |p| vec![p.conv(), p.attention(fx::Extras::default())],
+            false,
+            fx::MAX_SEQ,
+            crate::tensor::DType::F16,
+        )
+    };
+    spec.config.is_causal = false;
+    let model = {
+        let _tiled = fx::TiledF16Guard::set(true);
+        fx::build(spec)
+    };
+    let mut state = text_state(&model);
+    let err = model
+        .try_forward_embedding(&[1], 0, &mut state)
+        .expect_err("single-row decode must refuse tiled F16 weights");
+    assert!(
+        err.to_string().contains("needs the HMX and at least"),
+        "{err}"
+    );
+    assert!(!model.device.is_poisoned());
+}
+
+/// In both the single-chunk and long encoder passes under default knobs, no DSP batch holds two
+/// state-slab `Cpy` ops reading the same `(buffer fd, offset)` source: each conv layer flushes
+/// so the next conv layer cannot overwrite the shared window row before the previous strided
+/// read settles.
+#[test]
+fn encoder_passes_do_not_repeat_state_cpy_source_in_one_batch() {
+    let rows_long = 2 * PREFILL_MAX_ROWS + 3;
+    let mut spec = fx::spec_with(
+        |p| {
+            (0..6)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        p.conv()
+                    } else {
+                        p.attention(fx::Extras::default())
+                    }
+                })
+                .collect()
+        },
+        false,
+        rows_long + 8,
+        crate::tensor::DType::Q4_0,
+    );
+    spec.config.is_causal = false;
+    let knobs = HexagonKnobs::from_lookup(|_| None);
+    let model = {
+        let _fds = fx::DistinctFdsGuard::set(true);
+        fx::build_with(spec, &knobs)
+    };
+    let kv_fd = model.kv_state_buf.fd() as u32;
+    let mut state = text_state(&model);
+    struct ExecutorGuard;
+    impl Drop for ExecutorGuard {
+        fn drop(&mut self) {
+            op_capture::set_executor(None);
+        }
+    }
+
+    for rows in [40usize, rows_long] {
+        let repeated = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(usize, u32, u64)>::new()));
+        let repeated_cb = std::rc::Rc::clone(&repeated);
+        let seen_state_cpys = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let seen_cb = std::rc::Rc::clone(&seen_state_cpys);
+        let batch_idx = std::cell::Cell::new(0usize);
+        let _guard = ExecutorGuard;
+        op_capture::set_executor(Some(Box::new(move |bufs, tens, ops| {
+            let b = batch_idx.get();
+            batch_idx.set(b + 1);
+            let mut seen = std::collections::HashSet::new();
+            for op in ops {
+                if HtpOpCode::from_u32(op.opcode) != Some(HtpOpCode::Cpy) {
+                    continue;
+                }
+                let src = &tens[op.src[0] as usize];
+                let dst = &tens[op.dst[0] as usize];
+                if bufs[dst.bi as usize].fd != kv_fd {
+                    continue;
+                }
+                seen_cb.set(seen_cb.get() + 1);
+                let key = (bufs[src.bi as usize].fd, src.data);
+                if !seen.insert(key) {
+                    repeated_cb.borrow_mut().push((b, key.0, key.1));
+                }
+            }
+        })));
+        let tokens: Vec<u32> = (0..rows).map(|i| (i % fx::VOCAB) as u32).collect();
+        let res = model.encode_rows(EncoderInput::Tokens(&tokens), None, &mut state);
+        drop(_guard);
+        res.expect("encoder pass should succeed");
+        assert!(
+            seen_state_cpys.get() >= 3,
+            "rows={rows}: expected at least 3 state-slab Cpy ops, saw {}",
+            seen_state_cpys.get()
+        );
+        let dup = repeated.borrow();
+        assert!(
+            dup.is_empty(),
+            "rows={rows}: repeated state-slab Cpy sources in one batch: {dup:?}"
+        );
+    }
 }

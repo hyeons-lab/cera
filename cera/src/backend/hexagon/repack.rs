@@ -27,6 +27,8 @@ pub const TILE_SIZE_Q4_0: usize = 576;
 pub const TILE_SIZE_Q4_K: usize = 640;
 /// Packed tile size in bytes for Q6_K weights (512 low + 256 high + 128 scale bytes).
 pub const TILE_SIZE_Q6_K: usize = 896;
+/// Packed tile size in bytes for F16 weights (32 rows x 32 columns of f16).
+pub const TILE_SIZE_F16: usize = 2048;
 /// Quant bytes per Q8_0 tile (32 rows x 32 quants).
 const TILE_QUANTS_Q8_0: usize = 1024;
 /// Quant bytes per Q4_0 tile (32 rows x 16 packed bytes).
@@ -98,6 +100,72 @@ pub fn repacked_matrix_size_q4_k(ne0: usize, ne1: usize) -> Result<usize, CeraEr
 /// Calculate the total buffer size in bytes for a repacked Q6_K matrix.
 pub fn repacked_matrix_size_q6_k(ne0: usize, ne1: usize) -> Result<usize, CeraError> {
     checked_tiled_size(ne0, ne1, TILE_SIZE_Q6_K, "repacked_matrix_size_q6_k")
+}
+
+/// Calculate the total buffer size in bytes for a tiled F16 matrix.
+pub fn repacked_matrix_size_f16(ne0: usize, ne1: usize) -> Result<usize, CeraError> {
+    checked_tiled_size(ne0, ne1, TILE_SIZE_F16, "repacked_matrix_size_f16")
+}
+
+/// Tile a row-major F16 weight matrix (`ne1` rows of `ne0` little-endian f16) into the HTP
+/// 32x32 F16 layout the HMX and HVX kernels read without a per-call conversion. Mirrors
+/// upstream `repack_float_to_f16_tiled`: tiles are ordered column tile (`ct`, 32 rows) major,
+/// K tile (`kt`, 32 columns) minor, and each tile holds 16 column pairs `cp` of 32 rows,
+/// `tile[cp * 64 + 2 * row + j] = W[ct * 32 + row][kt * 32 + 2 * cp + j]` in f16 units.
+/// Rows and columns past the matrix read as zero.
+pub fn repack_f16(
+    src_bytes: &[u8],
+    ne0: usize,
+    ne1: usize,
+    dst: &mut [u8],
+) -> Result<(), CeraError> {
+    if ne0 == 0 || ne1 == 0 {
+        return Err(CeraError::Backend(format!(
+            "repack_f16: dimensions must be non-zero (ne0={ne0}, ne1={ne1})"
+        )));
+    }
+    let total_src_bytes = checked_src_bytes(ne1, ne0, 2, "repack_f16")?;
+    if src_bytes.len() < total_src_bytes {
+        return Err(CeraError::Backend(format!(
+            "repack_f16: source buffer too short (expected {} bytes, got {})",
+            total_src_bytes,
+            src_bytes.len()
+        )));
+    }
+    let matrix_size = checked_tiled_size(ne0, ne1, TILE_SIZE_F16, "repack_f16")?;
+    if dst.len() < matrix_size {
+        return Err(CeraError::Backend(format!(
+            "repack_f16: destination buffer too short (expected {} bytes, got {})",
+            matrix_size,
+            dst.len()
+        )));
+    }
+    let n_k_tiles = ne0.div_ceil(32);
+    let col_tile_bytes = n_k_tiles * TILE_SIZE_F16;
+    dst[..matrix_size]
+        .par_chunks_mut(col_tile_bytes)
+        .enumerate()
+        .for_each(|(ct, ct_dst)| {
+            ct_dst.fill(0);
+            for row in 0..32 {
+                let r = ct * 32 + row;
+                if r >= ne1 {
+                    break;
+                }
+                let src_row = &src_bytes[r * ne0 * 2..(r + 1) * ne0 * 2];
+                for kt in 0..n_k_tiles {
+                    let tile = &mut ct_dst[kt * TILE_SIZE_F16..][..TILE_SIZE_F16];
+                    let c_end = (ne0 - kt * 32).min(32);
+                    for c in 0..c_end {
+                        let (cp, j) = (c / 2, c % 2);
+                        let d = (cp * 64 + 2 * row + j) * 2;
+                        let s = (kt * 32 + c) * 2;
+                        tile[d..d + 2].copy_from_slice(&src_row[s..s + 2]);
+                    }
+                }
+            }
+        });
+    Ok(())
 }
 
 /// Repack a linear GGUF Q8_0 weight matrix into HTP 32x32 tiled layout.
@@ -810,6 +878,39 @@ pub fn quantize_f32_to_q8_0(vals: &[f32], cols: usize, rows: usize) -> Result<Ve
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repack_f16_matches_the_upstream_tile_formula() {
+        // 40 x 70: a partial column tile and a partial K tile, both zero-padded.
+        let (ne0, ne1) = (70usize, 40usize);
+        let val = |r: usize, c: usize| (r * 1000 + c + 1) as u16;
+        let mut src = Vec::with_capacity(ne0 * ne1 * 2);
+        for r in 0..ne1 {
+            for c in 0..ne0 {
+                src.extend_from_slice(&val(r, c).to_le_bytes());
+            }
+        }
+        let size = super::repacked_matrix_size_f16(ne0, ne1).unwrap();
+        assert_eq!(size, 2 * 3 * super::TILE_SIZE_F16);
+        let mut dst = vec![0xAAu8; size];
+        super::repack_f16(&src, ne0, ne1, &mut dst).unwrap();
+        let n_k = ne0.div_ceil(32);
+        for ct in 0..2 {
+            for kt in 0..n_k {
+                let tile = &dst[(ct * n_k + kt) * super::TILE_SIZE_F16..][..super::TILE_SIZE_F16];
+                for cp in 0..16 {
+                    for row in 0..32 {
+                        for j in 0..2 {
+                            let (r, c) = (ct * 32 + row, kt * 32 + 2 * cp + j);
+                            let want = if r < ne1 && c < ne0 { val(r, c) } else { 0 };
+                            let d = (cp * 64 + row * 2 + j) * 2;
+                            assert_eq!(u16::from_le_bytes([tile[d], tile[d + 1]]), want);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     use super::*;
 
     /// A Q8_0 block re-quantized for the NPU must agree with its own stored scale at

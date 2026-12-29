@@ -1820,12 +1820,35 @@ pub fn build_hmx_mm_kernel_params(
     n_threads: u32,
     vtcm_budget: usize,
 ) -> Option<[i32; 32]> {
+    build_hmx_mm_kernel_params_for(
+        wtype,
+        wtype != HtpDataType::F16,
+        k,
+        n,
+        m,
+        n_threads,
+        vtcm_budget,
+    )
+}
+
+/// [`build_hmx_mm_kernel_params`] with the weight's layout stated: `tiled` is the DSP's tiled
+/// layout (every quantized type, and F16 once repacked by [`super::repack_f16`]), otherwise a
+/// plain row-major F16 matrix, which the DSP converts to tiles on every call.
+pub fn build_hmx_mm_kernel_params_for(
+    wtype: HtpDataType,
+    tiled: bool,
+    k: usize,
+    n: usize,
+    m: usize,
+    n_threads: u32,
+    vtcm_budget: usize,
+) -> Option<[i32; 32]> {
     let sess = builder_session(n_threads, vtcm_budget, true);
     let ne = [k as u64, n as u64, 1, 1];
-    let src0 = if wtype == HtpDataType::F16 {
-        MmTensor::contiguous(wtype as u32, ne)
-    } else {
+    let src0 = if tiled {
         MmTensor::tiled_weight(wtype as u32, ne)
+    } else {
+        MmTensor::contiguous(wtype as u32, ne)
     };
     let src1 = MmTensor::f32_rows([k as u64, m as u64, 1, 1], k as u64 * 4);
     let dst = MmTensor::f32_rows([n as u64, m as u64, 1, 1], n as u64 * 4);
@@ -1836,11 +1859,23 @@ pub fn build_hmx_mm_kernel_params(
 /// Whether `m` rows against a `[k, n]` weight (K and N padded to 32) may take the HMX at all,
 /// before any chunking is tried: the solver's eligibility rule at cera's row floor.
 pub fn mm_is_hmx_eligible(wtype: HtpDataType, k: usize, n: usize, m: usize) -> bool {
+    mm_is_hmx_eligible_for(wtype, wtype != HtpDataType::F16, k, n, m)
+}
+
+/// [`mm_is_hmx_eligible`] with the weight's layout stated (see
+/// [`build_hmx_mm_kernel_params_for`]).
+pub fn mm_is_hmx_eligible_for(
+    wtype: HtpDataType,
+    tiled: bool,
+    k: usize,
+    n: usize,
+    m: usize,
+) -> bool {
     if k == 0 || n == 0 || m < HMX_MM_MIN_NROWS || !k.is_multiple_of(32) || !n.is_multiple_of(32) {
         return false;
     }
     let ne = [k as u64, n as u64, 1, 1];
-    let src0 = if wtype == HtpDataType::F16 {
+    let src0 = if !tiled {
         MmTensor::contiguous(wtype as u32, ne)
     } else {
         MmTensor::tiled_weight(wtype as u32, ne)
