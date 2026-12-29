@@ -1,0 +1,341 @@
+diff --git a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
+index af9d62870..94acfb190 100644
+--- a/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
++++ b/ggml/src/ggml-hexagon/htp/hvx-mm-kernels-tiled.h
+@@ -12,8 +12,8 @@ static inline void quantize_block_f32_q8_1_tiled_impl(float * restrict x, uint8_
+     assert((unsigned long) y_block % 128 == 0);
+ 
+     HVX_Vector vd01_hf, vd23_hf, vx_i8;
+-    float      d_f32[4];
+-    htp_quantize_q8_stage(x, sums16 ? x_sb : NULL, &vd01_hf, &vd23_hf, &vx_i8, d_f32);
++    HVX_Vector vd_sf[4];
++    htp_quantize_q8_stage(x, sums16 ? x_sb : NULL, &vd01_hf, &vd23_hf, &vx_i8, vd_sf);
+ 
+     const HVX_Vector ones = Q6_Vb_vsplat_R(1);
+     HVX_Vector v_sums = Q6_Vw_vrmpy_VbVb(vx_i8, ones);
+@@ -31,10 +31,10 @@ static inline void quantize_block_f32_q8_1_tiled_impl(float * restrict x, uint8_
+         v_s16 = Q6_Vh_vshuffe_VhVh(Q6_V_vror_VR(v_sums, 16), v_sums);
+     } else {
+         // the offset term uses the same rounded scales the int8 values were built against
+-        HVX_Vector vd0_sf = hvx_vec_splat_f32(d_f32[0]);
+-        HVX_Vector vd1_sf = hvx_vec_splat_f32(d_f32[1]);
+-        HVX_Vector vd2_sf = hvx_vec_splat_f32(d_f32[2]);
+-        HVX_Vector vd3_sf = hvx_vec_splat_f32(d_f32[3]);
++        HVX_Vector vd0_sf = vd_sf[0];
++        HVX_Vector vd1_sf = vd_sf[1];
++        HVX_Vector vd2_sf = vd_sf[2];
++        HVX_Vector vd3_sf = vd_sf[3];
+ 
+         HVX_Vector v_sums_sf = Q6_Vsf_equals_Vw(v_sums);
+         HVX_Vector voff0_sf = hvx_vec_mul_f32_f32(vd0_sf, v_sums_sf);
+@@ -104,8 +104,8 @@ static inline void quantize_block_f32_q8_0_tiled(float * restrict x, uint8_t * r
+     assert((unsigned long) y_block % 128 == 0);
+ 
+     HVX_Vector vd01_hf, vd23_hf, vx_i8;
+-    float      d_f32[4];
+-    htp_quantize_q8_stage(x, NULL, &vd01_hf, &vd23_hf, &vx_i8, d_f32);
++    HVX_Vector vd_sf[4];
++    htp_quantize_q8_stage(x, NULL, &vd01_hf, &vd23_hf, &vx_i8, vd_sf);
+ 
+     HVX_VectorPair vp01 = Q6_W_vshuff_VVR(vd01_hf, vd01_hf, -64);
+     HVX_VectorPair vp23 = Q6_W_vshuff_VVR(vd23_hf, vd23_hf, -64);
+@@ -198,8 +198,8 @@ static inline void quantize_block_f16_q8_1_tiled_impl(const __fp16 * restrict x,
+     assert((unsigned long) y_block % 128 == 0);
+ 
+     HVX_Vector vd01_hf, vd23_hf, vx_i8;
+-    float      d_f32[4];
+-    htp_quantize_q8_stage_f16(x, sums16 ? x_sb : NULL, &vd01_hf, &vd23_hf, &vx_i8, d_f32);
++    HVX_Vector vd_sf[4];
++    htp_quantize_q8_stage_f16(x, sums16 ? x_sb : NULL, &vd01_hf, &vd23_hf, &vx_i8, vd_sf);
+ 
+     const HVX_Vector ones = Q6_Vb_vsplat_R(1);
+     HVX_Vector v_sums = Q6_Vw_vrmpy_VbVb(vx_i8, ones);
+@@ -216,10 +216,10 @@ static inline void quantize_block_f16_q8_1_tiled_impl(const __fp16 * restrict x,
+         v_s16 = Q6_Vh_vshuffe_VhVh(Q6_V_vror_VR(v_sums, 16), v_sums);
+     } else {
+         // the offset term uses the same rounded scales the int8 values were built against
+-        HVX_Vector vd0_sf = hvx_vec_splat_f32(d_f32[0]);
+-        HVX_Vector vd1_sf = hvx_vec_splat_f32(d_f32[1]);
+-        HVX_Vector vd2_sf = hvx_vec_splat_f32(d_f32[2]);
+-        HVX_Vector vd3_sf = hvx_vec_splat_f32(d_f32[3]);
++        HVX_Vector vd0_sf = vd_sf[0];
++        HVX_Vector vd1_sf = vd_sf[1];
++        HVX_Vector vd2_sf = vd_sf[2];
++        HVX_Vector vd3_sf = vd_sf[3];
+ 
+         HVX_Vector v_sums_sf = Q6_Vsf_equals_Vw(v_sums);
+         HVX_Vector voff0_sf = hvx_vec_mul_f32_f32(vd0_sf, v_sums_sf);
+@@ -289,8 +289,8 @@ static inline void quantize_block_f16_q8_0_tiled(const __fp16 * restrict x, uint
+     assert((unsigned long) y_block % 128 == 0);
+ 
+     HVX_Vector vd01_hf, vd23_hf, vx_i8;
+-    float      d_f32[4];
+-    htp_quantize_q8_stage_f16(x, NULL, &vd01_hf, &vd23_hf, &vx_i8, d_f32);
++    HVX_Vector vd_sf[4];
++    htp_quantize_q8_stage_f16(x, NULL, &vd01_hf, &vd23_hf, &vx_i8, vd_sf);
+ 
+     HVX_VectorPair vp01 = Q6_W_vshuff_VVR(vd01_hf, vd01_hf, -64);
+     HVX_VectorPair vp23 = Q6_W_vshuff_VVR(vd23_hf, vd23_hf, -64);
+diff --git a/ggml/src/ggml-hexagon/htp/hvx-q8-scale.h b/ggml/src/ggml-hexagon/htp/hvx-q8-scale.h
+index 429c9ee92..bd0a573b0 100644
+--- a/ggml/src/ggml-hexagon/htp/hvx-q8-scale.h
++++ b/ggml/src/ggml-hexagon/htp/hvx-q8-scale.h
+@@ -9,6 +9,7 @@
+ #include "hvx-arith.h"
+ #include "hvx-base.h"
+ #include "hvx-reduce.h"
++#include "hvx-repl.h"
+ #include "hvx-utils.h"
+ 
+ // f32 -> f16 bits, round to nearest even, with subnormals. Plain integer code, so these two helpers
+@@ -77,11 +78,49 @@ static inline uint16_t htp_q8_scale_f16_up(float amax, float * d) {
+     return dh;
+ }
+ 
+-// First stage of the Q8 activation quantizers: 128 floats (four groups of 32) to packed int8
+-// values (`vx_i8`, in element order) and the four f16 group scales laid out the way the HVX tail
+-// expects them (group 0 in halfword lanes 0..31 of `vd01_hf`, group 1 in 32..63; groups 2 and 3
+-// likewise in `vd23_hf`). `d_f32` returns the scales as f32. With `x_sb` (the Q2_K sums16 path)
+-// all four groups share the maximum of the 256-element super-block that starts there.
++// Per lane, the smallest f16 at least `raw` (non-negative or NaN): its value as f32 in `*vd_sf`, its
++// f16 bits in the low half of each word as the result (the upper half is zero). The same rule as
++// htp_q8_scale_f16_up, in integer vector code: clearing the bits below the f16 grid after adding
++// all-ones to them rounds up (a carry into the exponent is the next power of two). Below 2^-14 the
++// grid is the subnormal step 2^-24, so more bits are cleared. NaN stays NaN; past 65504, infinity.
++static inline HVX_Vector htp_q8_ceil_f16_vec(HVX_Vector raw, HVX_Vector * restrict vd_sf) {
++    const HVX_Vector zero  = Q6_V_vzero();
++    const HVX_Vector one   = Q6_V_vsplat_R(1);
++    const HVX_Vector v_inf = Q6_V_vsplat_R(0x7f800000);
++
++    const HVX_Vector e = Q6_Vuw_vlsr_VuwR(raw, 23);  // raw >= 0, so this is its exponent
++    HVX_Vector       k = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(126), e);
++    k = Q6_Vw_vmin_VwVw(Q6_Vw_vmax_VwVw(k, Q6_V_vsplat_R(13)), Q6_V_vsplat_R(23));
++    const HVX_Vector mask = Q6_Vw_vsub_VwVw(Q6_Vw_vasl_VwVw(one, k), one);
++    HVX_Vector       d    = Q6_V_vand_VV(Q6_Vw_vadd_VwVw(raw, mask), Q6_V_vnot_V(mask));
++
++    // below 2^-24 the first subnormal step is the answer for any positive input
++    const HVX_VectorPred q_tiny = Q6_Q_vcmp_gt_VwVw(Q6_V_vsplat_R(103), e);
++    const HVX_VectorPred q_pos  = Q6_Q_vcmp_gt_VwVw(raw, zero);
++    d = Q6_V_vmux_QVV(q_tiny, Q6_V_vmux_QVV(q_pos, Q6_V_vsplat_R(0x33800000), zero), d);
++    d = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(d, Q6_V_vsplat_R(0x477fe000)), v_inf, d);   // past 65504
++    const HVX_VectorPred q_nan = Q6_Q_vcmp_gt_VwVw(raw, v_inf);
++    d = Q6_V_vmux_QVV(q_nan, Q6_V_vsplat_R(0x7fc00000), d);
++    *vd_sf = d;
++
++    // f16 bits: rebias the exponent from 2^-14 up; below it, d / 2^-24 as an integer
++    const HVX_Vector ed     = Q6_Vuw_vlsr_VuwR(d, 23);
++    const HVX_Vector h_norm = Q6_Vw_vsub_VwVw(Q6_Vuw_vlsr_VuwR(d, 13), Q6_V_vsplat_R(112 << 10));
++    HVX_Vector       sh     = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(126), ed);
++    sh = Q6_Vw_vmin_VwVw(Q6_Vw_vmax_VwVw(sh, zero), Q6_V_vsplat_R(31));
++    const HVX_Vector man   = Q6_V_vor_VV(Q6_V_vand_VV(d, Q6_V_vsplat_R(0x7fffff)), Q6_V_vsplat_R(0x800000));
++    const HVX_Vector h_sub = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(d, zero), Q6_Vw_vlsr_VwVw(man, sh), zero);
++    HVX_Vector h = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(ed, Q6_V_vsplat_R(112)), h_norm, h_sub);
++    h = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(d, v_inf), Q6_V_vsplat_R(0x7c00), h);
++    h = Q6_V_vmux_QVV(q_nan, Q6_V_vsplat_R(0x7e00), h);
++    return h;
++}
++
++// First stage of the Q8 activation quantizers: 128 floats (four groups of 32, `vx[0..3]`) to packed
++// int8 values (`vx_i8`, in element order) and the four f16 group scales laid out the way the HVX
++// tail expects them (group 0 in halfword lanes 0..31 of `vd01_hf`, group 1 in 32..63; groups 2 and
++// 3 likewise in `vd23_hf`). `vd_sf[g]` returns group g's scale as f32 in every lane. With `vamax_sb`
++// (the Q2_K sums16 path) all four groups share that maximum (in every lane).
+ //
+ // Each scale is rounded UP to f16 FIRST (the smallest f16 at least amax / 127) and the values are
+ // then multiplied by the reciprocal of the ROUNDED scale (in f32), so the int8 values and the
+@@ -90,57 +129,82 @@ static inline uint16_t htp_q8_scale_f16_up(float amax, float * d) {
+ // The previous HVX path did this whole stage in f16, which breaks for blocks with a small maximum:
+ // below about 7.7e-3 the scale is an f16 subnormal, and below about 2e-3 its reciprocal overflows
+ // f16, so the values came out wrongly scaled (relative error of 50% or more).
+-static inline void htp_quantize_q8_stage(const float * restrict x, const float * restrict x_sb,
+-                                         HVX_Vector * restrict vd01_hf, HVX_Vector * restrict vd23_hf,
+-                                         HVX_Vector * restrict vx_i8, float * restrict d_f32) {
+-    const HVX_Vector * vx   = (const HVX_Vector *) x;
+-    const HVX_Vector   zero = Q6_V_vzero();
+-
+-    float    __attribute__((aligned(128))) mx[32];
+-    uint16_t __attribute__((aligned(128))) dbits[2][64];
+-    HVX_Vector vq_qf[4];
+-
+-    float shared_amax = 0.0f;
+-    if (x_sb) {
+-        const HVX_Vector * vsb = (const HVX_Vector *) x_sb;
+-        HVX_Vector         vm  = hvx_vec_abs_f32(vsb[0]);
+-        for (int i = 1; i < 8; i++) {
+-            vm = Q6_Vsf_vmax_VsfVsf(vm, hvx_vec_abs_f32(vsb[i]));
++//
++// Everything stays in vector registers, and the scale arithmetic runs once for the four groups: their
++// maxima are packed into one vector (group g in word lanes 8g..8g+7, its maximum in lane 8g), and
++// each group's reciprocal and scale are broadcast back from there. amax / 127 is formed as
++// amax * (1 / 127), which can land one f32 ulp from the quotient, so in rare cases a scale is one
++// f16 step above the smallest.
++static inline void htp_quantize_q8_stage_vec(const HVX_Vector vx[4], const HVX_Vector * restrict vamax_sb,
++                                             HVX_Vector * restrict vd01_hf, HVX_Vector * restrict vd23_hf,
++                                             HVX_Vector * restrict vx_i8, HVX_Vector * restrict vd_sf) {
++    const HVX_Vector     zero = Q6_V_vzero();
++    const HVX_VectorPred q32  = Q6_Q_vsetq_R(32);
++    const HVX_VectorPred q64  = Q6_Q_vsetq_R(64);
++    const HVX_VectorPred q96  = Q6_Q_vsetq_R(96);
++
++    HVX_Vector vamax;
++    if (vamax_sb) {
++        vamax = *vamax_sb;
++    } else {
++        // per group, the max over lanes l, l+8, l+16, l+24 (period 8), then group g's eight partial
++        // maxima into lanes 8g..8g+7 and the max of each eight into its first lane
++        HVX_Vector r[4];
++        for (int g = 0; g < 4; ++g) {
++            const HVX_Vector a = hvx_vec_abs_f32(vx[g]);
++            r[g]               = Q6_Vsf_vmax_VsfVsf(a, Q6_V_vror_VR(a, 64));
++            r[g]               = Q6_Vsf_vmax_VsfVsf(r[g], Q6_V_vror_VR(r[g], 32));
+         }
+-        *(HVX_Vector *) mx = hvx_vec_reduce_max_f32(vm);
+-        shared_amax        = mx[0];
++        vamax = Q6_V_vmux_QVV(q32, r[0], Q6_V_vmux_QVV(q64, r[1], Q6_V_vmux_QVV(q96, r[2], r[3])));
++        vamax = Q6_Vsf_vmax_VsfVsf(vamax, Q6_V_vror_VR(vamax, 16));
++        vamax = Q6_Vsf_vmax_VsfVsf(vamax, Q6_V_vror_VR(vamax, 8));
++        vamax = Q6_Vsf_vmax_VsfVsf(vamax, Q6_V_vror_VR(vamax, 4));
+     }
+ 
++    const HVX_Vector raw = hvx_vec_mul_f32_f32(vamax, hvx_vec_splat_f32(1.0f / 127.0f));
++    HVX_Vector       d;
++    const HVX_Vector h  = htp_q8_ceil_f16_vec(raw, &d);
++    const HVX_Vector h2 = Q6_V_vor_VV(h, Q6_Vw_vasl_VwR(h, 16));
++    // zero for a zero, NaN or infinite scale: those groups' values are forced to zero below
++    const HVX_VectorPred q_ok =
++        Q6_Q_and_QQ(Q6_Q_vcmp_gt_VwVw(d, zero), Q6_Q_vcmp_gt_VwVw(Q6_V_vsplat_R(0x7f800000), d));
++    const HVX_Vector inv = Q6_V_vmux_QVV(q_ok, hvx_vec_inverse_f32(d), zero);
++
++    HVX_Vector vq_qf[4], vh2[4];
+     for (int g = 0; g < 4; ++g) {
+-        float amax;
+-        if (x_sb) {
+-            amax = shared_amax;
+-        } else {
+-            *(HVX_Vector *) mx = hvx_vec_reduce_max_f32(hvx_vec_abs_f32(vx[g]));
+-            amax               = mx[0];
+-        }
+-        float          d;
+-        const uint16_t dh = htp_q8_scale_f16_up(amax, &d);
+-        const float    inv = d > 0.0f ? 1.0f / d : 0.0f;
+-        d_f32[g]           = d;
+-
+-        uint32_t * dw = (uint32_t *) (dbits[g >> 1] + (g & 1) * 32);
+-        const uint32_t w = (uint32_t) dh * 0x10001u;
+-        for (int i = 0; i < 16; ++i) {
+-            dw[i] = w;
+-        }
+-        // inv is 0 for a zero, NaN or infinite scale: force the values to 0 instead of letting a
+-        // NaN or infinite lane convert to an arbitrary int8.
+-        vq_qf[g] = inv != 0.0f ?
+-                       Q6_Vqf32_vsub_VsfVsf(hvx_vec_mul_f32_f32(vx[g], hvx_vec_splat_f32(inv)), zero) :
+-                       zero;
++        const int        sh    = vamax_sb ? 0 : 32 * g;
++        const HVX_Vector inv_g = hvx_vec_repl_u32(Q6_V_vror_VR(inv, sh));
++        vd_sf[g]               = hvx_vec_repl_u32(Q6_V_vror_VR(d, sh));
++        vh2[g]                 = hvx_vec_repl_u32(Q6_V_vror_VR(h2, sh));
++        vq_qf[g]               = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(inv_g, zero),
++                                               Q6_Vqf32_vsub_VsfVsf(hvx_vec_mul_f32_f32(vx[g], inv_g), zero), zero);
+     }
+ 
+     HVX_Vector vx01_hf = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(vq_qf[1], vq_qf[0])));
+     HVX_Vector vx23_hf = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(vq_qf[3], vq_qf[2])));
+     *vx_i8 = Q6_Vb_vpack_VhVh_sat(hvx_vec_i16_from_hf_rnd_sat(vx23_hf), hvx_vec_i16_from_hf_rnd_sat(vx01_hf));
+-    *vd01_hf = *(const HVX_Vector *) dbits[0];
+-    *vd23_hf = *(const HVX_Vector *) dbits[1];
++    *vd01_hf = Q6_V_vmux_QVV(q64, vh2[0], vh2[1]);
++    *vd23_hf = Q6_V_vmux_QVV(q64, vh2[2], vh2[3]);
++}
++
++// htp_quantize_q8_stage_vec over 128 floats at `x` (128-byte aligned); with `x_sb` (the Q2_K
++// sums16 path) the four groups share the maximum of the 256-element super-block that starts there.
++static inline void htp_quantize_q8_stage(const float * restrict x, const float * restrict x_sb,
++                                         HVX_Vector * restrict vd01_hf, HVX_Vector * restrict vd23_hf,
++                                         HVX_Vector * restrict vx_i8, HVX_Vector * restrict vd_sf) {
++    const HVX_Vector * v = (const HVX_Vector *) x;
++    const HVX_Vector   vx[4] = { v[0], v[1], v[2], v[3] };
++    if (x_sb) {
++        const HVX_Vector * vsb = (const HVX_Vector *) x_sb;
++        HVX_Vector         vm  = hvx_vec_abs_f32(vsb[0]);
++        for (int i = 1; i < 8; i++) {
++            vm = Q6_Vsf_vmax_VsfVsf(vm, hvx_vec_abs_f32(vsb[i]));
++        }
++        const HVX_Vector vamax = hvx_vec_reduce_max_f32(vm);
++        htp_quantize_q8_stage_vec(vx, &vamax, vd01_hf, vd23_hf, vx_i8, vd_sf);
++    } else {
++        htp_quantize_q8_stage_vec(vx, NULL, vd01_hf, vd23_hf, vx_i8, vd_sf);
++    }
+ }
+ 
+ // htp_quantize_q8_stage for F16 activations: the 128 values (and, for the Q2_K sums16 path, the
+@@ -148,31 +212,24 @@ static inline void htp_quantize_q8_stage(const float * restrict x, const float *
+ // for F32 activations. `x` and `x_sb` need no particular alignment.
+ static inline void htp_quantize_q8_stage_f16(const __fp16 * restrict x, const __fp16 * restrict x_sb,
+                                              HVX_Vector * restrict vd01_hf, HVX_Vector * restrict vd23_hf,
+-                                             HVX_Vector * restrict vx_i8, float * restrict d_f32) {
+-    float __attribute__((aligned(128))) xf[128];
+-    float __attribute__((aligned(128))) sbf[256];
+-
+-    const HVX_UVector * vx  = (const HVX_UVector *) x;
+-    HVX_Vector *        vxf = (HVX_Vector *) xf;
+-    for (int i = 0; i < 2; i++) {
+-        const HVX_VectorPair p = hvx_vec_f16_to_f32_ieee(vx[i]);
+-        vxf[2 * i + 0]         = Q6_V_lo_W(p);
+-        vxf[2 * i + 1]         = Q6_V_hi_W(p);
+-    }
+-
+-    const float * sb = NULL;
++                                             HVX_Vector * restrict vx_i8, HVX_Vector * restrict vd_sf) {
++    const HVX_UVector *  v  = (const HVX_UVector *) x;
++    const HVX_VectorPair p0 = hvx_vec_f16_to_f32_ieee(v[0]);
++    const HVX_VectorPair p1 = hvx_vec_f16_to_f32_ieee(v[1]);
++    const HVX_Vector     vx[4] = { Q6_V_lo_W(p0), Q6_V_hi_W(p0), Q6_V_lo_W(p1), Q6_V_hi_W(p1) };
+     if (x_sb) {
+-        const HVX_UVector * vsb  = (const HVX_UVector *) x_sb;
+-        HVX_Vector *        vsbf = (HVX_Vector *) sbf;
++        const HVX_UVector * vsb = (const HVX_UVector *) x_sb;
++        HVX_Vector          vm  = Q6_V_vzero();
+         for (int i = 0; i < 4; i++) {
+             const HVX_VectorPair p = hvx_vec_f16_to_f32_ieee(vsb[i]);
+-            vsbf[2 * i + 0]        = Q6_V_lo_W(p);
+-            vsbf[2 * i + 1]        = Q6_V_hi_W(p);
++            vm = Q6_Vsf_vmax_VsfVsf(vm, hvx_vec_abs_f32(Q6_V_lo_W(p)));
++            vm = Q6_Vsf_vmax_VsfVsf(vm, hvx_vec_abs_f32(Q6_V_hi_W(p)));
+         }
+-        sb = sbf;
++        const HVX_Vector vamax = hvx_vec_reduce_max_f32(vm);
++        htp_quantize_q8_stage_vec(vx, &vamax, vd01_hf, vd23_hf, vx_i8, vd_sf);
++    } else {
++        htp_quantize_q8_stage_vec(vx, NULL, vd01_hf, vd23_hf, vx_i8, vd_sf);
+     }
+-
+-    htp_quantize_q8_stage(xf, sb, vd01_hf, vd23_hf, vx_i8, d_f32);
+ }
+ 
+ // One Q8_0 block of 32 floats (one vector) with the same scale rule, for the row quantizers'
+diff --git a/ggml/src/ggml-hexagon/htp/hvx-quant.h b/ggml/src/ggml-hexagon/htp/hvx-quant.h
+index 464512a82..bf3f9fcf6 100644
+--- a/ggml/src/ggml-hexagon/htp/hvx-quant.h
++++ b/ggml/src/ggml-hexagon/htp/hvx-quant.h
+@@ -39,8 +39,8 @@ static inline void hvx_quantize_row_q8_0_f32(void * restrict dst_ptr, const floa
+     int i = 0;
+     for (; i + 3 < nb; i += 4) {
+         HVX_Vector vd01_hf, vd23_hf, vx_i8;
+-        float      d_f32[4];
+-        htp_quantize_q8_stage(src_ptr + i * QK8_0, NULL, &vd01_hf, &vd23_hf, &vx_i8, d_f32);
++        HVX_Vector vd_sf[4];
++        htp_quantize_q8_stage(src_ptr + i * QK8_0, NULL, &vd01_hf, &vd23_hf, &vx_i8, vd_sf);
+ 
+         hvx_vec_store_u(&dst[i + 0].d, 2, vd01_hf);
+         hvx_vec_store_u(dst[i + 0].qs, 32, vx_i8);
+@@ -72,8 +72,8 @@ static inline void hvx_quantize_row_q8_0_f16(void * restrict dst_ptr, const __fp
+     int i = 0;
+     for (; i + 3 < nb; i += 4) {
+         HVX_Vector vd01_hf, vd23_hf, vx_i8;
+-        float      d_f32[4];
+-        htp_quantize_q8_stage_f16(src_ptr + i * QK8_0, NULL, &vd01_hf, &vd23_hf, &vx_i8, d_f32);
++        HVX_Vector vd_sf[4];
++        htp_quantize_q8_stage_f16(src_ptr + i * QK8_0, NULL, &vd01_hf, &vd23_hf, &vx_i8, vd_sf);
+ 
+         hvx_vec_store_u(&dst[i + 0].d, 2, vd01_hf);
+         hvx_vec_store_u(dst[i + 0].qs, 32, vx_i8);

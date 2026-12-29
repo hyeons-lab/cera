@@ -1094,7 +1094,6 @@ mod tests {
         assert!(requant_q5_k_to_q8_0(&src, 128, ne1).is_err());
     }
 
-    /// Hostile dims must be `Err`, never a debug panic or a wrapped size.
     /// The case generator of `oracle/repack.cpp`: xorshift32 bytes, then every f16 scale field
     /// of a block (every element of an F16 weight) rewritten to a finite value.
     fn repack_case_bytes(dtype: u32, ne0: usize, ne1: usize, ne2: usize, seed: u32) -> Vec<u8> {
@@ -1184,6 +1183,7 @@ mod tests {
         assert!(checked >= 250, "only {checked} cases checked");
     }
 
+    /// Hostile dims must be `Err`, never a debug panic or a wrapped size.
     #[test]
     fn huge_dims_are_err_not_panic() {
         let huge = usize::MAX / 2;
@@ -1193,6 +1193,7 @@ mod tests {
             repacked_matrix_size_q8_0,
             repacked_matrix_size_q4_k,
             repacked_matrix_size_q6_k,
+            repacked_matrix_size_f16,
         ] {
             assert!(f(huge, huge).is_err());
             assert!(f(usize::MAX, 32).is_err());
@@ -1204,6 +1205,7 @@ mod tests {
         assert!(repack_q8_0(empty, huge, huge, &mut dst).is_err());
         assert!(repack_q4_0(empty, huge, huge, &mut dst).is_err());
         assert!(repack_q4_1(empty, huge, huge, &mut dst).is_err());
+        assert!(repack_f16(empty, huge, huge, &mut dst).is_err());
         // Zero in one dim defeats the src-size check (0 times anything is 0)
         // and used to reach the unchecked tile math and panic. Each leg uses
         // an alignment-passing partner dimension (32) to isolate the zero check.
@@ -1216,6 +1218,7 @@ mod tests {
             assert!(repack_q4_1(empty, ne0, ne1, &mut dst).is_err());
             assert!(repack_q4_k(empty, ne0, ne1, &mut dst).is_err());
             assert!(repack_q6_k(empty, ne0, ne1, &mut dst).is_err());
+            assert!(repack_f16(empty, ne0, ne1, &mut dst).is_err());
         }
         assert!(repack_f32_to_q8_0(empty, huge, huge, &mut dst).is_err());
         assert!(repack_f16_to_q8_0(empty, huge, huge, &mut dst).is_err());

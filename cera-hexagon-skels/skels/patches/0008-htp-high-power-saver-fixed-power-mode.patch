@@ -1,0 +1,324 @@
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ctx.h b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+index 88c17b5..42b16cf 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ctx.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+@@ -67,6 +67,8 @@ struct htp_ops_context {
+     } __attribute__((aligned(128)));
+ };
+ 
++struct htp_power_profile;
++
+ // Main context for htp DSP backend
+ struct htp_context {
+     dspqueue_t             dsp_queue;
+@@ -75,8 +77,13 @@ struct htp_context {
+     // and dropped once no batch has run for HTP_DDR_VOTE_IDLE_USEC (with queue callbacks, when the
+     // last batch ends). Under ddr_mutex.
+     _Atomic uint32_t       ddr_mbps;
+-    bool                   ddr_voted;
+-    bool                   ddr_drop_early;  // queue callbacks: no main thread, drop at the last batch's end
++    // HIGH_POWER_SAVER_FIXED: the profile whose DCVS is turned off while a batch runs and back on
++    // once idle, with the DDR vote; NULL for every other mode.
++    const struct htp_power_profile * busy_fixed;
++    _Atomic bool           busy_votes_armed; // ddr_mbps != 0 or busy_fixed != NULL, cleared on disarm
++    bool                   ddr_voted;        // the DDR bandwidth vote stands
++    bool                   dcvs_off;         // HIGH_POWER_SAVER_FIXED: DCVS is turned off
++    bool                   ddr_drop_early;   // queue callbacks: no main thread, drop at the last batch's end
+     bool                   ddr_mutex_init;
+     uint32_t               ddr_busy;
+     uint64_t               ddr_idle_since;
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+index 9548146..cfa79a7 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -253,6 +253,11 @@ enum htp_power_mode {
+     // rests at the saver's corners; another session on the same DSP that votes higher (BURST) is
+     // not held to this one's ceilings, which the capped saver modes impose on every session.
+     HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED  = 8,
++    // HIGH_POWER_SAVER_UNCAPPED while idle; while a batch runs, DCVS is off, so the clock holds at
++    // the session's corners (the HMX target, SVS_L2, sets it on a v85 device: 1536 MHz) instead of
++    // DCVS raising it to 2304 MHz, which on a v85 device cost about twice the NPU energy for 2 to 9%
++    // of a vision model's decode speed. Busy and idle are tracked as for the DDR vote.
++    HTP_POWER_MODE_HIGH_POWER_SAVER_FIXED     = 9,
+ 
+     HTP_POWER_MODE_COUNT
+ };
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index a083eac..92ec42b 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -381,7 +381,7 @@ static void vtcm_free(struct htp_context * ctx) {
+ static void htp_main_thread(void * context);
+ static void htp_packet_callback(dspqueue_t queue, int error, void * context);
+ static void htp_error_callback(dspqueue_t queue, int error, void * context);
+-static bool ddr_vote(struct htp_context * ctx, uint32_t mbps);
++static void busy_votes(struct htp_context * ctx, bool busy, uint32_t mbps);
+ 
+ // Non-BURST modes leave DCVS enabled and keep the HTP awake.
+ // BURST pins all corners to MAX and disables DCVS.
+@@ -417,6 +417,24 @@ struct htp_power_profile {
+         .hmx_perf_mode      = HAP_CLK_PERF_HIGH, \
+     }
+ 
++// HIGH_POWER_SAVER's floors and targets with every ceiling at the maximum (HIGH_POWER_SAVER_UNCAPPED and
++// HIGH_POWER_SAVER_FIXED).
++#define HTP_POWER_PROFILE_UNCAPPED \
++    { \
++        .dcvs_enable        = TRUE, \
++        .bus_min_corner     = HAP_DCVS_VCORNER_SVS_PLUS, \
++        .bus_max_corner     = HAP_DCVS_VCORNER_MAX, \
++        .bus_target_corner  = HAP_DCVS_VCORNER_NOM, \
++        .core_min_corner    = HAP_DCVS_VCORNER_SVS_PLUS, \
++        .core_max_corner    = HAP_DCVS_VCORNER_MAX, \
++        .core_target_corner = HAP_DCVS_VCORNER_NOM, \
++        .sleep_disable      = TRUE, \
++        .hmx_min_corner     = HAP_DCVS_EXP_VCORNER_SVS_L2, \
++        .hmx_max_corner     = HAP_DCVS_EXP_VCORNER_MAX, \
++        .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_SVS_L2, \
++        .hmx_perf_mode      = HAP_CLK_PERF_HIGH, \
++    }
++
+ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] = {
+     [HTP_POWER_MODE_LOW_POWER_SAVER] =
+         HTP_POWER_PROFILE_ENTRY(HAP_DCVS_VCORNER_SVS2, HAP_DCVS_VCORNER_SVS2, HAP_DCVS_EXP_VCORNER_MIN_SVS),
+@@ -446,23 +464,44 @@ static const struct htp_power_profile htp_power_profiles[HTP_POWER_MODE_COUNT] =
+         .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_MAX,
+         .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
+     },
+-    [HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED] = {
+-        .dcvs_enable        = TRUE,
+-        .bus_min_corner     = HAP_DCVS_VCORNER_SVS_PLUS,
+-        .bus_max_corner     = HAP_DCVS_VCORNER_MAX,
+-        .bus_target_corner  = HAP_DCVS_VCORNER_NOM,
+-        .core_min_corner    = HAP_DCVS_VCORNER_SVS_PLUS,
+-        .core_max_corner    = HAP_DCVS_VCORNER_MAX,
+-        .core_target_corner = HAP_DCVS_VCORNER_NOM,
+-        .sleep_disable      = TRUE,
+-        .hmx_min_corner     = HAP_DCVS_EXP_VCORNER_SVS_L2,
+-        .hmx_max_corner     = HAP_DCVS_EXP_VCORNER_MAX,
+-        .hmx_target_corner  = HAP_DCVS_EXP_VCORNER_SVS_L2,
+-        .hmx_perf_mode      = HAP_CLK_PERF_HIGH,
+-    },
++    [HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED] = HTP_POWER_PROFILE_UNCAPPED,
++    // the same corners; DCVS is turned off while busy (busy_votes)
++    [HTP_POWER_MODE_HIGH_POWER_SAVER_FIXED]    = HTP_POWER_PROFILE_UNCAPPED,
+ };
+ 
+ #undef HTP_POWER_PROFILE_ENTRY
++#undef HTP_POWER_PROFILE_UNCAPPED
++
++// The session's DCVS request: the profile's corners, with DCVS as asked (HIGH_POWER_SAVER_FIXED turns it off while
++// busy) and the DDR performance mode for the high-performance modes.
++static int dcvs_request(struct htp_context * ctx, const struct htp_power_profile * pwr, boolean dcvs_enable, bool ddr_perf) {
++    HAP_power_request_t request;
++    memset(&request, 0, sizeof(request));
++
++    request.type                              = HAP_power_set_DCVS_v3;
++    request.dcvs_v3.set_dcvs_enable           = TRUE;
++    request.dcvs_v3.dcvs_enable               = dcvs_enable;
++    request.dcvs_v3.set_bus_params            = TRUE;
++    request.dcvs_v3.bus_params.min_corner     = pwr->bus_min_corner;
++    request.dcvs_v3.bus_params.max_corner     = pwr->bus_max_corner;
++    request.dcvs_v3.bus_params.target_corner  = pwr->bus_target_corner;
++    request.dcvs_v3.set_core_params           = TRUE;
++    request.dcvs_v3.core_params.min_corner    = pwr->core_min_corner;
++    request.dcvs_v3.core_params.max_corner    = pwr->core_max_corner;
++    request.dcvs_v3.core_params.target_corner = pwr->core_target_corner;
++    request.dcvs_v3.set_sleep_disable         = TRUE;
++    request.dcvs_v3.sleep_disable             = pwr->sleep_disable;
++
++#if (__HEXAGON_ARCH__ >= 79)
++    HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
++    if (ddr_perf) {
++        HAP_set_ddr_perf_mode(&request, 1);
++    }
++#else
++    (void) ddr_perf;
++#endif
++    return HAP_power_set((void *) ctx, &request);
++}
+ 
+ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp_queue_id, uint32_t n_hvx, uint32_t n_hmx, uint64_t vtcm_size, uint64_t max_vmem, uint32_t power_mode, uint32_t ddr_mbps) {
+     struct htp_handle * h = (struct htp_handle *) handle;
+@@ -600,9 +639,12 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+     qurt_mutex_init(&ctx->ddr_mutex);
+     ctx->ddr_mutex_init = true;
+     ctx->ddr_drop_early = use_callbacks;
++    ctx->busy_fixed     = power_mode == HTP_POWER_MODE_HIGH_POWER_SAVER_FIXED ? pwr : NULL;
+     // Release pairs with acquire loads in ddr_vote_{enter,idle} so callbacks see initialized fields.
+     atomic_store_explicit(&ctx->ddr_mbps, ddr_mbps, memory_order_release);
+-    FARF(ALWAYS, "ddr vote %u MB/s while busy%s", (unsigned) ddr_mbps,
++    atomic_store_explicit(&ctx->busy_votes_armed, ddr_mbps != 0 || ctx->busy_fixed != NULL, memory_order_release);
++    FARF(ALWAYS, "ddr vote %u MB/s while busy%s%s", (unsigned) ddr_mbps,
++         ctx->busy_fixed ? ", dcvs off while busy" : "",
+          use_callbacks ? ", dropped after each batch (queue callbacks)" : "");
+ 
+     err = vtcm_alloc(ctx, vtcm_size);
+@@ -629,36 +671,15 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
+ 
+     // DCVS setup
+     {
+-        HAP_power_request_t request;
+-        memset(&request, 0, sizeof(request));
+-
+-        request.type                              = HAP_power_set_DCVS_v3;
+-        request.dcvs_v3.set_dcvs_enable           = TRUE;
+-        request.dcvs_v3.dcvs_enable               = pwr->dcvs_enable;
+-        request.dcvs_v3.set_bus_params            = TRUE;
+-        request.dcvs_v3.bus_params.min_corner     = pwr->bus_min_corner;
+-        request.dcvs_v3.bus_params.max_corner     = pwr->bus_max_corner;
+-        request.dcvs_v3.bus_params.target_corner  = pwr->bus_target_corner;
+-        request.dcvs_v3.set_core_params           = TRUE;
+-        request.dcvs_v3.core_params.min_corner    = pwr->core_min_corner;
+-        request.dcvs_v3.core_params.max_corner    = pwr->core_max_corner;
+-        request.dcvs_v3.core_params.target_corner = pwr->core_target_corner;
+-        request.dcvs_v3.set_sleep_disable         = TRUE;
+-        request.dcvs_v3.sleep_disable             = pwr->sleep_disable;
+-
+-#if (__HEXAGON_ARCH__ >= 79)
+-        HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
+         // the DDR performance vote belongs to the high-performance modes only; a mode numbered
+-        // after BURST (the uncapped saver) is not one of them
+-        if (power_mode >= HTP_POWER_MODE_HIGH_PERFORMANCE && power_mode <= HTP_POWER_MODE_BURST) {
+-            HAP_set_ddr_perf_mode(&request, 1);
+-        }
+-#endif
+-        if ((err = HAP_power_set((void *) ctx, &request)) != 0) {
++        // after BURST (the uncapped and fixed savers) is not one of them
++        bool ddr_perf = power_mode >= HTP_POWER_MODE_HIGH_PERFORMANCE && power_mode <= HTP_POWER_MODE_BURST;
++        if ((err = dcvs_request(ctx, pwr, pwr->dcvs_enable, ddr_perf)) != 0) {
+             htp_iface_stop(handle);
+             return err;
+         }
+ 
++        HAP_power_request_t request;
+         memset(&request, 0, sizeof(request));
+         request.type         = HAP_power_set_HVX;
+         request.hvx.power_up = TRUE;
+@@ -1535,19 +1556,33 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
+ // session holds no bandwidth.
+ #define HTP_DDR_VOTE_IDLE_USEC 40000
+ 
+-static bool ddr_vote(struct htp_context * ctx, uint32_t mbps) {
+-    HAP_power_request_t request;
+-    memset(&request, 0, sizeof(request));
+-    request.type                         = HAP_power_set_mips_bw;
+-    request.mips_bw.set_bus_bw           = TRUE;
+-    request.mips_bw.bwBytePerSec         = (uint64) mbps * 1000000ull;
+-    request.mips_bw.busbwUsagePercentage = mbps ? 100 : 0;
+-    int err = HAP_power_set((void *) ctx, &request);
+-    if (err != 0) {
+-        FARF(ERROR, "ddr vote %u MB/s failed: 0x%08x", (unsigned) mbps, (unsigned) err);
+-        return false;
++// The busy votes, made when a batch starts and dropped once idle: the DDR bandwidth (mbps), and for
++// HIGH_POWER_SAVER_FIXED, DCVS off. Each flag changes only when its HAP_power_set call succeeds, so a
++// failed transition is retried on the next busy, idle, or stop call. Under ddr_mutex.
++static void busy_votes(struct htp_context * ctx, bool busy, uint32_t mbps) {
++    if (ctx->busy_fixed && ctx->dcvs_off != busy) {
++        int err = dcvs_request(ctx, ctx->busy_fixed, busy ? FALSE : ctx->busy_fixed->dcvs_enable, false);
++        if (err == 0) {
++            ctx->dcvs_off = busy;
++        } else {
++            FARF(ERROR, "dcvs %s failed: 0x%08x", busy ? "off" : "back on", (unsigned) err);
++        }
++    }
++    if (busy ? (mbps && !ctx->ddr_voted) : ctx->ddr_voted) {
++        uint32_t req_mbps = busy ? mbps : 0;
++        HAP_power_request_t request;
++        memset(&request, 0, sizeof(request));
++        request.type                         = HAP_power_set_mips_bw;
++        request.mips_bw.set_bus_bw           = TRUE;
++        request.mips_bw.bwBytePerSec         = (uint64) req_mbps * 1000000ull;
++        request.mips_bw.busbwUsagePercentage = req_mbps ? 100 : 0;
++        int err = HAP_power_set((void *) ctx, &request);
++        if (err == 0) {
++            ctx->ddr_voted = busy;
++        } else {
++            FARF(ERROR, "ddr vote %u MB/s failed: 0x%08x", (unsigned) req_mbps, (unsigned) err);
++        }
+     }
+-    return true;
+ }
+ 
+ static void ddr_vote_disarm(struct htp_context * ctx) {
+@@ -1555,9 +1590,10 @@ static void ddr_vote_disarm(struct htp_context * ctx) {
+     if (locked) {
+         qurt_mutex_lock(&ctx->ddr_mutex);
+     }
++    atomic_store_explicit(&ctx->busy_votes_armed, false, memory_order_release);
+     atomic_store_explicit(&ctx->ddr_mbps, 0, memory_order_release);
+-    if (ctx->ddr_voted && ddr_vote(ctx, 0)) {
+-        ctx->ddr_voted = false;
++    if (ctx->dcvs_off || ctx->ddr_voted) {
++        busy_votes(ctx, false, 0);
+     }
+     if (locked) {
+         qurt_mutex_unlock(&ctx->ddr_mutex);
+@@ -1572,27 +1608,27 @@ static void ddr_vote_cleanup(struct htp_context * ctx) {
+     }
+ }
+ 
+-// A batch starts: vote, unless the vote still stands. Returns true iff ddr_busy was incremented.
++// A batch starts: vote, unless the votes still stand. Returns true iff ddr_busy was incremented.
+ static bool ddr_vote_enter(struct htp_context * ctx) {
+-    if (!atomic_load_explicit(&ctx->ddr_mbps, memory_order_acquire)) {
++    if (!atomic_load_explicit(&ctx->busy_votes_armed, memory_order_acquire)) {
+         return false;
+     }
+     qurt_mutex_lock(&ctx->ddr_mutex);
+-    uint32_t mbps = atomic_load_explicit(&ctx->ddr_mbps, memory_order_relaxed);
+-    if (!mbps) {
++    if (!atomic_load_explicit(&ctx->busy_votes_armed, memory_order_relaxed)) {
+         qurt_mutex_unlock(&ctx->ddr_mutex);
+         return false;
+     }
++    uint32_t mbps = atomic_load_explicit(&ctx->ddr_mbps, memory_order_relaxed);
+     ctx->ddr_busy++;
+-    if (!ctx->ddr_voted && ddr_vote(ctx, mbps)) {
+-        ctx->ddr_voted = true;
++    if ((ctx->busy_fixed && !ctx->dcvs_off) || (mbps && !ctx->ddr_voted)) {
++        busy_votes(ctx, true, mbps);
+     }
+     qurt_mutex_unlock(&ctx->ddr_mutex);
+     return true;
+ }
+ 
+-// A batch ends. With queue callbacks there is no main thread to drop the vote later, so the last
+-// batch out drops it now rather than leave it standing until the session stops.
++// A batch ends. With queue callbacks there is no main thread to drop the votes later, so the last
++// batch out drops them now rather than leave them standing until the session stops.
+ static void ddr_vote_leave(struct htp_context * ctx, bool entered) {
+     if (!entered) {
+         return;
+@@ -1602,24 +1638,23 @@ static void ddr_vote_leave(struct htp_context * ctx, bool entered) {
+         ctx->ddr_busy--;
+     }
+     ctx->ddr_idle_since = HAP_perf_get_time_us();
+-    if (ctx->ddr_drop_early && ctx->ddr_busy == 0 && ctx->ddr_voted && ddr_vote(ctx, 0)) {
+-        ctx->ddr_voted = false;
++    if (ctx->ddr_drop_early && ctx->ddr_busy == 0 && (ctx->dcvs_off || ctx->ddr_voted)) {
++        busy_votes(ctx, false, 0);
+     }
+     qurt_mutex_unlock(&ctx->ddr_mutex);
+ }
+ 
+-// The main thread, between packets: drop the vote once nothing has run for HTP_DDR_VOTE_IDLE_USEC.
++// The main thread, between packets: drop the votes once nothing has run for HTP_DDR_VOTE_IDLE_USEC.
+ static void ddr_vote_idle(struct htp_context * ctx) {
+-    if (!atomic_load_explicit(&ctx->ddr_mbps, memory_order_acquire)) {
++    if (!atomic_load_explicit(&ctx->busy_votes_armed, memory_order_acquire)) {
+         return;
+     }
+     qurt_mutex_lock(&ctx->ddr_mutex);
+-    if (ctx->ddr_voted && ctx->ddr_busy == 0) {
++    if ((ctx->dcvs_off || ctx->ddr_voted) && ctx->ddr_busy == 0) {
+         uint64_t now = HAP_perf_get_time_us();
+         if (now - ctx->ddr_idle_since >= HTP_DDR_VOTE_IDLE_USEC) {
+-            if (ddr_vote(ctx, 0)) {
+-                ctx->ddr_voted = false;
+-            } else {
++            busy_votes(ctx, false, 0);
++            if (ctx->dcvs_off || ctx->ddr_voted) {
+                 ctx->ddr_idle_since = now;
+             }
+         }
