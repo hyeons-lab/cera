@@ -475,12 +475,14 @@ enum Command {
         system: Option<String>,
 
         /// Audio sampling temperature (0.0 = greedy, >0 = stochastic).
-        #[arg(long, default_value_t = 0.8)]
-        audio_temperature: f32,
+        /// Defaults to the vocoder GGUF's `clip.gen.audio.sampling.temp`, else 0.4 (lfm3a_gen) or 0.8.
+        #[arg(long)]
+        audio_temperature: Option<f32>,
 
         /// Audio top-k for stochastic sampling.
-        #[arg(long, default_value_t = 4)]
-        audio_top_k: usize,
+        /// Defaults to the vocoder GGUF's `clip.gen.audio.sampling.top_k`, else 0 (lfm3a_gen) or 4.
+        #[arg(long)]
+        audio_top_k: Option<usize>,
 
         /// Cache root, shared between KV prefix cache files
         /// (under `<dir>/kv/`, enables disk caching for prompt
@@ -4421,6 +4423,25 @@ fn main() -> Result<()> {
                 } else {
                     cera::audio_engine::AudioMode::Sequential
                 };
+                let resolved_audio_temp = audio_temperature
+                    .or(decoder_weights.sampling_defaults.temperature)
+                    .unwrap_or(if decoder_weights.is_lfm3a_gen() {
+                        0.4
+                    } else {
+                        0.8
+                    });
+                let resolved_audio_top_k = audio_top_k
+                    .or(decoder_weights.sampling_defaults.top_k)
+                    .unwrap_or(if decoder_weights.is_lfm3a_gen() { 0 } else { 4 });
+                let prefill_audio_start = decoder_weights.is_lfm3a_gen()
+                    && matches!(mode, cera::audio_engine::AudioMode::Sequential)
+                    && sys.trim_start().starts_with("Perform TTS");
+                eprintln!(
+                    "Audio sampling: temp={resolved_audio_temp}, top_k={resolved_audio_top_k}, \
+                     penalty_repeat={}, penalty_last_n={}, prefill_audio_start={prefill_audio_start}",
+                    decoder_weights.sampling_defaults.penalty_repeat,
+                    decoder_weights.sampling_defaults.penalty_last_n,
+                );
                 let default_opts = engine.default_generate_opts();
                 let audio_config = cera::audio_engine::AudioGenerateConfig {
                     max_tokens,
@@ -4435,10 +4456,11 @@ fn main() -> Result<()> {
                             .unwrap_or(default_opts.repetition_penalty),
                         ..Default::default()
                     },
-                    audio_temperature,
-                    audio_top_k,
+                    audio_temperature: resolved_audio_temp,
+                    audio_top_k: resolved_audio_top_k,
                     mode,
                     gpu_depthformer,
+                    prefill_audio_start,
                 };
 
                 let gpu_ref: Option<&dyn cera::model::audio_decoder::AudioAccelerator> =

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use crate::backend::cpu;
-use crate::gguf::GgufFile;
+use crate::gguf::{GgufFile, GgufValue};
 use crate::model::weights::MmapWeight;
 
 /// Whether an accelerator's depthformer should run: it must exist
@@ -375,6 +375,84 @@ pub struct CodebookWeights {
     pub to_logits: MmapWeight,
 }
 
+/// Default sampling metadata read from `clip.gen.audio.sampling.*` GGUF keys.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioSamplingDefaults {
+    pub temperature: Option<f32>,
+    pub top_k: Option<usize>,
+    pub penalty_repeat: f32,
+    pub penalty_last_n: usize,
+}
+
+impl AudioSamplingDefaults {
+    /// Maximum repetition-penalty history window accepted from GGUF metadata (frames).
+    pub const MAX_PENALTY_LAST_N: usize = 16_384;
+
+    pub fn default_for_lfm3a(lfm3a_gen: bool) -> Self {
+        Self {
+            temperature: None,
+            top_k: None,
+            penalty_repeat: if lfm3a_gen { LFM3A_REP_PENALTY } else { 1.0 },
+            penalty_last_n: if lfm3a_gen {
+                LFM3A_REP_PENALTY_MAX_FRAMES
+            } else {
+                0
+            },
+        }
+    }
+
+    pub fn from_gguf(gguf: &GgufFile, lfm3a_gen: bool) -> Self {
+        let mut out = Self::default_for_lfm3a(lfm3a_gen);
+        if let Some(v) = gguf_meta_f32(gguf, "clip.gen.audio.sampling.temp")
+            && v.is_finite()
+            && v >= 0.0
+        {
+            out.temperature = Some(v);
+        }
+        if let Some(v) = gguf_meta_usize(gguf, "clip.gen.audio.sampling.top_k") {
+            out.top_k = Some(v);
+        }
+        if let Some(v) = gguf_meta_f32(gguf, "clip.gen.audio.sampling.penalty_repeat")
+            && v.is_finite()
+            && v >= 0.0
+        {
+            out.penalty_repeat = v;
+        }
+        if let Some(v) = gguf_meta_usize(gguf, "clip.gen.audio.sampling.penalty_last_n") {
+            out.penalty_last_n = v.min(Self::MAX_PENALTY_LAST_N);
+        }
+        out
+    }
+}
+
+fn gguf_meta_f32(gguf: &GgufFile, key: &str) -> Option<f32> {
+    match gguf.metadata.get(key) {
+        Some(GgufValue::F32(v)) => Some(*v),
+        Some(GgufValue::F64(v)) => Some(*v as f32),
+        Some(GgufValue::I32(v)) => Some(*v as f32),
+        Some(GgufValue::U32(v)) => Some(*v as f32),
+        Some(GgufValue::I64(v)) => Some(*v as f32),
+        Some(GgufValue::U64(v)) => Some(*v as f32),
+        _ => None,
+    }
+}
+
+fn gguf_meta_usize(gguf: &GgufFile, key: &str) -> Option<usize> {
+    match gguf.metadata.get(key) {
+        Some(GgufValue::I32(v)) if *v >= 0 => usize::try_from(*v).ok(),
+        Some(GgufValue::U32(v)) => usize::try_from(*v).ok(),
+        Some(GgufValue::I64(v)) if *v >= 0 => usize::try_from(*v).ok(),
+        Some(GgufValue::U64(v)) => usize::try_from(*v).ok(),
+        Some(GgufValue::F32(v)) if v.is_finite() && *v >= 0.0 && v.fract() == 0.0 => {
+            Some(*v as usize)
+        }
+        Some(GgufValue::F64(v)) if v.is_finite() && *v >= 0.0 && v.fract() == 0.0 => {
+            Some(*v as usize)
+        }
+        _ => None,
+    }
+}
+
 /// All weights for the audio decoder (loaded from vocoder or single-file mmproj GGUF).
 pub struct AudioDecoderWeights {
     /// Whether this decoder was loaded from the `lfm3a_gen` schema (the 12-codebook MaskGIT
@@ -390,6 +468,8 @@ pub struct AudioDecoderWeights {
     pub audio_embedding: CodebookWeights,
     /// Text/audio alternation this vocoder asks for in interleaved turns.
     pub interleave: crate::audio_engine::InterleaveCadence,
+    /// Sampling defaults loaded from `clip.gen.audio.sampling.*` (or architecture fallbacks).
+    pub sampling_defaults: AudioSamplingDefaults,
 }
 
 impl AudioDecoderWeights {
@@ -633,6 +713,7 @@ impl AudioDecoderWeights {
             depth_embeddings,
             audio_embedding,
             interleave: crate::audio_engine::InterleaveCadence::from_gguf(gguf),
+            sampling_defaults: AudioSamplingDefaults::from_gguf(gguf, false),
         })
     }
 
@@ -1318,6 +1399,7 @@ impl AudioDecoderWeights {
             depth_embeddings,
             audio_embedding,
             interleave: crate::audio_engine::InterleaveCadence::from_gguf(gguf),
+            sampling_defaults: AudioSamplingDefaults::from_gguf(gguf, true),
         })
     }
 }
@@ -1371,9 +1453,11 @@ pub struct DepthformerState {
     normed: Vec<f32>,
     logits: Vec<f32>,
     indices: Vec<usize>,
-    /// Ring buffer of recent generated frames (up to `LFM3A_REP_PENALTY_MAX_FRAMES`)
+    /// Ring buffer of recent generated frames (up to `rep_penalty_max_frames`)
     /// used by the LFM3A-Gen CTRL repetition penalty.
     code_history: std::collections::VecDeque<Vec<i32>>,
+    /// Maximum number of frames retained in `code_history` (0 disables history tracking).
+    rep_penalty_max_frames: usize,
     /// Deterministic xorshift64 PRNG state used for stochastic MaskGIT and top-k sampling.
     rng_state: u64,
 }
@@ -1471,8 +1555,19 @@ impl DepthformerState {
             logits: vec![0.0; 2049],
             indices: Vec::with_capacity(2049),
             code_history: std::collections::VecDeque::with_capacity(LFM3A_REP_PENALTY_MAX_FRAMES),
+            rep_penalty_max_frames: LFM3A_REP_PENALTY_MAX_FRAMES,
             rng_state: non_zero_rng_seed(rand::random::<u64>()),
         }
+    }
+
+    /// Override the repetition-penalty history window (in codec frames). `0` disables tracking.
+    pub fn with_rep_penalty_window(mut self, max_frames: usize) -> Self {
+        let capped = max_frames.min(AudioSamplingDefaults::MAX_PENALTY_LAST_N);
+        self.rep_penalty_max_frames = capped;
+        while self.code_history.len() > capped {
+            self.code_history.pop_front();
+        }
+        self
     }
 
     /// Seed the internal xorshift64 PRNG used for stochastic sampling.
@@ -1500,7 +1595,10 @@ impl DepthformerState {
 
     /// Record a generated frame into the repetition penalty history buffer.
     pub fn push_code_history(&mut self, codes: Vec<i32>) {
-        if self.code_history.len() >= LFM3A_REP_PENALTY_MAX_FRAMES {
+        if self.rep_penalty_max_frames == 0 {
+            return;
+        }
+        while self.code_history.len() >= self.rep_penalty_max_frames {
             self.code_history.pop_front();
         }
         self.code_history.push_back(codes);
@@ -1866,8 +1964,9 @@ where
             logits.fill(0.0);
             cb.to_logits.gemv(&normed, &mut logits);
 
-            // Apply CTRL repetition penalty across unique codes in the last `62` frames.
-            if !state.code_history.is_empty() {
+            // Apply CTRL repetition penalty across unique codes in the recent history window.
+            let rep_penalty = weights.sampling_defaults.penalty_repeat;
+            if rep_penalty.is_finite() && rep_penalty > 1.0 && !state.code_history.is_empty() {
                 let mut seen = vec![false; n_vocab];
                 for past_frame in &state.code_history {
                     if let Some(&past_code) = past_frame.get(j)
@@ -1877,9 +1976,9 @@ where
                         if idx < n_vocab && !seen[idx] {
                             seen[idx] = true;
                             if logits[idx] > 0.0 {
-                                logits[idx] /= LFM3A_REP_PENALTY;
+                                logits[idx] /= rep_penalty;
                             } else {
-                                logits[idx] *= LFM3A_REP_PENALTY;
+                                logits[idx] *= rep_penalty;
                             }
                         }
                     }
@@ -5219,6 +5318,7 @@ pub(crate) mod tests {
                 to_logits: MmapWeight::from_owned_f32(Vec::new(), 0, 0),
             },
             interleave: crate::audio_engine::InterleaveCadence { text: 6, audio: 12 },
+            sampling_defaults: AudioSamplingDefaults::default_for_lfm3a(true),
         };
         assert!(weights.is_lfm3a_gen());
 
@@ -5277,6 +5377,64 @@ pub(crate) mod tests {
         let fb = embed_audio_codes(&weights, &codes1);
         assert_eq!(fb.len(), llm_dim);
         assert!(fb.iter().all(|v| v.is_finite() && *v > 0.0));
+
+        // Disabling repetition penalty (`penalty_last_n = 0` or `penalty_repeat = 1.0`) keeps
+        // greedy decoding on `win_code = j + 5`.
+        let mut no_win_state =
+            DepthformerState::new(&depthformer_config).with_rep_penalty_window(0);
+        let c1 =
+            sample_frame_with_temps(&weights, &mut no_win_state, &llm_hidden, [0.0, 0.0, 0.0], 1);
+        let c2 =
+            sample_frame_with_temps(&weights, &mut no_win_state, &llm_hidden, [0.0, 0.0, 0.0], 1);
+        assert_eq!(c1, c2);
+        assert_eq!(no_win_state.code_history.len(), 0);
+
+        let mut no_pen_weights = weights;
+        no_pen_weights.sampling_defaults.penalty_repeat = 1.0;
+        let mut no_pen_state = DepthformerState::new(&depthformer_config);
+        let p1 = sample_frame_with_temps(
+            &no_pen_weights,
+            &mut no_pen_state,
+            &llm_hidden,
+            [0.0, 0.0, 0.0],
+            1,
+        );
+        let p2 = sample_frame_with_temps(
+            &no_pen_weights,
+            &mut no_pen_state,
+            &llm_hidden,
+            [0.0, 0.0, 0.0],
+            1,
+        );
+        assert_eq!(p1, p2);
+    }
+
+    #[test]
+    fn test_audio_sampling_defaults_from_gguf_metadata() {
+        let mut w = crate::convert::writer::GgufWriter::new();
+        w.add_f32("clip.gen.audio.sampling.temp", 1.0);
+        w.add_i32("clip.gen.audio.sampling.top_k", 128);
+        w.add_f32("clip.gen.audio.sampling.penalty_repeat", 1.1);
+        w.add_i32("clip.gen.audio.sampling.penalty_last_n", 4096);
+        let mut bytes = Vec::new();
+        w.write_header_and_tensor_info(&mut bytes).unwrap();
+        let gguf = GgufFile::from_bytes(Arc::from(bytes)).unwrap();
+        let parsed = AudioSamplingDefaults::from_gguf(&gguf, true);
+        assert_eq!(parsed.temperature, Some(1.0));
+        assert_eq!(parsed.top_k, Some(128));
+        assert!((parsed.penalty_repeat - 1.1).abs() < 1e-6);
+        assert_eq!(parsed.penalty_last_n, 4096);
+
+        let empty = crate::gguf::GgufBuilder::new().build();
+        let fallback_lfm3 = AudioSamplingDefaults::from_gguf(&empty, true);
+        assert_eq!(fallback_lfm3.temperature, None);
+        assert_eq!(fallback_lfm3.top_k, None);
+        assert!((fallback_lfm3.penalty_repeat - LFM3A_REP_PENALTY).abs() < 1e-6);
+        assert_eq!(fallback_lfm3.penalty_last_n, LFM3A_REP_PENALTY_MAX_FRAMES);
+
+        let fallback_lfm2 = AudioSamplingDefaults::from_gguf(&empty, false);
+        assert_eq!(fallback_lfm2.penalty_repeat, 1.0);
+        assert_eq!(fallback_lfm2.penalty_last_n, 0);
     }
 
     #[test]

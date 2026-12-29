@@ -72,6 +72,8 @@ fn attach_end_vocoder(session: &mut Session, interleave: InterleaveCadence) -> A
             depth_embeddings: vec![],
             audio_embedding: codebook(),
             interleave,
+            sampling_defaults:
+                crate::model::audio_decoder::AudioSamplingDefaults::default_for_lfm3a(false),
         }),
         Arc::new(DetokenizerWeights {
             config: DetokenizerConfig {
@@ -309,6 +311,9 @@ fn assert_interleaved_round_trip_resumes_text_after_audio_cadence(temperature: f
         depth_embeddings: vec![],
         audio_embedding: codebook(),
         interleave: InterleaveCadence { text: 3, audio: 2 },
+        sampling_defaults: crate::model::audio_decoder::AudioSamplingDefaults::default_for_lfm3a(
+            false,
+        ),
     };
     let detok_w = DetokenizerWeights {
         config: DetokenizerConfig {

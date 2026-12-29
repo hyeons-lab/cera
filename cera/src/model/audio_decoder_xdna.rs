@@ -2101,6 +2101,7 @@ mod tests {
                 to_logits: MmapWeight::from_owned_f32(Vec::new(), 0, 0),
             },
             interleave: crate::audio_engine::InterleaveCadence { text: 1, audio: 2 },
+            sampling_defaults: AudioSamplingDefaults::default_for_lfm3a(false),
         };
 
         let detok_cfg = DetokenizerConfig {
@@ -2262,6 +2263,7 @@ mod tests {
                 to_logits: MmapWeight::from_owned_f32(Vec::new(), 0, 0),
             },
             interleave: crate::audio_engine::InterleaveCadence { text: 6, audio: 12 },
+            sampling_defaults: AudioSamplingDefaults::default_for_lfm3a(true),
         };
 
         let fsq_proj_dim = 64;
