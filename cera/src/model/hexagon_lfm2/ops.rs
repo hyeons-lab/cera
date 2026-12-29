@@ -4,7 +4,7 @@ use super::*;
 use crate::backend::hexagon::dispatch::{self, ConcatSrc, TokenShape, TokenTile, View};
 use crate::backend::hexagon::{
     CopyTensor, MmKernelParams, MmTensor, build_mul_mat_id_kernel_params,
-    build_mul_mat_nx_kernel_params, collapse_glu, solve_binary,
+    build_mul_mat_nx_glu_kernel_params, build_mul_mat_nx_kernel_params, collapse_glu, solve_binary,
 };
 
 impl HexagonLfmModel {
@@ -1543,6 +1543,7 @@ impl HexagonLfmModel {
             session.dsp_threads(),
             self.vtcm_budget,
             self.use_hmx,
+            None,
         ) else {
             if crate::backend::hexagon::queue::debug_enabled() {
                 eprintln!(
@@ -1622,6 +1623,130 @@ impl HexagonLfmModel {
             kparams,
         )?;
         Ok(())
+    }
+
+    /// The FFN's gate and up matmuls with the GLU fused into the HMX epilogue (`MulMatNxGlu`):
+    /// one op writes the GLU's output at `out_offset` instead of two matmul outputs and a GLU op.
+    /// With `norm` (the RMS norm's weight buffer, offset and epsilon) the activation is the
+    /// un-normed input and the op applies the norm itself, replacing the `RmsNormMul` before it.
+    /// Returns `false`, having queued nothing, when the fused kernel does not apply (HMX off, a
+    /// row count under the HMX floor, gate and up of other shapes or types, widths that are not
+    /// whole tiles, or no layout within the budget); the caller then takes the unfused path.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_mul_mat_nx_glu(
+        &self,
+        session: &mut HexagonQueueSession,
+        weights: &RpcmemBuffer,
+        gate: &HexagonWeight,
+        up: &HexagonWeight,
+        in_act: &RpcmemBuffer,
+        in_offset: usize,
+        out_act: &RpcmemBuffer,
+        out_offset: usize,
+        n_rows: usize,
+        activation: FfnActivation,
+        norm: Option<(&RpcmemBuffer, usize, f32)>,
+    ) -> Result<bool, CeraError> {
+        let (k, n0, wtype) = (gate.in_dim, gate.out_dim, gate.wire_dtype);
+        // F16 weights (plain, or tiled for an encoder) keep the separate matmuls: the fused
+        // kernel has no oracle or device check for F16 yet.
+        if !self.use_hmx
+            || wtype == HtpDataType::F16
+            || up.wire_dtype != wtype
+            || up.in_dim != k
+            || up.out_dim != n0
+            || !k.is_multiple_of(32)
+            || !n0.is_multiple_of(32)
+        {
+            return Ok(false);
+        }
+        let glu_op = match activation {
+            FfnActivation::Swiglu => HtpOpCode::GluSwiglu,
+            FfnActivation::Geglu => HtpOpCode::GluGeglu,
+        } as u8;
+        let Some(kparams) = build_mul_mat_nx_glu_kernel_params(
+            wtype,
+            k,
+            k,
+            n0,
+            n_rows,
+            glu_op,
+            session.dsp_threads(),
+            self.vtcm_budget,
+            norm.map(|(_, _, eps)| eps),
+        ) else {
+            return Ok(false);
+        };
+        let tiled_row_bytes = (k / 32) * gate.tile_size;
+        let w_bytes = (n0 / 32) * tiled_row_bytes;
+        let w_nb1 = mm_hmx_nb1(wtype, k);
+        let mut srcs = Vec::with_capacity(3 + usize::from(norm.is_some()));
+        for w in [gate, up] {
+            srcs.push(session.add_tensor(
+                weights,
+                w.offset,
+                w_bytes,
+                HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED,
+                w.wire_dtype as u32,
+                [k as u32, n0 as u32, 1, 1],
+                [
+                    w.block_bytes as u32,
+                    w_nb1 as u32,
+                    w_bytes as u32,
+                    w_bytes as u32,
+                ],
+            )?);
+        }
+        srcs.push(session.add_tensor(
+            in_act,
+            in_offset,
+            k * n_rows * 4,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [k as u32, n_rows as u32, 1, 1],
+            [
+                4,
+                (k * 4) as u32,
+                (k * n_rows * 4) as u32,
+                (k * n_rows * 4) as u32,
+            ],
+        )?);
+        if let Some((buf, offset, _)) = norm {
+            // the RMS norm's F32 weight, after the activation (`norm_w_idx` 3)
+            srcs.push(session.add_tensor(
+                buf,
+                offset,
+                k * 4,
+                HTP_TENSOR_WEIGHT,
+                HtpDataType::F32 as u32,
+                [k as u32, 1, 1, 1],
+                [4, (k * 4) as u32, (k * 4) as u32, (k * 4) as u32],
+            )?);
+        }
+        let dst = session.add_tensor(
+            out_act,
+            out_offset,
+            n0 * n_rows * 4,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [n0 as u32, n_rows as u32, 1, 1],
+            [
+                4,
+                (n0 * 4) as u32,
+                (n0 * n_rows * 4) as u32,
+                (n0 * n_rows * 4) as u32,
+            ],
+        )?;
+        Self::enqueue_labeled(
+            session,
+            "dispatch_mul_mat_nx_glu",
+            HtpOpCode::MulMatNxGlu as u32,
+            &srcs,
+            &[dst],
+            [0i32; 16],
+            kparams,
+        )?;
+        Ok(true)
     }
 
     pub(super) fn dispatch_glu(
@@ -2015,6 +2140,61 @@ impl HexagonLfmModel {
             &[src_ti, weight_ti],
             &[dst_ti],
             params,
+            [0i32; 32],
+        )?;
+        Ok(())
+    }
+
+    /// `dst = rms_norm(src) * weight + residual` over `n_rows` rows of `dim` F32 values in one
+    /// `RmsNormMulAdd` op: a post-norm followed by the residual add. `dst` may be `residual`
+    /// itself (the same bytes, row for row), which the kernel reads before it writes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_rms_norm_mul_add(
+        session: &mut HexagonQueueSession,
+        src: &RpcmemBuffer,
+        src_offset: usize,
+        weight: &RpcmemBuffer,
+        weight_offset: usize,
+        residual: &RpcmemBuffer,
+        residual_offset: usize,
+        dst: &RpcmemBuffer,
+        dst_offset: usize,
+        eps: f32,
+        dim: usize,
+        n_rows: usize,
+    ) -> Result<(), CeraError> {
+        let total_bytes = dim * n_rows * 4;
+        let rows_nb = [4, (dim * 4) as u32, total_bytes as u32, total_bytes as u32];
+        let mut rows = |buf: &RpcmemBuffer, offset: usize| {
+            session.add_tensor(
+                buf,
+                offset,
+                total_bytes,
+                HTP_TENSOR_COMPUTE,
+                HtpDataType::F32 as u32,
+                [dim as u32, n_rows as u32, 1, 1],
+                rows_nb,
+            )
+        };
+        let src_ti = rows(src, src_offset)?;
+        let residual_ti = rows(residual, residual_offset)?;
+        let dst_ti = rows(dst, dst_offset)?;
+        let weight_ti = session.add_tensor(
+            weight,
+            weight_offset,
+            dim * 4,
+            HTP_TENSOR_WEIGHT,
+            HtpDataType::F32 as u32,
+            [dim as u32, 1, 1, 1],
+            [4, (dim * 4) as u32, (dim * 4) as u32, (dim * 4) as u32],
+        )?;
+        Self::enqueue_labeled(
+            session,
+            "dispatch_rms_norm_mul_add",
+            HtpOpCode::RmsNormMulAdd as u32,
+            &[src_ti, weight_ti, residual_ti],
+            &[dst_ti],
+            build_rms_norm_params(eps),
             [0i32; 32],
         )?;
         Ok(())
