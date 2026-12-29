@@ -180,6 +180,8 @@ class TestFormatReviewComment(unittest.TestCase):
     def test_format_model_label_versions(self):
         self.assertEqual(formatter.format_model_label("gemini-helium"), "Gemini Helium")
         self.assertEqual(formatter.format_model_label("gemini-4-hydrogen"), "Gemini 4 Hydrogen")
+        self.assertEqual(formatter.format_model_label("gemini-3.8-flash"), "Gemini 3.8 Flash")
+        self.assertEqual(formatter.format_model_label(""), "Gemini")
         self.assertEqual(formatter.format_model_label("gemini"), "gemini")
         self.assertEqual(formatter.format_model_label(" gemini "), "gemini")
         self.assertEqual(formatter.format_model_label("   "), "Gemini")
@@ -196,8 +198,6 @@ class TestFormatReviewComment(unittest.TestCase):
         self.assertEqual(formatter.resolve_model("   "), formatter.DEFAULT_MODEL)
         self.assertEqual(formatter.resolve_model(" gemini-4-hydrogen "), "gemini-4-hydrogen")
         self.assertEqual(formatter.DEFAULT_MODEL, "gemini-helium")
-        self.assertEqual(formatter.format_model_label("gemini-3.8-flash"), "Gemini 3.8 Flash")
-        self.assertEqual(formatter.format_model_label(""), "Gemini")
 
     def test_build_comment_body_strips_various_headers_completely(self):
         headers = [
