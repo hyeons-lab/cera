@@ -563,6 +563,84 @@ fn a_long_pass_flushes_at_layer_boundaries_before_the_staging_buffer_fills() {
 /// it plus one layer of every chunk.
 const LONG_PASS_TEST_STAGING: usize = 160 * 1024;
 
+/// When the staging buffer is smaller than twice a single layer of chunks, the long pass flushes
+/// mid-layer between chunks rather than panicking on a debug assertion or overflowing staging.
+#[test]
+fn a_long_pass_flushes_mid_layer_when_one_layer_exceeds_half_staging() {
+    let rows = 2 * PREFILL_MAX_ROWS + 3;
+    let mut spec = fx::spec_with(
+        |p| (0..4).map(|_| p.attention(fx::Extras::default())).collect(),
+        false,
+        rows + 8,
+        crate::tensor::DType::Q4_0,
+    );
+    spec.config.is_causal = false;
+    let model = {
+        let _fds = fx::DistinctFdsGuard::set(true);
+        fx::build(spec)
+    };
+    // 16 KiB staging => half is 8 KiB, smaller than a single attention layer across 3 chunks.
+    model
+        .device
+        .lock()
+        .unwrap()
+        .queue_session_mut()
+        .set_staging_capacity_for_test(Some(16 * 1024));
+    let mut state = text_state(&model);
+    let tokens: Vec<u32> = (0..rows).map(|i| (i % fx::VOCAB) as u32).collect();
+    op_capture::take();
+    let out = model
+        .encode_rows(EncoderInput::Tokens(&tokens), None, &mut state)
+        .expect("a long pass with tiny staging must flush mid-layer cleanly");
+    assert_eq!(out.len(), rows * HS);
+    let batches = op_capture::take();
+    assert!(
+        batches.len() > 4,
+        "expected mid-layer flushes across 4 layers, got {} batches",
+        batches.len()
+    );
+}
+
+/// An unsupported bidirectional `lfm2` encoder trunk (here `shortconv.l_cache = 4`) is refused
+/// at load time before any rpcmem buffers are allocated.
+#[test]
+fn unsupported_encoder_trunk_is_refused_before_allocating_buffers() {
+    use crate::convert::writer::GgufWriter;
+    let mut writer = GgufWriter::new();
+    writer.add_string("general.architecture", "lfm2");
+    writer.add_bool("lfm2.attention.causal", false);
+    writer.add_u32("lfm2.pooling_type", 1);
+    writer.add_u32("lfm2.block_count", 1);
+    writer.add_u32("lfm2.embedding_length", HS as u32);
+    writer.add_u32("lfm2.feed_forward_length", (HS * 2) as u32);
+    writer.add_u32("lfm2.attention.head_count", 2);
+    writer.add_i32_array("lfm2.attention.head_count_kv", vec![0]);
+    writer.add_u32("lfm2.context_length", 64);
+    writer.add_u32("lfm2.vocab_size", fx::VOCAB as u32);
+    writer.add_f32("lfm2.attention.layer_norm_rms_epsilon", 1e-5);
+    writer.add_u32("lfm2.shortconv.l_cache", 4);
+    let mut bytes = Vec::new();
+    writer.write_header_and_tensor_info(&mut bytes).unwrap();
+    let gguf = GgufFile::from_bytes(bytes.into()).unwrap();
+    let (driver, device) = op_capture::fresh_device();
+    let allocs_before = crate::backend::hexagon::sys::fake::with(|s| s.allocs);
+    let backend = Backend::with_device(driver, device, fx::golden_knobs());
+    let err = match HexagonLfmModel::from_gguf_on(backend, gguf, 64) {
+        Ok(_) => panic!("d_conv=4 bidirectional encoder trunk must be refused"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("the Hexagon encoder pass cannot run this encoder trunk")
+            && err.contains("3 taps"),
+        "{err}"
+    );
+    assert_eq!(
+        crate::backend::hexagon::sys::fake::with(|s| s.allocs),
+        allocs_before,
+        "unsupported encoder trunk must fail before allocating rpcmem buffers"
+    );
+}
+
 /// A non-causal conv/attention model on the fake device, one fd per buffer so
 /// the interpreter can tell them apart.
 fn build_encoder(n_layers: usize) -> HexagonLfmModel {

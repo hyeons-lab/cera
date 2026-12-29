@@ -178,6 +178,62 @@ fn verify_rewind_reaches_into_every_chunk() {
     check_rewinds(&[3], MAX_ALL_LOGITS_TOKENS + 1);
 }
 
+/// Multi-chunk `forward_prefill_logits_all` supports `try_truncate_kv` into chunk 1, chunk 0,
+/// the `kept == 0` boundary (`START`), and full reset (`0`).
+#[test]
+fn multi_chunk_verify_try_truncate_kv_hits_every_boundary() {
+    let model = build(|p| vec![p.conv(), p.attention(fx::Extras::default())]);
+    let rows = MAX_ALL_LOGITS_TOKENS + 5;
+    for target in [START + MAX_ALL_LOGITS_TOKENS + 2, START + 3, START, 0] {
+        let mut state = state_at(&model, START);
+        model.forward_prefill_logits_all(&tokens(rows), START, &mut state);
+        assert!(model.take_decode_error().is_none(), "target={target}");
+        assert_eq!(state.seq_len, START + rows, "target={target}");
+        model
+            .try_truncate_kv(&mut state, target)
+            .unwrap_or_else(|e| panic!("target={target}: {e:?}"));
+        assert_eq!(state.seq_len, target);
+        assert_eq!(model.current_seq_len.load(Ordering::SeqCst), target);
+        assert!(!model.state_torn.load(Ordering::SeqCst));
+    }
+}
+
+/// A pre-dispatch failure on a subsequent verify chunk 0 (even when `prepare_conv_rewind` did
+/// not replace the buffer, or when `try_forward_prefill_logits_all` is invoked directly with an
+/// oversized `Some(0)` chunk) leaves the previous verify pass's kept windows intact.
+#[test]
+fn pre_dispatch_chunk0_failure_preserves_prior_windows() {
+    let model = build(|p| vec![p.conv(), p.attention(fx::Extras::default())]);
+    let mut state = state_at(&model, START);
+    model.forward_prefill_logits_all(&tokens(4), START, &mut state);
+    assert!(model.take_decode_error().is_none());
+    let prev_stride = model.conv_rewind.lock().unwrap().stride;
+    let prev_buf_size = model
+        .conv_rewind
+        .lock()
+        .unwrap()
+        .buf
+        .as_ref()
+        .unwrap()
+        .size();
+
+    // Pick a row count larger than what fits in `prev_buf_size` for chunk 0.
+    let err = model
+        .try_forward_prefill_logits_all(
+            &tokens(MAX_ALL_LOGITS_TOKENS),
+            START + 4,
+            &mut state,
+            Some(0),
+        )
+        .expect_err("oversized chunk 0 must fail before dispatch");
+    assert!(err.to_string().contains("no prepared conv window"), "{err}");
+    assert_eq!(model.conv_rewind.lock().unwrap().stride, prev_stride);
+    assert!(
+        model.check_kv_rewind(&state, START + 2).is_ok(),
+        "prior verify windows must remain intact (buf={prev_buf_size})"
+    );
+}
+
 /// The windows describe the conv state only until the next batch: a rewind below
 /// them, or after any other forward, is refused (and the infallible rewind marks
 /// the state torn and records the fault instead of decoding from a stale state).

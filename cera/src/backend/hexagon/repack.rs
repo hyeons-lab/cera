@@ -23,6 +23,8 @@ use crate::session::CeraError;
 pub const TILE_SIZE_Q8_0: usize = 1088;
 /// Packed tile size in bytes for Q4_0 weights (512 quant bytes + 64 scale bytes).
 pub const TILE_SIZE_Q4_0: usize = 576;
+/// Packed tile size in bytes for Q4_1 weights (512 quant bytes + 64 scale bytes + 64 min bytes).
+pub const TILE_SIZE_Q4_1: usize = 640;
 /// Packed tile size in bytes for Q4_K weights (512 quant bytes + 128 scale/min bytes).
 pub const TILE_SIZE_Q4_K: usize = 640;
 /// Packed tile size in bytes for Q6_K weights (512 low + 256 high + 128 scale bytes).
@@ -84,7 +86,7 @@ pub fn repacked_matrix_size_q4_0(ne0: usize, ne1: usize) -> Result<usize, CeraEr
 
 /// Calculate the total buffer size in bytes for a repacked Q4_1 matrix.
 pub fn repacked_matrix_size_q4_1(ne0: usize, ne1: usize) -> Result<usize, CeraError> {
-    checked_tiled_size(ne0, ne1, TILE_SIZE_Q4_K, "repacked_matrix_size_q4_1")
+    checked_tiled_size(ne0, ne1, TILE_SIZE_Q4_1, "repacked_matrix_size_q4_1")
 }
 
 /// Calculate the total buffer size in bytes for a repacked Q8_0 matrix.
@@ -363,7 +365,7 @@ pub fn repack_q4_1(
         )));
     }
 
-    let matrix_size = checked_tiled_size(ne0, ne1, TILE_SIZE_Q4_K, "repack_q4_1")?;
+    let matrix_size = checked_tiled_size(ne0, ne1, TILE_SIZE_Q4_1, "repack_q4_1")?;
     let n_k_tiles = ne0.div_ceil(32);
     if dst.len() < matrix_size {
         return Err(CeraError::Backend(format!(
@@ -374,13 +376,13 @@ pub fn repack_q4_1(
     }
     dst[..matrix_size].fill(0);
 
-    let col_tile_bytes = n_k_tiles * TILE_SIZE_Q4_K;
+    let col_tile_bytes = n_k_tiles * TILE_SIZE_Q4_1;
     dst[..matrix_size]
         .par_chunks_mut(col_tile_bytes)
         .enumerate()
         .for_each(|(ct, ct_dst)| {
             for kt in 0..n_k_tiles {
-                let tile_dst = &mut ct_dst[kt * TILE_SIZE_Q4_K..][..TILE_SIZE_Q4_K];
+                let tile_dst = &mut ct_dst[kt * TILE_SIZE_Q4_1..][..TILE_SIZE_Q4_1];
                 let (tile_quants, tile_scales) = tile_dst.split_at_mut(TILE_QUANTS_Q4_K);
 
                 for row in 0..32 {
@@ -1154,7 +1156,7 @@ mod tests {
             let (repack, tile, row): (Repack, usize, usize) = match dtype {
                 1 => (repack_f16, TILE_SIZE_F16, ne0 * 2),
                 2 => (repack_q4_0, TILE_SIZE_Q4_0, ne0 / 32 * 18),
-                3 => (repack_q4_1, TILE_SIZE_Q4_K, ne0 / 32 * 20),
+                3 => (repack_q4_1, TILE_SIZE_Q4_1, ne0 / 32 * 20),
                 8 => (repack_q8_0, TILE_SIZE_Q8_0, ne0 / 32 * 34),
                 12 if ne0 % 256 == 0 => (repack_q4_k, TILE_SIZE_Q4_K, ne0 / 256 * 144),
                 14 if ne0 % 256 == 0 => (repack_q6_k, TILE_SIZE_Q6_K, ne0 / 256 * 210),
