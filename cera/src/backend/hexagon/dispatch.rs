@@ -135,6 +135,18 @@ fn op_err(name: &str, e: CeraError) -> CeraError {
     CeraError::Backend(format!("dispatch {name}: {e}"))
 }
 
+/// A short conv of `d_conv` taps keeps `d_conv - 1` positions of history, so it needs two taps
+/// at least; the shapes come from model files, and the kernel's own check comes after the sizes
+/// are already computed from it.
+fn conv_has_history(name: &str, d_conv: usize) -> Result<(), CeraError> {
+    if d_conv < 2 {
+        return Err(CeraError::Backend(format!(
+            "dispatch {name}: a short conv needs at least 2 taps, not {d_conv}"
+        )));
+    }
+    Ok(())
+}
+
 /// Row-major F32 activation tensor `[dim, rows]` at `offset`.
 fn add_f32_rows<S: OpSink>(
     session: &mut S,
@@ -910,6 +922,7 @@ pub(crate) fn ssm_conv<S: OpSink>(
     d_inner: usize,
     n_t: usize,
 ) -> Result<(), CeraError> {
+    conv_has_history("ssm_conv", d_conv)?;
     let ncs = d_conv - 1 + n_t;
     let x_bytes = ncs * d_inner * 4;
     let x_ti = session.add_tensor(
@@ -951,6 +964,91 @@ pub(crate) fn ssm_conv<S: OpSink>(
         )
         .map_err(|e| op_err("ssm_conv", e))?;
     session.end_group().map_err(|e| op_err("ssm_conv", e))
+}
+
+/// One decode step of a depthwise causal conv through the token-major `SsmConv`, the form
+/// llama.cpp fuses `CONCAT`, `SSM_CONV` and the state `CPY` into:
+/// `y[c] = sum_{j < d_conv - 1} state[c, j] * w[j, c] + x[c] * w[d_conv - 1, c]`, then the state
+/// shifts by one row in place (`state[c, j] = state[c, j + 1]`, the last tap taking `x[c]`). The
+/// state is `[d_inner, d_conv - 1]`, each channel's history dense and oldest first; the taps are
+/// the `[d_conv, d_inner]` matrix [`ssm_conv`] takes; `x` and `y` are `d_inner` floats. The
+/// kernel reads a channel tile's history before it writes that tile's new one, so the state is
+/// both an input and the second output. One op where the windowed form takes a concat, the conv
+/// and a copy back of the state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ssm_conv_step<S: OpSink>(
+    session: &mut S,
+    state: &S::Buf,
+    state_offset: usize,
+    taps: &S::Buf,
+    taps_offset: usize,
+    x: &S::Buf,
+    x_offset: usize,
+    y: &S::Buf,
+    y_offset: usize,
+    d_conv: usize,
+    d_inner: usize,
+) -> Result<(), CeraError> {
+    conv_has_history("ssm_conv_step", d_conv)?;
+    let hist = d_conv - 1;
+    let state_bytes = hist * d_inner * 4;
+    let state_ti = session.add_tensor(
+        state,
+        state_offset,
+        state_bytes,
+        HTP_TENSOR_COMPUTE,
+        HtpDataType::F32 as u32,
+        [hist as u32, d_inner as u32, 1, 1],
+        [4, (hist * 4) as u32, state_bytes as u32, state_bytes as u32],
+    )?;
+    let w_bytes = d_conv * d_inner * 4;
+    let w_ti = session.add_tensor(
+        taps,
+        taps_offset,
+        w_bytes,
+        HTP_TENSOR_WEIGHT,
+        HtpDataType::F32 as u32,
+        [d_conv as u32, d_inner as u32, 1, 1],
+        [4, (d_conv * 4) as u32, w_bytes as u32, w_bytes as u32],
+    )?;
+    let row_bytes = d_inner * 4;
+    let row = |session: &mut S, buf: &S::Buf, offset: usize| {
+        session.add_tensor(
+            buf,
+            offset,
+            row_bytes,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [d_inner as u32, 1, 1, 1],
+            [4, row_bytes as u32, row_bytes as u32, row_bytes as u32],
+        )
+    };
+    let x_ti = row(session, x, x_offset)?;
+    let y_ti = row(session, y, y_offset)?;
+    let state_out_ti = session.add_tensor(
+        state,
+        state_offset,
+        state_bytes,
+        HTP_TENSOR_COMPUTE,
+        HtpDataType::F32 as u32,
+        [(hist * d_inner) as u32, 1, 1, 1],
+        [
+            4,
+            state_bytes as u32,
+            state_bytes as u32,
+            state_bytes as u32,
+        ],
+    )?;
+    session
+        .enqueue_op(
+            HtpOpCode::SsmConv as u32,
+            &[state_ti, w_ti, x_ti],
+            &[y_ti, state_out_ti],
+            [0i32; 16],
+            [0i32; 32],
+        )
+        .map_err(|e| op_err("ssm_conv_step", e))?;
+    session.end_group().map_err(|e| op_err("ssm_conv_step", e))
 }
 
 /// A strided F32 view of up to three dims, for ops that take shaped tensors
@@ -1881,6 +1979,13 @@ mod tests {
         assert!(copy_view(&mut s, v(0), View::new(&"b", 1024, [7, 4, 1], [4, 28, 112])).is_err());
         let bad_src = ConcatSrc { nb0: 8, ..src(0) };
         assert!(concat_time_inner(&mut s, bad_src, src(512), &"b", 2048, 8).is_err());
+        // A conv of fewer than 2 taps has no history: refused before its sizes are computed.
+        for d_conv in [0, 1] {
+            assert!(ssm_conv(&mut s, &"w", 0, &"b", 0, &"b", 4096, d_conv, 8, 4).is_err());
+            assert!(
+                ssm_conv_step(&mut s, &"b", 0, &"w", 0, &"b", 512, &"b", 1024, d_conv, 8).is_err()
+            );
+        }
         for precomputed in [[0i32; 32], [1i32; 32]] {
             for bad in [0xffffu16, 999] {
                 assert!(
