@@ -3677,6 +3677,8 @@ mod tests {
                 ),
             },
             interleave: crate::audio_engine::InterleaveCadence::default(),
+            sampling_defaults:
+                crate::model::audio_decoder::AudioSamplingDefaults::default_for_lfm3a(false),
         };
 
         let plan =

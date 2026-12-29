@@ -4466,33 +4466,39 @@ mod webgpu {
                 "generateTokens prefill",
             )?;
 
-            let (def_top_p, def_top_k, def_min_p, def_rep_pen, audio_temp, audio_top_k) =
-                match &self.generation_defaults {
-                    Some(cera::manifest::GenerationDefaults::Text {
-                        top_p,
-                        top_k,
-                        min_p,
-                        repetition_penalty,
-                        ..
-                    }) => (*top_p, *top_k, *min_p, *repetition_penalty, 0.7, 40),
-                    Some(cera::manifest::GenerationDefaults::Audio {
-                        top_p,
-                        top_k,
-                        min_p,
-                        repetition_penalty,
-                        audio_temperature,
-                        audio_top_k,
-                        ..
-                    }) => (
-                        *top_p,
-                        *top_k,
-                        *min_p,
-                        *repetition_penalty,
-                        audio_temperature.unwrap_or(0.7),
-                        audio_top_k.unwrap_or(40) as usize,
-                    ),
-                    _ => (None, None, None, None, 0.7, 40),
-                };
+            let (
+                def_top_p,
+                def_top_k,
+                def_min_p,
+                def_rep_pen,
+                manifest_audio_temp,
+                manifest_audio_top_k,
+            ) = match &self.generation_defaults {
+                Some(cera::manifest::GenerationDefaults::Text {
+                    top_p,
+                    top_k,
+                    min_p,
+                    repetition_penalty,
+                    ..
+                }) => (*top_p, *top_k, *min_p, *repetition_penalty, None, None),
+                Some(cera::manifest::GenerationDefaults::Audio {
+                    top_p,
+                    top_k,
+                    min_p,
+                    repetition_penalty,
+                    audio_temperature,
+                    audio_top_k,
+                    ..
+                }) => (
+                    *top_p,
+                    *top_k,
+                    *min_p,
+                    *repetition_penalty,
+                    *audio_temperature,
+                    audio_top_k.map(|k| k as usize),
+                ),
+                _ => (None, None, None, None, None, None),
+            };
 
             // Greedy stays on the GPU-argmax path, which reads back four bytes
             // per token; sampling needs the whole logits row on the host, which
@@ -4584,6 +4590,12 @@ mod webgpu {
                     .gpu_audio_decoder
                     .as_ref()
                     .is_some_and(|g| g.supports_depthformer());
+                let (audio_temp, audio_top_k) = dec.sampling_defaults.resolved_temp_top_k(
+                    dec.is_lfm3a_gen(),
+                    manifest_audio_temp,
+                    manifest_audio_top_k,
+                    (0.7, 40),
+                );
                 console_info(&format!(
                     "[cera-wasm] AudioOutputDecoder: use_gpu_df={use_gpu_df}, gpu_audio_decoder={}, audio_temp={audio_temp}, audio_top_k={audio_top_k}",
                     self.gpu_audio_decoder.is_some()

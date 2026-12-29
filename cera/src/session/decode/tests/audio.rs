@@ -72,6 +72,8 @@ fn attach_end_vocoder(session: &mut Session, interleave: InterleaveCadence) -> A
             depth_embeddings: vec![],
             audio_embedding: codebook(),
             interleave,
+            sampling_defaults:
+                crate::model::audio_decoder::AudioSamplingDefaults::default_for_lfm3a(false),
         }),
         Arc::new(DetokenizerWeights {
             config: DetokenizerConfig {
@@ -128,6 +130,101 @@ fn actual_audio_end_path_does_not_claim_a_text_turn_boundary() {
     assert_eq!(active.position(), 2);
     assert_eq!(backend.frames.load(Ordering::Relaxed), 1);
     assert_eq!(backend.releases.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn session_passes_vocoder_sampling_defaults_to_accelerator() {
+    #[derive(Default)]
+    struct RecordingAudio {
+        seen: std::sync::Mutex<Vec<(f32, usize)>>,
+    }
+    impl AudioAccelerator for RecordingAudio {
+        fn sample_audio_frame(&self, _: &[f32], temp: f32, top_k: usize) -> [i32; 8] {
+            self.seen.lock().unwrap().push((temp, top_k));
+            [crate::audio_engine::AUDIO_END_CODE; 8]
+        }
+        fn detokenize_to_spectrum(&self, _: &DetokenizerWeights, _: &[i32]) -> Vec<f32> {
+            panic!("an end frame must not be detokenized")
+        }
+        fn reset_depthformer(&self) {}
+        fn reset_detokenizer(&self) {}
+        fn supports_depthformer(&self) -> bool {
+            true
+        }
+    }
+
+    let (_, mut active) =
+        ScriptModel::session(vec![0, crate::audio_engine::TOKEN_AUDIO_START], false, 128);
+    active.append_tokens(&[3]).unwrap();
+    active.config.gpu_depthformer = true;
+    let mut sampling_defaults =
+        crate::model::audio_decoder::AudioSamplingDefaults::default_for_lfm3a(false);
+    sampling_defaults.temperature = Some(0.95);
+    sampling_defaults.top_k = Some(64);
+    active.attach_vocoder(
+        Arc::new(AudioDecoderWeights {
+            lfm3a_gen: false,
+            depthformer_config: DepthformerConfig {
+                n_layer: 0,
+                n_embd: 2,
+                n_head: 1,
+                n_head_kv: 1,
+                n_embd_head: 2,
+                ffn_dim: 2,
+                rms_norm_eps: 1e-5,
+                rope_freq_base: 10_000.0,
+                max_seq_len: 16,
+            },
+            decoder_config: DecoderConfig {
+                n_codebook: 8,
+                n_vocab: 2,
+                n_embd: 2,
+                rms_norm_eps: 1e-5,
+            },
+            depthformer_layers: vec![],
+            depth_linear_w: weight(),
+            depth_linear_b: vec![0.0; 2],
+            depth_embeddings: vec![],
+            audio_embedding: codebook(),
+            interleave: InterleaveCadence::default(),
+            sampling_defaults,
+        }),
+        Arc::new(DetokenizerWeights {
+            config: DetokenizerConfig {
+                n_layer: 0,
+                n_embd: 2,
+                n_head: 1,
+                n_head_kv: 1,
+                n_embd_head: 2,
+                ffn_dim: 2,
+                d_conv: 2,
+                rms_norm_eps: 1e-5,
+                rope_freq_base: 10_000.0,
+                swa_window_size: 8,
+                n_codes: 8,
+                n_fft: 4,
+                hop_length: 2,
+                sample_rate: 16_000,
+                layer_is_conv: vec![],
+            },
+            output_norm: vec![1.0; 2],
+            emb_weight: weight(),
+            lin_w: weight(),
+            lin_b: vec![0.0; 2],
+            layers: vec![],
+            lfm3_fsq: None,
+        }),
+    );
+    let backend = Arc::new(RecordingAudio::default());
+    active.attach_audio_accelerator(backend.clone());
+    let mut sink = Sink::default();
+    let observed = active.generate_observed(&opts(), &mut sink);
+    assert_eq!(observed.observation, DecodeObservation::Audio);
+    observed.result.unwrap();
+    let seen = backend.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!((seen[0].0 - 0.95).abs() < 1e-6);
+    assert_eq!(seen[0].1, 64);
 }
 
 /// Run 8 scripted text tokens through a session that carries a vocoder and
@@ -309,6 +406,9 @@ fn assert_interleaved_round_trip_resumes_text_after_audio_cadence(temperature: f
         depth_embeddings: vec![],
         audio_embedding: codebook(),
         interleave: InterleaveCadence { text: 3, audio: 2 },
+        sampling_defaults: crate::model::audio_decoder::AudioSamplingDefaults::default_for_lfm3a(
+            false,
+        ),
     };
     let detok_w = DetokenizerWeights {
         config: DetokenizerConfig {

@@ -30,6 +30,12 @@ pub struct AudioGenerateConfig {
     /// default because GEMV accumulation order differences can produce
     /// different codes. Accelerators trusted by default (Hexagon) ignore it.
     pub gpu_depthformer: bool,
+    /// When true, prefill `<|audio_start|>` directly as the first assistant token
+    /// (matching the LFM3-Audio TTS model card) instead of sampling a text token first.
+    /// In `AudioMode::Sequential`, enters audio immediately without sampling text; in
+    /// `AudioMode::Interleaved`, starts with an audio burst of `cadence.audio` frames
+    /// before alternating back to text.
+    pub prefill_audio_start: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -502,7 +508,15 @@ impl<'a> AudioOutputDecoder<'a> {
                 None => None,
             }
         };
-        let mut df_state = DepthformerState::new(&weights.depthformer_config);
+        let rep_window = if weights.sampling_defaults.penalty_repeat.is_finite()
+            && weights.sampling_defaults.penalty_repeat > 1.0
+        {
+            weights.sampling_defaults.penalty_last_n
+        } else {
+            0
+        };
+        let mut df_state =
+            DepthformerState::new(&weights.depthformer_config).with_rep_penalty_window(rep_window);
         df_state.seed_rng(initial_seed);
         let detok_state = DetokenizerState::new(&detok_weights.config);
         let streamer = crate::model::audio_decoder::IstftStreamer::new(
@@ -1164,7 +1178,12 @@ pub fn generate_audio(
     };
     let mut text_done = false;
 
-    let mut next_token = sampler.sample(&mut logits);
+    let mut next_token = if config.prefill_audio_start {
+        ctrl.audio_start
+    } else {
+        sampler.sample(&mut logits)
+    };
+    let mut prefill_audio_pending = config.prefill_audio_start;
 
     'outer: loop {
         if generated >= config.max_tokens || pos >= model_config.max_seq_len {
@@ -1172,6 +1191,20 @@ pub fn generate_audio(
         }
 
         if modality == Modality::Text {
+            // Honor explicit prefill_audio_start before EOS checks so degenerate tokenizers
+            // where eos_token() == Some(ctrl.audio_start) still enter audio.
+            if prefill_audio_pending && next_token == ctrl.audio_start {
+                prefill_audio_pending = false;
+                modality = Modality::Audio;
+                modality_budget = if interleaved {
+                    cadence.audio
+                } else {
+                    usize::MAX
+                };
+                continue;
+            }
+            prefill_audio_pending = false;
+
             // Check for EOG.
             if tokenizer.eos_token() == Some(next_token) {
                 break;
@@ -1767,6 +1800,9 @@ pub(crate) mod tests {
         /// How many times `generate_audio` asked for a checked KV reset.
         resets: std::sync::atomic::AtomicUsize,
         forwards: std::sync::atomic::AtomicUsize,
+        embedding_tokens: std::sync::Mutex<Vec<u32>>,
+        stop_after_embedding: bool,
+        sticky_error: std::sync::Mutex<Option<crate::CeraError>>,
     }
 
     impl Model for ScriptedPrefillModel {
@@ -1775,6 +1811,37 @@ pub(crate) mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             state.seq_len += tokens.len();
             vec![0.0; self.config.vocab_size]
+        }
+        fn forward_embedding(
+            &self,
+            tokens: &[u32],
+            _pos: usize,
+            state: &mut InferenceState,
+        ) -> Vec<f32> {
+            self.embedding_tokens
+                .lock()
+                .unwrap()
+                .extend_from_slice(tokens);
+            state.seq_len += tokens.len();
+            if self.stop_after_embedding {
+                *self.sticky_error.lock().unwrap() =
+                    Some(crate::CeraError::Backend("stop_after_embedding".into()));
+            }
+            vec![0.0; self.config.hidden_size]
+        }
+        fn forward_from_embedding(
+            &self,
+            _embedding: &[f32],
+            _pos: usize,
+            state: &mut InferenceState,
+        ) -> Vec<f32> {
+            state.seq_len += 1;
+            self.logits
+                .clone()
+                .unwrap_or_else(|| vec![0.0; self.config.vocab_size])
+        }
+        fn take_decode_error(&self) -> Option<crate::CeraError> {
+            self.sticky_error.lock().unwrap().take()
         }
         fn config(&self) -> &crate::model::ModelConfig {
             &self.config
@@ -1828,6 +1895,9 @@ pub(crate) mod tests {
             logits,
             resets: std::sync::atomic::AtomicUsize::new(0),
             forwards: std::sync::atomic::AtomicUsize::new(0),
+            embedding_tokens: std::sync::Mutex::new(Vec::new()),
+            stop_after_embedding: false,
+            sticky_error: std::sync::Mutex::new(None),
         }
     }
 
@@ -1870,6 +1940,8 @@ pub(crate) mod tests {
                 to_logits: MmapWeight::from_owned_f32(Vec::new(), 0, 0),
             },
             interleave: InterleaveCadence::default(),
+            sampling_defaults:
+                crate::model::audio_decoder::AudioSamplingDefaults::default_for_lfm3a(false),
         };
         let detok = DetokenizerWeights {
             config: DetokenizerConfig {
@@ -1907,7 +1979,197 @@ pub(crate) mod tests {
             audio_top_k: 1,
             mode: AudioMode::Sequential,
             gpu_depthformer: false,
+            prefill_audio_start: false,
         }
+    }
+
+    #[test]
+    fn prefill_audio_start_enters_audio_without_text_token() {
+        // Prefill logits strongly favor a plain text token (7), but prefill_audio_start
+        // must force `<|audio_start|>` directly into `forward_embedding` and emit 0 text.
+        let mut logits = vec![-1.0; 132];
+        logits[7] = 10.0;
+        let mut model = scripted_model(1, Some(logits));
+        model.config.vocab_size = 132;
+        model.config.hidden_size = 4;
+        model.stop_after_embedding = true;
+        let (dec_w, detok_w) = empty_vocoder_weights();
+        let tokenizer =
+            BpeTokenizer::from_vocab((0..132).map(|n| n.to_string().into_bytes()).collect());
+        let mut config = audio_test_config();
+        config.prefill_audio_start = true;
+        config.max_tokens = 2;
+        let mut text_out = String::new();
+        let err = generate_audio(
+            &model,
+            &dec_w,
+            &detok_w,
+            &tokenizer,
+            &[1],
+            &config,
+            None,
+            |t| text_out.push_str(t),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("stop_after_embedding"), "{err:?}");
+        assert!(text_out.is_empty());
+        assert_eq!(model.forwards.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            *model.embedding_tokens.lock().unwrap(),
+            vec![TOKEN_AUDIO_START]
+        );
+    }
+
+    #[test]
+    fn prefill_audio_start_max_tokens_zero_and_one() {
+        let mut logits = vec![-1.0; 132];
+        logits[7] = 10.0;
+        let tokenizer =
+            BpeTokenizer::from_vocab((0..132).map(|n| n.to_string().into_bytes()).collect());
+        let (dec_w, detok_w) = empty_vocoder_weights();
+
+        // max_tokens = 0 must exit before calling forward_embedding.
+        let mut model0 = scripted_model(1, Some(logits.clone()));
+        model0.config.vocab_size = 132;
+        model0.config.hidden_size = 4;
+        let mut cfg0 = audio_test_config();
+        cfg0.prefill_audio_start = true;
+        cfg0.max_tokens = 0;
+        let res0 = generate_audio(
+            &model0,
+            &dec_w,
+            &detok_w,
+            &tokenizer,
+            &[1],
+            &cfg0,
+            None,
+            |_| {},
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(res0.text_tokens, 0);
+        assert_eq!(res0.audio_frames, 0);
+        assert!(model0.embedding_tokens.lock().unwrap().is_empty());
+
+        // max_tokens = 1 must forward `<|audio_start|>` once, decode a single frame, and stop.
+        struct OneFrameAcc(std::sync::atomic::AtomicUsize);
+        impl crate::model::audio_decoder::AudioAccelerator for OneFrameAcc {
+            fn sample_audio_frame(&self, _: &[f32], _: f32, _: usize) -> [i32; 8] {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                [0; 8]
+            }
+            fn detokenize_to_spectrum(&self, _: &DetokenizerWeights, _: &[i32]) -> Vec<f32> {
+                vec![0.0; 6]
+            }
+            fn reset_depthformer(&self) {}
+            fn reset_detokenizer(&self) {}
+            fn supports_depthformer(&self) -> bool {
+                true
+            }
+        }
+        let mut model1 = scripted_model(1, Some(logits));
+        model1.config.vocab_size = 132;
+        model1.config.hidden_size = 4;
+        let acc = OneFrameAcc(std::sync::atomic::AtomicUsize::new(0));
+        let mut cfg1 = audio_test_config();
+        cfg1.prefill_audio_start = true;
+        cfg1.gpu_depthformer = true;
+        cfg1.max_tokens = 1;
+        let mut text_out = String::new();
+        let res1 = generate_audio(
+            &model1,
+            &dec_w,
+            &detok_w,
+            &tokenizer,
+            &[1],
+            &cfg1,
+            Some(&acc),
+            |t| text_out.push_str(t),
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(text_out.is_empty());
+        assert_eq!(res1.text_tokens, 0);
+        assert_eq!(res1.audio_frames, 1);
+        assert_eq!(acc.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            *model1.embedding_tokens.lock().unwrap(),
+            vec![TOKEN_AUDIO_START]
+        );
+    }
+
+    #[test]
+    fn audio_output_decoder_skips_history_retention_when_penalty_disabled() {
+        let (mut dec_w, detok_w) = empty_vocoder_weights();
+        dec_w.sampling_defaults.penalty_repeat = 1.0;
+        dec_w.sampling_defaults.penalty_last_n = 4096;
+        let mut decoder = AudioOutputDecoder::new(&dec_w, &detok_w, None, 0.0, 1, false);
+        decoder.df_state.push_code_history(vec![1, 2, 3]);
+        assert_eq!(decoder.df_state.code_history_len(), 0);
+        drop(decoder);
+
+        dec_w.sampling_defaults.penalty_repeat = 1.2;
+        dec_w.sampling_defaults.penalty_last_n = 0;
+        let mut decoder2 = AudioOutputDecoder::new(&dec_w, &detok_w, None, 0.0, 1, false);
+        decoder2.df_state.push_code_history(vec![1, 2, 3]);
+        assert_eq!(decoder2.df_state.code_history_len(), 0);
+    }
+
+    #[test]
+    fn prefill_audio_start_interleaved_starts_with_audio_burst_then_returns_to_text() {
+        struct BurstAcc(std::sync::atomic::AtomicUsize);
+        impl crate::model::audio_decoder::AudioAccelerator for BurstAcc {
+            fn sample_audio_frame(&self, _: &[f32], _: f32, _: usize) -> [i32; 8] {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                [0; 8]
+            }
+            fn detokenize_to_spectrum(&self, _: &DetokenizerWeights, _: &[i32]) -> Vec<f32> {
+                vec![0.0; 6]
+            }
+            fn reset_depthformer(&self) {}
+            fn reset_detokenizer(&self) {}
+            fn supports_depthformer(&self) -> bool {
+                true
+            }
+        }
+
+        let mut logits = vec![-1.0; 132];
+        logits[7] = 10.0;
+        let mut model = scripted_model(1, Some(logits));
+        model.config.vocab_size = 132;
+        model.config.hidden_size = 4;
+        let (mut dec_w, detok_w) = empty_vocoder_weights();
+        dec_w.interleave = InterleaveCadence { text: 2, audio: 1 };
+        let tokenizer =
+            BpeTokenizer::from_vocab((0..132).map(|n| n.to_string().into_bytes()).collect());
+        let acc = BurstAcc(std::sync::atomic::AtomicUsize::new(0));
+        let mut cfg = audio_test_config();
+        cfg.mode = AudioMode::Interleaved;
+        cfg.prefill_audio_start = true;
+        cfg.gpu_depthformer = true;
+        cfg.max_tokens = 2;
+        let mut text_out = String::new();
+        let res = generate_audio(
+            &model,
+            &dec_w,
+            &detok_w,
+            &tokenizer,
+            &[1],
+            &cfg,
+            Some(&acc),
+            |t| text_out.push_str(t),
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(acc.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(res.audio_frames, 1);
+        assert_eq!(res.text_tokens, 1);
+        assert_eq!(text_out, "7");
+        assert_eq!(
+            *model.embedding_tokens.lock().unwrap(),
+            vec![TOKEN_AUDIO_START]
+        );
     }
 
     #[test]
