@@ -4031,13 +4031,9 @@ impl Session {
             None
         } else if let (Some(dec), Some(detok)) = (&self.audio_decoder, &self.detok_weights) {
             let acc_ref = self.audio_accelerator.as_deref();
-            let (fallback_temp, fallback_top_k) = if dec.is_lfm3a_gen() {
-                (0.4, 0)
-            } else {
-                (0.7, 40)
-            };
-            let default_audio_temp = dec.sampling_defaults.temperature.unwrap_or(fallback_temp);
-            let default_audio_top_k = dec.sampling_defaults.top_k.unwrap_or(fallback_top_k);
+            let (default_audio_temp, default_audio_top_k) = dec
+                .sampling_defaults
+                .resolved_temp_top_k(dec.is_lfm3a_gen(), None, None, (0.7, 40));
             let mut out_dec = crate::audio_engine::AudioOutputDecoder::new(
                 dec,
                 detok,

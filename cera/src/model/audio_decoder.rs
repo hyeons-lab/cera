@@ -381,7 +381,8 @@ pub struct AudioSamplingDefaults {
     pub temperature: Option<f32>,
     pub top_k: Option<usize>,
     /// CTRL repetition penalty applied to audio codebook logits (`1.0` disables, `> 1.0` penalizes).
-    /// Metadata values `< 1.0` or non-finite are ignored in favor of the architecture default.
+    /// Metadata values outside `1.0..=MAX_PENALTY_REPEAT` or non-finite are ignored in favor of the
+    /// architecture default.
     pub penalty_repeat: f32,
     pub penalty_last_n: usize,
 }
@@ -389,6 +390,8 @@ pub struct AudioSamplingDefaults {
 impl AudioSamplingDefaults {
     /// Maximum repetition-penalty history window accepted from GGUF metadata (frames).
     pub const MAX_PENALTY_LAST_N: usize = 16_384;
+    /// Maximum repetition penalty factor accepted from GGUF metadata.
+    pub const MAX_PENALTY_REPEAT: f32 = 100.0;
 
     pub fn default_for_lfm3a(lfm3a_gen: bool) -> Self {
         Self {
@@ -403,22 +406,38 @@ impl AudioSamplingDefaults {
         }
     }
 
+    /// Resolve effective `(temperature, top_k)` with precedence: explicit override > GGUF metadata
+    /// > architecture fallback (`(0.4, 0)` for `lfm3a_gen`, else caller `fallback`).
+    pub fn resolved_temp_top_k(
+        &self,
+        lfm3a_gen: bool,
+        override_temp: Option<f32>,
+        override_top_k: Option<usize>,
+        fallback: (f32, usize),
+    ) -> (f32, usize) {
+        let (fb_temp, fb_top_k) = if lfm3a_gen { (0.4, 0) } else { fallback };
+        (
+            override_temp.or(self.temperature).unwrap_or(fb_temp),
+            override_top_k.or(self.top_k).unwrap_or(fb_top_k),
+        )
+    }
+
     pub fn from_gguf(gguf: &GgufFile, lfm3a_gen: bool) -> Self {
         let mut out = Self::default_for_lfm3a(lfm3a_gen);
-        if let Some(v) = gguf_meta_f32(gguf, "clip.gen.audio.sampling.temp")
+        if let Some(v) = gguf_meta_f64(gguf, "clip.gen.audio.sampling.temp")
             && v.is_finite()
             && v >= 0.0
+            && (v as f32).is_finite()
         {
-            out.temperature = Some(v);
+            out.temperature = Some(v as f32);
         }
         if let Some(v) = gguf_meta_usize(gguf, "clip.gen.audio.sampling.top_k") {
             out.top_k = Some(v);
         }
-        if let Some(v) = gguf_meta_f32(gguf, "clip.gen.audio.sampling.penalty_repeat")
-            && v.is_finite()
-            && v >= 1.0
+        if let Some(v) = gguf_meta_f64(gguf, "clip.gen.audio.sampling.penalty_repeat")
+            && (1.0..=Self::MAX_PENALTY_REPEAT as f64).contains(&v)
         {
-            out.penalty_repeat = v;
+            out.penalty_repeat = v as f32;
         }
         if let Some(v) = gguf_meta_usize(gguf, "clip.gen.audio.sampling.penalty_last_n") {
             out.penalty_last_n = v.min(Self::MAX_PENALTY_LAST_N);
@@ -427,14 +446,18 @@ impl AudioSamplingDefaults {
     }
 }
 
-fn gguf_meta_f32(gguf: &GgufFile, key: &str) -> Option<f32> {
+fn gguf_meta_f64(gguf: &GgufFile, key: &str) -> Option<f64> {
     match gguf.metadata.get(key) {
-        Some(GgufValue::F32(v)) => Some(*v),
-        Some(GgufValue::F64(v)) => Some(*v as f32),
-        Some(GgufValue::I32(v)) => Some(*v as f32),
-        Some(GgufValue::U32(v)) => Some(*v as f32),
-        Some(GgufValue::I64(v)) => Some(*v as f32),
-        Some(GgufValue::U64(v)) => Some(*v as f32),
+        Some(GgufValue::F32(v)) => Some(*v as f64),
+        Some(GgufValue::F64(v)) => Some(*v),
+        Some(GgufValue::U8(v)) => Some(*v as f64),
+        Some(GgufValue::I8(v)) => Some(*v as f64),
+        Some(GgufValue::U16(v)) => Some(*v as f64),
+        Some(GgufValue::I16(v)) => Some(*v as f64),
+        Some(GgufValue::I32(v)) => Some(*v as f64),
+        Some(GgufValue::U32(v)) => Some(*v as f64),
+        Some(GgufValue::I64(v)) => Some(*v as f64),
+        Some(GgufValue::U64(v)) => Some(*v as f64),
         _ => None,
     }
 }
@@ -448,6 +471,10 @@ fn gguf_meta_usize(gguf: &GgufFile, key: &str) -> Option<usize> {
             .then_some(v as usize)
     };
     match gguf.metadata.get(key) {
+        Some(GgufValue::U8(v)) => Some(*v as usize),
+        Some(GgufValue::I8(v)) if *v >= 0 => Some(*v as usize),
+        Some(GgufValue::U16(v)) => Some(*v as usize),
+        Some(GgufValue::I16(v)) if *v >= 0 => Some(*v as usize),
         Some(GgufValue::I32(v)) if *v >= 0 => usize::try_from(*v).ok(),
         Some(GgufValue::U32(v)) => usize::try_from(*v).ok(),
         Some(GgufValue::I64(v)) if *v >= 0 => usize::try_from(*v).ok(),
@@ -1438,6 +1465,187 @@ fn xorshift64_next_f32_01(state: &mut u64) -> f32 {
     ((x >> 40) as f32) * (1.0 / ((1u64 << 24) as f32))
 }
 
+/// Bounded ring buffer of recent audio codec frames paired with a lazy per-codebook
+/// reference-count table so repetition-penalty scoring runs in `O(n_vocab)` sequential
+/// memory rather than `O(penalty_last_n)` heap-`Vec` scans per codebook step.
+pub(crate) struct RepPenaltyHistory {
+    frames: std::collections::VecDeque<Vec<i32>>,
+    max_frames: usize,
+    counts: Vec<u16>,
+    counts_n_cb: usize,
+    counts_n_vocab: usize,
+}
+
+impl RepPenaltyHistory {
+    pub(crate) fn new(max_frames: usize) -> Self {
+        Self {
+            frames: std::collections::VecDeque::new(),
+            max_frames: max_frames.min(AudioSamplingDefaults::MAX_PENALTY_LAST_N),
+            counts: Vec::new(),
+            counts_n_cb: 0,
+            counts_n_vocab: 0,
+        }
+    }
+
+    pub(crate) fn set_max_frames(&mut self, max_frames: usize) {
+        let capped = max_frames.min(AudioSamplingDefaults::MAX_PENALTY_LAST_N);
+        self.max_frames = capped;
+        if capped == 0 {
+            self.frames = std::collections::VecDeque::new();
+            self.counts = Vec::new();
+            self.counts_n_cb = 0;
+            self.counts_n_vocab = 0;
+            return;
+        }
+        while self.frames.len() > capped {
+            if let Some(old) = self.frames.pop_front() {
+                self.dec_frame(&old);
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.frames.clear();
+        self.counts.fill(0);
+    }
+
+    pub(crate) fn push(&mut self, codes: Vec<i32>) {
+        if self.max_frames == 0 {
+            return;
+        }
+        while self.frames.len() >= self.max_frames {
+            if let Some(old) = self.frames.pop_front() {
+                self.dec_frame(&old);
+            }
+        }
+        self.inc_frame(&codes);
+        self.frames.push_back(codes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    #[cfg(all(test, feature = "xdna"))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    #[cfg(all(test, feature = "xdna"))]
+    pub(crate) fn max_frames(&self) -> usize {
+        self.max_frames
+    }
+
+    #[cfg(test)]
+    pub(crate) fn iter(&self) -> std::collections::vec_deque::Iter<'_, Vec<i32>> {
+        self.frames.iter()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counts_capacity(&self) -> usize {
+        self.counts.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frames_capacity(&self) -> usize {
+        self.frames.capacity()
+    }
+
+    fn inc_frame(&mut self, frame: &[i32]) {
+        if self.counts_n_vocab == 0 {
+            return;
+        }
+        for (cb, &code) in frame.iter().enumerate().take(self.counts_n_cb) {
+            if code >= 0 {
+                let idx = code as usize;
+                if idx < self.counts_n_vocab {
+                    let slot = &mut self.counts[cb * self.counts_n_vocab + idx];
+                    *slot = slot.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn dec_frame(&mut self, frame: &[i32]) {
+        if self.counts_n_vocab == 0 {
+            return;
+        }
+        for (cb, &code) in frame.iter().enumerate().take(self.counts_n_cb) {
+            if code >= 0 {
+                let idx = code as usize;
+                if idx < self.counts_n_vocab {
+                    let slot = &mut self.counts[cb * self.counts_n_vocab + idx];
+                    *slot = slot.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    fn ensure_counts(&mut self, n_cb: usize, n_vocab: usize) {
+        if self.counts_n_cb == n_cb && self.counts_n_vocab == n_vocab {
+            return;
+        }
+        let Some(total) = n_cb.checked_mul(n_vocab) else {
+            self.counts.clear();
+            self.counts_n_cb = 0;
+            self.counts_n_vocab = 0;
+            return;
+        };
+        self.counts.resize(total, 0);
+        self.counts.fill(0);
+        self.counts_n_cb = n_cb;
+        self.counts_n_vocab = n_vocab;
+        for frame in &self.frames {
+            for (cb, &code) in frame.iter().enumerate().take(n_cb) {
+                if code >= 0 {
+                    let idx = code as usize;
+                    if idx < n_vocab {
+                        let slot = &mut self.counts[cb * n_vocab + idx];
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Apply CTRL repetition penalty in place to `logits` for codebook `codebook_idx`.
+    pub(crate) fn apply_penalty(
+        &mut self,
+        logits: &mut [f32],
+        codebook_idx: usize,
+        n_cb: usize,
+        n_vocab: usize,
+        penalty_repeat: f32,
+    ) {
+        if !penalty_repeat.is_finite()
+            || penalty_repeat <= 1.0
+            || self.frames.is_empty()
+            || logits.is_empty()
+            || codebook_idx >= n_cb
+            || n_vocab == 0
+        {
+            return;
+        }
+        self.ensure_counts(n_cb, n_vocab);
+        if self.counts_n_cb != n_cb || self.counts_n_vocab != n_vocab {
+            return;
+        }
+        let vocab_cap = logits.len().min(n_vocab);
+        let base = codebook_idx * n_vocab;
+        let row = &self.counts[base..base + vocab_cap];
+        for (logit, &cnt) in logits[..vocab_cap].iter_mut().zip(row.iter()) {
+            if cnt > 0 {
+                if *logit > 0.0 {
+                    *logit /= penalty_repeat;
+                } else {
+                    *logit *= penalty_repeat;
+                }
+            }
+        }
+    }
+}
+
 /// Runtime state for the depthformer (KV caches reset per audio frame; `code_history`
 /// persists across frames within an audio turn for the LFM3A-Gen repetition penalty).
 pub struct DepthformerState {
@@ -1458,11 +1666,9 @@ pub struct DepthformerState {
     normed: Vec<f32>,
     logits: Vec<f32>,
     indices: Vec<usize>,
-    /// Ring buffer of recent generated frames (up to `rep_penalty_max_frames`)
-    /// used by the LFM3A-Gen CTRL repetition penalty.
-    code_history: std::collections::VecDeque<Vec<i32>>,
-    /// Maximum number of frames retained in `code_history` (0 disables history tracking).
-    rep_penalty_max_frames: usize,
+    /// Recent generated frames and per-codebook reference counts used by the
+    /// LFM3A-Gen CTRL repetition penalty.
+    code_history: RepPenaltyHistory,
     /// Deterministic xorshift64 PRNG state used for stochastic MaskGIT and top-k sampling.
     rng_state: u64,
 }
@@ -1559,19 +1765,14 @@ impl DepthformerState {
             normed: vec![0.0; n_embd],
             logits: vec![0.0; 2049],
             indices: Vec::with_capacity(2049),
-            code_history: std::collections::VecDeque::with_capacity(LFM3A_REP_PENALTY_MAX_FRAMES),
-            rep_penalty_max_frames: LFM3A_REP_PENALTY_MAX_FRAMES,
+            code_history: RepPenaltyHistory::new(LFM3A_REP_PENALTY_MAX_FRAMES),
             rng_state: non_zero_rng_seed(rand::random::<u64>()),
         }
     }
 
     /// Override the repetition-penalty history window (in codec frames). `0` disables tracking.
     pub fn with_rep_penalty_window(mut self, max_frames: usize) -> Self {
-        let capped = max_frames.min(AudioSamplingDefaults::MAX_PENALTY_LAST_N);
-        self.rep_penalty_max_frames = capped;
-        while self.code_history.len() > capped {
-            self.code_history.pop_front();
-        }
+        self.code_history.set_max_frames(max_frames);
         self
     }
 
@@ -1600,13 +1801,7 @@ impl DepthformerState {
 
     /// Record a generated frame into the repetition penalty history buffer.
     pub fn push_code_history(&mut self, codes: Vec<i32>) {
-        if self.rep_penalty_max_frames == 0 {
-            return;
-        }
-        while self.code_history.len() >= self.rep_penalty_max_frames {
-            self.code_history.pop_front();
-        }
-        self.code_history.push_back(codes);
+        self.code_history.push(codes);
     }
 
     #[cfg(test)]
@@ -1938,13 +2133,6 @@ where
     let mut seq = vec![0.0f32; n_cb * n_embd];
     let mut tok_row = vec![0.0f32; n_embd];
     let rep_penalty = weights.sampling_defaults.penalty_repeat;
-    let apply_rep_penalty =
-        rep_penalty.is_finite() && rep_penalty > 1.0 && !state.code_history.is_empty();
-    let mut seen = if apply_rep_penalty {
-        vec![false; n_vocab]
-    } else {
-        Vec::new()
-    };
 
     for (step, &k_unmask) in unmasked_per_step.iter().enumerate() {
         // 1. Construct `[n_cb, n_embd]` input for this MaskGIT step.
@@ -1983,24 +2171,9 @@ where
             cb.to_logits.gemv(&normed, &mut logits);
 
             // Apply CTRL repetition penalty across unique codes in the recent history window.
-            if apply_rep_penalty {
-                seen.fill(false);
-                for past_frame in &state.code_history {
-                    if let Some(&past_code) = past_frame.get(j)
-                        && past_code >= 0
-                    {
-                        let idx = past_code as usize;
-                        if idx < n_vocab && !seen[idx] {
-                            seen[idx] = true;
-                            if logits[idx] > 0.0 {
-                                logits[idx] /= rep_penalty;
-                            } else {
-                                logits[idx] *= rep_penalty;
-                            }
-                        }
-                    }
-                }
-            }
+            state
+                .code_history
+                .apply_penalty(&mut logits, j, n_cb, n_vocab, rep_penalty);
 
             // Only semantic codebook 0 (`j == 0`) can sample `mask_id` (`audio_eos_code`).
             if j > 0 && (mask_id as usize) < logits.len() {
@@ -5534,6 +5707,75 @@ pub(crate) mod tests {
             parsed.penalty_last_n,
             AudioSamplingDefaults::MAX_PENALTY_LAST_N
         );
+
+        // Validate in f64 before narrowing to f32: values just below 1.0 or just below 0.0
+        // must not round up into valid range, and extreme finite values above MAX_PENALTY_REPEAT
+        // must be rejected.
+        let pre_narrow = make_gguf(vec![
+            ("clip.gen.audio.sampling.temp", GgufValue::F64(-1e-40)),
+            (
+                "clip.gen.audio.sampling.penalty_repeat",
+                GgufValue::F64(1.0 - 1e-10),
+            ),
+        ]);
+        let parsed = AudioSamplingDefaults::from_gguf(&pre_narrow, true);
+        assert_eq!(parsed.temperature, None);
+        assert!((parsed.penalty_repeat - LFM3A_REP_PENALTY).abs() < 1e-6);
+
+        for extreme in [GgufValue::U64(u64::MAX), GgufValue::F32(1e38)] {
+            let g = make_gguf(vec![("clip.gen.audio.sampling.penalty_repeat", extreme)]);
+            let p = AudioSamplingDefaults::from_gguf(&g, true);
+            assert!((p.penalty_repeat - LFM3A_REP_PENALTY).abs() < 1e-6);
+        }
+
+        // Narrow integer variants (U8/U16 accepted, negative I8/I16 rejected).
+        let narrow_ok = make_gguf(vec![
+            ("clip.gen.audio.sampling.top_k", GgufValue::U8(32)),
+            (
+                "clip.gen.audio.sampling.penalty_last_n",
+                GgufValue::U16(512),
+            ),
+        ]);
+        let p_ok = AudioSamplingDefaults::from_gguf(&narrow_ok, true);
+        assert_eq!(p_ok.top_k, Some(32));
+        assert_eq!(p_ok.penalty_last_n, 512);
+
+        let narrow_neg = make_gguf(vec![
+            ("clip.gen.audio.sampling.top_k", GgufValue::I8(-1)),
+            ("clip.gen.audio.sampling.penalty_last_n", GgufValue::I16(-2)),
+        ]);
+        let p_neg = AudioSamplingDefaults::from_gguf(&narrow_neg, true);
+        assert_eq!(p_neg.top_k, None);
+        assert_eq!(p_neg.penalty_last_n, LFM3A_REP_PENALTY_MAX_FRAMES);
+    }
+
+    #[test]
+    fn test_audio_sampling_defaults_resolved_temp_top_k() {
+        let empty = AudioSamplingDefaults::default_for_lfm3a(true);
+        assert_eq!(
+            empty.resolved_temp_top_k(true, None, None, (0.7, 40)),
+            (0.4, 0)
+        );
+        assert_eq!(
+            empty.resolved_temp_top_k(false, None, None, (0.7, 40)),
+            (0.7, 40)
+        );
+        assert_eq!(
+            empty.resolved_temp_top_k(false, None, None, (0.8, 4)),
+            (0.8, 4)
+        );
+
+        let mut gguf_set = empty;
+        gguf_set.temperature = Some(1.0);
+        gguf_set.top_k = Some(128);
+        assert_eq!(
+            gguf_set.resolved_temp_top_k(true, None, None, (0.7, 40)),
+            (1.0, 128)
+        );
+        assert_eq!(
+            gguf_set.resolved_temp_top_k(true, Some(0.2), Some(8), (0.7, 40)),
+            (0.2, 8)
+        );
     }
 
     #[test]
@@ -5549,14 +5791,33 @@ pub(crate) mod tests {
             rope_freq_base: 10_000.0,
             max_seq_len: 4,
         };
-        let mut st = DepthformerState::new(&cfg).with_rep_penalty_window(5);
+        let fresh = DepthformerState::new(&cfg);
+        assert_eq!(fresh.code_history.frames_capacity(), 0);
+        assert_eq!(fresh.code_history.counts_capacity(), 0);
+
+        let mut st = fresh.with_rep_penalty_window(5);
         for i in 0..5 {
             st.push_code_history(vec![i]);
         }
         assert_eq!(st.code_history.len(), 5);
-        let shrunk = st.with_rep_penalty_window(2);
-        let kept: Vec<Vec<i32>> = shrunk.code_history.into_iter().collect();
+        let mut init_logits = vec![2.0; 6];
+        st.code_history
+            .apply_penalty(&mut init_logits, 0, 1, 6, 2.0);
+        assert_eq!(init_logits, vec![1.0, 1.0, 1.0, 1.0, 1.0, 2.0]);
+
+        let mut shrunk = st.with_rep_penalty_window(2);
+        let kept: Vec<Vec<i32>> = shrunk.code_history.iter().cloned().collect();
         assert_eq!(kept, vec![vec![3], vec![4]]);
+        let mut after_shrink = vec![2.0; 6];
+        shrunk
+            .code_history
+            .apply_penalty(&mut after_shrink, 0, 1, 6, 2.0);
+        assert_eq!(after_shrink, vec![2.0, 2.0, 2.0, 1.0, 1.0, 2.0]);
+
+        let disabled = shrunk.with_rep_penalty_window(0);
+        assert_eq!(disabled.code_history.len(), 0);
+        assert_eq!(disabled.code_history.frames_capacity(), 0);
+        assert_eq!(disabled.code_history.counts_capacity(), 0);
     }
 
     #[test]

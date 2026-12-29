@@ -4590,17 +4590,12 @@ mod webgpu {
                     .gpu_audio_decoder
                     .as_ref()
                     .is_some_and(|g| g.supports_depthformer());
-                let (fallback_temp, fallback_top_k) = if dec.is_lfm3a_gen() {
-                    (0.4, 0)
-                } else {
-                    (0.7, 40)
-                };
-                let audio_temp = manifest_audio_temp
-                    .or(dec.sampling_defaults.temperature)
-                    .unwrap_or(fallback_temp);
-                let audio_top_k = manifest_audio_top_k
-                    .or(dec.sampling_defaults.top_k)
-                    .unwrap_or(fallback_top_k);
+                let (audio_temp, audio_top_k) = dec.sampling_defaults.resolved_temp_top_k(
+                    dec.is_lfm3a_gen(),
+                    manifest_audio_temp,
+                    manifest_audio_top_k,
+                    (0.7, 40),
+                );
                 console_info(&format!(
                     "[cera-wasm] AudioOutputDecoder: use_gpu_df={use_gpu_df}, gpu_audio_decoder={}, audio_temp={audio_temp}, audio_top_k={audio_top_k}",
                     self.gpu_audio_decoder.is_some()

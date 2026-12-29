@@ -12,7 +12,6 @@
 //!   depthformer (`ShortConv` + `NeoX` RoPE attention + CTRL repetition penalty) + causal
 //!   FSQ LFM3 detokenizer (`1->6` upsample or direct `6 * n_bins` STFT head).
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -23,10 +22,10 @@ use crate::backend::cpu::{
 };
 use crate::gguf::GgufFile;
 use crate::model::audio_decoder::{
-    AudioAccelerator, AudioDecoderWeights, AudioSamplingDefaults, DecoderConfig, DepthformerConfig,
-    DetokenizerConfig, DetokenizerWeights, LFM3A_REP_PENALTY_MAX_FRAMES, apply_rope_interleaved,
-    apply_rope_neox, detok_embed_codes, istft_to_pcm, next_atomic_xorshift64_f32_01,
-    non_zero_rng_seed, seed_to_rng_state, upsample,
+    AudioAccelerator, AudioDecoderWeights, DecoderConfig, DepthformerConfig, DetokenizerConfig,
+    DetokenizerWeights, RepPenaltyHistory, apply_rope_interleaved, apply_rope_neox,
+    detok_embed_codes, istft_to_pcm, next_atomic_xorshift64_f32_01, non_zero_rng_seed,
+    seed_to_rng_state, upsample,
 };
 use crate::model::weights::MmapWeight;
 use crate::model::xdna_towers::{XdnaGemmRunner, XdnaGemmWeight};
@@ -78,7 +77,6 @@ struct Lfm3aSampleScratch {
     cand_tokens: Vec<i32>,
     confidences: Vec<f32>,
     normed_row: Vec<f32>,
-    seen: Vec<bool>,
     raw_logits_snap: Vec<f32>,
     order: Vec<usize>,
     remaining: Vec<usize>,
@@ -102,8 +100,7 @@ impl Lfm3aSampleScratch {
 struct XdnaDfState {
     kv: Vec<(Vec<f32>, Vec<f32>)>,
     n_past: usize,
-    code_history: VecDeque<Vec<i32>>,
-    rep_penalty_max_frames: usize,
+    code_history: RepPenaltyHistory,
     lfm3a_scratch: Lfm3aSampleScratch,
 }
 
@@ -114,12 +111,10 @@ impl XdnaDfState {
         let kv = (0..cfg.n_layer)
             .map(|_| (vec![0.0f32; kv_len], vec![0.0f32; kv_len]))
             .collect();
-        let capped = rep_penalty_max_frames.min(AudioSamplingDefaults::MAX_PENALTY_LAST_N);
         Self {
             kv,
             n_past: 0,
-            code_history: VecDeque::with_capacity(capped.min(LFM3A_REP_PENALTY_MAX_FRAMES)),
-            rep_penalty_max_frames: capped,
+            code_history: RepPenaltyHistory::new(rep_penalty_max_frames),
             lfm3a_scratch: Lfm3aSampleScratch::default(),
         }
     }
@@ -133,13 +128,7 @@ impl XdnaDfState {
     }
 
     fn push_code_history(&mut self, codes: Vec<i32>) {
-        if self.rep_penalty_max_frames == 0 {
-            return;
-        }
-        while self.code_history.len() >= self.rep_penalty_max_frames {
-            self.code_history.pop_front();
-        }
-        self.code_history.push_back(codes);
+        self.code_history.push(codes);
     }
 }
 
@@ -844,14 +833,7 @@ impl XdnaDepthformer {
                 let mut logits =
                     runner.matmul_f32(&sc.normed_row, &cb.w_to_logits, 1, cb.n_vocab, cb.n_embd)?;
 
-                apply_lfm3a_rep_penalty(
-                    &mut logits,
-                    &mut sc.seen,
-                    code_history,
-                    j,
-                    n_vocab,
-                    self.penalty_repeat,
-                );
+                code_history.apply_penalty(&mut logits, j, n_cb, n_vocab, self.penalty_repeat);
 
                 if j > 0 && (mask_id as usize) < logits.len() {
                     logits[mask_id as usize] = f32::NEG_INFINITY;
@@ -946,43 +928,6 @@ impl XdnaDepthformer {
             st.push_code_history(codes.clone());
         }
         Ok(codes)
-    }
-}
-
-fn apply_lfm3a_rep_penalty(
-    logits: &mut [f32],
-    seen: &mut Vec<bool>,
-    code_history: &VecDeque<Vec<i32>>,
-    codebook_idx: usize,
-    n_vocab: usize,
-    penalty_repeat: f32,
-) {
-    if !penalty_repeat.is_finite()
-        || penalty_repeat <= 1.0
-        || code_history.is_empty()
-        || logits.is_empty()
-    {
-        return;
-    }
-    let vocab_cap = logits.len().min(n_vocab);
-    if seen.len() < vocab_cap {
-        seen.resize(vocab_cap, false);
-    }
-    seen[..vocab_cap].fill(false);
-    for past_frame in code_history.iter() {
-        if let Some(&past_code) = past_frame.get(codebook_idx)
-            && past_code >= 0
-        {
-            let idx = past_code as usize;
-            if idx < vocab_cap && !seen[idx] {
-                seen[idx] = true;
-                if logits[idx] > 0.0 {
-                    logits[idx] /= penalty_repeat;
-                } else {
-                    logits[idx] *= penalty_repeat;
-                }
-            }
-        }
     }
 }
 
@@ -2043,10 +1988,11 @@ mod tests {
     use crate::backend::xdna::sys::fake::{self, Config as FakeConfig};
     use crate::gguf::GgufBuilder;
     use crate::model::audio_decoder::{
-        AudioDecoderWeights, CodebookWeights, DecoderConfig, DepthformerConfig,
-        DepthformerLayerWeights, DepthformerState, DetokLayerWeights, DetokenizerConfig,
-        DetokenizerState, DetokenizerWeights, Lfm3FsqWeights, build_audio_accelerator,
-        build_default_fsq_codebook, detokenize_to_spectrum, sample_audio_frame, sample_frame,
+        AudioDecoderWeights, AudioSamplingDefaults, CodebookWeights, DecoderConfig,
+        DepthformerConfig, DepthformerLayerWeights, DepthformerState, DetokLayerWeights,
+        DetokenizerConfig, DetokenizerState, DetokenizerWeights, Lfm3FsqWeights,
+        build_audio_accelerator, build_default_fsq_codebook, detokenize_to_spectrum,
+        sample_audio_frame, sample_frame,
     };
 
     fn det_vec(len: usize, seed: usize, scale: f32) -> Vec<f32> {
@@ -2604,7 +2550,7 @@ mod tests {
                 .expect("default lfm3a");
             let df_def = xdna_def.depthformer.as_ref().unwrap();
             assert!((df_def.penalty_repeat - 1.2).abs() < 1e-6);
-            assert_eq!(df_def.state.lock().unwrap().rep_penalty_max_frames, 62);
+            assert_eq!(df_def.state.lock().unwrap().code_history.max_frames(), 62);
             let _ = xdna_def
                 .sample_audio_frame_lfm3a(&embed, 0.0, 1)
                 .expect("default frame 1");
@@ -2624,7 +2570,7 @@ mod tests {
                 .expect("no-penalty lfm3a");
             let df_no_pen = xdna_no_pen.depthformer.as_ref().unwrap();
             assert!((df_no_pen.penalty_repeat - 1.0).abs() < 1e-6);
-            assert_eq!(df_no_pen.state.lock().unwrap().rep_penalty_max_frames, 0);
+            assert_eq!(df_no_pen.state.lock().unwrap().code_history.max_frames(), 0);
             let p1 = xdna_no_pen
                 .sample_audio_frame_lfm3a(&embed, 0.0, 1)
                 .expect("no-penalty frame 1");
@@ -2643,7 +2589,7 @@ mod tests {
             let xdna_no_win = XdnaAudioDecoder::from_parts(runner.clone(), Some(&no_win_w), None)
                 .expect("zero-window lfm3a");
             let df_no_win = xdna_no_win.depthformer.as_ref().unwrap();
-            assert_eq!(df_no_win.state.lock().unwrap().rep_penalty_max_frames, 0);
+            assert_eq!(df_no_win.state.lock().unwrap().code_history.max_frames(), 0);
             let w1 = xdna_no_win
                 .sample_audio_frame_lfm3a(&embed, 0.0, 1)
                 .expect("zero-window frame 1");
@@ -2665,7 +2611,7 @@ mod tests {
             let df_big = xdna_big.depthformer.as_ref().unwrap();
             assert!((df_big.penalty_repeat - 1.35).abs() < 1e-6);
             assert_eq!(
-                df_big.state.lock().unwrap().rep_penalty_max_frames,
+                df_big.state.lock().unwrap().code_history.max_frames(),
                 AudioSamplingDefaults::MAX_PENALTY_LAST_N
             );
             drop(xdna_big);
@@ -2691,21 +2637,27 @@ mod tests {
             }
             drop(xdna_small);
 
-            // 5. Verify repetition penalty math on non-zero logits (fake shim returns zeros).
-            let mut hist = VecDeque::new();
-            hist.push_back(vec![1, 9]);
-            hist.push_back(vec![1, 9]); // duplicate in history must penalize only once
-            hist.push_back(vec![2, 9]);
-            let mut seen = Vec::new();
-            let mut logits_disabled = vec![0.0, 2.0, -2.0, 1.5];
-            apply_lfm3a_rep_penalty(&mut logits_disabled, &mut seen, &hist, 0, 4, 1.0);
-            assert_eq!(logits_disabled, vec![0.0, 2.0, -2.0, 1.5]);
+            // 5. Verify shared ref-counted repetition penalty math and eviction on non-zero logits.
+            let mut hist = RepPenaltyHistory::new(2);
+            hist.push(vec![0, 9]);
+            hist.push(vec![1, 9]);
+            hist.push(vec![1, 9]); // evicts frame 0 ([0, 9]); code 1 appears twice -> penalize once
+            let mut logits_disabled = vec![2.0, 2.0, -2.0, 1.5];
+            hist.apply_penalty(&mut logits_disabled, 0, 2, 4, 1.0);
+            assert_eq!(logits_disabled, vec![2.0, 2.0, -2.0, 1.5]);
 
-            let mut logits_pen = vec![0.0, 2.0, -2.0, 1.5];
-            apply_lfm3a_rep_penalty(&mut logits_pen, &mut seen, &hist, 0, 4, 2.0);
+            let mut logits_pen = vec![2.0, 2.0, -2.0, 1.5];
+            hist.apply_penalty(&mut logits_pen, 0, 2, 4, 2.0);
+            assert!((logits_pen[0] - 2.0).abs() < 1e-6);
             assert!((logits_pen[1] - 1.0).abs() < 1e-6);
-            assert!((logits_pen[2] - (-4.0)).abs() < 1e-6);
+            assert!((logits_pen[2] - (-2.0)).abs() < 1e-6);
             assert!((logits_pen[3] - 1.5).abs() < 1e-6);
+
+            hist.push(vec![2, 9]); // evicts one copy of code 1; one copy remains
+            let mut logits_after = vec![2.0, 2.0, -2.0, 1.5];
+            hist.apply_penalty(&mut logits_after, 0, 2, 4, 2.0);
+            assert!((logits_after[1] - 1.0).abs() < 1e-6);
+            assert!((logits_after[2] - (-4.0)).abs() < 1e-6);
 
             assert_eq!(fake::live_bo_count(), 0);
         });
@@ -2746,7 +2698,7 @@ mod tests {
                     sc.cand_tokens.capacity(),
                     sc.confidences.capacity(),
                     sc.normed_row.capacity(),
-                    sc.seen.capacity(),
+                    st.code_history.counts_capacity(),
                     sc.raw_logits_snap.capacity(),
                     sc.order.capacity(),
                     sc.remaining.capacity(),

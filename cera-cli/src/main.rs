@@ -4423,19 +4423,15 @@ fn main() -> Result<()> {
                 } else {
                     cera::audio_engine::AudioMode::Sequential
                 };
-                let resolved_audio_temp = audio_temperature
-                    .or(decoder_weights.sampling_defaults.temperature)
-                    .unwrap_or(if decoder_weights.is_lfm3a_gen() {
-                        0.4
-                    } else {
-                        0.8
-                    });
-                let resolved_audio_top_k = audio_top_k
-                    .or(decoder_weights.sampling_defaults.top_k)
-                    .unwrap_or(if decoder_weights.is_lfm3a_gen() { 0 } else { 4 });
-                let prefill_audio_start = decoder_weights.is_lfm3a_gen()
-                    && matches!(mode, cera::audio_engine::AudioMode::Sequential)
-                    && sys.trim_start().starts_with("Perform TTS");
+                let (resolved_audio_temp, resolved_audio_top_k) =
+                    decoder_weights.sampling_defaults.resolved_temp_top_k(
+                        decoder_weights.is_lfm3a_gen(),
+                        audio_temperature,
+                        audio_top_k,
+                        (0.8, 4),
+                    );
+                let prefill_audio_start =
+                    should_prefill_audio_start(decoder_weights.is_lfm3a_gen(), mode, sys);
                 eprintln!(
                     "Audio sampling: temp={resolved_audio_temp}, top_k={resolved_audio_top_k}, \
                      penalty_repeat={}, penalty_last_n={}, prefill_audio_start={prefill_audio_start}",
@@ -6950,6 +6946,19 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn should_prefill_audio_start(
+    lfm3a_gen: bool,
+    mode: cera::audio_engine::AudioMode,
+    system_prompt: &str,
+) -> bool {
+    lfm3a_gen
+        && matches!(mode, cera::audio_engine::AudioMode::Sequential)
+        && system_prompt
+            .trim_start()
+            .get(..11)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("perform tts"))
 }
 
 #[cfg(test)]
@@ -9830,5 +9839,46 @@ mod tests {
             progress.last_url.lock().unwrap().is_none(),
             "progress.finish_line() must clear active progress line on error"
         );
+    }
+
+    #[test]
+    fn should_prefill_audio_start_cases() {
+        use cera::audio_engine::AudioMode;
+
+        assert!(super::should_prefill_audio_start(
+            true,
+            AudioMode::Sequential,
+            "Perform TTS."
+        ));
+        assert!(super::should_prefill_audio_start(
+            true,
+            AudioMode::Sequential,
+            "perform tts."
+        ));
+        assert!(super::should_prefill_audio_start(
+            true,
+            AudioMode::Sequential,
+            "  PeRfOrM TTS with emotion"
+        ));
+        assert!(!super::should_prefill_audio_start(
+            true,
+            AudioMode::Sequential,
+            "🎵 Perform TTS"
+        ));
+        assert!(!super::should_prefill_audio_start(
+            true,
+            AudioMode::Sequential,
+            "Respond with interleaved text and audio."
+        ));
+        assert!(!super::should_prefill_audio_start(
+            true,
+            AudioMode::Interleaved,
+            "Perform TTS."
+        ));
+        assert!(!super::should_prefill_audio_start(
+            false,
+            AudioMode::Sequential,
+            "Perform TTS."
+        ));
     }
 }
