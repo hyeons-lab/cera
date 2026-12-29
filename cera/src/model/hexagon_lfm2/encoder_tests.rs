@@ -56,6 +56,158 @@ fn shape_pads_to_eight_rows_and_keeps_real_rows_apart() {
 }
 
 #[test]
+fn a_two_block_attention_span_is_padded_to_three_blocks() {
+    // (start_pos, real rows, max_seq_len) -> KV span: one block and three or
+    // more are their own; two are padded to three, within the cache.
+    for (start_pos, n, max_seq, kv) in [
+        (0, 64, 4096, 64),
+        (0, 65, 4096, 192),
+        (0, 121, 4096, 192),
+        (0, 191, 4096, 192),
+        (0, 192, 4096, 192),
+        (0, 300, 4096, 300),
+        (60, 5, 4096, 192),
+        (0, 121, 150, 150),
+        (0, 121, 121, 121),
+    ] {
+        let s = EncoderShape::plan(start_pos, n, max_seq).unwrap();
+        assert_eq!(
+            s.kv_len(),
+            kv,
+            "start {start_pos}, {n} rows, cache {max_seq}"
+        );
+        // The real rows stay the only visible slots.
+        assert_eq!(s.visible(), start_pos + n);
+        assert!(s.kv_len() >= start_pos + s.m && s.kv_len() <= max_seq);
+    }
+}
+
+/// The padded span reaches the DSP: the pass's flash attention reads K/V and
+/// the mask over 192 slots for 121 rows, and only the 121 real slots are
+/// visible to any query.
+#[test]
+fn a_padded_span_reaches_the_flash_attention_and_the_mask() {
+    let mut spec = fx::spec_with(
+        |p| vec![p.conv(), p.attention(fx::Extras::default())],
+        false,
+        256,
+        crate::tensor::DType::Q4_0,
+    );
+    spec.config.is_causal = false;
+    let model = {
+        let _fds = fx::DistinctFdsGuard::set(false);
+        fx::build(spec)
+    };
+    let mut state = text_state(&model);
+    op_capture::take();
+    let tokens: Vec<u32> = (0..121).map(|i| (i % fx::VOCAB) as u32).collect();
+    model
+        .encode_rows(EncoderInput::Tokens(&tokens), None, &mut state)
+        .unwrap();
+    let text = op_capture::take().join("");
+    let fa = text
+        .lines()
+        .find(|l| l.starts_with("FlashAttnExt"))
+        .expect("a flash attention op");
+    assert!(fa.contains("ne=[192, 121, 1, 1]"), "mask: {fa}");
+    let mask = unsafe {
+        std::slice::from_raw_parts(
+            model.scratch_buf.as_ptr().add(model.scratch_offsets.mask) as *const u16,
+            192 * 121,
+        )
+    };
+    for row in mask.chunks(192) {
+        assert!(row[..121].iter().all(|&v| v == 0));
+        assert!(row[121..].iter().all(|&v| v == MASK_NEG_INF));
+    }
+}
+
+/// Unwritten KV tail slots exposed by three-block padding are zeroed before dispatch so stale
+/// non-finite bytes from an earlier pass cannot enter attention.
+#[test]
+fn padded_kv_tail_is_zeroed_before_dispatch() {
+    let mut spec = fx::spec_with(
+        |p| vec![p.conv(), p.attention(fx::Extras::default())],
+        false,
+        256,
+        crate::tensor::DType::Q4_0,
+    );
+    spec.config.is_causal = false;
+    let model = {
+        let _fds = fx::DistinctFdsGuard::set(false);
+        fx::build(spec)
+    };
+    unsafe {
+        std::ptr::write_bytes(
+            model.kv_state_buf.as_mut_ptr(),
+            0xFF,
+            model.kv_state_buf.size(),
+        );
+    }
+    let mut state = text_state(&model);
+    let tokens: Vec<u32> = (0..121).map(|i| (i % fx::VOCAB) as u32).collect();
+    model
+        .encode_rows(EncoderInput::Tokens(&tokens), None, &mut state)
+        .unwrap();
+    let attn = model
+        .layers
+        .iter()
+        .find_map(|l| match l {
+            HexagonLayer::Attention(a) => Some(a),
+            _ => None,
+        })
+        .expect("an attention layer");
+    let row = kv_row_stride(model.kv_dtype, attn.kv_dim);
+    let tail_off = 128 * row;
+    let tail_bytes = (192 - 128) * row;
+    for base in [attn.k_offset, attn.v_offset] {
+        let slice = unsafe {
+            std::slice::from_raw_parts(model.kv_state_buf.as_ptr().add(base + tail_off), tail_bytes)
+        };
+        assert!(
+            slice.iter().all(|&b| b == 0),
+            "padded KV tail at offset {base} contains non-zero byte"
+        );
+    }
+}
+
+/// A full rewind on a torn attention-only encoder zeroes the unified KV buffer so a later padded
+/// span cannot read torn unwritten bytes.
+#[test]
+fn torn_attention_only_truncate_zeroes_kv_state_buf() {
+    let mut spec = fx::spec_with(
+        |p| vec![p.attention(fx::Extras::default())],
+        false,
+        256,
+        crate::tensor::DType::Q4_0,
+    );
+    spec.config.is_causal = false;
+    let model = {
+        let _fds = fx::DistinctFdsGuard::set(false);
+        fx::build(spec)
+    };
+    assert!(!model.has_recurrent_layers());
+    unsafe {
+        std::ptr::write_bytes(
+            model.kv_state_buf.as_mut_ptr(),
+            0xFF,
+            model.kv_state_buf.size(),
+        );
+    }
+    model.state_torn.store(true, Ordering::SeqCst);
+    let mut state = text_state(&model);
+    state.seq_len = 121;
+    let mut dev = model.device.lock().unwrap();
+    model.truncate_kv_locked(&mut dev, &mut state, 0).unwrap();
+    drop(dev);
+    let bytes = unsafe {
+        std::slice::from_raw_parts(model.kv_state_buf.as_ptr(), model.kv_state_buf.size())
+    };
+    assert!(bytes.iter().all(|&b| b == 0));
+    assert!(!model.state_torn.load(Ordering::SeqCst));
+}
+
+#[test]
 fn shape_refuses_what_does_not_fit_with_typed_errors() {
     assert!(matches!(
         EncoderShape::plan(0, 0, 64),
