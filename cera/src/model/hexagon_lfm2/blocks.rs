@@ -1292,6 +1292,9 @@ impl HexagonLfmModel {
     }
 
     /// Prefill-pass ops of one Conv layer (`m` rows from `start_pos`).
+    /// `window` is where the layer's SsmConv window `[C, d_conv - 1 + m]` is
+    /// built: a verify forward keeps it in a region of its own (see
+    /// `ConvRewind`), any other pass in the shared `conv_x` scratch.
     pub(super) fn emit_conv_prefill(
         &self,
         session: &mut HexagonQueueSession,
@@ -1301,6 +1304,7 @@ impl HexagonLfmModel {
         next_act: usize,
         cur_normed: usize,
         m: usize,
+        window: Option<(&RpcmemBuffer, usize)>,
     ) -> Result<(), CeraError> {
         let so = self.scratch_offsets;
         let scratch = &self.scratch_buf;
@@ -1308,6 +1312,7 @@ impl HexagonLfmModel {
         let eps = self.config.rms_norm_eps;
         // Private slot for the rows the state writeback reads (see `emit_conv_decode`).
         let stage = so.conv_stage_at(layer_idx);
+        let (conv_x_buf, conv_x) = window.unwrap_or((scratch, so.conv_x));
         // Block norm + in_proj over M rows.
         Self::dispatch_rms_norm_mul(
             session,
@@ -1383,8 +1388,8 @@ impl HexagonLfmModel {
                 m,
                 hs * 4,
                 4,
-                scratch,
-                so.conv_x,
+                conv_x_buf,
+                conv_x,
                 hs,
             )?;
             self.debug_barrier(session, "prefill conv/scatter")?;
@@ -1392,8 +1397,8 @@ impl HexagonLfmModel {
                 session,
                 &self.weights_buf,
                 conv.conv_ssm_offset,
-                scratch,
-                so.conv_x,
+                conv_x_buf,
+                conv_x,
                 scratch,
                 so.conv_ssm_y,
                 taps,
@@ -1404,8 +1409,8 @@ impl HexagonLfmModel {
             let (src_offset, src_nb1) = conv_state_writeback(taps, m);
             Self::dispatch_cpy_2d(
                 session,
-                scratch,
-                so.conv_x + src_offset,
+                conv_x_buf,
+                conv_x + src_offset,
                 slots,
                 hs,
                 4,
@@ -1429,8 +1434,8 @@ impl HexagonLfmModel {
                 m,
                 hs * 4,
                 4,
-                scratch,
-                so.conv_x,
+                conv_x_buf,
+                conv_x,
                 hs,
             )?;
             self.debug_barrier(session, "prefill conv/scatter")?;
@@ -1438,8 +1443,8 @@ impl HexagonLfmModel {
                 session,
                 &self.weights_buf,
                 conv.conv_ssm_offset,
-                scratch,
-                so.conv_x,
+                conv_x_buf,
+                conv_x,
                 scratch,
                 so.conv_ssm_y,
                 3,
