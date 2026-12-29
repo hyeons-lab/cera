@@ -951,6 +951,11 @@ impl AudioPipeline {
         self.whisper.is_some() && self.whisper_tokenizer.is_some()
     }
 
+    /// Reference to the attached Whisper model if configured.
+    pub fn whisper(&self) -> Option<&WhisperModel> {
+        self.whisper.as_ref()
+    }
+
     /// Clone the cooperative cancellation latch.
     pub fn cancel_handle(&self) -> Arc<AtomicBool> {
         self.cancel.clone()

@@ -2156,6 +2156,15 @@ const _: () = {
     }
 };
 
+#[cfg(feature = "hexagon")]
+fn is_cancelled_hexagon_error(
+    err: &crate::session::CeraError,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
+    matches!(err, crate::session::CeraError::Cancelled)
+        || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 impl WhisperModel {
     /// Load Whisper model from GGUF file with optional tokenizer and backend preference.
     pub fn from_gguf_with_backend(
@@ -2334,14 +2343,11 @@ impl WhisperModel {
             match hex.transcribe(tokenizer, pcm, opts) {
                 Ok(text) => return Ok(text),
                 Err(e) => {
-                    if opts
-                        .cancel
-                        .as_ref()
-                        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-                    {
+                    if is_cancelled_hexagon_error(&e, opts.cancel.as_deref()) {
                         return Err(anyhow::anyhow!("transcription cancelled"));
                     }
-                    tracing::warn!(
+                    // stderr too: an Android app installs no `tracing` subscriber
+                    crate::backend::hexagon::hexagon_warn!(
                         "Hexagon Whisper transcription failed: {e}; falling back to CPU"
                     );
                 }
@@ -3300,5 +3306,35 @@ mod tests {
             WhisperConfig::from_gguf(&huge_layers).expect_err("huge audio block_count must fail")
         );
         assert!(err_cap.contains("1..=256"), "{err_cap}");
+    }
+
+    #[cfg(feature = "hexagon")]
+    #[test]
+    fn hexagon_cancel_error_does_not_fall_back_after_clear_cancel() {
+        use crate::session::CeraError;
+        use std::sync::atomic::AtomicBool;
+
+        let cleared = AtomicBool::new(false);
+        let active = AtomicBool::new(true);
+
+        // If `clear_cancel()` runs after Hexagon returned `Cancelled`, we still abort instead of
+        // warning and running CPU fallback.
+        assert!(is_cancelled_hexagon_error(
+            &CeraError::Cancelled,
+            Some(&cleared)
+        ));
+        assert!(is_cancelled_hexagon_error(&CeraError::Cancelled, None));
+        assert!(is_cancelled_hexagon_error(
+            &CeraError::Backend("dsp error".into()),
+            Some(&active)
+        ));
+        assert!(!is_cancelled_hexagon_error(
+            &CeraError::Backend("dsp error".into()),
+            Some(&cleared)
+        ));
+        assert!(!is_cancelled_hexagon_error(
+            &CeraError::Backend("dsp error".into()),
+            None
+        ));
     }
 }

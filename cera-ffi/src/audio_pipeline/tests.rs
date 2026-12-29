@@ -212,12 +212,7 @@ fn test_diarizer_on_npu_is_false_without_a_running_diarizer() {
     let pipeline = cera::audio_pipeline::AudioPipeline::builder()
         .build()
         .expect("pipeline");
-    let cancel = pipeline.cancel_handle();
-    let ffi = FfiAudioPipeline {
-        inner: Mutex::new(pipeline),
-        cancel,
-        diarizer_on_npu: true,
-    };
+    let ffi = FfiAudioPipeline::wrap(pipeline, true);
     assert!(!ffi.diarizer_on_npu());
 }
 
@@ -234,12 +229,7 @@ fn test_diarizer_on_npu_follows_a_failing_diarizer() {
         .with_diarizer(model, params)
         .build()
         .unwrap();
-    let cancel = pipeline.cancel_handle();
-    let ffi = FfiAudioPipeline {
-        inner: Mutex::new(pipeline),
-        cancel,
-        diarizer_on_npu: true,
-    };
+    let ffi = FfiAudioPipeline::wrap(pipeline, true);
     assert!(ffi.diarizer_on_npu());
     let mut bad = vec![0.0f32; 1600];
     bad[10] = 2e9; // finite, so the pipeline passes it on; the mel front end refuses it
@@ -264,13 +254,18 @@ fn test_vad_on_npu_is_false_without_a_vad() {
     let pipeline = cera::audio_pipeline::AudioPipeline::builder()
         .build()
         .expect("pipeline");
-    let cancel = pipeline.cancel_handle();
-    let ffi = FfiAudioPipeline {
-        inner: Mutex::new(pipeline),
-        cancel,
-        diarizer_on_npu: false,
-    };
+    let ffi = FfiAudioPipeline::wrap(pipeline, false);
     assert!(!ffi.vad_on_npu());
+}
+
+/// A bare pipeline reports Whisper off the NPU. Needs no models.
+#[test]
+fn test_whisper_on_npu_is_false_without_whisper() {
+    let pipeline = cera::audio_pipeline::AudioPipeline::builder()
+        .build()
+        .expect("pipeline");
+    let ffi = FfiAudioPipeline::wrap(pipeline, false);
+    assert!(!ffi.whisper_on_npu());
 }
 
 #[test]

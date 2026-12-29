@@ -231,6 +231,9 @@ pub struct FfiAudioPipeline {
     pub(crate) cancel: Arc<AtomicBool>,
     /// Whether the diarizer was staged on the Hexagon NPU (false: the CPU, or no diarizer).
     pub(crate) diarizer_on_npu: bool,
+    /// Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). Fixed once
+    /// the pipeline is built (see [`Self::wrap`]).
+    pub(crate) whisper_on_npu: bool,
 }
 
 /// Which speaker-diarizer model the `build_from_*` helpers attach.
@@ -278,6 +281,23 @@ impl TryStageNpu for cera::model::nemotron3_diarization::Nemotron3Model {
 }
 
 impl FfiAudioPipeline {
+    /// Wrap a built pipeline. Whisper's backend is chosen when it loads and never changes, so
+    /// whether it is on the NPU is read here, once: `whisper_on_npu()` then never waits on the
+    /// lock a transcription holds.
+    pub(crate) fn wrap(
+        pipeline: cera::audio_pipeline::AudioPipeline,
+        diarizer_on_npu: bool,
+    ) -> Self {
+        let cancel = pipeline.cancel_handle();
+        let whisper_on_npu = pipeline.whisper().is_some_and(|w| w.is_hexagon());
+        Self {
+            inner: Mutex::new(pipeline),
+            cancel,
+            diarizer_on_npu,
+            whisper_on_npu,
+        }
+    }
+
     /// Stage `model` on the Hexagon NPU when asked and possible; reports whether it runs
     /// there (false on builds without the `hexagon` feature, or when staging fails).
     fn stage_diarizer_on_npu<M: TryStageNpu>(
@@ -352,12 +372,7 @@ impl FfiAudioPipeline {
         let pipeline = builder.build().map_err(|e| FfiError::Backend {
             detail: format!("failed to build audio pipeline: {e}"),
         })?;
-        let cancel = pipeline.cancel_handle();
-        Ok(Arc::new(Self {
-            inner: Mutex::new(pipeline),
-            cancel,
-            diarizer_on_npu,
-        }))
+        Ok(Arc::new(Self::wrap(pipeline, diarizer_on_npu)))
     }
 
     fn build_from_bytes(
@@ -424,12 +439,7 @@ impl FfiAudioPipeline {
         let pipeline = builder.build().map_err(|e| FfiError::Backend {
             detail: format!("failed to build audio pipeline: {e}"),
         })?;
-        let cancel = pipeline.cancel_handle();
-        Ok(Arc::new(Self {
-            inner: Mutex::new(pipeline),
-            cancel,
-            diarizer_on_npu,
-        }))
+        Ok(Arc::new(Self::wrap(pipeline, diarizer_on_npu)))
     }
 
     fn lock_inner(
@@ -722,6 +732,14 @@ impl FfiAudioPipeline {
         self.inner
             .lock()
             .is_ok_and(|p| p.vad().is_some_and(|v| v.is_accelerated()))
+    }
+
+    /// Whether Whisper was loaded on the Hexagon NPU (false: the CPU, or no Whisper). A
+    /// transcription that fails on the NPU runs on the CPU for that call, with a warning in the
+    /// log; the model stays on the NPU for the next one. Read at construction, so it answers at
+    /// once while a transcription is running.
+    pub fn whisper_on_npu(&self) -> bool {
+        self.whisper_on_npu
     }
 
     /// Register an utterance transcribed outside the pipeline so it gets an `UtteranceLabeled`
