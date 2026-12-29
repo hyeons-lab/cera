@@ -109,7 +109,28 @@ impl HexagonLfmModel {
                 Some((&self.weights_buf, ffn_norm_offset, eps)),
             )?;
         }
-        let ffn_in = if self.dense.post_norm || fused {
+        // A decode step's gate and up matmuls take the pre-norm themselves (one op fewer a layer).
+        // Not with hidden-state dumps, which want it written out.
+        let mut nx_normed = false;
+        if !fused
+            && decode
+            && !self.dense.post_norm
+            && !self.dump_act
+            && let HexagonFfn::Dense(dense) = ffn
+        {
+            nx_normed = self.try_dispatch_mul_mat_nx(
+                session,
+                &self.weights_buf,
+                &[&dense.gate, &dense.up],
+                scratch,
+                next_act,
+                scratch,
+                &[so.ffn_gate, so.ffn_up],
+                rows,
+                Some((&self.weights_buf, ffn_norm_offset, eps)),
+            )?;
+        }
+        let ffn_in = if self.dense.post_norm || fused || nx_normed {
             next_act
         } else {
             Self::dispatch_rms_norm_mul(
@@ -126,6 +147,7 @@ impl HexagonLfmModel {
             )?;
             cur_normed
         };
+        let mut fused_residual = false;
         match ffn {
             HexagonFfn::Dense(dense) => {
                 let fused = fused
@@ -144,16 +166,18 @@ impl HexagonLfmModel {
                             None,
                         )?);
                 if !fused {
-                    self.dispatch_mul_mat_nx(
-                        session,
-                        &self.weights_buf,
-                        &[&dense.gate, &dense.up],
-                        scratch,
-                        ffn_in,
-                        scratch,
-                        &[so.ffn_gate, so.ffn_up],
-                        rows,
-                    )?;
+                    if !nx_normed {
+                        self.dispatch_mul_mat_nx(
+                            session,
+                            &self.weights_buf,
+                            &[&dense.gate, &dense.up],
+                            scratch,
+                            ffn_in,
+                            scratch,
+                            &[so.ffn_gate, so.ffn_up],
+                            rows,
+                        )?;
+                    }
                     if let Some(b) = dense.gate_bias {
                         self.dispatch_bias_add(
                             session,
@@ -187,16 +211,36 @@ impl HexagonLfmModel {
                         self.activation,
                     )?;
                 }
-                if decode {
-                    self.dispatch_mul_mat(
+                // In decode, the down projection and the residual add are one MulMatAdd (in
+                // place: next_act += ffn_out @ down) when nothing sits between them and
+                // hidden-state dumps do not want the FFN output.
+                fused_residual = decode
+                    && self.use_mm_add
+                    && !self.dump_act
+                    && dense.down_bias.is_none()
+                    && post_norm_offset.is_none()
+                    && self.dense.residual_vec_offset.is_none()
+                    && self.dispatch_mul_mat_add(
                         session,
                         &self.weights_buf,
                         &dense.down,
                         scratch,
                         so.ffn_out,
-                        scratch,
-                        cur_normed,
+                        next_act,
+                        next_act,
                     )?;
+                if decode {
+                    if !fused_residual {
+                        self.dispatch_mul_mat(
+                            session,
+                            &self.weights_buf,
+                            &dense.down,
+                            scratch,
+                            so.ffn_out,
+                            scratch,
+                            cur_normed,
+                        )?;
+                    }
                 } else {
                     self.dispatch_mul_mat_m(
                         session,
@@ -234,6 +278,9 @@ impl HexagonLfmModel {
                     )?;
                 }
             }
+        }
+        if fused_residual {
+            return Ok(());
         }
         // the post-norm and the residual add run as one op (no residual multiplier); they stay
         // apart while hidden-state dumps want the normed output, in prefill as in decode
@@ -415,7 +462,33 @@ impl HexagonLfmModel {
         if stage != AttnStage::Back {
             // Block norm (post-norm architectures, Olmo 2/3, project the raw
             // residual stream and norm the block output instead).
-            let attn_in = if self.dense.post_norm {
+            // A decode step's Q, K and V matmuls take the block norm themselves, and `lfm3`'s
+            // per-head gate rides in the same op as a fourth weight (one op for norm, QKV and
+            // gate). Not with hidden-state dumps or debug barriers, which want the steps apart.
+            let head_gate_table = so.conv_t0;
+            let mut qkv_normed = false;
+            let mut gate_in_qkv = false;
+            if decode && !self.dense.post_norm && !self.dump_act && !self.debug_barriers {
+                let mut ws = vec![&attn.attn_q, &attn.attn_k, &attn.attn_v];
+                let mut outs = vec![so.q, so.k, so.v];
+                if let Some(gate) = attn.head_gate.as_ref() {
+                    ws.push(gate);
+                    outs.push(head_gate_table);
+                }
+                qkv_normed = self.try_dispatch_mul_mat_nx(
+                    session,
+                    &self.weights_buf,
+                    &ws,
+                    scratch,
+                    cur_act,
+                    scratch,
+                    &outs,
+                    rows,
+                    Some((&self.weights_buf, attn.attn_norm_offset, eps)),
+                )?;
+                gate_in_qkv = qkv_normed && attn.head_gate.is_some();
+            }
+            let attn_in = if self.dense.post_norm || qkv_normed {
                 cur_act
             } else {
                 Self::dispatch_rms_norm_mul(
@@ -435,16 +508,18 @@ impl HexagonLfmModel {
             self.debug_barrier(session, "attention attn_norm")?;
 
             // Projections: Q, K, V (fused NX: one shared-activation op).
-            self.dispatch_mul_mat_nx(
-                session,
-                &self.weights_buf,
-                &[&attn.attn_q, &attn.attn_k, &attn.attn_v],
-                scratch,
-                attn_in,
-                scratch,
-                &[so.q, so.k, so.v],
-                rows,
-            )?;
+            if !qkv_normed {
+                self.dispatch_mul_mat_nx(
+                    session,
+                    &self.weights_buf,
+                    &[&attn.attn_q, &attn.attn_k, &attn.attn_v],
+                    scratch,
+                    attn_in,
+                    scratch,
+                    &[so.q, so.k, so.v],
+                    rows,
+                )?;
+            }
             self.debug_barrier(session, "attention QKV proj")?;
             if let Some([q_bias, k_bias, v_bias]) = attn.qkv_bias {
                 self.dispatch_bias_add(session, scratch, so.q, q_bias, q_dim, rows)?;
@@ -457,9 +532,9 @@ impl HexagonLfmModel {
             // rows are zero), so the projection lands as `[rows, 32]` and prefill packs the
             // valid heads into a contiguous `[rows * n_heads]` table, the layout the
             // per-row scalar multiply reads.
-            let head_gate_table = so.conv_t0;
             let head_gate_packed = so.conv_t1;
             head_gate_values = match attn.head_gate {
+                Some(_) if gate_in_qkv => Some(head_gate_table),
                 Some(gate) if decode => {
                     self.dispatch_mul_mat(
                         session,
@@ -853,85 +928,104 @@ impl HexagonLfmModel {
         }
 
         // Output projection, bias, post-norm, residual multiplier, residual add.
-        if decode {
-            self.dispatch_mul_mat(
+        // In decode, the projection and the residual add are one MulMatAdd when nothing sits
+        // between them and hidden-state dumps do not want the block output.
+        let fused_residual = decode
+            && self.use_mm_add
+            && !self.dump_act
+            && attn.out_bias.is_none()
+            && attn.attn_post_norm_offset.is_none()
+            && self.dense.residual_vec_offset.is_none()
+            && self.dispatch_mul_mat_add(
                 session,
                 &self.weights_buf,
                 &attn.attn_output,
                 scratch,
                 so.attn_out,
-                scratch,
-                cur_normed,
-            )?;
-        } else {
-            self.dispatch_mul_mat_m(
-                session,
-                &self.weights_buf,
-                &attn.attn_output,
-                scratch,
-                so.attn_out,
-                scratch,
-                cur_normed,
-                rows,
-            )?;
-        }
-        if let Some(out_bias) = attn.out_bias {
-            self.dispatch_bias_add(session, scratch, cur_normed, out_bias, hs, rows)?;
-        }
-        let last_row = (rows - 1) * hs * 4;
-        // the post-norm and the residual add run as one op (no residual multiplier); they stay
-        // apart while hidden-state dumps want the block output, in prefill as in decode
-        let fused_post = !self.dump_act && self.dense.residual_vec_offset.is_none();
-        if fused_post && let Some(post_norm_offset) = attn.attn_post_norm_offset {
-            Self::dispatch_rms_norm_mul_add(
-                session,
-                scratch,
-                cur_normed,
-                &self.weights_buf,
-                post_norm_offset,
-                scratch,
                 cur_act,
-                scratch,
                 next_act,
-                eps,
-                hs,
-                rows,
             )?;
-        } else {
-            if let Some(post_norm_offset) = attn.attn_post_norm_offset {
-                Self::dispatch_rms_norm_mul(
+        let last_row = (rows - 1) * hs * 4;
+        if !fused_residual {
+            if decode {
+                self.dispatch_mul_mat(
+                    session,
+                    &self.weights_buf,
+                    &attn.attn_output,
+                    scratch,
+                    so.attn_out,
+                    scratch,
+                    cur_normed,
+                )?;
+            } else {
+                self.dispatch_mul_mat_m(
+                    session,
+                    &self.weights_buf,
+                    &attn.attn_output,
+                    scratch,
+                    so.attn_out,
+                    scratch,
+                    cur_normed,
+                    rows,
+                )?;
+            }
+            if let Some(out_bias) = attn.out_bias {
+                self.dispatch_bias_add(session, scratch, cur_normed, out_bias, hs, rows)?;
+            }
+            // the post-norm and the residual add run as one op (no residual multiplier); they stay
+            // apart while hidden-state dumps want the block output, in prefill as in decode
+            let fused_post = !self.dump_act && self.dense.residual_vec_offset.is_none();
+            if fused_post && let Some(post_norm_offset) = attn.attn_post_norm_offset {
+                Self::dispatch_rms_norm_mul_add(
                     session,
                     scratch,
                     cur_normed,
                     &self.weights_buf,
                     post_norm_offset,
                     scratch,
-                    cur_normed,
+                    cur_act,
+                    scratch,
+                    next_act,
                     eps,
                     hs,
                     rows,
                 )?;
+            } else {
+                if let Some(post_norm_offset) = attn.attn_post_norm_offset {
+                    Self::dispatch_rms_norm_mul(
+                        session,
+                        scratch,
+                        cur_normed,
+                        &self.weights_buf,
+                        post_norm_offset,
+                        scratch,
+                        cur_normed,
+                        eps,
+                        hs,
+                        rows,
+                    )?;
+                }
+                self.dispatch_residual_scale(session, scratch, cur_normed, hs, rows)?;
+                self.dump_hidden(
+                    session,
+                    scratch,
+                    layer_idx,
+                    "(attn) block-out",
+                    cur_normed + last_row,
+                    hs,
+                );
             }
-            self.dispatch_residual_scale(session, scratch, cur_normed, hs, rows)?;
-            self.dump_hidden(
-                session,
-                scratch,
-                layer_idx,
-                "(attn) block-out",
-                cur_normed + last_row,
-                hs,
-            );
-        }
-        if fused_post && attn.attn_post_norm_offset.is_some() {
-            // the residual add is done
-        } else if decode {
-            Self::dispatch_add(
-                session, scratch, cur_act, scratch, cur_normed, scratch, next_act, hs,
-            )?;
-        } else {
-            Self::dispatch_add_m(
-                session, scratch, cur_act, scratch, cur_normed, scratch, next_act, hs, rows,
-            )?;
+            if fused_post && attn.attn_post_norm_offset.is_some() {
+                // the residual add is done
+            } else if decode {
+                Self::dispatch_add(
+                    session, scratch, cur_act, scratch, cur_normed, scratch, next_act, hs,
+                )?;
+            } else {
+                Self::dispatch_add_m(
+                    session, scratch, cur_act, scratch, cur_normed, scratch, next_act, hs, rows,
+                )?;
+            }
         }
         self.dump_hidden(
             session,
@@ -974,38 +1068,50 @@ impl HexagonLfmModel {
         // layer in a long batch those loads returned the previous layer's row (see
         // `ScratchOffsets::conv_stage`).
         let bx = so.conv_stage_at(layer_idx);
-        // Conv RMS norm
-        Self::dispatch_rms_norm_mul(
-            session,
-            scratch,
-            cur_act,
-            &self.weights_buf,
-            conv.attn_norm_offset,
-            scratch,
-            cur_normed,
-            eps,
-            hs,
-            1,
-        )?;
-        self.dump_hidden(
-            session,
-            scratch,
-            layer_idx,
-            "(conv) normed-act",
-            cur_normed,
-            hs,
-        );
-
-        // in_proj: hs -> 3 * hs (b, c, x)
-        self.dispatch_mul_mat(
-            session,
-            &self.weights_buf,
-            &conv.in_proj,
-            scratch,
-            cur_normed,
-            scratch,
-            so.conv_in,
-        )?;
+        // Conv RMS norm and in_proj (hs -> 3 * hs: b, c, x), one op unless hidden-state dumps
+        // want the normed row
+        let normed = !self.dump_act
+            && self.dispatch_mul_mat_normed(
+                session,
+                &self.weights_buf,
+                &conv.in_proj,
+                scratch,
+                cur_act,
+                scratch,
+                so.conv_in,
+                Some((&self.weights_buf, conv.attn_norm_offset, eps)),
+            )?;
+        if !normed {
+            Self::dispatch_rms_norm_mul(
+                session,
+                scratch,
+                cur_act,
+                &self.weights_buf,
+                conv.attn_norm_offset,
+                scratch,
+                cur_normed,
+                eps,
+                hs,
+                1,
+            )?;
+            self.dump_hidden(
+                session,
+                scratch,
+                layer_idx,
+                "(conv) normed-act",
+                cur_normed,
+                hs,
+            );
+            self.dispatch_mul_mat(
+                session,
+                &self.weights_buf,
+                &conv.in_proj,
+                scratch,
+                cur_normed,
+                scratch,
+                so.conv_in,
+            )?;
+        }
         self.dump_hidden(
             session,
             scratch,
@@ -1344,66 +1450,82 @@ impl HexagonLfmModel {
         )?;
         self.dump_hidden(session, scratch, layer_idx, "(conv) gated-y", so.conv_y, hs);
 
-        // out_proj: hs -> hs
-        self.dispatch_mul_mat(
-            session,
-            &self.weights_buf,
-            &conv.out_proj,
-            scratch,
-            so.conv_y,
-            scratch,
-            cur_normed,
-        )?;
+        // out_proj and the residual add as one MulMatAdd (next_act = cur_act + y @ out_proj) when
+        // no post-norm sits between them and hidden-state dumps do not want the block output
+        let fused_residual = self.use_mm_add
+            && !self.dump_act
+            && conv.post_norm_offset.is_none()
+            && self.dispatch_mul_mat_add(
+                session,
+                &self.weights_buf,
+                &conv.out_proj,
+                scratch,
+                so.conv_y,
+                cur_act,
+                next_act,
+            )?;
+        if !fused_residual {
+            // out_proj: hs -> hs
+            self.dispatch_mul_mat(
+                session,
+                &self.weights_buf,
+                &conv.out_proj,
+                scratch,
+                so.conv_y,
+                scratch,
+                cur_normed,
+            )?;
 
-        // Conv layers come only from LFM2 and LFM3, which have no residual multiplier, so the
-        // fused post-norm and residual add below never skip one.
-        debug_assert!(self.dense.residual_vec_offset.is_none());
-        match conv.post_norm_offset {
-            // the post-norm and the residual add as one op, unless hidden-state dumps want the
-            // block output
-            Some(post_norm_offset) if !self.dump_act => {
-                Self::dispatch_rms_norm_mul_add(
-                    session,
-                    scratch,
-                    cur_normed,
-                    &self.weights_buf,
-                    post_norm_offset,
-                    scratch,
-                    cur_act,
-                    scratch,
-                    next_act,
-                    eps,
-                    hs,
-                    1,
-                )?;
-            }
-            post_norm => {
-                if let Some(post_norm_offset) = post_norm {
-                    Self::dispatch_rms_norm_mul(
+            // Conv layers come only from LFM2 and LFM3, which have no residual multiplier, so the
+            // fused post-norm and residual add below never skip one.
+            debug_assert!(self.dense.residual_vec_offset.is_none());
+            match conv.post_norm_offset {
+                // the post-norm and the residual add as one op, unless hidden-state dumps want the
+                // block output
+                Some(post_norm_offset) if !self.dump_act => {
+                    Self::dispatch_rms_norm_mul_add(
                         session,
                         scratch,
                         cur_normed,
                         &self.weights_buf,
                         post_norm_offset,
                         scratch,
-                        cur_normed,
+                        cur_act,
+                        scratch,
+                        next_act,
                         eps,
                         hs,
                         1,
                     )?;
                 }
-                self.dump_hidden(
-                    session,
-                    scratch,
-                    layer_idx,
-                    "(conv) block-out",
-                    cur_normed,
-                    hs,
-                );
-                // Residual add: next_act = cur_act + cur_normed
-                Self::dispatch_add(
-                    session, scratch, cur_act, scratch, cur_normed, scratch, next_act, hs,
-                )?;
+                post_norm => {
+                    if let Some(post_norm_offset) = post_norm {
+                        Self::dispatch_rms_norm_mul(
+                            session,
+                            scratch,
+                            cur_normed,
+                            &self.weights_buf,
+                            post_norm_offset,
+                            scratch,
+                            cur_normed,
+                            eps,
+                            hs,
+                            1,
+                        )?;
+                    }
+                    self.dump_hidden(
+                        session,
+                        scratch,
+                        layer_idx,
+                        "(conv) block-out",
+                        cur_normed,
+                        hs,
+                    );
+                    // Residual add: next_act = cur_act + cur_normed
+                    Self::dispatch_add(
+                        session, scratch, cur_act, scratch, cur_normed, scratch, next_act, hs,
+                    )?;
+                }
             }
         }
         self.dump_hidden(

@@ -587,31 +587,31 @@ fn forward_op_sequences_are_pinned() {
         (
             "dense",
             dense_spec,
-            (32, 14363902125501305055),
+            (24, 3530420768452034925),
             (28, 11195261704925678752),
         ),
         (
             "conv",
             conv_spec,
-            (28, 7070194421626860008),
+            (20, 12298331148598819185),
             (28, 13994178985954730014),
         ),
         (
             "deltanet",
             deltanet_spec,
-            (32, 13727479331397586851),
+            (26, 10690020585585023880),
             (90, 16951517304628902312),
         ),
         (
             "extras_dsp",
             extras_dsp_spec,
-            (53, 18265183063483663514),
+            (49, 9196041890992260336),
             (53, 13531230631825846474),
         ),
         (
             "extras_host",
             extras_host_spec,
-            (22, 6910957229957769802),
+            (18, 4490273027199215618),
             (20, 16020450159403379399),
         ),
     ];
@@ -622,7 +622,7 @@ fn forward_op_sequences_are_pinned() {
         assert_pinned(&format!("fwd_{label}_prefill"), &p, prefill);
     }
     let greedy = decode_capture(dense_spec(), DecodeOutput::Greedy);
-    assert_pinned("fwd_dense_greedy", &greedy, (33, 13075408044359577701));
+    assert_pinned("fwd_dense_greedy", &greedy, (25, 15571913848376303147));
 }
 
 /// The Qwen 3.5 attention gate (`attn_out * sigmoid(gate)`) must see one row
@@ -679,16 +679,19 @@ fn small_m_capped_prefill_is_pinned() {
 fn extras_emit_the_expected_dsp_ops() {
     let base = histogram(&decode_batches(dense_spec()));
     let dsp = histogram(&decode_batches(extras_dsp_spec()));
-    // Baseline: 4 residual adds; extras: 7 bias adds per layer on top.
-    assert_eq!(base["Add"], 4);
+    // Baseline: the 4 residual adds ride their projections as MulMatAdds. Extras keep them apart
+    // (a bias and a residual multiplier sit between) and add 7 bias adds per layer.
+    assert!(!base.contains_key("Add"));
+    assert_eq!(base["MulMatAdd"], 4);
     assert_eq!(dsp["Add"], 4 + 2 * 7);
+    assert!(!dsp.contains_key("MulMatAdd"));
     // Residual multiplier: attention and FFN block of each layer.
     assert!(!base.contains_key("Mul"));
     assert_eq!(dsp["Mul"], 4);
-    // dense_spec norms: 2 layers x 2 block norms + 1 QK norm pair + final;
-    // extras: 2 x 2 block + 2 layers x 2 QK + 1 loop norm + final.
-    assert_eq!(base["RmsNormMul"], 7);
-    assert_eq!(dsp["RmsNormMul"], 10);
+    // dense_spec norms: 1 QK norm pair + final (the 2 layers x 2 block norms ride the Q, K and V
+    // and the gate and up matmuls); extras: 2 layers x 2 QK + 1 loop norm + final.
+    assert_eq!(base["RmsNormMul"], 3);
+    assert_eq!(dsp["RmsNormMul"], 6);
     // Bias vectors are weight-flagged row broadcasts.
     let text = decode_batches(extras_dsp_spec()).join("");
     let bias_adds = text
@@ -696,6 +699,58 @@ fn extras_emit_the_expected_dsp_ops() {
         .filter(|l| l.starts_with("Add ") && l.contains(&format!("fl={HTP_TENSOR_WEIGHT} ")))
         .count();
     assert_eq!(bias_adds, 14);
+}
+
+/// In decode, a projection whose output goes straight into the residual add is one `MulMatAdd`:
+/// the attention output (its addend the block input, its output the next activation) and the
+/// FFN down projection (in place: its addend is its output). `CERA_HEXAGON_MM_ADD=0` keeps the
+/// matmul and the `Add` apart.
+#[test]
+fn a_decode_residual_add_rides_its_projection() {
+    let fused = decode_batches(dense_spec());
+    let knobs = HexagonKnobs::from_lookup(|k| {
+        matches!(k, "CERA_HEXAGON_BATCH_TENSORS" | "CERA_HEXAGON_MM_ADD").then(|| "0".to_string())
+    });
+    let apart = {
+        let model = build_with(dense_spec(), &knobs);
+        let mut state = fresh_state(&model);
+        model
+            .try_forward_input(DecodeInput::Token(3), DecodeOutput::Logits, 0, &mut state)
+            .unwrap();
+        capture().batches
+    };
+    let (f, a) = (histogram(&fused), histogram(&apart));
+    assert_eq!(f.get("MulMatAdd"), Some(&4));
+    assert!(!f.contains_key("Add"));
+    assert_eq!(a.get("Add"), Some(&4));
+    assert!(!a.contains_key("MulMatAdd"));
+    assert_eq!(f["MulMat"] + 4, a["MulMat"]);
+    // "[b<buffer> off=<offset>" of each operand
+    let operands = |part: &str| -> Vec<(u64, u64)> {
+        part.split(" [b")
+            .skip(1)
+            .map(|t| {
+                let (b, rest) = t.split_once(" off=").unwrap();
+                let off = rest.split(' ').next().unwrap();
+                (b.parse().unwrap(), off.parse().unwrap())
+            })
+            .collect()
+    };
+    let mut in_place = 0;
+    for line in fused.iter().flat_map(|b| b.lines()) {
+        if !line.starts_with("MulMatAdd ") {
+            continue;
+        }
+        let (src, dst) = line.split_once(" dst:").unwrap();
+        let (s, d) = (operands(src), operands(dst));
+        assert_eq!((s.len(), d.len()), (3, 1), "{line}");
+        assert_ne!(
+            s[1], d[0],
+            "{line}: the activations must not alias the output"
+        );
+        in_place += usize::from(s[2] == d[0]);
+    }
+    assert_eq!(in_place, 2, "one in-place FFN residual per layer");
 }
 
 /// Host-route models flush the queue around the host RoPE and the
@@ -1929,4 +1984,18 @@ fn check_kv_rewind_and_try_truncate_enforce_layout_and_compression() {
         model.try_truncate_kv(&mut comp_state, 0),
         Err(crate::kv_cache::KvRewindError::Compressed)
     ));
+}
+
+/// `forward_greedy_excluding` on the NPU model bans as the default does: the DSP's argmax (token 0
+/// here, the fake DSP leaving the logits at zero) is replaced by the first id not banned.
+#[test]
+fn greedy_decode_excludes_banned_ids() {
+    let model = build(dense_spec());
+    let mut state = fresh_state(&model);
+    assert_eq!(
+        model.forward_greedy_excluding(&[3], 0, &mut state, &[0, 1]),
+        2
+    );
+    assert_eq!(model.forward_greedy_excluding(&[3], 1, &mut state, &[5]), 0);
+    assert!(model.decode_error.lock().unwrap().is_none());
 }

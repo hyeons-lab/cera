@@ -581,22 +581,26 @@ fn constructors_build_pinned_models() {
     assert_model(
         "ctor_dense",
         &dense,
-        (12474106075752355236, 13488528678027941418),
+        (12474106075752355236, 17474937743893471528),
     );
     let lfm2 = HexagonLfmModel::from_gguf_on(backend(), lfm2_gguf(false), 64).unwrap();
     assert_model(
         "ctor_lfm2",
         &lfm2,
-        (9813881244687592438, 4844251376954646134),
+        (9813881244687592438, 7636806894976525853),
     );
     let moe = HexagonLfmModel::from_gguf_on(backend(), lfm2_gguf(true), 64).unwrap();
-    assert_model("ctor_moe", &moe, (15518658654204427891, 555261221720348058));
+    assert_model(
+        "ctor_moe",
+        &moe,
+        (15518658654204427891, 4908508355596496306),
+    );
     let cpu = crate::model::qwen35::Qwen35Model::from_gguf(qwen35_gguf(), 64).unwrap();
     let qwen35 = HexagonLfmModel::from_qwen35_model_on(backend(), &cpu, 64).unwrap();
     assert_model(
         "ctor_qwen35",
         &qwen35,
-        (13598580594771447137, 3142367900951605124),
+        (13598580594771447137, 1198785689769794682),
     );
 }
 
@@ -1971,6 +1975,51 @@ fn count(batches: &[String], kind: &str) -> usize {
     op_lines(batches, kind).len()
 }
 
+/// With a head gate of the Q, K and V's own type (the 1.7B's Q4_0), a decode step norms the
+/// attention block's input and computes Q, K, V and the gate in one `MulMatNx`: four weights,
+/// then the un-normed input and the norm's weight. [`lfm3_gguf`]'s Q8_0 gate cannot share that
+/// op, so there the layer norms first and runs the gate alone.
+#[test]
+fn lfm3_decode_norms_into_one_qkv_and_gate_op() {
+    let gguf = lfm3_gguf_with(L3_TAPS, &|_, tensors| {
+        let mut g = Gen(0x9e37_79b9);
+        for t in tensors
+            .iter_mut()
+            .filter(|t| t.name.ends_with("attn_gate.weight"))
+        {
+            *t = g.q4_0(&t.name.clone(), &[HS, N_HEADS]);
+        }
+    });
+    let model = HexagonLfmModel::from_gguf_on(backend(), gguf, 64).unwrap();
+    let mut state = InferenceState::from_config_capped(
+        &model.config,
+        &KvCompression::None,
+        model.config.max_seq_len,
+    )
+    .unwrap();
+    model
+        .try_forward_input(DecodeInput::Token(3), DecodeOutput::Logits, 0, &mut state)
+        .unwrap();
+    let decode = op_capture::take();
+    // only the QK norms of both attention layers and the output norm run alone
+    assert_eq!(count(&decode, "RmsNormMul"), 2 * 2 + 1);
+    let qkv_gate: Vec<_> = op_lines(&decode, "MulMatNx")
+        .into_iter()
+        .map(descs)
+        .filter(|(_, dst)| dst.len() == 4)
+        .collect();
+    assert_eq!(qkv_gate.len(), 2, "one per attention layer");
+    for (src, _) in &qkv_gate {
+        assert_eq!(
+            src.len(),
+            6,
+            "four weights, the input and the norm's weight"
+        );
+        assert_eq!(src[5].ne[..2], [HS, 1], "the norm's weight");
+    }
+    assert_eq!(count(&decode, "UnarySigmoid"), 2, "the gate still applies");
+}
+
 /// `Session::new` treats a TurboQuant request on lfm3 as a warned downgrade to the plain
 /// cache, so `Session::reset` must accept it too; the other architectures still refuse it
 /// (the Hexagon backend has no compressed cache for them).
@@ -2086,9 +2135,12 @@ fn lfm3_decode_emits_the_lfm3_graph() {
     // every rotation is a DSP op, so the whole token is one batch
     assert_eq!(decode.len(), 1, "no host step inside the token");
 
-    // norms: 2 per block (attn, ffn) + 2 QK norms per attention layer + the output norm; the
-    // post-attn and post-ffn norms run with their residual adds
-    assert_eq!(count(&decode, "RmsNormMul"), 4 * 2 + 2 * 2 + 1);
+    // norms: the attention layers' block norms + 2 QK norms per attention layer + the output norm.
+    // The FFN norms and the conv layers' norms ride their matmuls; an attention layer's does not
+    // here, since this file's Q8_0 head gate cannot share the Q4_0 Q, K and V's fused op (see
+    // `lfm3_decode_norms_into_one_qkv_and_gate_op`). The post-attn and post-ffn norms run with
+    // their residual adds.
+    assert_eq!(count(&decode, "RmsNormMul"), 2 + 2 * 2 + 1);
     assert_eq!(count(&decode, "RmsNormMulAdd"), 4 * 2);
     assert_eq!(
         count(&decode, "UnarySigmoid"),
@@ -2382,7 +2434,7 @@ fn lfm3_constructor_is_pinned() {
     assert_model(
         "ctor_lfm3",
         &model,
-        (12179404470355845175, 5631554304273297351),
+        (12179404470355845175, 2030280894399858917),
     );
 }
 
