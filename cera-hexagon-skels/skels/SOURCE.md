@@ -158,8 +158,9 @@ vendoring them.
     and the host follows;
   - the HVX matmuls take a fused RMS norm (`norm_w_idx`; not routed, K a multiple of 64), so a
     norm-fused `MUL_MAT` or `MUL_MAT_NX` that the HMX does not fit is solved for the HVX instead of
-    refused (cera fuses the norm into HMX `MUL_MAT_NX_GLU` and single-row HVX `MUL_MAT` decode;
-    HVX norm-fused `MUL_MAT_NX` dispatch is not yet wired up). The norm weight's VTCM is sized from its length, so a weight shorter than
+    refused (cera fuses the norm into HMX `MUL_MAT_NX_GLU`, single-row HVX `MUL_MAT` decode, and
+    HVX `MUL_MAT_NX`, whose dispatch passes the norm through `try_dispatch_mul_mat_nx` with the
+    weight registered after the activation). The norm weight's VTCM is sized from its length, so a weight shorter than
     the activation (a grouped norm) takes only its own length;
   - `init_fastdiv_values(0)` returns `{0, 0}`, and a matmul broadcast ratio below one (a routed
     matmul with fewer tokens than experts) is taken as 1, which gives the divider of 1 the host

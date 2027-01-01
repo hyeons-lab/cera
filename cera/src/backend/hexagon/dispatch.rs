@@ -14,8 +14,8 @@
 use super::{
     HMX_MM_MIN_NROWS, HTP_TENSOR_COMPUTE, HTP_TENSOR_TILED, HTP_TENSOR_WEIGHT, HexagonQueueSession,
     HexagonWeightDesc, HexagonWeightFormat, HtpDataType, HtpOpCode, MulMatF32Shape, RpcmemBuffer,
-    build_hmx_mm_kernel_params, build_layer_norm_params, build_mul_mat_f32_kernel_params,
-    build_mul_mat_kernel_params, mm_hmx_nb1, mm_is_hmx_eligible,
+    build_hmx_mm_kernel_params_for, build_layer_norm_params, build_mul_mat_f32_kernel_params,
+    build_mul_mat_kernel_params, mm_hmx_nb1, mm_is_hmx_eligible_for,
 };
 use crate::session::CeraError;
 
@@ -278,14 +278,16 @@ pub(crate) fn linear_m_with<S: OpSink>(
     let plan: Vec<(usize, usize, [i32; 32], bool)> = token_runs(n_tokens, tile)
         .map(|(start, run)| {
             let hmx_kparams = match hmx {
-                Some(h) if mm_is_hmx_eligible(w_dtype, cols, rows, run) => {
-                    build_hmx_mm_kernel_params(
+                Some(h) if mm_is_hmx_eligible_for(w_dtype, true, cols, rows, run) => {
+                    build_hmx_mm_kernel_params_for(
                         w_dtype,
+                        true,
                         cols,
                         rows,
                         run,
                         session.dsp_threads(),
                         h.vtcm_budget,
+                        None,
                     )
                 }
                 _ => None,
@@ -377,7 +379,18 @@ pub(crate) fn f16_mm_kernel_params_in(
     vtcm_budget: usize,
 ) -> Option<[i32; 32]> {
     (f16_mm_shape_ok(rows, cols) && m >= HMX_MM_MIN_NROWS)
-        .then(|| build_hmx_mm_kernel_params(HtpDataType::F16, cols, rows, m, threads, vtcm_budget))
+        .then(|| {
+            build_hmx_mm_kernel_params_for(
+                HtpDataType::F16,
+                false,
+                cols,
+                rows,
+                m,
+                threads,
+                vtcm_budget,
+                None,
+            )
+        })
         .flatten()
 }
 
@@ -1695,8 +1708,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.opcodes(), vec![OP_MULMAT; 3]);
-        let hmx = build_hmx_mm_kernel_params(HtpDataType::Q8_0, 64, 96, 64, 8, VTCM_BUDGET)
-            .expect("a 64-row Q8_0 matmul fits the VTCM");
+        let hmx = build_hmx_mm_kernel_params_for(
+            HtpDataType::Q8_0,
+            true,
+            64,
+            96,
+            64,
+            8,
+            VTCM_BUDGET,
+            None,
+        )
+        .expect("a 64-row Q8_0 matmul fits the VTCM");
         let hvx = build_mul_mat_kernel_params(HtpDataType::Q8_0, 64, 2, 1, 96 * 4, 8, VTCM_BUDGET)
             .expect("2 rows fit");
         assert_eq!(s.ops[0].kparams, hmx);

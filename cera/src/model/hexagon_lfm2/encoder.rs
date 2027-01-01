@@ -1064,7 +1064,7 @@ impl HexagonLfmModel {
                 // A conv layer's state Cpy reads the shared window row with strided scalar loads;
                 // the next conv layer rewrites it at the same address (see `ScratchOffsets::conv_stage`).
                 if matches!(layer, HexagonLayer::Conv(_)) {
-                    session.flush_capped().map_err(|e| {
+                    session.flush_pipelined().map_err(|e| {
                         CeraError::Backend(format!("encoder layer {layer_idx} flush failed: {e}"))
                     })?;
                 }
@@ -1277,7 +1277,7 @@ impl HexagonLfmModel {
                                       layer_idx: usize|
              -> Result<(), CeraError> {
                 if session.pending_bytes() > session.staging_capacity() / 2 {
-                    session.flush_capped().map_err(|e| {
+                    session.flush_pipelined().map_err(|e| {
                         CeraError::Backend(format!("encoder layer {layer_idx} flush failed: {e}"))
                     })?;
                 }
@@ -1400,7 +1400,7 @@ impl HexagonLfmModel {
                 if (matches!(layer, HexagonLayer::Conv(_)) && session.pending_bytes() > 0)
                     || session.pending_bytes() > session.staging_capacity() / 2
                 {
-                    session.flush_capped().map_err(|e| {
+                    session.flush_pipelined().map_err(|e| {
                         CeraError::Backend(format!("encoder layer {layer_idx} flush failed: {e}"))
                     })?;
                 }
