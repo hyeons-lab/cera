@@ -2375,24 +2375,14 @@ impl Session {
             }
             return Err(err);
         }
-        if let (Some(mut cap), Some(drafter)) = (captured, self.drafter.as_mut())
-            && consumed > 0
-        {
-            let n_extract = cap.layer_ids.len();
-            let hs = cap.hidden_size;
-            let (feats, n_cap) = cap.take_features();
-            let stride = n_extract * hs;
-            if n_cap >= consumed && stride > 0 && feats.len() >= consumed * stride {
-                drafter.ingest_target_features(&feats[..consumed * stride], old_pos, consumed);
-            } else if n_extract > 0 {
-                tracing::warn!(
-                    target: "cera::dflash",
-                    consumed,
-                    captured = n_cap,
-                    "target feature capture short during append_tokens; resetting drafter KV"
-                );
-                drafter.truncate_target_kv(old_pos);
-            }
+        if consumed > 0 {
+            Self::ingest_captured_features(
+                self.drafter.as_mut(),
+                captured,
+                old_pos,
+                consumed,
+                "append_tokens",
+            );
         }
         self.prefill_elapsed += prefill_start.elapsed();
         self.prefill_tokens = self.prefill_tokens.saturating_add(consumed as u32);
@@ -2502,6 +2492,20 @@ impl Session {
 
     fn target_layers_for_capture(&self) -> Option<Vec<usize>> {
         let layers = self.drafter.as_ref()?.target_layers()?;
+        // Capture records pre-norm layer inputs for ids in `0..n_layers`
+        // only. A tap at or past `n_layers` (the final-output tap in file
+        // numbering) has no recording site, so its slot would silently feed
+        // stale/zero features to the drafter; refuse capture instead.
+        let n_layers = self.model.config().n_layers;
+        if let Some(&bad) = layers.iter().find(|&&lid| lid >= n_layers) {
+            tracing::warn!(
+                target: "cera::dflash",
+                layer_id = bad,
+                n_layers,
+                "drafter taps a target layer outside the capturable range; drafting without target conditioning"
+            );
+            return None;
+        }
         if self.model.supports_target_feature_capture() {
             Some(layers.to_vec())
         } else {
@@ -2519,6 +2523,7 @@ impl Session {
         captured: Option<crate::kv_cache::TargetFeatureCapture>,
         start_pos: usize,
         n_keep: usize,
+        label: &str,
     ) {
         let (Some(mut cap), Some(drafter)) = (captured, drafter) else {
             return;
@@ -2538,7 +2543,8 @@ impl Session {
                 target: "cera::dflash",
                 n_keep,
                 captured = n_cap,
-                "target feature capture short during decode; truncating drafter KV"
+                context = label,
+                "target feature capture short; truncating drafter KV"
             );
             drafter.truncate_target_kv(start_pos);
         }
@@ -4758,7 +4764,13 @@ impl Session {
                 if let Err(e) = self.check_decode_error() {
                     return Err(self.recover_verify_fault(spec_pos, spec_history_len, e));
                 }
-                Self::ingest_captured_features(self.drafter.as_mut(), captured, spec_pos, 1);
+                Self::ingest_captured_features(
+                    self.drafter.as_mut(),
+                    captured,
+                    spec_pos,
+                    1,
+                    "decode",
+                );
                 self.current_pos += 1;
                 self.position_atomic
                     .store(self.current_pos as u32, Ordering::Relaxed);
@@ -4835,7 +4847,13 @@ impl Session {
                 if let Err(e) = self.check_decode_error() {
                     return Err(self.recover_verify_fault(spec_pos, spec_history_len, e));
                 }
-                Self::ingest_captured_features(self.drafter.as_mut(), captured, spec_pos, 1);
+                Self::ingest_captured_features(
+                    self.drafter.as_mut(),
+                    captured,
+                    spec_pos,
+                    1,
+                    "decode",
+                );
                 self.current_pos += 1;
                 self.position_atomic
                     .store(self.current_pos as u32, Ordering::Relaxed);
@@ -4935,7 +4953,13 @@ impl Session {
                     ));
                 }
             }
-            Self::ingest_captured_features(self.drafter.as_mut(), captured, old, 1 + kept);
+            Self::ingest_captured_features(
+                self.drafter.as_mut(),
+                captured,
+                old,
+                1 + kept,
+                "decode",
+            );
             self.current_pos = old + 1 + kept;
             // Publish progress per round (not just once at the end) so external
             // `position()` readers track a spec run the way they track the

@@ -905,7 +905,11 @@ impl DSparkDraftModel {
                 draft_gguf.get_u32("dflash.conv_kernel_size").unwrap_or(0) as usize;
             let conv_group_size =
                 draft_gguf.get_u32("dflash.conv_group_size").unwrap_or(0) as usize;
-            let has_conv = (conv_kernel_size > 0 && conv_group_size > 0)
+            // Any conv signal at all turns the conv path on, so partial
+            // metadata (e.g. kernel size without group size) hits the
+            // `ensure!` below instead of silently drafting without conv.
+            let has_conv = conv_kernel_size > 0
+                || conv_group_size > 0
                 || draft_gguf.tensors.contains_key("blk.0.attn_conv_base");
             if has_conv {
                 ensure!(
@@ -1066,15 +1070,24 @@ impl DSparkDraftModel {
                 .unwrap_or(0.0);
             let mask_token_id = draft_gguf
                 .get_u32("tokenizer.ggml.mask_token_id")
-                .unwrap_or(0);
+                .unwrap_or_else(|| {
+                    tracing::warn!(
+                        target: "cera::dspark",
+                        "dflash GGUF has no tokenizer.ggml.mask_token_id; drafting with mask token 0"
+                    );
+                    0
+                });
             let sample_from_anchor = draft_gguf
                 .get_bool("dflash.sample_from_anchor")
                 .unwrap_or(markov_a.is_some() && selector.is_none());
-            let p_min = std::env::var("CERA_DSPARK_PMIN")
-                .ok()
-                .and_then(|s| s.trim().parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(0.0);
+            // Host tests keep the default, whatever the shell sets (the
+            // `HexagonDevice::new` env-seam convention).
+            let p_min_raw = if cfg!(test) {
+                None
+            } else {
+                std::env::var("CERA_DSPARK_PMIN").ok()
+            };
+            let p_min = parse_dspark_pmin(p_min_raw.as_deref());
 
             Some(Arc::new(DFlashModelExtras {
                 target_layers,
@@ -1244,6 +1257,27 @@ impl DSparkDraftModel {
 
 /// Batched row-major linear projection `out[n, m] = x[n, k] @ w^T` reusing Q8_0 scratch.
 #[allow(unused_variables)]
+/// Parse `CERA_DSPARK_PMIN`: a finite, non-negative probability floor, or
+/// `0.0` (disabled) when unset. Invalid values warn once per call site
+/// decision — silently treating a typo as "disabled" would change draft
+/// acceptance with no trace of why.
+fn parse_dspark_pmin(raw: Option<&str>) -> f32 {
+    let Some(raw) = raw else {
+        return 0.0;
+    };
+    match raw.trim().parse::<f32>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => v,
+        _ => {
+            tracing::warn!(
+                target: "cera::dspark",
+                value = raw,
+                "ignoring invalid CERA_DSPARK_PMIN (want a finite, non-negative float)"
+            );
+            0.0
+        }
+    }
+}
+
 fn project_rows_scratch(
     gguf: &GgufFile,
     wref: &WeightRef,
@@ -3659,5 +3693,19 @@ mod tests {
         assert_eq!(&out[4..8], &[3.5, 5.0, 3.5, 4.0]);
         // t=2: 0.5 * [9, 10, 11, 12]
         assert_eq!(&out[8..12], &[4.5, 5.0, 5.5, 6.0]);
+    }
+
+    #[test]
+    fn dspark_pmin_parsing_rejects_invalid_values() {
+        assert_eq!(super::parse_dspark_pmin(None), 0.0);
+        assert_eq!(super::parse_dspark_pmin(Some("0.25")), 0.25);
+        assert_eq!(super::parse_dspark_pmin(Some(" 0.5 ")), 0.5);
+        assert_eq!(super::parse_dspark_pmin(Some("0")), 0.0);
+        // Invalid inputs disable the floor instead of propagating.
+        assert_eq!(super::parse_dspark_pmin(Some("-0.1")), 0.0);
+        assert_eq!(super::parse_dspark_pmin(Some("nan")), 0.0);
+        assert_eq!(super::parse_dspark_pmin(Some("inf")), 0.0);
+        assert_eq!(super::parse_dspark_pmin(Some("banana")), 0.0);
+        assert_eq!(super::parse_dspark_pmin(Some("")), 0.0);
     }
 }

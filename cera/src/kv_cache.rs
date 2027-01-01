@@ -904,8 +904,16 @@ impl TargetFeatureCapture {
     pub fn begin_batch(&mut self, n: usize, hs: usize) -> usize {
         let base_token = self.n_tokens;
         let n_extract = self.layer_ids.len();
-        let new_tokens = base_token + n;
-        let needed = new_tokens * n_extract * hs;
+        // Sizes derive from the model config and the session's token counts,
+        // both far below overflow; checked so a malformed caller cannot wrap
+        // the allocation size silently.
+        let new_tokens = base_token
+            .checked_add(n)
+            .expect("target capture token count overflow");
+        let needed = new_tokens
+            .checked_mul(n_extract)
+            .and_then(|v| v.checked_mul(hs))
+            .expect("target capture size overflow");
         if self.features.len() < needed {
             self.features.resize(needed, 0.0);
         }
@@ -931,8 +939,17 @@ impl TargetFeatureCapture {
                 continue;
             }
             for j in 0..n {
-                let src_off = j * hs;
-                let dst_off = ((base_token + j) * n_extract + k) * hs;
+                let Some(src_off) = j.checked_mul(hs) else {
+                    return;
+                };
+                let Some(dst_off) = base_token
+                    .checked_add(j)
+                    .and_then(|t| t.checked_mul(n_extract))
+                    .and_then(|t| t.checked_add(k))
+                    .and_then(|t| t.checked_mul(hs))
+                else {
+                    return;
+                };
                 if src_off + hs <= row_major_hidden.len() && dst_off + hs <= self.features.len() {
                     self.features[dst_off..dst_off + hs]
                         .copy_from_slice(&row_major_hidden[src_off..src_off + hs]);

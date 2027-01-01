@@ -3360,10 +3360,10 @@ impl HexagonLfmModel {
             .target_capture
             .as_ref()
             .filter(|c| !c.layer_ids.is_empty())
-            .map(|c| {
+            .and_then(|c| {
                 let n_extract = c.layer_ids.len();
-                let need_bytes = n_extract * m * hs * 4;
-                (c.layer_ids.clone(), n_extract, need_bytes)
+                let need_bytes = n_extract.checked_mul(m)?.checked_mul(hs)?.checked_mul(4)?;
+                Some((c.layer_ids.clone(), n_extract, need_bytes))
             });
         let cap_active = if let Some((_, _, need_bytes)) = &cap_info {
             let need_realloc = cap_guard.as_ref().is_none_or(|(_, cap)| *cap < *need_bytes);
@@ -3797,10 +3797,10 @@ impl HexagonLfmModel {
             .target_capture
             .as_ref()
             .filter(|c| !c.layer_ids.is_empty())
-            .map(|c| {
+            .and_then(|c| {
                 let n_extract = c.layer_ids.len();
-                let need_bytes = n_extract * hs * 4;
-                (c.layer_ids.clone(), n_extract, need_bytes)
+                let need_bytes = n_extract.checked_mul(hs)?.checked_mul(4)?;
+                Some((c.layer_ids.clone(), n_extract, need_bytes))
             });
         let cap_active = if let Some((_, _, need_bytes)) = &cap_info {
             let need_realloc = cap_guard.as_ref().is_none_or(|(_, cap)| *cap < *need_bytes);

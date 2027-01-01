@@ -1691,13 +1691,20 @@ pub(crate) fn gemm_f32_act_rowmajor(
     if !k.is_multiple_of(block) {
         return false;
     }
-    assert!(x.len() >= n * k, "gemm_f32_act_rowmajor: x is too short");
-    let x = &x[..n * k];
+    let nk = n
+        .checked_mul(k)
+        .expect("gemm_f32_act_rowmajor: n * k overflow");
+    let nm = n
+        .checked_mul(m)
+        .expect("gemm_f32_act_rowmajor: n * m overflow");
+    assert!(x.len() >= nk, "gemm_f32_act_rowmajor: x is too short");
+    assert!(out.len() >= nm, "gemm_f32_act_rowmajor: out is too short");
+    let x = &x[..nk];
     let data = weight_data(gguf, wref);
     let row_bytes = k / block * wref.dtype.block_bytes();
     let dtype = wref.dtype;
     // Column-major `[m, n]`: parallel over weight rows, each owning its `n` outputs.
-    let mut col_out = vec![0.0f32; m * n];
+    let mut col_out = vec![0.0f32; nm];
     cpu::par_rows_n(&mut col_out, n, 8, |(r, dst)| {
         let mut w = vec![0.0f32; k];
         dequantize_row_slice(dtype, &data[r * row_bytes..(r + 1) * row_bytes], &mut w);

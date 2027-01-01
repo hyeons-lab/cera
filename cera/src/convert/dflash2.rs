@@ -65,18 +65,25 @@ impl Dflash2Config {
                 .map(|n| n as usize)
                 .ok_or_else(|| CeraError::Backend(format!("DFlash2 config missing `{key}`")))
         };
-        let target_layer_ids = v
-            .get("target_layer_ids")
-            .and_then(|a| a.as_array())
-            .map(|items| {
+        let target_layer_ids: Vec<usize> = match v.get("target_layer_ids") {
+            None => Vec::new(),
+            Some(items) => {
+                let items = items.as_array().ok_or_else(|| {
+                    CeraError::Backend("DFlash2 config `target_layer_ids` must be an array".into())
+                })?;
                 items
                     .iter()
-                    .filter_map(serde_json::Value::as_u64)
-                    .map(|n| n as usize)
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(Self {
+                    .map(|item| {
+                        item.as_u64().map(|n| n as usize).ok_or_else(|| {
+                            CeraError::Backend(format!(
+                                "DFlash2 config `target_layer_ids` entry is not an unsigned integer: {item}"
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        let cfg = Self {
             hidden_size: get_u("hidden_size")?,
             num_hidden_layers: get_u("num_hidden_layers")?,
             num_attention_heads: get_u("num_attention_heads")?,
@@ -98,8 +105,64 @@ impl Dflash2Config {
             selector_rank: get_u("selector_rank")?,
             selector_top_k: get_u("selector_top_k")?,
             vocab_size: get_u("vocab_size")?,
-            mask_token_id: 124_893,
-        })
+            // LFM3's `<|pad|>` unless the checkpoint names its own mask token.
+            mask_token_id: v
+                .get("mask_token_id")
+                .and_then(serde_json::Value::as_u64)
+                .map(|n| n as u32)
+                .unwrap_or(124_893),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<(), CeraError> {
+        let bad = |what: &str| CeraError::Backend(format!("DFlash2 config: {what}"));
+        if self.hidden_size == 0 {
+            return Err(bad("`hidden_size` must be positive"));
+        }
+        if self.num_hidden_layers == 0 {
+            return Err(bad("`num_hidden_layers` must be positive"));
+        }
+        if self.num_attention_heads == 0 || self.num_key_value_heads == 0 {
+            return Err(bad("attention head counts must be positive"));
+        }
+        if !self
+            .num_attention_heads
+            .is_multiple_of(self.num_key_value_heads)
+        {
+            return Err(bad(
+                "`num_attention_heads` must be a multiple of `num_key_value_heads`",
+            ));
+        }
+        if self.head_dim == 0 || !self.head_dim.is_multiple_of(2) {
+            return Err(bad("`head_dim` must be a positive even integer"));
+        }
+        if self.intermediate_size == 0 {
+            return Err(bad("`intermediate_size` must be positive"));
+        }
+        if self.block_size < 2 {
+            return Err(bad("`block_size` must be at least 2 (anchor + prediction)"));
+        }
+        if self.conv_kernel_size > 0 && self.conv_group_size == 0 {
+            return Err(bad(
+                "`conv_group_size` must be positive when `conv_kernel_size` is set",
+            ));
+        }
+        if self.selector_rank > 0 && self.selector_top_k == 0 {
+            return Err(bad(
+                "`selector_top_k` must be positive when `selector_rank` is set",
+            ));
+        }
+        if self.vocab_size == 0 {
+            return Err(bad("`vocab_size` must be positive"));
+        }
+        if self.target_layer_ids.is_empty() {
+            return Err(bad(
+                "`target_layer_ids` must name at least one tapped layer",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -167,35 +230,68 @@ pub fn convert_dflash2_safetensors(
     config: &Dflash2Config,
     out_path: &Path,
 ) -> Result<usize, CeraError> {
+    // A caller-constructed config skips `from_json`'s validation.
+    config.validate()?;
     let bytes = std::fs::read(safetensors_path)
         .map_err(|e| CeraError::Backend(format!("reading {}: {e}", safetensors_path.display())))?;
     let header = SafeTensorsHeader::parse_from_bytes(&bytes)?;
     let data_base = header.header_size_bytes;
 
+    let to_u32 = |v: usize, what: &str| -> Result<u32, CeraError> {
+        u32::try_from(v)
+            .map_err(|_| CeraError::Backend(format!("DFlash2 config `{what}` ({v}) exceeds u32")))
+    };
     let mut writer = GgufWriter::new();
     writer.add_string("general.architecture", "dflash");
     writer.add_string("general.name", "DFlash2 draft model (converted by cera)");
-    writer.add_u32("dflash.embedding_length", config.hidden_size as u32);
-    writer.add_u32("dflash.block_count", config.num_hidden_layers as u32);
+    writer.add_u32(
+        "dflash.embedding_length",
+        to_u32(config.hidden_size, "hidden_size")?,
+    );
+    writer.add_u32(
+        "dflash.block_count",
+        to_u32(config.num_hidden_layers, "num_hidden_layers")?,
+    );
     writer.add_u32(
         "dflash.feed_forward_length",
-        config.intermediate_size as u32,
+        to_u32(config.intermediate_size, "intermediate_size")?,
     );
     writer.add_u32(
         "dflash.attention.head_count",
-        config.num_attention_heads as u32,
+        to_u32(config.num_attention_heads, "num_attention_heads")?,
     );
     writer.add_u32(
         "dflash.attention.head_count_kv",
-        config.num_key_value_heads as u32,
+        to_u32(config.num_key_value_heads, "num_key_value_heads")?,
     );
-    writer.add_u32("dflash.attention.key_length", config.head_dim as u32);
-    writer.add_u32("dflash.vocab_size", config.vocab_size as u32);
-    writer.add_u32("dflash.block_size", config.block_size as u32);
-    writer.add_u32("dflash.conv_kernel_size", config.conv_kernel_size as u32);
-    writer.add_u32("dflash.conv_group_size", config.conv_group_size as u32);
-    writer.add_u32("dflash.selector_rank", config.selector_rank as u32);
-    writer.add_u32("dflash.selector_top_k", config.selector_top_k as u32);
+    writer.add_u32(
+        "dflash.attention.key_length",
+        to_u32(config.head_dim, "head_dim")?,
+    );
+    writer.add_u32(
+        "dflash.vocab_size",
+        to_u32(config.vocab_size, "vocab_size")?,
+    );
+    writer.add_u32(
+        "dflash.block_size",
+        to_u32(config.block_size, "block_size")?,
+    );
+    writer.add_u32(
+        "dflash.conv_kernel_size",
+        to_u32(config.conv_kernel_size, "conv_kernel_size")?,
+    );
+    writer.add_u32(
+        "dflash.conv_group_size",
+        to_u32(config.conv_group_size, "conv_group_size")?,
+    );
+    writer.add_u32(
+        "dflash.selector_rank",
+        to_u32(config.selector_rank, "selector_rank")?,
+    );
+    writer.add_u32(
+        "dflash.selector_top_k",
+        to_u32(config.selector_top_k, "selector_top_k")?,
+    );
     writer.add_u32("tokenizer.ggml.mask_token_id", config.mask_token_id);
     writer.add_f32("dflash.attention.layer_norm_rms_epsilon", config.norm_eps);
     writer.add_f32("dflash.rope.freq_base", config.rope_theta);
@@ -206,8 +302,16 @@ pub fn convert_dflash2_safetensors(
     let taps_1based: Vec<i32> = config
         .target_layer_ids
         .iter()
-        .map(|i| (i + 1) as i32)
-        .collect();
+        .map(|i| {
+            i.checked_add(1)
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| {
+                    CeraError::Backend(format!(
+                        "DFlash2 config `target_layer_ids` entry {i} exceeds i32"
+                    ))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     writer.add_i32_array("dflash.target_layers", taps_1based);
 
     // Deterministic order: globals first (sorted), then layers in order.
@@ -242,8 +346,20 @@ pub fn convert_dflash2_safetensors(
             .map(str::to_string)
             .or_else(|| (0..config.num_hidden_layers).find_map(|l| layer_tensor_map(l, native)))
             .ok_or_else(|| CeraError::Backend(format!("no GGUF mapping for `{native}`")))?;
-        let start = data_base + info.data_offsets.0;
-        let end = data_base + info.data_offsets.1;
+        // The safetensors header is untrusted input: offsets are not
+        // validated by the parser, so bounds-check before slicing.
+        let start = data_base.checked_add(info.data_offsets.0).ok_or_else(|| {
+            CeraError::Backend(format!("tensor `{native}` start offset overflow"))
+        })?;
+        let end = data_base
+            .checked_add(info.data_offsets.1)
+            .ok_or_else(|| CeraError::Backend(format!("tensor `{native}` end offset overflow")))?;
+        if start > end || end > bytes.len() {
+            return Err(CeraError::Backend(format!(
+                "tensor `{native}` byte range [{start}..{end}) out of bounds (file len {})",
+                bytes.len()
+            )));
+        }
         let mut values: Vec<f32> = Vec::new();
         decode_safetensor_to_f32_into(&bytes[start..end], &info.dtype, &mut values)?;
         // Q/K projections and their norms are NeoX-interleaved in GGUF.
@@ -252,6 +368,13 @@ pub fn convert_dflash2_safetensors(
             || gguf_name.contains("attn_q_norm")
             || gguf_name.contains("attn_k_norm")
         {
+            if !values.len().is_multiple_of(config.head_dim) {
+                return Err(CeraError::Backend(format!(
+                    "tensor `{native}` has {} elements, not a multiple of head_dim {}",
+                    values.len(),
+                    config.head_dim
+                )));
+            }
             let rows = values.len() / config.head_dim;
             neox_interleave(&mut values, rows, config.head_dim);
         }
@@ -319,7 +442,8 @@ mod tests {
         // writes zero tensors but the full metadata block, which is what this
         // test pins: HF ids [2, 6] must land as the i32 array [3, 7] the
         // `dflash` loader reads with `get_i32_array`.
-        let dir = std::env::temp_dir().join("cera-dflash2-convert-test");
+        let dir =
+            std::env::temp_dir().join(format!("cera-dflash2-convert-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let st_path = dir.join("model.safetensors");
         let header = b"{}";
@@ -341,6 +465,55 @@ mod tests {
         let gguf = crate::gguf::GgufFile::open(&out_path).unwrap();
         assert_eq!(gguf.get_i32_array("dflash.target_layers"), Some(vec![3, 7]));
         assert_eq!(gguf.get_u32("dflash.block_size"), Some(4));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn malformed_configs_are_rejected_not_panicked() {
+        // head_dim 0 used to divide by zero during NeoX interleaving.
+        assert!(
+            Dflash2Config::from_json(
+                r#"{"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,
+                "num_key_value_heads":1,"head_dim":0,"intermediate_size":128,
+                "block_size":4,"target_layer_ids":[2],
+                "selector_rank":8,"selector_top_k":2,"vocab_size":100}"#,
+            )
+            .is_err()
+        );
+        // Non-integer taps were silently dropped by filter_map.
+        assert!(
+            Dflash2Config::from_json(
+                r#"{"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,
+                "num_key_value_heads":1,"head_dim":32,"intermediate_size":128,
+                "block_size":4,"target_layer_ids":[2,"six"],
+                "selector_rank":8,"selector_top_k":2,"vocab_size":100}"#,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn out_of_bounds_safetensors_offsets_are_rejected_not_panicked() {
+        let dir =
+            std::env::temp_dir().join(format!("cera-dflash2-oob-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st_path = dir.join("model.safetensors");
+        // One tensor claiming 400 payload bytes the file does not have.
+        let header = br#"{"fc.weight":{"dtype":"F32","shape":[100],"data_offsets":[0,400]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header);
+        std::fs::write(&st_path, &bytes).unwrap();
+
+        let cfg = Dflash2Config::from_json(
+            r#"{"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,
+                "num_key_value_heads":1,"head_dim":32,"intermediate_size":128,
+                "block_size":4,"target_layer_ids":[2],
+                "selector_rank":8,"selector_top_k":2,"vocab_size":100}"#,
+        )
+        .unwrap();
+        let out_path = dir.join("drafter.gguf");
+        assert!(convert_dflash2_safetensors(&st_path, &cfg, &out_path).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

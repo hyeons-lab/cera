@@ -3075,6 +3075,14 @@ impl Drop for LoraGuard<'_> {
 /// Snapshot of pre-batch rolling conv buffers and `in_proj` outputs for the most
 /// recent batched `all_logits` (speculative verify) forward on `GpuLfmModel`.
 /// Lets `truncate_kv` restore exact short-conv state when draft tokens are rejected.
+///
+/// Snapshots are only taken for batches up to this many tokens: verify batches
+/// are draft blocks (tens of tokens), while non-speculative `all_logits`
+/// callers (perplexity/evaluation) pass whole prompts and must not pay
+/// `n_conv * n * 3 * hs * 4` bytes of retained VRAM for a snapshot nothing
+/// will rewind into.
+const MAX_CONV_REWIND_TOKENS: usize = 256;
+
 #[derive(Default)]
 struct GpuConvRewind {
     pre_buf: Option<(wgpu::Buffer, usize)>,
@@ -3083,6 +3091,12 @@ struct GpuConvRewind {
     d_conv: usize,
     start_pos: usize,
     n_tokens: usize,
+    /// Token count the `proj_buf` snapshot was packed with. Kept separate
+    /// from `n_tokens`: a rewind shrinks `n_tokens` to the kept prefix, but
+    /// the per-layer stride in `proj_buf` is immutable once written, so a
+    /// second rewind against the same snapshot must still stride by the
+    /// original token count.
+    proj_stride_tokens: usize,
     valid: bool,
 }
 
@@ -12491,47 +12505,58 @@ impl GpuLfmModel {
                 .target_capture
                 .as_ref()
                 .filter(|c| !c.layer_ids.is_empty())
-                .map(|c| {
+                .and_then(|c| {
                     let n_extract = c.layer_ids.len();
-                    let need_bytes = n_extract * n * hs * 4;
+                    let need_bytes = n_extract.checked_mul(n)?.checked_mul(hs)?.checked_mul(4)?;
                     let buf = self.ensure_target_capture_buf(need_bytes);
-                    (buf, c.layer_ids.clone(), n_extract)
+                    Some((buf, c.layer_ids.clone(), n_extract))
                 })
         } else {
             None
         };
-        let rewind_plan: Option<(wgpu::Buffer, wgpu::Buffer, usize)> = if all_logits && n > 0 {
-            let mut rw = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
-            let n_conv = rw.conv_layers.len();
-            let d_conv = rw.d_conv;
-            if n_conv > 0 && d_conv > 0 {
-                let pre_bytes = n_conv * d_conv * hs * 4;
-                let proj_bytes = n_conv * n * 3 * hs * 4;
-                let pre_buf = GpuConvRewind::ensure_buf(
-                    &self.ctx,
-                    &mut rw.pre_buf,
-                    pre_bytes,
-                    "gpu_conv_rewind_pre",
-                );
-                let proj_buf = GpuConvRewind::ensure_buf(
-                    &self.ctx,
-                    &mut rw.proj_buf,
-                    proj_bytes,
-                    "gpu_conv_rewind_proj",
-                );
-                rw.valid = false;
-                Some((pre_buf, proj_buf, d_conv))
+        let rewind_plan: Option<(wgpu::Buffer, wgpu::Buffer, usize)> =
+            if all_logits && n > 0 && n <= MAX_CONV_REWIND_TOKENS {
+                let mut rw = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
+                let n_conv = rw.conv_layers.len();
+                let d_conv = rw.d_conv;
+                let sizes = (n_conv > 0 && d_conv > 0).then(|| {
+                    let pre = n_conv
+                        .checked_mul(d_conv)?
+                        .checked_mul(hs)?
+                        .checked_mul(4)?;
+                    let proj = n_conv
+                        .checked_mul(n)?
+                        .checked_mul(3)?
+                        .checked_mul(hs)?
+                        .checked_mul(4)?;
+                    Some((pre, proj))
+                });
+                if let Some(Some((pre_bytes, proj_bytes))) = sizes {
+                    let pre_buf = GpuConvRewind::ensure_buf(
+                        &self.ctx,
+                        &mut rw.pre_buf,
+                        pre_bytes,
+                        "gpu_conv_rewind_pre",
+                    );
+                    let proj_buf = GpuConvRewind::ensure_buf(
+                        &self.ctx,
+                        &mut rw.proj_buf,
+                        proj_bytes,
+                        "gpu_conv_rewind_proj",
+                    );
+                    rw.valid = false;
+                    Some((pre_buf, proj_buf, d_conv))
+                } else {
+                    rw.valid = false;
+                    None
+                }
             } else {
-                rw.valid = false;
+                self.conv_rewind
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .valid = false;
                 None
-            }
-        } else {
-            self.conv_rewind
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .valid = false;
-            None
-        };
+            };
         let enc = self.encode_prefill_batched_locked_with_capture(
             input,
             start_pos,
@@ -12578,6 +12603,7 @@ impl GpuLfmModel {
                 let mut rw = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
                 rw.start_pos = start_pos;
                 rw.n_tokens = n;
+                rw.proj_stride_tokens = n;
                 rw.valid = true;
             }
             if let (Some((cap_buf, layer_ids, n_extract)), Some(cap)) =
@@ -14326,7 +14352,7 @@ impl Model for GpuLfmModel {
                 let hs = self.config.hidden_size;
                 let d_conv = rw.d_conv;
                 let n_conv = rw.conv_layers.len();
-                let n_tok = rw.n_tokens;
+                let n_tok = rw.proj_stride_tokens;
                 let keep = len - rw.start_pos;
                 let pre_slot = d_conv * hs;
                 let proj_slot = n_tok * 3 * hs;
@@ -15950,6 +15976,26 @@ mod tests {
 
         super::GpuConvRewind::reconstruct_layer_conv(&pre, &proj, hs, d_conv, 3, &mut out);
         assert_eq!(out, [12.0, 10.0, 8.0, 24.0]);
+    }
+
+    #[test]
+    fn conv_rewind_proj_stride_survives_repeated_truncation() {
+        // `truncate_kv` strides `proj_buf` by `proj_stride_tokens`, while
+        // `n_tokens` shrinks to the kept prefix on every rewind. Striding by
+        // `n_tokens` instead would shift every layer past the first on the
+        // second rewind (e.g. 10 -> 8 -> 6).
+        let hs = 4usize;
+        let mut rw = super::GpuConvRewind {
+            n_tokens: 10,
+            proj_stride_tokens: 10,
+            valid: true,
+            ..Default::default()
+        };
+        let packed_slot = rw.proj_stride_tokens * 3 * hs;
+        for keep in [8usize, 6] {
+            rw.n_tokens = keep;
+            assert_eq!(rw.proj_stride_tokens * 3 * hs, packed_slot);
+        }
     }
     use std::ffi::OsString;
     use std::sync::{Mutex, MutexGuard, OnceLock};

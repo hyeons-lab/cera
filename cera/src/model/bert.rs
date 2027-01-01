@@ -718,8 +718,15 @@ impl Model for BertModel {
         let down_row = &mut scratch.conv_proj[..d];
         let scores = &mut scratch.scores[..n_tokens];
 
-        let mut qkv_row = vec![0.0f32; 3 * d];
-        let mut ffn_fused_row = vec![0.0f32; 2 * inter];
+        // Fused-layout scratch, sized 0 when no layer uses the fused form
+        // (classic BERT everywhere) so plain forwards don't pay for it.
+        let any_fused_qkv = self
+            .layer_refs
+            .iter()
+            .any(|l| matches!(l.qkv, BertQkvWeights::Fused(_)));
+        let any_fused_geglu = self.layer_refs.iter().any(|l| l.ffn_fused_geglu);
+        let mut qkv_row = vec![0.0f32; if any_fused_qkv { 3 * d } else { 0 }];
+        let mut ffn_fused_row = vec![0.0f32; if any_fused_geglu { 2 * inter } else { 0 }];
 
         for layer in &self.layer_refs {
             norm_x.copy_from_slice(&x);

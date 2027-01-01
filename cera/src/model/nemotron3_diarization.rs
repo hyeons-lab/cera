@@ -2107,6 +2107,8 @@ impl MelStream {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EarlyStep {
     /// Mel frames (10 ms each) that nobody may have spoken in before an early step runs.
+    /// `0` disables the quiet-tail check: the session then steps early every
+    /// `gap_frames` regardless of trailing voice activity.
     pub tail_frames: usize,
     /// Fewest mel frames between the ends of two early steps.
     pub gap_frames: usize,
