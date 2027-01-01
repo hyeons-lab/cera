@@ -668,43 +668,40 @@ void main() {
     },
   );
 
-  test(
-    'resolveAudioProfile populates standard LFM2.5-Audio voices when runtime returns plain profile',
-    () {
-      const audioCaps = CeraCapabilities(
-        textIn: true,
-        textOut: true,
-        imageIn: false,
-        audioIn: true,
-        audioOut: true,
-      );
+  test('resolveAudioProfile populates standard LFM2.5-Audio voices when runtime returns plain profile', () {
+    const audioCaps = CeraCapabilities(
+      textIn: true,
+      textOut: true,
+      imageIn: false,
+      audioIn: true,
+      audioOut: true,
+    );
 
-      final resolvedEnglish = ChatController.resolveAudioProfile(
-        plainProfile,
-        modelIdentity: 'LFM2.5-Audio-1.5B-Q4_0.gguf',
-        capabilities: audioCaps,
-      );
-      expect(resolvedEnglish.hasVoices, isTrue);
-      expect(resolvedEnglish.voices.length, 4);
-      expect(resolvedEnglish.voices.first.label, '👩 US Female');
+    final resolvedEnglish = ChatController.resolveAudioProfile(
+      plainProfile,
+      modelIdentity: 'LFM2.5-Audio-1.5B-Q4_0.gguf',
+      capabilities: audioCaps,
+    );
+    expect(resolvedEnglish.hasVoices, isTrue);
+    expect(resolvedEnglish.voices.length, 4);
+    expect(resolvedEnglish.voices.first.label, '👩 US Female');
 
-      // Japanese LFM2.5-Audio model keeps empty voices list
-      final resolvedJapanese = ChatController.resolveAudioProfile(
-        japaneseProfile,
-        modelIdentity: 'LFM2.5-Audio-1.5B-JP-GGUF',
-        capabilities: audioCaps,
-      );
-      expect(resolvedJapanese.hasVoices, isFalse);
+    // Japanese LFM2.5-Audio model keeps empty voices list
+    final resolvedJapanese = ChatController.resolveAudioProfile(
+      japaneseProfile,
+      modelIdentity: 'LFM2.5-Audio-1.5B-JP-GGUF',
+      capabilities: audioCaps,
+    );
+    expect(resolvedJapanese.hasVoices, isFalse);
 
-      // Non-LFM audio model keeps its original profile
-      final resolvedGeneric = ChatController.resolveAudioProfile(
-        plainProfile,
-        modelIdentity: 'SomeNewAudioModel-2B',
-        capabilities: audioCaps,
-      );
-      expect(resolvedGeneric.hasVoices, isFalse);
-    },
-  );
+    // Non-LFM audio model keeps its original profile
+    final resolvedGeneric = ChatController.resolveAudioProfile(
+      plainProfile,
+      modelIdentity: 'SomeNewAudioModel-2B',
+      capabilities: audioCaps,
+    );
+    expect(resolvedGeneric.hasVoices, isFalse);
+  });
 
   testWidgets(
     'message list displays active backend badge on assistant turns and voice persona chips in empty state',

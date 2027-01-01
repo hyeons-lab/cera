@@ -1518,8 +1518,8 @@ jobs:
       # packages: `cera_ffi` with plain `dart` (proving it still resolves
       # without Flutter, which is the reason it exists) and `cera_ffi_flutter`
       # with `flutter`, which it cannot avoid needing. Flutter ships a Dart SDK,
-      # so one install covers both; the `sdk: ^3.7.0` floor is satisfied by any
-      # current stable Flutter.
+      # so one install covers both; the packages' `sdk:` floors (^3.7.0 and
+      # ^3.8.0) are satisfied by any current stable Flutter.
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -1580,9 +1580,10 @@ jobs:
         #    to the newest style and ignores the constraint entirely. Both
         #    packages were on `^3.3.0` while their code was written tall, so a
         #    developer running this locally after `pub get` got the opposite
-        #    answer from CI running it on a fresh checkout. They are on `^3.7.0`
-        #    now, which makes the two agree; do not lower it without moving
-        #    this gate too.
+        #    answer from CI running it on a fresh checkout. They are at or
+        #    above the 3.7 tall-style boundary now (^3.7.0 / ^3.8.0, the
+        #    example ^3.14.0), which makes the two agree; do not lower one
+        #    across a formatter-style boundary without moving this gate too.
         #
         #    This step runs after the recipe above precisely so the resolution
         #    exists and the check means the same thing here as on a laptop.

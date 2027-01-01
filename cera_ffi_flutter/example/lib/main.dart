@@ -186,7 +186,6 @@ class ChatPage extends StatefulWidget {
 class _ChatPageState extends State<ChatPage> {
   static const _kPickModelDialogTitle = 'Choose a .gguf model';
   static const _kPickImageDialogTitle = 'Select an image to attach';
-  static const _kUnreadableImageBytesError = 'Could not read image file bytes';
 
   // Top bar labels & tooltips
   static const _kSwitchModelTooltip = 'Select or download model';
@@ -363,23 +362,15 @@ class _ChatPageState extends State<ChatPage> {
 
   Future<void> _pickImage() async {
     try {
-      final result = await FilePicker.platform.pickFiles(
+      final file = await FilePicker.pickFile(
         type: FileType.image,
-        withData: true,
         dialogTitle: _kPickImageDialogTitle,
       );
-      final file = result?.files.single;
       if (file == null || !mounted) return;
 
-      final bytes = file.bytes;
-      if (bytes == null) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text(_kUnreadableImageBytesError)),
-          );
-        }
-        return;
-      }
+      // Throws when the pick cannot be read; the catch below reports it.
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
 
       _controller.dispatch(AttachImageIntent(bytes: bytes, name: file.name));
     } catch (err) {

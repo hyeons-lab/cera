@@ -691,90 +691,87 @@ void main() {
       controller.dispose();
     });
 
-    test(
-      'ChatController.alignAudioMode automatically aligns audioChatMode to model capabilities',
-      () {
-        const initial = ChatSettings(audioChatMode: AudioChatMode.textOnly);
+    test('ChatController.alignAudioMode automatically aligns audioChatMode to model capabilities', () {
+      const initial = ChatSettings(audioChatMode: AudioChatMode.textOnly);
 
-        // Audio-in only model -> auto-aligns to speechToText (ASR)
-        final asrSettings = ChatController.alignAudioMode(
-          initial,
-          const CeraCapabilities(
-            textIn: true,
-            textOut: true,
-            imageIn: false,
-            audioIn: true,
-            audioOut: false,
-          ),
-        );
-        expect(asrSettings.audioChatMode, AudioChatMode.speechToText);
+      // Audio-in only model -> auto-aligns to speechToText (ASR)
+      final asrSettings = ChatController.alignAudioMode(
+        initial,
+        const CeraCapabilities(
+          textIn: true,
+          textOut: true,
+          imageIn: false,
+          audioIn: true,
+          audioOut: false,
+        ),
+      );
+      expect(asrSettings.audioChatMode, AudioChatMode.speechToText);
 
-        // Respects explicit textOnly preference when loading bidirectional model
-        final preservedTextSettings = ChatController.alignAudioMode(
-          initial,
-          const CeraCapabilities(
-            textIn: true,
-            textOut: true,
-            imageIn: false,
-            audioIn: true,
-            audioOut: true,
-          ),
-        );
-        expect(preservedTextSettings.audioChatMode, AudioChatMode.textOnly);
+      // Respects explicit textOnly preference when loading bidirectional model
+      final preservedTextSettings = ChatController.alignAudioMode(
+        initial,
+        const CeraCapabilities(
+          textIn: true,
+          textOut: true,
+          imageIn: false,
+          audioIn: true,
+          audioOut: true,
+        ),
+      );
+      expect(preservedTextSettings.audioChatMode, AudioChatMode.textOnly);
 
-        // Switch from ASR to bidirectional audio model -> auto-aligns to interleaved Voice Chat
-        final voiceSettings = ChatController.alignAudioMode(
-          asrSettings,
-          const CeraCapabilities(
-            textIn: true,
-            textOut: true,
-            imageIn: false,
-            audioIn: true,
-            audioOut: true,
-          ),
-        );
-        expect(voiceSettings.audioChatMode, AudioChatMode.interleaved);
+      // Switch from ASR to bidirectional audio model -> auto-aligns to interleaved Voice Chat
+      final voiceSettings = ChatController.alignAudioMode(
+        asrSettings,
+        const CeraCapabilities(
+          textIn: true,
+          textOut: true,
+          imageIn: false,
+          audioIn: true,
+          audioOut: true,
+        ),
+      );
+      expect(voiceSettings.audioChatMode, AudioChatMode.interleaved);
 
-        // Switch from interleaved to TTS-only model -> auto-aligns to textToSpeech
-        final ttsSettings = ChatController.alignAudioMode(
-          voiceSettings,
-          const CeraCapabilities(
-            textIn: true,
-            textOut: true,
-            imageIn: false,
-            audioIn: false,
-            audioOut: true,
-          ),
-        );
-        expect(ttsSettings.audioChatMode, AudioChatMode.textToSpeech);
+      // Switch from interleaved to TTS-only model -> auto-aligns to textToSpeech
+      final ttsSettings = ChatController.alignAudioMode(
+        voiceSettings,
+        const CeraCapabilities(
+          textIn: true,
+          textOut: true,
+          imageIn: false,
+          audioIn: false,
+          audioOut: true,
+        ),
+      );
+      expect(ttsSettings.audioChatMode, AudioChatMode.textToSpeech);
 
-        // Switch from TTS to bidirectional audio model -> auto-aligns to interleaved Voice Chat
-        final voiceFromTts = ChatController.alignAudioMode(
-          ttsSettings,
-          const CeraCapabilities(
-            textIn: true,
-            textOut: true,
-            imageIn: false,
-            audioIn: true,
-            audioOut: true,
-          ),
-        );
-        expect(voiceFromTts.audioChatMode, AudioChatMode.interleaved);
+      // Switch from TTS to bidirectional audio model -> auto-aligns to interleaved Voice Chat
+      final voiceFromTts = ChatController.alignAudioMode(
+        ttsSettings,
+        const CeraCapabilities(
+          textIn: true,
+          textOut: true,
+          imageIn: false,
+          audioIn: true,
+          audioOut: true,
+        ),
+      );
+      expect(voiceFromTts.audioChatMode, AudioChatMode.interleaved);
 
-        // Switch from TTS-only to text-only model -> auto-resets to textOnly
-        final textSettings = ChatController.alignAudioMode(
-          ttsSettings,
-          const CeraCapabilities(
-            textIn: true,
-            textOut: true,
-            imageIn: false,
-            audioIn: false,
-            audioOut: false,
-          ),
-        );
-        expect(textSettings.audioChatMode, AudioChatMode.textOnly);
-      },
-    );
+      // Switch from TTS-only to text-only model -> auto-resets to textOnly
+      final textSettings = ChatController.alignAudioMode(
+        ttsSettings,
+        const CeraCapabilities(
+          textIn: true,
+          textOut: true,
+          imageIn: false,
+          audioIn: false,
+          audioOut: false,
+        ),
+      );
+      expect(textSettings.audioChatMode, AudioChatMode.textOnly);
+    });
 
     test('systemPromptFor takes the prompt and voice from the model profile', () {
       const english = CeraAudioProfile(
@@ -786,15 +783,13 @@ void main() {
             label: 'US Female',
             prompt: 'Use the US female voice.',
             ttsSystemPrompt: 'Perform TTS. Use the US female voice.',
-            interleavedSystemPrompt:
-                'Respond with interleaved text and audio. Use the US female voice.',
+            interleavedSystemPrompt: 'Respond with interleaved text and audio. Use the US female voice.',
           ),
           CeraTtsVoice(
             label: 'UK Male',
             prompt: 'Use the UK male voice.',
             ttsSystemPrompt: 'Perform TTS. Use the UK male voice.',
-            interleavedSystemPrompt:
-                'Respond with interleaved text and audio. Use the UK male voice.',
+            interleavedSystemPrompt: 'Respond with interleaved text and audio. Use the UK male voice.',
           ),
         ],
       );
@@ -921,32 +916,29 @@ void main() {
       );
     });
 
-    test(
-      'StopGenerationIntent stops audio player playback and clears generating state',
-      () async {
-        final controller = ChatController();
-        controller.value = controller.value.copyWith(
-          isGenerating: true,
-          turns: [
-            const Turn(
-              role: 'assistant',
-              text: 'Generating audio output...',
-              isGenerating: true,
-            ),
-          ],
-        );
+    test('StopGenerationIntent stops audio player playback and clears generating state', () async {
+      final controller = ChatController();
+      controller.value = controller.value.copyWith(
+        isGenerating: true,
+        turns: [
+          const Turn(
+            role: 'assistant',
+            text: 'Generating audio output...',
+            isGenerating: true,
+          ),
+        ],
+      );
 
-        expect(controller.value.isGenerating, isTrue);
-        expect(controller.value.turns.first.isGenerating, isTrue);
+      expect(controller.value.isGenerating, isTrue);
+      expect(controller.value.turns.first.isGenerating, isTrue);
 
-        await controller.dispatch(const StopGenerationIntent());
+      await controller.dispatch(const StopGenerationIntent());
 
-        expect(controller.value.isGenerating, isFalse);
-        expect(controller.value.turns.first.isGenerating, isFalse);
+      expect(controller.value.isGenerating, isFalse);
+      expect(controller.value.turns.first.isGenerating, isFalse);
 
-        controller.dispose();
-      },
-    );
+      controller.dispose();
+    });
 
     test('vocoderSampleRate is 24000 Hz', () {
       expect(ChatController.vocoderSampleRate, 24000);

@@ -12,8 +12,8 @@
 // The mobile-consumer story for these bindings lives elsewhere.
 
 plugins {
-    kotlin("jvm") version "2.4.0"
-    kotlin("plugin.serialization") version "2.4.0"
+    kotlin("jvm") version "2.5.0"
+    kotlin("plugin.serialization") version "2.5.0"
     application
     // Shadow packs all runtime classpath deps (binding + JNA + kotlinx
     // libs) into a single self-contained jar. Subprocess invocation is
@@ -36,12 +36,12 @@ dependencies {
     // the `async fn` exports (`Session.generateAsync` and friends).
     // Even legs that don't await still need it on the classpath for
     // the binding to type-check.
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
 
     // JSON I/O: kotlinx.serialization keeps the runner self-contained
     // (no Jackson / Moshi) and matches the `serde_json` shape the
     // Rust harness emits.
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
 }
 
 // Pull the vendored UniFFI Kotlin binding directory into our source

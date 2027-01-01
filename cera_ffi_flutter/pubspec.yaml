@@ -15,10 +15,11 @@ topics:
   - ai
 
 environment:
-  # 3.7, not 3.3, for the same reason as `cera_ffi`: `dart format` selects its
+  # At least 3.7 for the same reason as `cera_ffi`: `dart format` selects its
   # style from this constraint, and the pre-3.7 style would rewrite this
-  # package's modern formatting backwards. See that pubspec for the full note.
-  sdk: ^3.7.0
+  # package's modern formatting backwards. 3.8 because `lints` 6 needs it.
+  # See the `cera_ffi` pubspec for the full note.
+  sdk: ^3.8.0
   # Mandatory: pub rejects a package declaring `flutter.plugin.platforms`
   # without a Flutter SDK constraint ("allows Flutter SDK version 1.9.x, which
   # does not support the flutter.plugin.platforms key"). 3.10 is the floor
@@ -47,7 +48,7 @@ dependencies:
 dev_dependencies:
   # Only for analyzing this package's one re-export file; `analysis_options.yaml`
   # includes it. The Dart API and its test suite live in `cera_ffi`.
-  lints: ^4.0.0
+  lints: ^6.1.0
 
 flutter:
   plugin:

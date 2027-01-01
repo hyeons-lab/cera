@@ -1,15 +1,15 @@
 // Picking a model, and the platform rules that go with it.
 //
 // Opening a GGUF the user chose takes three rules that differ per platform:
-// which form to ask the picker for, how to tell which form came back, and
+// which form of the pick to open, how to tell which form came back, and
 // whether a load consumes the bytes it is given.
 //
 // The middle rule is the one worth centralizing. Testing `file.path` for null
-// reads as the obvious way to ask whether a path is available, and it is wrong
-// on the web, where the picker manufactures a `blob:` URL and puts it in that
-// field: every browser load then goes to `Cera.openPath`, which the web does
-// not implement. A rule written once can still be wrong, but it cannot be
-// wrong in one place and right in another.
+// reads as the obvious way to ask whether a path is available, and it is the
+// wrong question on the web, where a pick's URI is a `blob:` URL the engine
+// cannot open: asking `Cera.supportsPaths` keeps every browser load out of
+// `Cera.openPath`, which the web does not implement. A rule written once can
+// still be wrong, but it cannot be wrong in one place and right in another.
 
 import 'dart:typed_data';
 
@@ -127,39 +127,32 @@ class UnreadableModel implements Exception {
 /// read, and lets the picker's own failures (a denied permission, a platform
 /// channel that threw) propagate, so a caller has one place to report both.
 Future<ModelSource?> pickModelSource({required String dialogTitle}) async {
-  // `withData` matters on the web, where there is no path to open and the
-  // picker has to hand over the bytes themselves. On native it would mean
-  // reading a multi-gigabyte file into the Dart heap when the engine could have
-  // mapped it, so ask for it only where it is the only option.
-  final result = await FilePicker.platform.pickFiles(
+  final file = await FilePicker.pickFile(
     dialogTitle: dialogTitle,
     type: FileType.any,
-    withData: !Cera.supportsPaths,
   );
-  final file = result?.files.single;
   if (file == null) return null;
 
-  // `Cera.supportsPaths`, not `file.path != null`. On the web the picker
-  // manufactures a `blob:` URL for the bytes it just read and puts it in `path`
-  // (`file_picker`'s `addPickedFile`: `path: path ?? blobUrl`), so that field is
-  // non-null in a browser, and testing it would send every web load into
-  // `Cera.openPath`, which is the one call the web does not have. Ask the API
-  // which mode it supports instead, the same question `withData` just asked.
+  // `Cera.supportsPaths`, not `file.path != null`. `PlatformFile.path` is
+  // null on the web and for some Android content URIs, and testing the field
+  // would send every web load into `Cera.openPath`, which is the one call
+  // the web does not have. Ask the API which mode it supports instead.
   final path = Cera.supportsPaths ? file.path : null;
-  final bytes = file.bytes;
-  if (path == null && bytes == null) {
-    // Neither form came back. No picker backend is known to do this off the
-    // web, since they all set a path, but the alternative to checking is a
-    // bang on `bytes` that would crash instead of explaining.
-    throw UnreadableModel(file.name);
+  Uint8List? bytes;
+  if (path == null) {
+    // On a path platform, no path means the pick cannot be opened as a
+    // file (e.g. an Android content URI with no local file behind it).
+    // Reading a multi-gigabyte model into the Dart heap instead would pay
+    // twice for one model — the engine maps files at [path] — so refuse
+    // the pick rather than fall back to bytes.
+    if (Cera.supportsPaths) {
+      throw UnreadableModel(file.name);
+    }
+    try {
+      bytes = await file.readAsBytes();
+    } on Exception {
+      throw UnreadableModel(file.name);
+    }
   }
-  return ModelSource._(
-    name: file.name,
-    path: path,
-    // Dropped where a path is available: the engine maps the file, so keeping a
-    // second copy of the weights in the heap would be paying twice for one
-    // model. `withData` above already avoids reading them, this is the case
-    // where the picker returned them anyway.
-    bytes: path == null ? bytes : null,
-  );
+  return ModelSource._(name: file.name, path: path, bytes: bytes);
 }

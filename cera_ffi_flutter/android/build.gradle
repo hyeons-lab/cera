@@ -24,6 +24,11 @@ buildscript {
         mavenCentral()
     }
     dependencies {
+        // Deliberately conservative: this plugin compiles no code (it merges
+        // the prebuilt AAR's jniLibs), and the classpath version must not
+        // raise the AGP floor for downstream apps beyond what the pubspec's
+        // `flutter: '>=3.10.0'` promises. Apps on newer AGP resolve to their
+        // own version in the shared buildscript classpath.
         classpath 'com.android.tools.build:gradle:8.7.3'
     }
 }
