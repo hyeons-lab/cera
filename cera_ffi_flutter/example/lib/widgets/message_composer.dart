@@ -157,9 +157,8 @@ class _MessageComposerState extends State<MessageComposer> {
     } catch (err) {
       _isStartingRecording = false;
       if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Microphone error: $err')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Microphone error: $err')));
       }
     }
   }
@@ -208,9 +207,8 @@ class _MessageComposerState extends State<MessageComposer> {
       }
     } catch (err) {
       if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Recording error: $err')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Recording error: $err')));
       }
     }
   }

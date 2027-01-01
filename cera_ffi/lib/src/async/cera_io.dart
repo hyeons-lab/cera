@@ -116,9 +116,8 @@ Future<List<CeraBundle>> listBundles(CeraOptions options) async {
     for (final entry in entries)
       CeraBundle(
         name: entry.name,
-        quants:
-            entry.quants.toList()
-              ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase())),
+        quants: entry.quants.toList()
+          ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase())),
       ),
   ];
   list.sort(
@@ -140,10 +139,9 @@ Future<Cera> openBundle(
   // Two constructors rather than always attaching a sink: `withProgress`
   // installs a callback vtable that Rust invokes from its download thread, and
   // a caller who did not ask for progress should not pay for that plumbing.
-  final repo =
-      onProgress == null
-          ? BundleRepo.create(dir)
-          : BundleRepo.withProgress(dir, _ProgressSink(onProgress));
+  final repo = onProgress == null
+      ? BundleRepo.create(dir)
+      : BundleRepo.withProgress(dir, _ProgressSink(onProgress));
   try {
     final engine = await CeraEngine.fromBundleIdAsync(
       name,
@@ -557,16 +555,16 @@ class _NativeCera implements Cera {
       }
       markerName ??= '<|reserved_4|>';
 
-      final userContent =
-          (prompt != null && prompt.trim().isNotEmpty)
-              ? '${prompt.trim()}\n$markerName'
-              : markerName;
+      final userContent = (prompt != null && prompt.trim().isNotEmpty)
+          ? '${prompt.trim()}\n$markerName'
+          : markerName;
 
       final defaultSystemPrompt = _audioProfile.defaultSystemPromptFor(
         audioOut: _capabilities.audioOut,
       );
-      final effectiveSystemPrompt =
-          systemPrompt != null ? systemPrompt.trim() : defaultSystemPrompt;
+      final effectiveSystemPrompt = systemPrompt != null
+          ? systemPrompt.trim()
+          : defaultSystemPrompt;
       // The system prompt only takes effect at the start of a conversation, so
       // that is also when it fixes the mode the following turns run in.
       if (_session.position() == 0 && effectiveSystemPrompt.isNotEmpty) {

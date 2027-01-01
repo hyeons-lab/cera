@@ -137,34 +137,31 @@ void main() {
       },
     );
 
-    test(
-      'marks phase unusable on reset failure, preserves turns, and refuses further dispatches',
-      () async {
-        final fakeCera = FakeCera()..failReset = true;
-        final modelSource = TestModelSource('test-model', fakeCera);
-        final controller = ChatController();
+    test('marks phase unusable on reset failure, preserves turns, and refuses further dispatches', () async {
+      final fakeCera = FakeCera()..failReset = true;
+      final modelSource = TestModelSource('test-model', fakeCera);
+      final controller = ChatController();
 
-        await controller.dispatch(LoadLocalModelIntent(modelSource));
-        expect(controller.sessionPhase, SessionPhase.idle);
+      await controller.dispatch(LoadLocalModelIntent(modelSource));
+      expect(controller.sessionPhase, SessionPhase.idle);
 
-        // Send a message so turns is non-empty
-        await controller.dispatch(const SendMessageIntent('Preserve me'));
-        expect(controller.value.turns, isNotEmpty);
+      // Send a message so turns is non-empty
+      await controller.dispatch(const SendMessageIntent('Preserve me'));
+      expect(controller.value.turns, isNotEmpty);
 
-        // Attempt clear transcript with failing reset
-        await controller.dispatch(const ClearTranscriptIntent());
-        expect(controller.sessionPhase, SessionPhase.unusable);
-        expect(controller.value.status, contains('Engine reset failed'));
-        // Turns must NOT be cleared if reset failed
-        expect(controller.value.turns, isNotEmpty);
+      // Attempt clear transcript with failing reset
+      await controller.dispatch(const ClearTranscriptIntent());
+      expect(controller.sessionPhase, SessionPhase.unusable);
+      expect(controller.value.status, contains('Engine reset failed'));
+      // Turns must NOT be cleared if reset failed
+      expect(controller.value.turns, isNotEmpty);
 
-        // Dispatch while unusable should be refused
-        await controller.dispatch(const SendMessageIntent('Blocked prompt'));
-        expect(fakeCera.generatedPrompts.length, 1);
+      // Dispatch while unusable should be refused
+      await controller.dispatch(const SendMessageIntent('Blocked prompt'));
+      expect(fakeCera.generatedPrompts.length, 1);
 
-        controller.dispose();
-      },
-    );
+      controller.dispose();
+    });
 
     test(
       'trims leading newline after stripping BOS marker in continuation turns',

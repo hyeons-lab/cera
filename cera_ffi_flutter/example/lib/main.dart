@@ -362,12 +362,11 @@ class _ChatPageState extends State<ChatPage> {
 
   Future<void> _pickImage() async {
     try {
-      final files = await FilePicker.pickFiles(
+      final file = await FilePicker.pickFile(
         type: FileType.image,
         dialogTitle: _kPickImageDialogTitle,
       );
-      if (files.isEmpty || !mounted) return;
-      final file = files.single;
+      if (file == null || !mounted) return;
 
       // Throws when the pick cannot be read; the catch below reports it.
       final bytes = await file.readAsBytes();

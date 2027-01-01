@@ -1,7 +1,7 @@
 // Picking a model, and the platform rules that go with it.
 //
 // Opening a GGUF the user chose takes three rules that differ per platform:
-// which form to ask the picker for, how to tell which form came back, and
+// which form of the pick to open, how to tell which form came back, and
 // whether a load consumes the bytes it is given.
 //
 // The middle rule is the one worth centralizing. Testing `file.path` for null
@@ -127,26 +127,30 @@ class UnreadableModel implements Exception {
 /// read, and lets the picker's own failures (a denied permission, a platform
 /// channel that threw) propagate, so a caller has one place to report both.
 Future<ModelSource?> pickModelSource({required String dialogTitle}) async {
-  final files = await FilePicker.pickFiles(
+  final file = await FilePicker.pickFile(
     dialogTitle: dialogTitle,
     type: FileType.any,
   );
-  if (files.isEmpty) return null;
-  final file = files.single;
+  if (file == null) return null;
 
-  // `Cera.supportsPaths`, not `file.path != null`. On the web there is no
-  // path to open, and testing the field would send every web load into
-  // `Cera.openPath`, which is the one call the web does not have. Ask the API
-  // which mode it supports instead.
+  // `Cera.supportsPaths`, not `file.path != null`. `PlatformFile.path` is
+  // null on the web and for some Android content URIs, and testing the field
+  // would send every web load into `Cera.openPath`, which is the one call
+  // the web does not have. Ask the API which mode it supports instead.
   final path = Cera.supportsPaths ? file.path : null;
   Uint8List? bytes;
   if (path == null) {
-    // Read on demand only where bytes are the only option: on native the
-    // engine maps the file at [path], so reading a multi-gigabyte file into
-    // the Dart heap here would pay twice for one model.
+    // On a path platform, no path means the pick cannot be opened as a
+    // file (e.g. an Android content URI with no local file behind it).
+    // Reading a multi-gigabyte model into the Dart heap instead would pay
+    // twice for one model — the engine maps files at [path] — so refuse
+    // the pick rather than fall back to bytes.
+    if (Cera.supportsPaths) {
+      throw UnreadableModel(file.name);
+    }
     try {
       bytes = await file.readAsBytes();
-    } catch (_) {
+    } on Exception {
       throw UnreadableModel(file.name);
     }
   }

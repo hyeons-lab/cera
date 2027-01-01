@@ -53,19 +53,18 @@ String cloneSnippet({
   required String cloneStmt,
   String? writeStmt,
 }) {
-  final out =
-      StringBuffer()
-        ..writeln(
-          '${indent}final cloneStatusPtr = calloc<_UniFfiRustCallStatus>();',
-        )
-        ..writeln('${indent}try {')
-        ..writeln(
-          '$indent  cloneStatusPtr.ref.code = _uniFfiRustCallStatusSuccess;',
-        )
-        ..writeln('$indent  cloneStatusPtr.ref.errorBuf')
-        ..writeln('$indent    ..capacity = 0')
-        ..writeln('$indent    ..len = 0')
-        ..writeln('$indent    ..data = ffi.nullptr;');
+  final out = StringBuffer()
+    ..writeln(
+      '${indent}final cloneStatusPtr = calloc<_UniFfiRustCallStatus>();',
+    )
+    ..writeln('${indent}try {')
+    ..writeln(
+      '$indent  cloneStatusPtr.ref.code = _uniFfiRustCallStatusSuccess;',
+    )
+    ..writeln('$indent  cloneStatusPtr.ref.errorBuf')
+    ..writeln('$indent    ..capacity = 0')
+    ..writeln('$indent    ..len = 0')
+    ..writeln('$indent    ..data = ffi.nullptr;');
   for (final line in cloneStmt.split('\n')) {
     out.writeln('$indent  $line');
   }

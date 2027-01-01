@@ -14,23 +14,21 @@ String _platformDylibName() {
 
 void main() {
   final dylibName = _platformDylibName();
-  final dylibPath =
-      File('../target/debug/$dylibName').existsSync()
-          ? '../target/debug/$dylibName'
-          : (File('../../target/debug/$dylibName').existsSync()
-              ? '../../target/debug/$dylibName'
-              : (File('../target/release/$dylibName').existsSync()
+  final dylibPath = File('../target/debug/$dylibName').existsSync()
+      ? '../target/debug/$dylibName'
+      : (File('../../target/debug/$dylibName').existsSync()
+            ? '../../target/debug/$dylibName'
+            : (File('../target/release/$dylibName').existsSync()
                   ? '../target/release/$dylibName'
                   : (File('../../target/release/$dylibName').existsSync()
-                      ? '../../target/release/$dylibName'
-                      : null)));
+                        ? '../../target/release/$dylibName'
+                        : null)));
 
-  final modelPath =
-      File('../models/silero_vad.gguf').existsSync()
-          ? '../models/silero_vad.gguf'
-          : (File('../../models/silero_vad.gguf').existsSync()
-              ? '../../models/silero_vad.gguf'
-              : (File('models/silero_vad.gguf').existsSync()
+  final modelPath = File('../models/silero_vad.gguf').existsSync()
+      ? '../models/silero_vad.gguf'
+      : (File('../../models/silero_vad.gguf').existsSync()
+            ? '../../models/silero_vad.gguf'
+            : (File('models/silero_vad.gguf').existsSync()
                   ? 'models/silero_vad.gguf'
                   : null));
 
@@ -135,9 +133,8 @@ void main() {
         vad.close();
       });
     },
-    skip:
-        (dylibPath == null || modelPath == null)
-            ? 'dylib or model fixture missing'
-            : null,
+    skip: (dylibPath == null || modelPath == null)
+        ? 'dylib or model fixture missing'
+        : null,
   );
 }

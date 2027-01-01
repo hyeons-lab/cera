@@ -345,37 +345,32 @@ void Function(FfiSileroVad) get _vadSurfaceGuard => (FfiSileroVad vad) {
   vad.reset();
 };
 
-void Function(FfiVadIterator, FfiSileroVad) get _vadIteratorSurfaceGuard => (
-  FfiVadIterator it,
-  FfiSileroVad vad,
-) {
-  it.processChunk(vad, const <double>[]);
-  it.flush();
-  it.reset();
-};
+void Function(FfiVadIterator, FfiSileroVad) get _vadIteratorSurfaceGuard =>
+    (FfiVadIterator it, FfiSileroVad vad) {
+      it.processChunk(vad, const <double>[]);
+      it.flush();
+      it.reset();
+    };
 
-void Function(FfiHotwordDetector) get _hotwordDetectorSurfaceGuard => (
-  FfiHotwordDetector detector,
-) {
-  detector.keywords();
-  detector.processWindow(const <double>[]);
-};
+void Function(FfiHotwordDetector) get _hotwordDetectorSurfaceGuard =>
+    (FfiHotwordDetector detector) {
+      detector.keywords();
+      detector.processWindow(const <double>[]);
+    };
 
-void Function(FfiHotwordIterator) get _hotwordIteratorSurfaceGuard => (
-  FfiHotwordIterator it,
-) {
-  final FfiHotwordEvent? _ = it.processChunk(const <double>[]);
-  it.reset();
-};
+void Function(FfiHotwordIterator) get _hotwordIteratorSurfaceGuard =>
+    (FfiHotwordIterator it) {
+      final FfiHotwordEvent? _ = it.processChunk(const <double>[]);
+      it.reset();
+    };
 
-void Function(FfiWhisperModel) get _whisperModelSurfaceGuard => (
-  FfiWhisperModel model,
-) {
-  final String _ = model.transcribe(const <double>[], null);
-  final Future<String> _ = model.transcribeAsync(const <double>[], null);
-  final List<String> _ = model.languages();
-  final bool _ = model.isMultilingual();
-};
+void Function(FfiWhisperModel) get _whisperModelSurfaceGuard =>
+    (FfiWhisperModel model) {
+      final String _ = model.transcribe(const <double>[], null);
+      final Future<String> _ = model.transcribeAsync(const <double>[], null);
+      final List<String> _ = model.languages();
+      final bool _ = model.isMultilingual();
+    };
 
 void Function() get _hotwordFunctionGuard => () {
   final FfiHotwordConfig Function() _ = hotwordDefaultConfig;
