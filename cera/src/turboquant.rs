@@ -1853,6 +1853,14 @@ pub(crate) fn describe_kv_mode(mode: &Option<TqMode>) -> String {
     }
 }
 
+/// Floats in one layer of the per-layer TurboQuant config blob the Hexagon
+/// DSP reads (`turboquant-ops.h`): rotation signs, then key/value centroids
+/// and boundaries. The DSP kernels take every table from this blob so the
+/// quantizer it runs is byte-identical to the CPU config the host built.
+pub const TQ_CONFIG_LAYER_FLOATS: usize = 320;
+/// Byte size of one layer of that blob.
+pub const TQ_CONFIG_LAYER_BYTES: usize = TQ_CONFIG_LAYER_FLOATS * 4;
+
 /// QJL inner-product estimator scale, `sqrt(pi/2) / head_dim` (arXiv:2504.19874
 /// §3.2). The single definition shared by the CPU scalar path, both GPU attention
 /// kernels' params, and the oracle tests — duplicating it once let the Metal test

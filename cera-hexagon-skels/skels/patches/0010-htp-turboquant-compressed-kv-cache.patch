@@ -1,0 +1,637 @@
+diff --git a/ggml/src/ggml-hexagon/htp/CMakeLists.txt b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
+index 11ab45144..5391a588c 100644
+--- a/ggml/src/ggml-hexagon/htp/CMakeLists.txt
++++ b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
+@@ -54,6 +54,7 @@ add_library(${HTP_LIB} SHARED
+     conv2d-ops.c
+     conv2d-dw-ops.c
+     conv1d-ops.c
++    turboquant-ops.c
+     roll-ops.c
+     pool-ops.c
+     upscale-ops.c
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ctx.h b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+index 42b16cf03..7bcb72423 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ctx.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ctx.h
+@@ -228,5 +228,7 @@ int op_roll(struct htp_ops_context * octx);
+ int op_timestep_embedding(struct htp_ops_context * octx);
+ int op_upscale(struct htp_ops_context * octx);
+ int op_lightning_indexer(struct htp_ops_context * octx);
++int op_tq_encode_kv(struct htp_ops_context * octx);
++int op_tq_flash_attn(struct htp_ops_context * octx);
+ 
+ #endif /* HTP_CTX_H */
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+index cfa79a732..54abcf7bb 100644
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -143,6 +143,8 @@ enum htp_op_code {
+     HTP_OP_UNARY_HARDSIGMOID,
+     HTP_OP_UNARY_HARDSWISH,
+     HTP_OP_UNARY_ELU,
++    HTP_OP_TQ_ENCODE_KV,
++    HTP_OP_TQ_FLASH_ATTN,
+     HTP_OP_INVALID
+ };
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+index 37bd94264..c17c7ad29 100644
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -1192,6 +1192,12 @@ static int execute_op(struct htp_ops_context * octx) {
+         case HTP_OP_CONV_TRANSPOSE_1D:
+             return op_conv_transpose1d(octx);
+ 
++        case HTP_OP_TQ_ENCODE_KV:
++            return op_tq_encode_kv(octx);
++
++        case HTP_OP_TQ_FLASH_ATTN:
++            return op_tq_flash_attn(octx);
++
+         case HTP_OP_UNARY_SNAKE:
+         case HTP_OP_UNARY_SIN:
+         case HTP_OP_UNARY_COS:
+diff --git a/ggml/src/ggml-hexagon/htp/turboquant-ops.c b/ggml/src/ggml-hexagon/htp/turboquant-ops.c
+new file mode 100644
+index 000000000..3a5c5302e
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/turboquant-ops.c
+@@ -0,0 +1,557 @@
++#include <HAP_farf.h>
++#include <hexagon_types.h>
++#include <math.h>
++#include <qurt_memory.h>
++#include <stdint.h>
++#include <string.h>
++
++#define GGML_COMMON_DECL_C
++#include "ggml-common.h"
++#include "htp-ctx.h"
++#include "htp-ops.h"
++#include "turboquant-ops.h"
++#include "work-queue.h"
++
++// The ops move cache bytes through the data cache rather than DMA/VTCM. Use
++// the same whole-cache discipline as the extension Conv1D ops: no stale line
++// is read on entry, and every write is visible to a later DMA consumer.
++static inline void tq_dcache_sync(void) {
++    qurt_mem_cache_clean((qurt_addr_t) 0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
++}
++
++struct tq_params {
++    float    scale;
++    float    softcap;
++    uint32_t start_pos;
++    uint32_t rows;
++    uint32_t head_dim;
++    uint32_t n_heads;
++    uint32_t n_kv_heads;
++    uint32_t max_seq_len;
++    uint32_t sliding_window;
++    uint32_t layer;
++    uint32_t key_bits;
++    uint32_t value_bits;
++    uint32_t qjl;
++};
++
++static float tq_param_f32(const struct htp_ops_context * octx, uint32_t idx) {
++    const int32_t bits = octx->op_params[idx];
++    float out;
++    memcpy(&out, &bits, sizeof(out));
++    return out;
++}
++
++static bool tq_read_params(struct htp_ops_context * octx, struct tq_params * p) {
++    memset(p, 0, sizeof(*p));
++    p->scale          = tq_param_f32(octx, 0);
++    p->softcap        = tq_param_f32(octx, 1);
++    p->start_pos      = (uint32_t) octx->op_params[2];
++    p->rows           = (uint32_t) octx->op_params[3];
++    p->head_dim       = (uint32_t) octx->op_params[4];
++    p->n_heads        = (uint32_t) octx->op_params[5];
++    p->n_kv_heads     = (uint32_t) octx->op_params[6];
++    p->max_seq_len    = (uint32_t) octx->op_params[7];
++    p->sliding_window = (uint32_t) octx->op_params[8];
++    p->layer          = (uint32_t) octx->op_params[9];
++    // op_params[10..11] carry the seed for provenance; the DSP reads the
++    // materialized signs and centroids from the config tensor instead.
++    p->key_bits   = (uint32_t) octx->op_params[12];
++    p->value_bits = (uint32_t) octx->op_params[13];
++    p->qjl        = (uint32_t) octx->op_params[14];
++
++    if (p->head_dim != 32 && p->head_dim != 64 && p->head_dim != 128) {
++        return false;
++    }
++    if (p->rows == 0 || p->n_heads == 0 || p->n_kv_heads == 0 || p->n_heads % p->n_kv_heads != 0) {
++        return false;
++    }
++    if (p->max_seq_len == 0 || p->start_pos >= p->max_seq_len) {
++        return false;
++    }
++    if (p->rows > p->max_seq_len - p->start_pos) {
++        return false;
++    }
++    if (p->key_bits != 2 || p->value_bits != 2 || p->qjl != 1) {
++        return false;
++    }
++    return true;
++}
++
++static const float * tq_layer_config(const struct htp_tensor * cfg, const struct tq_params * p) {
++    return (const float *) (uintptr_t) cfg->data + (size_t) p->layer * TQ_CONFIG_FLOATS_PER_LAYER;
++}
++
++static uint16_t tq_f32_to_f16(float x) {
++    uint32_t u;
++    memcpy(&u, &x, sizeof(u));
++    const uint32_t sign = (u >> 16) & 0x8000u;
++    const uint32_t exp  = (u >> 23) & 0xffu;
++    uint32_t mant       = u & 0x7fffffu;
++
++    if (exp == 0xffu) {
++        return (uint16_t) (sign | 0x7c00u | (mant ? 0x0200u : 0u));
++    }
++    int e = (int) exp - 127 + 15;
++    if (e >= 31) {
++        return (uint16_t) (sign | 0x7c00u);
++    }
++    if (e <= 0) {
++        if (e < -10) {
++            return (uint16_t) sign;
++        }
++        mant |= 0x800000u;
++        const uint32_t shift = (uint32_t) (14 - e);
++        uint32_t half_mant     = mant >> shift;
++        const uint32_t rem     = mant & ((1u << shift) - 1u);
++        const uint32_t halfway = 1u << (shift - 1);
++        if (rem > halfway || (rem == halfway && (half_mant & 1u))) {
++            half_mant++;
++        }
++        return (uint16_t) (sign | half_mant);
++    }
++    uint32_t half_mant = mant >> 13;
++    const uint32_t rem = mant & 0x1fffu;
++    if (rem > 0x1000u || (rem == 0x1000u && (half_mant & 1u))) {
++        half_mant++;
++        if (half_mant == 0x400u) {
++            half_mant = 0;
++            e++;
++            if (e >= 31) {
++                return (uint16_t) (sign | 0x7c00u);
++            }
++        }
++    }
++    return (uint16_t) (sign | ((uint32_t) e << 10) | half_mant);
++}
++
++static float tq_f16_to_f32(uint16_t h) {
++    const uint32_t sign = ((uint32_t) h & 0x8000u) << 16;
++    const uint32_t exp  = (h >> 10) & 0x1fu;
++    uint32_t mant       = h & 0x3ffu;
++    uint32_t u;
++    if (exp == 0) {
++        if (mant == 0) {
++            u = sign;
++        } else {
++            int e = -14;
++            while ((mant & 0x400u) == 0) {
++                mant <<= 1;
++                e--;
++            }
++            mant &= 0x3ffu;
++            u = sign | ((uint32_t) (e + 127) << 23) | (mant << 13);
++        }
++    } else if (exp == 31) {
++        u = sign | 0x7f800000u | (mant << 13);
++    } else {
++        u = sign | ((exp - 15 + 127) << 23) | (mant << 13);
++    }
++    float out;
++    memcpy(&out, &u, sizeof(out));
++    return out;
++}
++
++static void tq_rht_forward(float * x, const float * signs, uint32_t n) {
++    for (uint32_t i = 0; i < n; i += 2) {
++        const float a = x[i] * signs[i];
++        const float b = x[i + 1] * signs[i + 1];
++        x[i]           = a + b;
++        x[i + 1]       = a - b;
++    }
++    for (uint32_t h = 2; h < n; h <<= 1) {
++        for (uint32_t i = 0; i < n; i += h * 2) {
++            for (uint32_t j = i; j < i + h; j++) {
++                const float a = x[j];
++                const float b = x[j + h];
++                x[j]          = a + b;
++                x[j + h]      = a - b;
++            }
++        }
++    }
++    const float scale = 1.0f / sqrtf((float) n);
++    for (uint32_t i = 0; i < n; i++) {
++        x[i] *= scale;
++    }
++}
++
++static void tq_rht_inverse(float * x, const float * signs, uint32_t n) {
++    const float scale = 1.0f / sqrtf((float) n);
++    for (uint32_t i = 0; i < n; i++) {
++        x[i] *= scale;
++    }
++    for (uint32_t h = 1; h < n; h <<= 1) {
++        for (uint32_t i = 0; i < n; i += h * 2) {
++            for (uint32_t j = i; j < i + h; j++) {
++                const float a = x[j];
++                const float b = x[j + h];
++                x[j]          = a + b;
++                x[j + h]      = a - b;
++            }
++        }
++    }
++    for (uint32_t i = 0; i < n; i++) {
++        x[i] *= signs[i];
++    }
++}
++
++static uint8_t tq_quantize(float v, const float * boundaries) {
++    uint8_t idx = 0;
++    for (uint32_t i = 0; i < 3; i++) {
++        if (v >= boundaries[i]) {
++            idx++;
++        }
++    }
++    return idx;
++}
++
++static uint8_t tq_unpack_2bit(const uint8_t * packed, uint32_t idx) {
++    return (uint8_t) ((packed[idx >> 2] >> ((idx & 3u) * 2u)) & 3u);
++}
++
++struct tq_encode_ctx {
++    struct htp_ops_context * octx;
++    struct tq_params         p;
++};
++
++static void tq_encode_worker(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
++    (void) th;
++    struct tq_encode_ctx * c = (struct tq_encode_ctx *) data;
++    if (nth == 0) {
++        return;
++    }
++    const struct tq_params *   p       = &c->p;
++    const struct htp_tensor *  k_src   = c->octx->src[0];
++    const struct htp_tensor *  v_src   = c->octx->src[1];
++    const struct htp_tensor *  cfg_src = c->octx->src[2];
++    const struct htp_tensor *  k_dst   = c->octx->dsts[0];
++    const struct htp_tensor *  v_dst   = c->octx->dsts[1];
++    const float *              cfg     = tq_layer_config(cfg_src, p);
++
++    const uint32_t d           = p->head_dim;
++    const uint32_t polar_words = d / 16;
++    const uint32_t jl_words    = d / 32;
++    const uint32_t vecs        = p->n_kv_heads * p->max_seq_len;
++    const uint32_t jl_off      = vecs * polar_words;
++    const uint32_t norm_off    = jl_off + vecs * jl_words;
++    const uint32_t v_norm_off  = vecs * polar_words;
++
++    const uint32_t total = p->rows * p->n_kv_heads;
++    const uint32_t begin = (uint32_t) (((uint64_t) total * ith) / nth);
++    const uint32_t end   = (uint32_t) (((uint64_t) total * (ith + 1)) / nth);
++
++    const float * k_all = (const float *) (uintptr_t) k_src->data;
++    const float * v_all = (const float *) (uintptr_t) v_src->data;
++    uint32_t *    k_out = (uint32_t *) (uintptr_t) k_dst->data;
++    uint32_t *    v_out = (uint32_t *) (uintptr_t) v_dst->data;
++
++    for (uint32_t task = begin; task < end; task++) {
++        const uint32_t row = task / p->n_kv_heads;
++        const uint32_t kvh = task % p->n_kv_heads;
++        const uint32_t pos = p->start_pos + row;
++        const uint32_t slot = kvh * p->max_seq_len + pos;
++        const float *  k_vec = k_all + ((size_t) row * p->n_kv_heads + kvh) * d;
++        const float *  v_vec = v_all + ((size_t) row * p->n_kv_heads + kvh) * d;
++
++        float rot[TQ_CONFIG_MAX_HEAD_DIM];
++
++        // Keys: normalize, rotate, 2-bit Lloyd-Max, QJL residual signs.
++        float norm_sq = 0.0f;
++        for (uint32_t i = 0; i < d; i++) {
++            norm_sq += k_vec[i] * k_vec[i];
++        }
++        const float norm = sqrtf(norm_sq);
++        if (!(norm == norm) || norm < 1e-12f) {
++            for (uint32_t w = 0; w < polar_words; w++) {
++                k_out[(size_t) slot * polar_words + w] = 0;
++            }
++            for (uint32_t w = 0; w < jl_words; w++) {
++                k_out[jl_off + (size_t) slot * jl_words + w] = 0;
++            }
++            k_out[norm_off + slot] = 0;
++        } else {
++            const float inv_norm = 1.0f / norm;
++            for (uint32_t i = 0; i < d; i++) {
++                rot[i] = k_vec[i] * inv_norm;
++            }
++            tq_rht_forward(rot, cfg, d);
++
++            float residual_sq = 0.0f;
++            for (uint32_t base = 0; base < d; base += 4) {
++                uint32_t packed = 0;
++                for (uint32_t j = 0; j < 4; j++) {
++                    const uint8_t idx = tq_quantize(rot[base + j], cfg + 272);
++                    packed |= (uint32_t) idx << (j * 2);
++                    const float r = rot[base + j] - cfg[256 + idx];
++                    rot[base + j] = r;
++                    residual_sq += r * r;
++                }
++                k_out[(size_t) slot * polar_words + base / 4] = packed;
++            }
++            const float residual_norm = sqrtf(residual_sq);
++            if (residual_norm == residual_norm && residual_norm > 1e-12f) {
++                const float inv_rnorm = 1.0f / residual_norm;
++                for (uint32_t i = 0; i < d; i++) {
++                    rot[i] *= inv_rnorm;
++                }
++                tq_rht_forward(rot, cfg + 128, d);
++                for (uint32_t base = 0; base < d; base += 8) {
++                    uint32_t packed = 0;
++                    for (uint32_t j = 0; j < 8; j++) {
++                        if (rot[base + j] >= 0.0f) {
++                            packed |= 1u << (j * 4);
++                        }
++                    }
++                    // The loop above walks coordinates in groups of eight;
++                    // pack the sign of each coordinate into its own bit.
++                    packed = 0;
++                    for (uint32_t j = 0; j < 8; j++) {
++                        if (rot[base + j] >= 0.0f) {
++                            packed |= 1u << j;
++                        }
++                    }
++                    // jl_words counts u32 words; each holds 32 signs.
++                    const uint32_t word = base / 32;
++                    const uint32_t shift = (base % 32) / 8;
++                    uint32_t cur = k_out[jl_off + (size_t) slot * jl_words + word];
++                    cur &= ~(0xffu << (shift * 8));
++                    cur |= packed << (shift * 8);
++                    k_out[jl_off + (size_t) slot * jl_words + word] = cur;
++                }
++            } else {
++                for (uint32_t w = 0; w < jl_words; w++) {
++                    k_out[jl_off + (size_t) slot * jl_words + w] = 0;
++                }
++            }
++            const uint32_t norm_word = (uint32_t) tq_f32_to_f16(norm) |
++                                       ((uint32_t) tq_f32_to_f16(residual_norm) << 16);
++            k_out[norm_off + slot] = norm_word;
++        }
++
++        // Values: normalize, rotate, 2-bit Lloyd-Max only.
++        float v_norm_sq = 0.0f;
++        for (uint32_t i = 0; i < d; i++) {
++            v_norm_sq += v_vec[i] * v_vec[i];
++        }
++        const float v_norm = sqrtf(v_norm_sq);
++        if (!(v_norm == v_norm) || v_norm < 1e-12f) {
++            for (uint32_t w = 0; w < polar_words; w++) {
++                v_out[(size_t) slot * polar_words + w] = 0;
++            }
++            v_out[v_norm_off + slot] = 0;
++        } else {
++            const float inv_norm = 1.0f / v_norm;
++            for (uint32_t i = 0; i < d; i++) {
++                rot[i] = v_vec[i] * inv_norm;
++            }
++            tq_rht_forward(rot, cfg, d);
++            for (uint32_t base = 0; base < d; base += 4) {
++                uint32_t packed = 0;
++                for (uint32_t j = 0; j < 4; j++) {
++                    packed |= (uint32_t) tq_quantize(rot[base + j], cfg + 304) << (j * 2);
++                }
++                v_out[(size_t) slot * polar_words + base / 4] = packed;
++            }
++            v_out[v_norm_off + slot] = (uint32_t) tq_f32_to_f16(v_norm);
++        }
++    }
++}
++
++int op_tq_encode_kv(struct htp_ops_context * octx) {
++    struct tq_params p;
++    if (!tq_read_params(octx, &p)) {
++        FARF(ERROR, "op_tq_encode_kv: unsupported TurboQuant geometry");
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (!octx->src[0] || !octx->src[1] || !octx->src[2] || !octx->dsts[0] || !octx->dsts[1]) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (octx->src[0]->type != HTP_TYPE_F32 || octx->src[1]->type != HTP_TYPE_F32 ||
++        octx->src[2]->type != HTP_TYPE_F32) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++
++    struct tq_encode_ctx c = { octx, p };
++    const uint32_t nth = octx->n_hvx > 0 ? octx->n_hvx : 1;
++    tq_dcache_sync();
++    work_queue_run(octx->ctx->hvx_queue, tq_encode_worker, &c, nth);
++    tq_dcache_sync();
++    return HTP_STATUS_OK;
++}
++
++struct tq_attn_ctx {
++    struct htp_ops_context * octx;
++    struct tq_params         p;
++};
++
++static float tq_score(const struct tq_params * p,
++                        const float *            cfg,
++                        const uint32_t *         k_cache,
++                        const float *            q_rot,
++                        const float *            q_jl,
++                        float                    q_jl_total,
++                        uint32_t                 kvh,
++                        uint32_t                 t) {
++    const uint32_t d           = p->head_dim;
++    const uint32_t polar_words = d / 16;
++    const uint32_t jl_words    = d / 32;
++    const uint32_t vecs        = p->n_kv_heads * p->max_seq_len;
++    const uint32_t jl_off      = vecs * polar_words;
++    const uint32_t norm_off    = jl_off + vecs * jl_words;
++    const uint32_t slot        = kvh * p->max_seq_len + t;
++
++    const uint32_t norm_word = k_cache[norm_off + slot];
++    const float    norm      = tq_f16_to_f32((uint16_t) norm_word);
++    const float    rnorm     = tq_f16_to_f32((uint16_t) (norm_word >> 16));
++    if (!(norm == norm) || norm == 0.0f) {
++        return -INFINITY;
++    }
++
++    float polar_dot = 0.0f;
++    for (uint32_t i = 0; i < d; i++) {
++        const uint32_t word = k_cache[(size_t) slot * polar_words + i / 16];
++        const uint8_t idx   = tq_unpack_2bit((const uint8_t *) &word, i % 16);
++        polar_dot += q_rot[i] * cfg[256 + idx];
++    }
++    polar_dot *= norm;
++
++    float pos_sum = 0.0f;
++    for (uint32_t i = 0; i < d; i++) {
++        const uint32_t word = k_cache[jl_off + (size_t) slot * jl_words + i / 32];
++        if ((word >> (i % 32)) & 1u) {
++            pos_sum += q_jl[i];
++        }
++    }
++    const float signed_sum = 2.0f * pos_sum - q_jl_total;
++    const float qjl_scale  = sqrtf(1.5707963267948966f) / (float) d;
++    const float correction = norm * rnorm * qjl_scale * signed_sum;
++    float score            = (polar_dot + correction) * p->scale;
++    if (p->softcap == p->softcap && p->softcap > 0.0f) {
++        score = p->softcap * tanhf(score / p->softcap);
++    }
++    return score;
++}
++
++static void tq_attn_worker(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
++    (void) th;
++    struct tq_attn_ctx * c = (struct tq_attn_ctx *) data;
++    if (nth == 0) {
++        return;
++    }
++    const struct tq_params *  p       = &c->p;
++    const struct htp_tensor * q_src   = c->octx->src[0];
++    const struct htp_tensor * k_src   = c->octx->src[1];
++    const struct htp_tensor * v_src   = c->octx->src[2];
++    const struct htp_tensor * cfg_src = c->octx->src[3];
++    const struct htp_tensor * dst     = c->octx->dst;
++    const float *             cfg     = tq_layer_config(cfg_src, p);
++
++    const uint32_t d           = p->head_dim;
++    const uint32_t polar_words = d / 16;
++    const uint32_t vecs        = p->n_kv_heads * p->max_seq_len;
++    const uint32_t v_norm_off  = vecs * polar_words;
++    const uint32_t group       = p->n_heads / p->n_kv_heads;
++
++    const float *    q_all   = (const float *) (uintptr_t) q_src->data;
++    const uint32_t * k_cache = (const uint32_t *) (uintptr_t) k_src->data;
++    const uint32_t * v_cache = (const uint32_t *) (uintptr_t) v_src->data;
++    float *          out     = (float *) (uintptr_t) dst->data;
++
++    const uint32_t total = p->rows * p->n_heads;
++    const uint32_t begin = (uint32_t) (((uint64_t) total * ith) / nth);
++    const uint32_t end   = (uint32_t) (((uint64_t) total * (ith + 1)) / nth);
++
++    for (uint32_t task = begin; task < end; task++) {
++        const uint32_t row = task / p->n_heads;
++        const uint32_t h   = task % p->n_heads;
++        const uint32_t kvh = h / group;
++        const uint32_t pos = p->start_pos + row;
++        const uint32_t live_end = pos + 1;
++        uint32_t first = 0;
++        if (p->sliding_window > 0 && live_end > p->sliding_window) {
++            first = live_end - p->sliding_window;
++        }
++
++        const float * q_vec = q_all + ((size_t) row * p->n_heads + h) * d;
++        float q_rot[TQ_CONFIG_MAX_HEAD_DIM];
++        float q_jl[TQ_CONFIG_MAX_HEAD_DIM];
++        for (uint32_t i = 0; i < d; i++) {
++            q_rot[i] = q_vec[i];
++        }
++        tq_rht_forward(q_rot, cfg, d);
++        for (uint32_t i = 0; i < d; i++) {
++            q_jl[i] = q_rot[i];
++        }
++        tq_rht_forward(q_jl, cfg + 128, d);
++        float q_jl_total = 0.0f;
++        for (uint32_t i = 0; i < d; i++) {
++            q_jl_total += q_jl[i];
++        }
++
++        float * acc = out + ((size_t) row * p->n_heads + h) * d;
++        for (uint32_t i = 0; i < d; i++) {
++            acc[i] = 0.0f;
++        }
++        if (live_end == 0) {
++            continue;
++        }
++
++        float max_score = -INFINITY;
++        for (uint32_t t = first; t < live_end; t++) {
++            const float s = tq_score(p, cfg, k_cache, q_rot, q_jl, q_jl_total, kvh, t);
++            if (s > max_score) {
++                max_score = s;
++            }
++        }
++        if (!(max_score == max_score) || max_score == -INFINITY) {
++            continue;
++        }
++        float denom = 0.0f;
++        for (uint32_t t = first; t < live_end; t++) {
++            const float s = tq_score(p, cfg, k_cache, q_rot, q_jl, q_jl_total, kvh, t);
++            denom += expf(s - max_score);
++        }
++        if (!(denom == denom) || denom <= 0.0f) {
++            continue;
++        }
++        const float inv_denom = 1.0f / denom;
++        for (uint32_t t = first; t < live_end; t++) {
++            const float s = tq_score(p, cfg, k_cache, q_rot, q_jl, q_jl_total, kvh, t);
++            const float w = expf(s - max_score) * inv_denom;
++            if (w == 0.0f) {
++                continue;
++            }
++            const uint32_t slot = kvh * p->max_seq_len + t;
++            const float v_norm = tq_f16_to_f32((uint16_t) v_cache[v_norm_off + slot]);
++            const float vw = w * v_norm;
++            for (uint32_t i = 0; i < d; i++) {
++                const uint32_t word = v_cache[(size_t) slot * polar_words + i / 16];
++                const uint8_t idx   = tq_unpack_2bit((const uint8_t *) &word, i % 16);
++                acc[i] += vw * cfg[288 + idx];
++            }
++        }
++        tq_rht_inverse(acc, cfg, d);
++    }
++}
++
++int op_tq_flash_attn(struct htp_ops_context * octx) {
++    struct tq_params p;
++    if (!tq_read_params(octx, &p)) {
++        FARF(ERROR, "op_tq_flash_attn: unsupported TurboQuant geometry");
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (!octx->src[0] || !octx->src[1] || !octx->src[2] || !octx->src[3] || !octx->dst) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (octx->src[0]->type != HTP_TYPE_F32 || octx->src[3]->type != HTP_TYPE_F32 ||
++        octx->dst->type != HTP_TYPE_F32) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++
++    struct tq_attn_ctx c = { octx, p };
++    const uint32_t nth = octx->n_hvx > 0 ? octx->n_hvx : 1;
++    tq_dcache_sync();
++    work_queue_run(octx->ctx->hvx_queue, tq_attn_worker, &c, nth);
++    tq_dcache_sync();
++    return HTP_STATUS_OK;
++}
+diff --git a/ggml/src/ggml-hexagon/htp/turboquant-ops.h b/ggml/src/ggml-hexagon/htp/turboquant-ops.h
+new file mode 100644
+index 000000000..9071db6d6
+--- /dev/null
++++ b/ggml/src/ggml-hexagon/htp/turboquant-ops.h
+@@ -0,0 +1,14 @@
++#ifndef HTP_TURBOQUANT_OPS_H
++#define HTP_TURBOQUANT_OPS_H
++
++// Per-layer TurboQuant config tensor layout (F32, 320 floats per layer):
++//   [0, head_dim)       PolarQuant rotation signs
++//   [128, 128+head_dim) QJL rotation signs
++//   [256, 272)          key Lloyd-Max centroids (first 2^key_bits used)
++//   [272, 288)          key decision boundaries (first 2^key_bits-1 used)
++//   [288, 304)          value Lloyd-Max centroids
++//   [304, 320)          value decision boundaries
++#define TQ_CONFIG_FLOATS_PER_LAYER 320u
++#define TQ_CONFIG_MAX_HEAD_DIM     128u
++
++#endif

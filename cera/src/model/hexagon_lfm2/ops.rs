@@ -2615,6 +2615,187 @@ impl HexagonLfmModel {
         Ok(())
     }
 
+    /// TurboQuant KV encode (`turboquant-ops.c`): compress `rows` K/V rows
+    /// starting at `start_pos` into the packed cache layout inside the
+    /// layer's existing KV slabs. The cache tensors are opaque byte blobs;
+    /// all geometry rides in `params` (see `turboquant_op_params`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_tq_encode_kv(
+        session: &mut HexagonQueueSession,
+        k_src: &RpcmemBuffer,
+        k_src_offset: usize,
+        v_src: &RpcmemBuffer,
+        v_src_offset: usize,
+        cfg: &RpcmemBuffer,
+        layer: usize,
+        k_cache: &RpcmemBuffer,
+        k_cache_offset: usize,
+        v_cache: &RpcmemBuffer,
+        v_cache_offset: usize,
+        kv_dim: usize,
+        rows: usize,
+        k_cache_bytes: usize,
+        v_cache_bytes: usize,
+        params: [i32; 16],
+    ) -> Result<(), CeraError> {
+        let src_bytes = kv_dim * rows * 4;
+        let k_ti = session.add_tensor(
+            k_src,
+            k_src_offset,
+            src_bytes,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [kv_dim as u32, rows as u32, 1, 1],
+            [4, src_bytes as u32, src_bytes as u32, src_bytes as u32],
+        )?;
+        let v_ti = session.add_tensor(
+            v_src,
+            v_src_offset,
+            src_bytes,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [kv_dim as u32, rows as u32, 1, 1],
+            [4, src_bytes as u32, src_bytes as u32, src_bytes as u32],
+        )?;
+        let cfg_ti = session.add_tensor(
+            cfg,
+            layer * crate::turboquant::TQ_CONFIG_LAYER_BYTES,
+            crate::turboquant::TQ_CONFIG_LAYER_BYTES,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [crate::turboquant::TQ_CONFIG_LAYER_FLOATS as u32, 1, 1, 1],
+            [4, 1280, 1280, 1280],
+        )?;
+        let k_out_ti = session.add_tensor(
+            k_cache,
+            k_cache_offset,
+            k_cache_bytes,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::I32 as u32,
+            [k_cache_bytes as u32, 1, 1, 1],
+            [
+                1,
+                k_cache_bytes as u32,
+                k_cache_bytes as u32,
+                k_cache_bytes as u32,
+            ],
+        )?;
+        let v_out_ti = session.add_tensor(
+            v_cache,
+            v_cache_offset,
+            v_cache_bytes,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::I32 as u32,
+            [v_cache_bytes as u32, 1, 1, 1],
+            [
+                1,
+                v_cache_bytes as u32,
+                v_cache_bytes as u32,
+                v_cache_bytes as u32,
+            ],
+        )?;
+        Self::enqueue_labeled(
+            session,
+            "dispatch_tq_encode_kv",
+            HtpOpCode::TqEncodeKv as u32,
+            &[k_ti, v_ti, cfg_ti],
+            &[k_out_ti, v_out_ti],
+            params,
+            [0i32; 32],
+        )
+    }
+
+    /// TurboQuant compressed attention (`turboquant-ops.c`): `rows` query
+    /// rows attend the packed caches directly (no mask tensor; causality
+    /// and the sliding window are derived from the positions in `params`).
+    /// Output is row-major `[rows][n_heads][head_dim]` in `dst`, the layout
+    /// the block code already consumes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_tq_flash_attn(
+        session: &mut HexagonQueueSession,
+        q: &RpcmemBuffer,
+        q_offset: usize,
+        k_cache: &RpcmemBuffer,
+        k_cache_offset: usize,
+        v_cache: &RpcmemBuffer,
+        v_cache_offset: usize,
+        cfg: &RpcmemBuffer,
+        layer: usize,
+        dst: &RpcmemBuffer,
+        dst_offset: usize,
+        q_dim: usize,
+        rows: usize,
+        k_cache_bytes: usize,
+        v_cache_bytes: usize,
+        params: [i32; 16],
+    ) -> Result<(), CeraError> {
+        let q_bytes = q_dim * rows * 4;
+        let q_ti = session.add_tensor(
+            q,
+            q_offset,
+            q_bytes,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [q_dim as u32, rows as u32, 1, 1],
+            [4, q_bytes as u32, q_bytes as u32, q_bytes as u32],
+        )?;
+        let k_ti = session.add_tensor(
+            k_cache,
+            k_cache_offset,
+            k_cache_bytes,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::I32 as u32,
+            [k_cache_bytes as u32, 1, 1, 1],
+            [
+                1,
+                k_cache_bytes as u32,
+                k_cache_bytes as u32,
+                k_cache_bytes as u32,
+            ],
+        )?;
+        let v_ti = session.add_tensor(
+            v_cache,
+            v_cache_offset,
+            v_cache_bytes,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::I32 as u32,
+            [v_cache_bytes as u32, 1, 1, 1],
+            [
+                1,
+                v_cache_bytes as u32,
+                v_cache_bytes as u32,
+                v_cache_bytes as u32,
+            ],
+        )?;
+        let cfg_ti = session.add_tensor(
+            cfg,
+            layer * crate::turboquant::TQ_CONFIG_LAYER_BYTES,
+            crate::turboquant::TQ_CONFIG_LAYER_BYTES,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [crate::turboquant::TQ_CONFIG_LAYER_FLOATS as u32, 1, 1, 1],
+            [4, 1280, 1280, 1280],
+        )?;
+        let dst_ti = session.add_tensor(
+            dst,
+            dst_offset,
+            q_bytes,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [q_dim as u32, rows as u32, 1, 1],
+            [4, q_bytes as u32, q_bytes as u32, q_bytes as u32],
+        )?;
+        Self::enqueue_labeled(
+            session,
+            "dispatch_tq_flash_attn",
+            HtpOpCode::TqFlashAttn as u32,
+            &[q_ti, k_ti, v_ti, cfg_ti],
+            &[dst_ti],
+            params,
+            [0i32; 32],
+        )
+    }
+
     pub(super) fn dispatch_cpy(
         session: &mut HexagonQueueSession,
         src: &RpcmemBuffer,

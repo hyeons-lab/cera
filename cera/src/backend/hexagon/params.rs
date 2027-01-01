@@ -1158,6 +1158,45 @@ pub fn flash_attn_op_params(scale: f32, logit_softcap: f32) -> [i32; 16] {
     p
 }
 
+/// `op_params` shared by `TqEncodeKv` and `TqFlashAttn` (`turboquant-ops.c`).
+///
+/// The two ops interpret the row fields against their own pass: encode reads
+/// `start_pos` and a token count; attention reads a first query position and a
+/// query-row count. Everything else is the per-layer TurboQuant geometry the
+/// DSP cannot derive from the opaque compressed cache tensors.
+#[allow(clippy::too_many_arguments)]
+pub fn turboquant_op_params(
+    scale: f32,
+    logit_softcap: f32,
+    start_pos: usize,
+    rows: usize,
+    head_dim: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    max_seq_len: usize,
+    sliding_window: usize,
+    layer: usize,
+    seed: u64,
+) -> [i32; 16] {
+    let mut p = [0i32; 16];
+    p[0] = scale.to_bits() as i32;
+    p[1] = logit_softcap.to_bits() as i32;
+    p[2] = start_pos as i32;
+    p[3] = rows as i32;
+    p[4] = head_dim as i32;
+    p[5] = n_heads as i32;
+    p[6] = n_kv_heads as i32;
+    p[7] = max_seq_len as i32;
+    p[8] = sliding_window as i32;
+    p[9] = layer as i32;
+    p[10] = seed as u32 as i32;
+    p[11] = (seed >> 32) as u32 as i32;
+    p[12] = 2;
+    p[13] = 2;
+    p[14] = 1;
+    p
+}
+
 /// Whether a flash-attention op with `n_tokens` query rows may take the HMX kernel: the rule the
 /// builders used before the upstream refresh (`head_dim` a multiple of 8, and from 5 rows up for
 /// heads of at most 128). The upstream solver also picks HMX for a single row once the KV is long
@@ -3935,6 +3974,44 @@ mod tests {
         assert!(
             cases > 5000 && unsupported > 1000,
             "golden file looks truncated: {cases} cases, {unsupported} unsupported"
+        );
+    }
+
+    #[test]
+    fn turboquant_op_params_pack_the_dsp_contract() {
+        let got = turboquant_op_params(
+            0.125,
+            0.0,
+            600,
+            7,
+            128,
+            16,
+            2,
+            4096,
+            256,
+            3,
+            0x0123_4567_89ab_cdef,
+        );
+        assert_eq!(
+            got,
+            [
+                0.125f32.to_bits() as i32,
+                0,
+                600,
+                7,
+                128,
+                16,
+                2,
+                4096,
+                256,
+                3,
+                0x89ab_cdef_u32 as i32,
+                0x0123_4567,
+                2,
+                2,
+                1,
+                0,
+            ]
         );
     }
 

@@ -33,8 +33,8 @@ vendoring them.
 
 ## Provenance
 
-- Source: llama.cpp at upstream commit `1c67757a4` (2026-12-14) plus the nine patches in
-  `patches/`, applied in filename order with `git apply`. The nine applied to a bare `1c67757a4` give
+- Source: llama.cpp at upstream commit `1c67757a4` (2026-12-14) plus the ten patches in
+  `patches/`, applied in filename order with `git apply`. The ten applied to a bare `1c67757a4` give
   exactly the tree they were exported from. The first five are the `87fc32a54`
   series (below) carried over unchanged: each applied to `1c67757a4` without a conflict, and only
   their `index` lines and one hunk offset of `0002` moved. Upstream's four Hexagon commits between
@@ -49,7 +49,8 @@ vendoring them.
     `6f5774124` adds to flash attention (`fa_hvx_quant_q_f32_to_q8`, used with a Q8_0 K cache)
     keeps its scale in f32 and multiplies by an f32 reciprocal, so the f16 overflow does not arise
     there, and it is left as upstream wrote it;
-  - `0002`: `htp-ops.h` is unchanged, so the extension op codes stay 89 to 96, and upstream did
+  - `0002`: `htp-ops.h` is unchanged, so its extension op codes stay 89 to 96 (`0010` later adds
+    97 and 98), and upstream did
     not bring back per-tensor cache tracking, so the conv ops keep their data cache maintenance;
   - `0003` and `0004`: `htp/main.c` is unchanged;
   - `0005`: no power mode was added upstream, so `HIGH_POWER_SAVER_UNCAPPED` keeps index 8.
@@ -116,6 +117,13 @@ vendoring them.
     plus 50 us and at most 1 ms, and not at all once a gap reached 1 ms, so a caller with sparse
     batches (a voice detector's frames) never spins. The host time from a decode step's answer to
     its next batch fell from 112 to 79 us (LFM3), about 0.5% of the decode rate.
+  - `0010` adds two TurboQuant ops after `HTP_OP_UNARY_ELU`: `TqEncodeKv` (97) compresses K/V into
+    the CPU backends' `[polar | JL | packed f16 norms]` layout, and `TqFlashAttn` (98) computes
+    causal or sliding-window attention directly from those packed caches. They live in the new
+    `turboquant-ops.c`, read the per-layer rotation signs and Lloyd-Max tables from a host-built
+    F32 config blob, and keep first-generation numerics deliberately scalar and easy to audit;
+    the host gates the mode to causal models with power-of-two head dimensions of 32, 64 or 128
+    and the uniform 2-bit key/value tiers. No device result is claimed for these ops yet.
 
   The series as it was cut onto `87fc32a54` (2026-12-12):
   - `0001` is the quantizer patch below, re-cut onto upstream's reworked quantizers;

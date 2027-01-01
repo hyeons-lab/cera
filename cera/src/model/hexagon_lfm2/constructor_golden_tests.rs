@@ -2020,17 +2020,23 @@ fn lfm3_decode_norms_into_one_qkv_and_gate_op() {
     assert_eq!(count(&decode, "UnarySigmoid"), 2, "the gate still applies");
 }
 
-/// `Session::new` treats a TurboQuant request on lfm3 as a warned downgrade to the plain
-/// cache, so `Session::reset` must accept it too; the other architectures still refuse it
-/// (the Hexagon backend has no compressed cache for them).
+/// TurboQuant resolution is backend-agnostic: a causal lfm3 config now
+/// resolves the request as TurboQuant (the CPU backend serves it). The
+/// Hexagon model still refuses a compressed reset while the compressed DSP
+/// ops are gated off (`CERA_HEXAGON_TQ` unset, as in this test); sessions
+/// never reach that refusal because `turboquant_supported` is false and
+/// `Session::new` downgrades with a warning first.
 #[test]
-fn lfm3_resets_on_a_turboquant_request_but_lfm2_refuses_it() {
+fn hexagon_refuses_turboquant_requests_while_gated_off() {
     let tq = KvCompression::turboquant(1);
     let lfm3 = HexagonLfmModel::from_gguf_on(backend(), lfm3_gguf(), 64).unwrap();
+    assert!(matches!(
+        tq.resolved_for(&lfm3.config),
+        KvCompression::TurboQuant { .. }
+    ));
     let mut state = InferenceState::from_config_capped(&lfm3.config, &tq, 64).unwrap();
-    lfm3.try_reset_kv(&mut state, &tq, 64)
-        .expect("lfm3 resolves a TurboQuant request to the plain cache");
-    assert!(matches!(tq.resolved_for(&lfm3.config), KvCompression::None));
+    let err = lfm3.try_reset_kv(&mut state, &tq, 64).unwrap_err();
+    assert!(err.to_string().contains("TurboQuant"), "{err}");
 
     let lfm2 = HexagonLfmModel::from_gguf_on(backend(), lfm2_gguf(false), 64).unwrap();
     let mut state =
