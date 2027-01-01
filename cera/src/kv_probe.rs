@@ -24,7 +24,7 @@ use crate::model::ModelConfig;
 use crate::turboquant::{
     CompressedKeyCache, CompressedValueCache, EncodeScratch, RotationState, TqLayerTiers, TqTier,
     TurboQuantConfig, compress_and_append_keys, compress_and_append_values, dequantize_key,
-    rht_inverse,
+    equal_probability_centroids, rht_inverse,
 };
 
 /// Candidate key tiers, ordered by stored bits per element.
@@ -645,16 +645,38 @@ pub fn probe_state(
     }
 }
 
-/// Allocate a tier table hitting `target_avg_bits` (mean stored bits per
-/// element across both sides, weighted by KV heads per layer).
+/// Allocate with an explicit key-tier floor: see [`allocate_with_key_floor`].
+///
+/// Greedy reverse waterfilling over the fitted curves: start every side at
+/// its cheapest tier, then repeatedly apply the upgrade with the largest
+/// predicted distortion drop per added bit, while the budget and the
+/// keys-at-least-values-per-layer constraint allow it.
 ///
 /// Greedy reverse waterfilling over the fitted curves: start every side at
 /// its cheapest tier, then repeatedly apply the upgrade with the largest
 /// predicted distortion drop per added bit, while the budget and the
 /// keys-at-least-values-per-layer constraint allow it.
 pub fn allocate(report: &ProbeReport, target_avg_bits: f32) -> Vec<TqLayerTiers> {
+    allocate_with_key_floor(report, target_avg_bits, 0.0)
+}
+
+/// Like [`allocate`], but key tiers never go below `key_floor_bits`
+/// (effective bits per element, QJL included). Needle-gate evidence says
+/// sub-3-bit keys are what break multi-key retrieval, so mixed tables can
+/// pin keys at the production 3 bits and take all savings from values and
+/// layer choice. When the floor alone exceeds the budget, the floor wins
+/// and the returned table averages above target.
+pub fn allocate_with_key_floor(
+    report: &ProbeReport,
+    target_avg_bits: f32,
+    key_floor_bits: f32,
+) -> Vec<TqLayerTiers> {
     let n = report.layers.len();
-    let mut key_idx = vec![0usize; n];
+    let floor_idx = KEY_TIERS
+        .iter()
+        .position(|t| t.bits_per_elem(true) >= key_floor_bits)
+        .unwrap_or(0);
+    let mut key_idx = vec![floor_idx; n];
     let mut val_idx = vec![0usize; n];
     let weight = |i: usize| report.layers[i].n_kv_heads.max(1) as f64;
     let avg_bits = |key_idx: &[usize], val_idx: &[usize]| -> f64 {
@@ -732,6 +754,430 @@ pub fn allocate(report: &ProbeReport, target_avg_bits: f32) -> Vec<TqLayerTiers>
     out
 }
 
+// ── Spectral key-coding experiment ─────────────────────────────────────
+//
+// Phase-1 experiment: does a data-aware (PCA) rotation beat TurboQuant's
+// data-oblivious Hadamard rotation for keys? Recent work (SpectralQuant)
+// reports key vectors concentrate in ~4 of 128 dims, while values spread
+// over ~50. If that holds on our models, coding the top principal dims at
+// 2 bits, the next band at 1 bit, and dropping the tail should reach TQ's
+// attention-output error at a fraction of its bits. This section scores
+// exactly that, offline, on the probe's captured K/V and queries.
+
+/// Symmetric eigendecomposition by cyclic Jacobi rotation. Returns
+/// (eigenvalues descending, eigenvectors as columns in row-major `d*d`).
+fn jacobi_eigen(cov: &[f64], d: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut a = cov.to_vec();
+    let mut v = vec![0.0f64; d * d];
+    for i in 0..d {
+        v[i * d + i] = 1.0;
+    }
+    for _sweep in 0..60 {
+        let mut off = 0.0f64;
+        for p in 0..d {
+            for q in (p + 1)..d {
+                off += a[p * d + q] * a[p * d + q];
+            }
+        }
+        if off < 1e-24 {
+            break;
+        }
+        for p in 0..d {
+            for q in (p + 1)..d {
+                let apq = a[p * d + q];
+                if apq.abs() < 1e-18 {
+                    continue;
+                }
+                // Numerical Recipes rotation that zeroes a[p][q].
+                let app = a[p * d + p];
+                let aqq = a[q * d + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = tau.signum() / (tau.abs() + (1.0 + tau * tau).sqrt());
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                let tau2 = s / (1.0 + c);
+                a[p * d + p] = app - t * apq;
+                a[q * d + q] = aqq + t * apq;
+                a[p * d + q] = 0.0;
+                a[q * d + p] = 0.0;
+                for k in 0..d {
+                    if k != p && k != q {
+                        let akp = a[k * d + p];
+                        let akq = a[k * d + q];
+                        a[k * d + p] = akp - s * (akq + tau2 * akp);
+                        a[k * d + q] = akq + s * (akp - tau2 * akq);
+                        a[p * d + k] = a[k * d + p];
+                        a[q * d + k] = a[k * d + q];
+                    }
+                }
+                for k in 0..d {
+                    let vkp = v[k * d + p];
+                    let vkq = v[k * d + q];
+                    v[k * d + p] = vkp - s * (vkq + tau2 * vkp);
+                    v[k * d + q] = vkq + s * (vkp - tau2 * vkq);
+                }
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..d).collect();
+    order.sort_by(|&i, &j| a[j * d + j].partial_cmp(&a[i * d + i]).unwrap());
+    let vals: Vec<f64> = order.iter().map(|&i| a[i * d + i].max(0.0)).collect();
+    let mut vecs = vec![0.0f64; d * d];
+    for (new_i, &old_i) in order.iter().enumerate() {
+        for r in 0..d {
+            vecs[r * d + new_i] = v[r * d + old_i];
+        }
+    }
+    (vals, vecs)
+}
+
+/// One spectral coding configuration: top dims at 2 bits, next band at 1
+/// bit, remainder dropped, in PCA coordinates of centered keys.
+#[derive(Clone, Debug, Serialize)]
+pub struct SpectralPoint {
+    /// Stored bits per element averaged over the full head_dim.
+    pub avg_bits: f32,
+    pub dims_2bit: usize,
+    pub dims_1bit: usize,
+    /// Attention-output relative error for this layer's keys.
+    pub rel_err: f64,
+}
+
+/// Spectral experiment result for one layer.
+#[derive(Clone, Debug, Serialize)]
+pub struct SpectralLayerReport {
+    pub layer: usize,
+    /// Participation ratio of key covariance, `(sum l)^2 / sum l^2`: the
+    /// effective dimensionality of the key distribution.
+    pub key_participation: f64,
+    /// Same, measured on de-rotated (pre-RoPE) keys.
+    pub key_participation_derotated: f64,
+    pub value_participation: f64,
+    /// TurboQuant (2-bit PolarQuant + QJL) key attention-output error.
+    pub tq_rel_err: f64,
+    pub points: Vec<SpectralPoint>,
+}
+
+/// Gaussian Lloyd-Max centroids and boundaries for 2, 4, or 16 levels at
+/// standard deviation `sigma`, by Lloyd iterations on the Gaussian pdf.
+fn gaussian_codebook(levels: usize, sigma: f64) -> (Vec<f64>, Vec<f64>) {
+    let pdf = |x: f64| (-x * x / 2.0).exp();
+    let mut centroids = equal_probability_centroids(levels, &pdf);
+    for _ in 0..40 {
+        let bounds: Vec<f64> = centroids.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
+        let mut edges = vec![-8.0];
+        edges.extend_from_slice(&bounds);
+        edges.push(8.0);
+        for (i, c) in centroids.iter_mut().enumerate() {
+            // Conditional mean over [edges[i], edges[i+1]] by grid integration.
+            let (lo, hi) = (edges[i], edges[i + 1]);
+            let steps = 200;
+            let h = (hi - lo) / steps as f64;
+            let (mut num, mut den) = (0.0, 0.0);
+            for s_i in 0..steps {
+                let x = lo + (s_i as f64 + 0.5) * h;
+                let w = pdf(x) * h;
+                num += x * w;
+                den += w;
+            }
+            if den > 1e-30 {
+                *c = num / den;
+            }
+        }
+    }
+    let boundaries: Vec<f64> = centroids.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
+    (
+        centroids.iter().map(|x| x * sigma).collect(),
+        boundaries.iter().map(|x| x * sigma).collect(),
+    )
+}
+
+/// Rotate every NEOX pair of a head vector by `sign * pos * theta^(-2i/d)`
+/// (`sign = -1` de-rotates a post-RoPE key back to its pre-RoPE form).
+fn rope_rotate(vec: &mut [f32], pos: usize, head_dim: usize, theta: f32, sign: f32) {
+    let half = head_dim / 2;
+    for i in 0..half {
+        let angle =
+            sign * pos as f32 * (theta as f64).powf(-2.0 * i as f64 / head_dim as f64) as f32;
+        let (s, c) = angle.sin_cos();
+        let (x0, x1) = (vec[i], vec[i + half]);
+        vec[i] = c * x0 - s * x1;
+        vec[i + half] = s * x0 + c * x1;
+    }
+}
+
+/// Covariance participation ratio and PCA basis for one head's vectors.
+fn head_pca(vectors: &[f32], n_vec: usize, head_dim: usize) -> (f64, Vec<f64>, Vec<f64>, Vec<f64>) {
+    // Mean and covariance.
+    let mut mean = vec![0.0f64; head_dim];
+    for t in 0..n_vec {
+        for i in 0..head_dim {
+            mean[i] += vectors[t * head_dim + i] as f64;
+        }
+    }
+    for m in mean.iter_mut() {
+        *m /= n_vec as f64;
+    }
+    let mut cov = vec![0.0f64; head_dim * head_dim];
+    for t in 0..n_vec {
+        for i in 0..head_dim {
+            let xi = vectors[t * head_dim + i] as f64 - mean[i];
+            for j in i..head_dim {
+                cov[i * head_dim + j] += xi * (vectors[t * head_dim + j] as f64 - mean[j]);
+            }
+        }
+    }
+    for i in 0..head_dim {
+        for j in i..head_dim {
+            cov[i * head_dim + j] /= n_vec as f64;
+            cov[j * head_dim + i] = cov[i * head_dim + j];
+        }
+    }
+    let (vals, vecs) = jacobi_eigen(&cov, head_dim);
+    let sum: f64 = vals.iter().sum();
+    let sq: f64 = vals.iter().map(|v| v * v).sum();
+    let participation = if sq > 0.0 { sum * sum / sq } else { 0.0 };
+    (participation, mean, vals, vecs)
+}
+
+/// Score spectral key coding for every attention layer with captured
+/// queries. Budget grid: average bits {0.5, 1.0, 1.5, 2.0, 3.0} over the
+/// full head_dim, spent on the top principal dims (2-bit first, then
+/// 1-bit). The TurboQuant reference uses dequantized keys through the
+/// same explicit attention math (not the QJL estimator read path), so
+/// both sides are judged on representation error alone.
+pub fn spectral_report(
+    state: &InferenceState,
+    config: &ModelConfig,
+    seed: u64,
+) -> Vec<SpectralLayerReport> {
+    let head_dim = config.head_dim;
+    let mut out = Vec::new();
+    for (layer, ls) in state.layers.iter().enumerate() {
+        let LayerState::Attention {
+            key_cache,
+            value_cache,
+            ..
+        } = ls
+        else {
+            continue;
+        };
+        if key_cache.is_empty() {
+            continue;
+        }
+        let Some(queries) = state.captured_queries(layer) else {
+            continue;
+        };
+        let n_kv_heads = config.kv_heads_per_layer[layer];
+        let n_heads = config.n_heads;
+        let kv_dim = n_kv_heads * head_dim;
+        let n_pos = (queries.len() / (n_heads * head_dim)).min(key_cache.len() / kv_dim);
+        if n_pos < 8 {
+            continue;
+        }
+        let Ok(rotation) = RotationState::try_from_seed(seed ^ layer as u64, head_dim) else {
+            continue;
+        };
+
+        // Reference outputs at sampled positions.
+        let n_sample = n_pos.min(MAX_ATTN_POSITIONS);
+        let positions: Vec<usize> = if n_sample <= 1 {
+            vec![n_pos - 1]
+        } else {
+            (0..n_sample)
+                .map(|i| i * (n_pos - 1) / (n_sample - 1))
+                .collect()
+        };
+        let mut ref_outs: Vec<Vec<f32>> = Vec::new();
+        let mut ref_norm = 0.0f64;
+        for &t in &positions {
+            let mut o = vec![0.0f32; n_heads * head_dim];
+            attn_out_explicit(
+                &queries[t * n_heads * head_dim..(t + 1) * n_heads * head_dim],
+                key_cache,
+                value_cache,
+                t,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                &mut o,
+            );
+            ref_norm += o.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
+            ref_outs.push(o);
+        }
+        let err_of = |k_hat: &[f32]| -> f64 {
+            let mut err = 0.0f64;
+            let mut o = vec![0.0f32; n_heads * head_dim];
+            for (pi, &t) in positions.iter().enumerate() {
+                attn_out_explicit(
+                    &queries[t * n_heads * head_dim..(t + 1) * n_heads * head_dim],
+                    k_hat,
+                    value_cache,
+                    t,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    &mut o,
+                );
+                for i in 0..o.len() {
+                    let d = (o[i] - ref_outs[pi][i]) as f64;
+                    err += d * d;
+                }
+            }
+            if ref_norm > 0.0 { err / ref_norm } else { 0.0 }
+        };
+
+        // TurboQuant reference: dequantized keys at the production tier.
+        let tq_hat = dequantize_side_flat(
+            key_cache,
+            n_kv_heads,
+            head_dim,
+            &rotation,
+            TqTier::KEYS_DEFAULT,
+            true,
+        );
+        let tq_rel_err = err_of(&tq_hat);
+
+        // De-rotated (pre-RoPE) copy of the keys: RoPE's per-position
+        // rotation smears any fixed-basis concentration across positions,
+        // so the spectral basis is fit and applied pre-RoPE, then the
+        // reconstruction is re-rotated for scoring.
+        let mut key_pre = key_cache[..n_pos * kv_dim].to_vec();
+        for t in 0..n_pos {
+            for h in 0..n_kv_heads {
+                let base = t * kv_dim + h * head_dim;
+                rope_rotate(
+                    &mut key_pre[base..base + head_dim],
+                    t,
+                    head_dim,
+                    config.rope_theta,
+                    -1.0,
+                );
+            }
+        }
+
+        // Per-head PCA bases on de-rotated keys, then score each budget.
+        let mut head_bases: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = Vec::new(); // (mean, vals, vecs)
+        let (mut kp_sum, mut vp_sum, mut kd_sum) = (0.0f64, 0.0f64, 0.0f64);
+        for h in 0..n_kv_heads {
+            let k_head: Vec<f32> = (0..n_pos)
+                .flat_map(|t| {
+                    key_cache[t * kv_dim + h * head_dim..t * kv_dim + (h + 1) * head_dim]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            let (kp, _, _, _) = head_pca(&k_head, n_pos, head_dim);
+            kp_sum += kp;
+            let kd_head: Vec<f32> = (0..n_pos)
+                .flat_map(|t| {
+                    key_pre[t * kv_dim + h * head_dim..t * kv_dim + (h + 1) * head_dim]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            let (kd, mean, vals, vecs) = head_pca(&kd_head, n_pos, head_dim);
+            kd_sum += kd;
+            head_bases.push((mean, vals, vecs));
+            let v_head: Vec<f32> = (0..n_pos)
+                .flat_map(|t| {
+                    value_cache[t * kv_dim + h * head_dim..t * kv_dim + (h + 1) * head_dim]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            let (vp, _, _, _) = head_pca(&v_head, n_pos, head_dim);
+            vp_sum += vp;
+        }
+
+        let budgets: [f32; 5] = [0.5, 1.0, 1.5, 2.0, 3.0];
+        let mut points = Vec::new();
+        for &budget in &budgets {
+            // Spend bits across principal dims: at <= 2 bits/elem use
+            // 2-bit dims then 1-bit dims; above that, upgrade top dims
+            // from 2 to 4 bits.
+            let total_bits = (budget * head_dim as f32).round() as usize;
+            let (dims_4bit, dims_2bit, dims_1bit) = if total_bits <= 2 * head_dim {
+                let d2 = (total_bits / 2).min(head_dim);
+                (0, d2, (total_bits - 2 * d2).min(head_dim - d2))
+            } else {
+                let d4 = ((total_bits - 2 * head_dim) / 2).min(head_dim);
+                (d4, head_dim - d4, 0)
+            };
+            let kept = dims_4bit + dims_2bit + dims_1bit;
+            let mut k_hat_pre = key_pre.clone();
+            for (h, (mean, vals, vecs)) in head_bases.iter().enumerate() {
+                let books: Vec<(usize, Vec<f64>, Vec<f64>)> = (0..kept)
+                    .map(|i| {
+                        let levels = if i < dims_4bit {
+                            16
+                        } else if i < dims_4bit + dims_2bit {
+                            4
+                        } else {
+                            2
+                        };
+                        let (c, b) = gaussian_codebook(levels, vals[i].sqrt());
+                        (i, c, b)
+                    })
+                    .collect();
+                for t in 0..n_pos {
+                    let base = t * kv_dim + h * head_dim;
+                    let mut y = vec![0.0f64; head_dim];
+                    for i in 0..head_dim {
+                        let mut acc = 0.0f64;
+                        for r in 0..head_dim {
+                            acc += vecs[r * head_dim + i] * (key_pre[base + r] as f64 - mean[r]);
+                        }
+                        y[i] = acc;
+                    }
+                    for (i, c, b) in &books {
+                        let idx = b.iter().take_while(|&&bd| y[*i] >= bd).count();
+                        y[*i] = c[idx];
+                    }
+                    y[kept..].fill(0.0);
+                    for r in 0..head_dim {
+                        let mut acc = mean[r];
+                        for i in 0..head_dim {
+                            acc += vecs[r * head_dim + i] * y[i];
+                        }
+                        k_hat_pre[base + r] = acc as f32;
+                    }
+                }
+            }
+            // Re-rotate into post-RoPE space for scoring.
+            let mut k_hat = k_hat_pre;
+            for t in 0..n_pos {
+                for h in 0..n_kv_heads {
+                    let base = t * kv_dim + h * head_dim;
+                    rope_rotate(
+                        &mut k_hat[base..base + head_dim],
+                        t,
+                        head_dim,
+                        config.rope_theta,
+                        1.0,
+                    );
+                }
+            }
+            points.push(SpectralPoint {
+                avg_bits: budget,
+                dims_2bit,
+                dims_1bit,
+                rel_err: err_of(&k_hat),
+            });
+        }
+
+        out.push(SpectralLayerReport {
+            layer,
+            key_participation_derotated: kd_sum / n_kv_heads as f64,
+            key_participation: kp_sum / n_kv_heads as f64,
+            value_participation: vp_sum / n_kv_heads as f64,
+            tq_rel_err,
+            points,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,6 +1197,39 @@ mod tests {
             points: pts,
             alpha,
             beta,
+        }
+    }
+
+    #[test]
+    fn jacobi_eigen_recovers_diagonal_and_rotated_spectra() {
+        // Diagonal input: eigenvalues are the diagonal, sorted descending.
+        let d = 4;
+        let mut cov = vec![0.0f64; d * d];
+        for (i, v) in [1.0, 4.0, 2.0, 3.0].iter().enumerate() {
+            cov[i * d + i] = *v;
+        }
+        let (vals, _) = jacobi_eigen(&cov, d);
+        assert_eq!(vals, vec![4.0, 3.0, 2.0, 1.0]);
+
+        // Rotated spectrum: build A = R diag(5, 1) R^T for a 2D rotation.
+        let (s, c) = (0.6f64, 0.8f64);
+        let a = vec![
+            c * c * 5.0 + s * s,
+            c * s * 4.0,
+            c * s * 4.0,
+            s * s * 5.0 + c * c,
+        ];
+        let (vals, vecs) = jacobi_eigen(&a, 2);
+        assert!((vals[0] - 5.0).abs() < 1e-9, "vals {vals:?}");
+        assert!((vals[1] - 1.0).abs() < 1e-9, "vals {vals:?}");
+        // Reconstruct: V diag V^T == A.
+        for i in 0..2 {
+            for j in 0..2 {
+                let rec: f64 = (0..2)
+                    .map(|k| vecs[i * 2 + k] * vals[k] * vecs[j * 2 + k])
+                    .sum();
+                assert!((rec - a[i * 2 + j]).abs() < 1e-9, "reconstruction mismatch");
+            }
         }
     }
 

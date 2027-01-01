@@ -362,7 +362,7 @@ impl TurboQuantConfig {
 
 /// Initial Lloyd-Max centroids: conditional means of `levels` equal-probability
 /// slices of `pdf` over [-1, 1], found by numeric integration on a fixed grid.
-fn equal_probability_centroids(levels: usize, pdf: &dyn Fn(f64) -> f64) -> Vec<f64> {
+pub(crate) fn equal_probability_centroids(levels: usize, pdf: &dyn Fn(f64) -> f64) -> Vec<f64> {
     const GRID: usize = 4096;
     let h = 2.0 / GRID as f64;
     let mut total = 0.0f64;

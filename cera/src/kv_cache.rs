@@ -178,6 +178,9 @@ pub enum KvCompression {
 /// would attend outside the window and return plausible, wrong text). The allocator and
 /// [`KvCompression::resolved_for`] both ask this, so no entry point can build a
 /// compressed state for a model that cannot read one.
+/// The GPU backends' TurboQuant gate (also exercised by tests); CPU
+/// consumers use [`turboquant_capable_cpu`].
+#[allow(dead_code)]
 pub(crate) fn turboquant_capable(config: &ModelConfig) -> bool {
     config.is_causal && config.head_dim.is_power_of_two() && config.architecture != "lfm3"
 }

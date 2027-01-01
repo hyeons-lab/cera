@@ -599,6 +599,11 @@ enum Command {
         #[arg(long, default_value_t = 2.5)]
         target_bits: f32,
 
+        /// Minimum effective bits for key tiers (mixed-precision v2:
+        /// needle evidence says sub-3-bit keys break multi-key retrieval).
+        #[arg(long, default_value_t = 0.0)]
+        key_floor: f32,
+
         /// Max K/V vectors measured per (layer, side).
         #[arg(long, default_value_t = 256)]
         max_vectors: usize,
@@ -610,6 +615,19 @@ enum Command {
 
         /// Write the JSON report (probe curves + tier table) here instead
         /// of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Spectral key-coding experiment: fit per-head PCA bases on
+    /// calibration K/V and score dimension-tiered key coding against
+    /// TurboQuant at matched bit budgets (attention-output error).
+    KvSpectral {
+        /// Path to the GGUF model file.
+        #[arg(short, long)]
+        model: String,
+
+        /// Write the JSON report here instead of stdout.
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -3778,12 +3796,69 @@ fn run_kv_needle(model_path: &str, table: Option<&Path>, gen_tokens: usize) -> R
     Ok(())
 }
 
+/// `kv-spectral` implementation: calibrate on the built-in prompts, fit
+/// per-head PCA bases, and score spectral key coding against TurboQuant.
+fn run_kv_spectral(model_path: &str, out: Option<&Path>) -> Result<()> {
+    let gguf = cera::gguf::GgufFile::open(Path::new(model_path))?;
+    let tokenizer = BpeTokenizer::from_gguf(&gguf)?;
+    let model = cera::model::load_model(gguf, Some(Path::new(model_path)), 4096)?;
+    let config = model.config().clone();
+    let mut tokens: Vec<u32> = Vec::new();
+    for text in KV_PROBE_DEFAULT_PROMPTS {
+        tokens.extend(tokenizer.encode(text));
+    }
+    let mut state = cera::kv_cache::InferenceState::from_config(&config)?;
+    state.enable_q_capture(config.n_layers);
+    for (pos, tok) in tokens.iter().enumerate() {
+        let _ = model.forward(&[*tok], pos, &mut state);
+    }
+    let report = cera::kv_probe::spectral_report(&state, &config, 42);
+    if report.is_empty() {
+        anyhow::bail!("spectral experiment captured no attention layers");
+    }
+    let mean = |f: &dyn Fn(&cera::kv_probe::SpectralLayerReport) -> f64| -> f64 {
+        report.iter().map(f).sum::<f64>() / report.len() as f64
+    };
+    eprintln!(
+        "kv-spectral: {} layers, mean key participation {:.1} dims (de-rotated {:.1}), mean value participation {:.1} dims",
+        report.len(),
+        mean(&|l| l.key_participation),
+        mean(&|l| l.key_participation_derotated),
+        mean(&|l| l.value_participation),
+    );
+    for l in &report {
+        let pts: Vec<String> = l
+            .points
+            .iter()
+            .map(|p| format!("{:.1}b={:.4}", p.avg_bits, p.rel_err))
+            .collect();
+        eprintln!(
+            "  layer {}: TQ@3b {:.4} | spectral {}",
+            l.layer,
+            l.tq_rel_err,
+            pts.join("  ")
+        );
+    }
+    let payload = serde_json::json!({ "layers": report });
+    let text = serde_json::to_string_pretty(&payload)?;
+    match out {
+        Some(p) => {
+            std::fs::write(p, &text)
+                .with_context(|| format!("writing spectral report {}", p.display()))?;
+            eprintln!("kv-spectral: wrote {}", p.display());
+        }
+        None => println!("{text}"),
+    }
+    Ok(())
+}
+
 /// `kv-probe` implementation: run the calibration prompts through an
 /// uncompressed state, measure per-(layer, side) TurboQuant distortion,
 /// allocate a tier table to the target average bit budget, and emit JSON.
 fn run_kv_probe(
     model_path: &str,
     target_bits: f32,
+    key_floor: f32,
     max_vectors: usize,
     prompts_file: Option<&Path>,
     out: Option<&Path>,
@@ -3831,7 +3906,7 @@ fn run_kv_probe(
     if report.layers.is_empty() {
         anyhow::bail!("probe captured no attention-layer KV (unsupported model?)");
     }
-    let tiers = cera::kv_probe::allocate(&report, target_bits);
+    let tiers = cera::kv_probe::allocate_with_key_floor(&report, target_bits, key_floor);
 
     let mut weighted_bits = 0.0f64;
     let mut weight = 0.0f64;
@@ -5032,6 +5107,7 @@ fn main() -> Result<()> {
         Command::KvProbe {
             model,
             target_bits,
+            key_floor,
             max_vectors,
             prompts,
             out,
@@ -5039,10 +5115,14 @@ fn main() -> Result<()> {
             run_kv_probe(
                 &model,
                 target_bits,
+                key_floor,
                 max_vectors,
                 prompts.as_deref(),
                 out.as_deref(),
             )?;
+        }
+        Command::KvSpectral { model, out } => {
+            run_kv_spectral(&model, out.as_deref())?;
         }
         Command::KvNeedle {
             model,
