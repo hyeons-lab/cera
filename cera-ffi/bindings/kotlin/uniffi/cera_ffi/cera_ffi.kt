@@ -14039,6 +14039,14 @@ data class EngineConfig(
      * depthformer regardless of this flag.
      */
     var `gpuDepthformer`: kotlin.Boolean = false,
+    /**
+     * Hexagon NPU only: this model's quantized matmuls take the W8A8 int8 HMX kernels
+     * (`true`) or stay on F16 (`false`), for this engine alone. `None` follows
+     * `CERA_HEXAGON_MM_SELECT`, which applies to the whole process (default: F16). W8A8
+     * quantizes the activations to 8 bits, so it changes the numerics; it is faster on long
+     * prefills. Other backends ignore it.
+     */
+    var `hexagonW8a8`: kotlin.Boolean? = null,
 ) : Disposable {
     @Suppress("UNNECESSARY_SAFE_CALL") // codegen is much simpler if we unconditionally emit safe calls here
     override fun destroy() {
@@ -14048,6 +14056,7 @@ data class EngineConfig(
             this.`bundleRepo`,
             this.`draftModel`,
             this.`gpuDepthformer`,
+            this.`hexagonW8a8`,
         )
     }
 
@@ -14065,6 +14074,7 @@ public object FfiConverterTypeEngineConfig : FfiConverterRustBuffer<EngineConfig
             FfiConverterOptionalTypeBundleRepo.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
         )
 
     override fun allocationSize(value: EngineConfig) =
@@ -14073,7 +14083,8 @@ public object FfiConverterTypeEngineConfig : FfiConverterRustBuffer<EngineConfig
                 FfiConverterTypeBackendPreference.allocationSize(value.`backend`) +
                 FfiConverterOptionalTypeBundleRepo.allocationSize(value.`bundleRepo`) +
                 FfiConverterOptionalString.allocationSize(value.`draftModel`) +
-                FfiConverterBoolean.allocationSize(value.`gpuDepthformer`)
+                FfiConverterBoolean.allocationSize(value.`gpuDepthformer`) +
+                FfiConverterOptionalBoolean.allocationSize(value.`hexagonW8a8`)
         )
 
     override fun write(
@@ -14085,6 +14096,7 @@ public object FfiConverterTypeEngineConfig : FfiConverterRustBuffer<EngineConfig
         FfiConverterOptionalTypeBundleRepo.write(value.`bundleRepo`, buf)
         FfiConverterOptionalString.write(value.`draftModel`, buf)
         FfiConverterBoolean.write(value.`gpuDepthformer`, buf)
+        FfiConverterOptionalBoolean.write(value.`hexagonW8a8`, buf)
     }
 }
 
@@ -18698,6 +18710,38 @@ public object FfiConverterOptionalFloat : FfiConverterRustBuffer<kotlin.Float?> 
         } else {
             buf.put(1)
             FfiConverterFloat.write(value, buf)
+        }
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalBoolean : FfiConverterRustBuffer<kotlin.Boolean?> {
+    override fun read(buf: ByteBuffer): kotlin.Boolean? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterBoolean.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.Boolean?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterBoolean.allocationSize(value)
+        }
+    }
+
+    override fun write(
+        value: kotlin.Boolean?,
+        buf: ByteBuffer,
+    ) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterBoolean.write(value, buf)
         }
     }
 }
