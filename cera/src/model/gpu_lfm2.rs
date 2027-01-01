@@ -11992,6 +11992,21 @@ impl GpuLfmModel {
                     // chunk's own positions plus the history earlier chunks wrote
                     // — the reason prefill can't stay on the f32 path once the
                     // cache is compressed.
+                    //
+                    // The TQ dispatches record straight into `enc`, while the
+                    // Q/K/V GEMMs and QK-norm/RoPE above only exist as
+                    // `PrefillCmd`s so far. Flush them first, or the encode
+                    // reads the projection buffers before the GEMMs write
+                    // them (the f32 branch is immune: its `kv_append` stays
+                    // inside `cmds`). The layer-end emit then only carries
+                    // Phase E onward, still ordered after the attention
+                    // output below.
+                    self.emit_prefill_cmds(
+                        &mut enc,
+                        &mut cmds,
+                        &format!("prefill_l{layer}_tq_pre"),
+                        n_u,
+                    );
                     tq.encode_kv(
                         &self.ctx,
                         &mut enc,
@@ -15169,13 +15184,15 @@ impl Model for GpuLfmModel {
     }
 
     fn turboquant_supported(&self) -> bool {
-        // Gated on `turboquant_capable` (excludes LFM3, whose SWA and
-        // bidirectional layers are not masked in the compressed attention
-        // kernels) plus `head_dim`: the compressed kernels need a power-of-two
-        // `head_dim` that is <= 128 and a multiple of 32. Reporting the real
-        // capability here lets the CLI warn and fall back to f32 up front rather
-        // than have `configure_kv_compression` silently ignore the request.
-        crate::kv_cache::turboquant_capable(&self.config)
+        // Gated on `turboquant_capable_cpu` (causal LFM3 included: the
+        // compressed attention kernel masks sliding-window layers through
+        // the `window` param; bidirectional files stay excluded through
+        // `is_causal`) plus `head_dim`: the compressed kernels need a
+        // power-of-two `head_dim` that is <= 128 and a multiple of 32.
+        // Reporting the real capability here lets the CLI warn and fall back
+        // to f32 up front rather than have `configure_kv_compression`
+        // silently ignore the request.
+        crate::kv_cache::turboquant_capable_cpu(&self.config)
             && crate::model::gpu_turboquant::head_dim_supported(self.config.head_dim)
     }
 
@@ -15222,13 +15239,16 @@ impl Model for GpuLfmModel {
 
         if let Some(mode) = want {
             let q_cap = self.gpu_state.max_seq_len.min(MAX_PREFILL_TOKENS);
-            let cache = TqGpuCache::new(
+            let mut cache = TqGpuCache::new(
                 &self.ctx,
                 &self.config,
                 self.gpu_state.max_seq_len,
                 q_cap,
                 mode,
             )?;
+            let windows: Vec<Option<usize>> =
+                self.layers.iter().map(|lw| lw.sliding_window).collect();
+            cache.set_layer_windows(&windows);
             // `set` can only fail if another thread won the race, which
             // `infer_lock` rules out.
             assert!(self.tq.set(cache).is_ok(), "tq cache set race");

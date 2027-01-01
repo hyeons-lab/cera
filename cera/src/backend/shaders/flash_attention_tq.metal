@@ -66,6 +66,7 @@ struct TqAttnParams {
     float c3;
     uint  q_base;
     uint  cache_cap;
+    uint  window;
 };
 
 kernel void flash_attention_tq(
@@ -106,6 +107,11 @@ kernel void flash_attention_tq(
     const uint pos_q = params.start_pos + q_global;
     const uint seq_len = min(pos_q + 1u, params.max_seq);
 
+    // Sliding-window layers (lfm3): positions before the window start get
+    // no weight (their score stays TQA_NEG_INF through the online softmax).
+    const uint win_start = (params.window > 0u && params.window < pos_q + 1u)
+        ? (pos_q + 1u - params.window) : 0u;
+
     const uint group_size = n_heads / n_kv_heads;
     const uint kv_head = head / group_size;
     const uint out_offset = q_global * params.out_stride + head * head_dim;
@@ -145,7 +151,7 @@ kernel void flash_attention_tq(
         // ── score for timestep t = base + tid (one per thread) ──
         const uint t = base + tid;
         float score = TQA_NEG_INF;
-        if (t < seq_len) {
+        if (t < seq_len && t >= win_start) {
             const uint slot = kv_slot_base + t;
             const uint nw = k_cache[k_norm_off + slot];
             const float norm = float(as_type<half>(ushort(nw & 0xFFFFu)));

@@ -90,6 +90,9 @@ pub struct TqMetalCache {
     pub config: TurboQuantConfig,
     pipelines: TqPipelines,
     max_seq_len: usize,
+    /// Per-layer sliding-window sizes in positions (`0` = no window), set
+    /// by the model from its layer weights (`set_layer_windows`).
+    windows: Vec<u32>,
 }
 
 struct TqMetalCachePlan {
@@ -331,12 +334,22 @@ impl TqMetalCache {
             config: TurboQuantConfig::for_head_dim(head_dim),
             pipelines,
             max_seq_len,
+            windows: vec![0; n_layers],
         })
     }
 
     /// This layer's cache, or `None` for a conv layer.
     pub fn layer(&self, layer: usize) -> Option<&TqLayerCache> {
         self.layers[layer].as_ref()
+    }
+
+    /// Record per-layer sliding-window sizes (`None`/`0` = no window), from
+    /// the model's layer weights. Used by the attention params on the next
+    /// [`Self::attention`] dispatch.
+    pub fn set_layer_windows(&mut self, windows: &[Option<usize>]) {
+        for (dst, src) in self.windows.iter_mut().zip(windows.iter()) {
+            *dst = src.map_or(0, |w| w.min(u32::MAX as usize) as u32);
+        }
     }
 
     /// Base params shared by the three encode/rotate dispatches. `n_heads` and
@@ -515,6 +528,7 @@ impl TqMetalCache {
             // rotated-query scratch is row 0 of this batch.
             q_base: 0,
             cache_cap: self.max_seq_len as u32,
+            window: self.windows.get(layer).copied().unwrap_or(0),
         };
         enc.set_compute_pipeline_state(&self.pipelines.attention);
         enc.set_buffer(0, Some(&self.qrot), 0);

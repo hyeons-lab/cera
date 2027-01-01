@@ -18,6 +18,10 @@
 //! 4. `TqGpuCache::snapshot_layer` / `restore_layer` — the prefix-cache blobs a
 //!    GPU cache produces must be byte-identical to the CPU backend's `TQK1`/`TQV1`
 //!    encoding (so the two are mutually loadable), and must round-trip.
+//! 5. The full compressed read path driven through `TqGpuCache`'s own host API
+//!    (`write_params` + `encode_kv` + `rotate_queries` + `attention`) — the only
+//!    coverage of the params slab and the cache-level dispatch shapes, which the
+//!    kernel tests can't reach because they supply every field themselves.
 //!
 //! ## What byte equality does and does not guarantee
 //!
@@ -391,6 +395,18 @@ fn check_rotate_q(ctx: &GpuContext, head_dim: usize) {
 /// `q_global = q_base + q_idx` addressing is covered rather than left as
 /// untested generality.
 fn check_attention(ctx: &GpuContext, head_dim: usize, seq_len: usize, q_splits: usize) {
+    check_attention_windowed(ctx, head_dim, seq_len, q_splits, 0);
+}
+
+/// `window > 0` exercises the sliding-window mask (lfm3 layers): the GPU
+/// param and the CPU reference's `first_pos` must agree or the outputs diverge.
+fn check_attention_windowed(
+    ctx: &GpuContext,
+    head_dim: usize,
+    seq_len: usize,
+    q_splits: usize,
+    window: usize,
+) {
     assert!(
         seq_len.is_multiple_of(q_splits),
         "test setup: seq_len {seq_len} must divide evenly into {q_splits} splits"
@@ -466,6 +482,7 @@ fn check_attention(ctx: &GpuContext, head_dim: usize, seq_len: usize, q_splits: 
             centroids: fx.config.centroids4(),
             q_base: q_base as u32,
             cache_cap: cache_cap as u32,
+            window: window as u32,
         };
         let chunk = run_attention(
             ctx,
@@ -487,6 +504,11 @@ fn check_attention(ctx: &GpuContext, head_dim: usize, seq_len: usize, q_splits: 
     let mut scratch = QueryRotationScratch::new(N_HEADS, head_dim);
     for t_q in 0..seq_len {
         let live = t_q + 1;
+        let first_pos = if window > 0 {
+            live.saturating_sub(window)
+        } else {
+            0
+        };
         rotate_queries(
             &q[t_q * q_dim..(t_q + 1) * q_dim],
             N_HEADS,
@@ -507,6 +529,7 @@ fn check_attention(ctx: &GpuContext, head_dim: usize, seq_len: usize, q_splits: 
                 head_dim,
                 scale,
                 live,
+                first_pos,
                 &fx.config,
                 &mut scratch,
             );
@@ -615,6 +638,238 @@ fn run_attention(
     }
     ctx.queue.submit(Some(enc.finish()));
     ctx.download_f32(&out_buf, out_floats)
+}
+
+/// CPU reference attention over the compressed caches: per causal query row,
+/// the compressed scores + softmax + value read. Shared by the kernel-level
+/// attention check and the host-API check below.
+#[allow(clippy::too_many_arguments)]
+fn cpu_attention(
+    fx: &Fixture,
+    q: &[f32],
+    cpu_keys: &CompressedKeyCache,
+    cpu_values: &CompressedValueCache,
+    seq_len: usize,
+    scale: f32,
+    window: usize,
+) -> Vec<f32> {
+    let head_dim = fx.head_dim;
+    let q_dim = N_HEADS * head_dim;
+    let group_size = N_HEADS / N_KV_HEADS;
+    let mut scratch = QueryRotationScratch::new(N_HEADS, head_dim);
+    let mut out = Vec::with_capacity(seq_len * q_dim);
+    for t_q in 0..seq_len {
+        let live = t_q + 1;
+        let first_pos = if window > 0 {
+            live.saturating_sub(window)
+        } else {
+            0
+        };
+        rotate_queries(
+            &q[t_q * q_dim..(t_q + 1) * q_dim],
+            N_HEADS,
+            head_dim,
+            &fx.rotation,
+            &mut scratch,
+        );
+        let mut expected = vec![0.0f32; q_dim];
+        for kv_head in 0..N_KV_HEADS {
+            let group_start = kv_head * group_size;
+            let mut scores = vec![0.0f32; group_size * live];
+            attn_scores_turboquant_gqa(
+                cpu_keys,
+                kv_head,
+                group_start,
+                group_size,
+                &mut scores,
+                head_dim,
+                scale,
+                live,
+                first_pos,
+                &fx.config,
+                &mut scratch,
+            );
+            for g in 0..group_size {
+                let row = &mut scores[g * live..(g + 1) * live];
+                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0;
+                for s in row.iter_mut() {
+                    *s = (*s - max).exp();
+                    sum += *s;
+                }
+                for s in row.iter_mut() {
+                    *s /= sum;
+                }
+            }
+            attn_values_turboquant_gqa(
+                cpu_values,
+                kv_head,
+                group_start,
+                group_size,
+                &scores,
+                &mut expected,
+                head_dim,
+                live,
+                &fx.rotation,
+                &fx.config,
+            );
+        }
+        out.extend_from_slice(&expected);
+    }
+    out
+}
+
+/// Test 5: the full compressed read path driven through `TqGpuCache`'s own
+/// host API — `write_params` + `encode_kv` in two chunks, then
+/// `rotate_queries` + `attention` — rather than through hand-built params.
+///
+/// This is the only coverage of the params-slab construction and the
+/// cache-level dispatch shapes, which the kernel-level tests can't reach
+/// because they supply every field themselves. Ported from the Metal
+/// oracle's host-API test; the wgpu cache differs in that positions ride in
+/// the slab, so each chunk and each phase re-stages its params (and
+/// submits) before dispatching — the same discipline the model code
+/// follows.
+///
+/// Exercised in both shapes the engine uses: prefill (all rows at once,
+/// `start_pos = 0`) and decode (one row, `start_pos = seq_len - 1`,
+/// reading the history the earlier `encode_kv` chunks wrote). The cache
+/// capacity (`MAX_SEQ`) stays above the live length (`SEQ_LEN`) so
+/// `cache_cap` — the per-head region stride — is distinguishable from the
+/// live length.
+fn check_host_api(ctx: &GpuContext, head_dim: usize) {
+    check_host_api_scaled(ctx, head_dim, MAX_SEQ, SEQ_LEN, SEQ_LEN);
+    // Production geometry: the session's full context as cache capacity and
+    // the prefill chunk cap as `q_cap`, both far above the live length.
+    check_host_api_scaled(ctx, head_dim, 8192, 2048, 300);
+}
+
+/// [`check_host_api`] with explicit cache capacity / `q_cap` / live length.
+fn check_host_api_scaled(
+    ctx: &GpuContext,
+    head_dim: usize,
+    max_seq: usize,
+    q_cap: usize,
+    seq_len: usize,
+) {
+    let fx = Fixture::new(head_dim);
+    let kv_dim = N_KV_HEADS * head_dim;
+    let q_dim = N_HEADS * head_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let mut rng = Lcg::new(71);
+    let k = rng.fill(seq_len * kv_dim);
+    let v = rng.fill(seq_len * kv_dim);
+    let q = rng.fill(seq_len * q_dim);
+    let (cpu_keys, cpu_values) = cpu_encode(&fx, &k, &v, kv_dim, seq_len);
+    let want = cpu_attention(&fx, &q, &cpu_keys, &cpu_values, seq_len, scale, 0);
+
+    // A config whose every layer is attention, so `LAYER` is a valid index
+    // and each layer gets its own buffers.
+    let n_layers = LAYER + 1;
+    let config = ModelConfig {
+        architecture: "lfm2".into(),
+        n_layers,
+        hidden_size: N_HEADS * head_dim,
+        intermediate_size: N_HEADS * head_dim,
+        n_heads: N_HEADS,
+        n_kv_heads: N_KV_HEADS,
+        head_dim,
+        vocab_size: 32,
+        max_seq_len: max_seq,
+        rope_theta: 10_000.0,
+        rms_norm_eps: 1e-5,
+        block_types: vec![BlockType::Attention; n_layers],
+        conv_kernel_size: Some(3),
+        ssm: None,
+        kv_heads_per_layer: vec![N_KV_HEADS; n_layers],
+        scalars: ScalarMultipliers::default(),
+        moe: None,
+        is_causal: true,
+        class_labels: Vec::new(),
+    };
+    let tq = TqGpuCache::new(ctx, &config, max_seq, q_cap, TqMode { seed: SEED })
+        .expect("TqGpuCache allocation");
+    let out = ctx.create_storage_rw((seq_len * q_dim * 4) as u64, "host_out");
+
+    // Encode in two chunks so `dst_pos` is exercised rather than always
+    // being 0 — the chunked-prefill shape. Each chunk re-stages the slab
+    // (which carries `dst_pos`) and submits before the next staging.
+    let split = 3;
+    let k_buf = ctx.upload_f32(&k, "k_src");
+    let v_buf = ctx.upload_f32(&v, "v_src");
+    let q_buf = ctx.upload_f32(&q, "q_src");
+    tq.write_params(ctx, &config, split, 0, scale);
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    tq.encode_kv(ctx, &mut enc, LAYER, &k_buf, &v_buf, split);
+    ctx.queue.submit(Some(enc.finish()));
+
+    // Second chunk reads from row `split` of the same source data.
+    let k_tail = ctx.upload_f32(&k[split * kv_dim..], "k_tail");
+    let v_tail = ctx.upload_f32(&v[split * kv_dim..], "v_tail");
+    tq.write_params(ctx, &config, seq_len - split, split, scale);
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    tq.encode_kv(ctx, &mut enc, LAYER, &k_tail, &v_tail, seq_len - split);
+    ctx.queue.submit(Some(enc.finish()));
+
+    // The snapshot gather must reproduce the CPU blob at this capacity too:
+    // production snapshots at the session's full context length, far above
+    // the small capacities the snapshot test uses.
+    let (keys_blob, values_blob) = tq.snapshot_layer(ctx, LAYER, seq_len);
+    assert_eq!(
+        keys_blob,
+        encode_compressed_keys(&cpu_keys),
+        "hd={head_dim} cap={max_seq} snapshot keys differ from CPU encoding"
+    );
+    assert_eq!(
+        values_blob,
+        encode_compressed_values(&cpu_values),
+        "hd={head_dim} cap={max_seq} snapshot values differ from CPU encoding"
+    );
+
+    // Prefill shape: every query row at once, against the whole encoded
+    // prefix.
+    tq.write_params(ctx, &config, seq_len, 0, scale);
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    tq.rotate_queries(ctx, &mut enc, LAYER, &q_buf, seq_len, N_HEADS);
+    tq.attention(ctx, &mut enc, LAYER, &out, seq_len, N_HEADS);
+    ctx.queue.submit(Some(enc.finish()));
+
+    let got = ctx.download_f32(&out, seq_len * q_dim);
+    for (i, &w) in want.iter().enumerate() {
+        assert_close(
+            got[i],
+            w,
+            &format!(
+                "hd={head_dim} host prefill t_q={} i={}",
+                i / q_dim,
+                i % q_dim
+            ),
+        );
+    }
+
+    // Decode shape: one query row at `start_pos = seq_len - 1`, which must
+    // attend over the full history and land in row 0 of a 1-row output.
+    let last = seq_len - 1;
+    let q_last = ctx.upload_f32(&q[last * q_dim..], "q_last");
+    let out1 = ctx.create_storage_rw((q_dim * 4) as u64, "host_out1");
+    tq.write_params(ctx, &config, 1, last, scale);
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    tq.rotate_queries(ctx, &mut enc, LAYER, &q_last, 1, N_HEADS);
+    tq.attention(ctx, &mut enc, LAYER, &out1, 1, N_HEADS);
+    ctx.queue.submit(Some(enc.finish()));
+
+    let got1 = ctx.download_f32(&out1, q_dim);
+    for (i, &w) in want[last * q_dim..].iter().enumerate() {
+        assert_close(got1[i], w, &format!("hd={head_dim} host decode i={i}"));
+    }
 }
 
 /// Test 4: the prefix-cache snapshot of a GPU-resident compressed cache is
@@ -756,6 +1011,13 @@ fn attention_matches_cpu() {
     check_attention(&ctx, 128, SEQ_LEN, 1);
 }
 
+#[test]
+fn attention_matches_cpu_windowed() {
+    let Some(ctx) = context() else { return };
+    check_attention_windowed(&ctx, 64, SEQ_LEN, 1, 37);
+    check_attention_windowed(&ctx, 128, SEQ_LEN, 1, 37);
+}
+
 /// Longer than the kernel's `TILE = 256`, and dispatched in two query chunks, so
 /// the multi-tile online softmax and the `q_base` offset are both executed. See
 /// `check_attention`'s doc for why a single-tile case is not enough.
@@ -764,6 +1026,13 @@ fn attention_matches_cpu_multi_tile_and_split_queries() {
     let Some(ctx) = context() else { return };
     check_attention(&ctx, 64, 600, 2);
     check_attention(&ctx, 128, 600, 2);
+}
+
+#[test]
+fn host_api_matches_cpu() {
+    let Some(ctx) = context() else { return };
+    check_host_api(&ctx, 64);
+    check_host_api(&ctx, 128);
 }
 
 #[test]

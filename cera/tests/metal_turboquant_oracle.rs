@@ -340,6 +340,18 @@ fn check_rotate_q(ctx: &MetalContext, head_dim: usize) {
 /// barrier structure is its own code, so the wgpu suite's multi-tile case does not
 /// cover it.
 fn check_attention(ctx: &MetalContext, head_dim: usize, seq_len: usize, q_splits: usize) {
+    check_attention_windowed(ctx, head_dim, seq_len, q_splits, 0);
+}
+
+/// `window > 0` exercises the sliding-window mask (lfm3 layers): the GPU
+/// param and the CPU reference's `first_pos` must agree or the outputs diverge.
+fn check_attention_windowed(
+    ctx: &MetalContext,
+    head_dim: usize,
+    seq_len: usize,
+    q_splits: usize,
+    window: usize,
+) {
     assert!(
         seq_len.is_multiple_of(q_splits),
         "test setup: seq_len {seq_len} must divide evenly into {q_splits} splits"
@@ -416,6 +428,7 @@ fn check_attention(ctx: &MetalContext, head_dim: usize, seq_len: usize, q_splits
             c3: c[3],
             q_base: q_base as u32,
             cache_cap: cache_cap as u32,
+            window: window as u32,
         };
         let chunk = run_attention(
             ctx,
@@ -433,7 +446,7 @@ fn check_attention(ctx: &MetalContext, head_dim: usize, seq_len: usize, q_splits
         got[lo..hi].copy_from_slice(&chunk[lo..hi]);
     }
 
-    let want = cpu_attention(&fx, &q, &cpu_keys, &cpu_values, seq_len, scale);
+    let want = cpu_attention(&fx, &q, &cpu_keys, &cpu_values, seq_len, scale, window);
     for (i, &w) in want.iter().enumerate() {
         assert_close(
             got[i],
@@ -460,6 +473,7 @@ fn cpu_attention(
     cpu_values: &CompressedValueCache,
     seq_len: usize,
     scale: f32,
+    window: usize,
 ) -> Vec<f32> {
     let head_dim = fx.head_dim;
     let q_dim = N_HEADS * head_dim;
@@ -468,6 +482,11 @@ fn cpu_attention(
     let mut out = Vec::with_capacity(seq_len * q_dim);
     for t_q in 0..seq_len {
         let live = t_q + 1;
+        let first_pos = if window > 0 {
+            live.saturating_sub(window)
+        } else {
+            0
+        };
         rotate_queries(
             &q[t_q * q_dim..(t_q + 1) * q_dim],
             N_HEADS,
@@ -488,6 +507,7 @@ fn cpu_attention(
                 head_dim,
                 scale,
                 live,
+                first_pos,
                 &fx.config,
                 &mut scratch,
             );
@@ -624,7 +644,7 @@ fn check_host_api(ctx: &MetalContext, head_dim: usize) {
     let v = rng.fill(SEQ_LEN * kv_dim);
     let q = rng.fill(SEQ_LEN * q_dim);
     let (cpu_keys, cpu_values) = cpu_encode(&fx, &k, &v, kv_dim, SEQ_LEN);
-    let want = cpu_attention(&fx, &q, &cpu_keys, &cpu_values, SEQ_LEN, scale);
+    let want = cpu_attention(&fx, &q, &cpu_keys, &cpu_values, SEQ_LEN, scale, 0);
 
     let config = host_config(head_dim);
     let tq = TqMetalCache::new(ctx, &config, MAX_SEQ, SEQ_LEN, TqMode { seed: SEED })
@@ -791,6 +811,13 @@ fn attention_matches_cpu() {
     let Some(ctx) = context() else { return };
     check_attention(&ctx, 64, SEQ_LEN, 1);
     check_attention(&ctx, 128, SEQ_LEN, 1);
+}
+
+#[test]
+fn attention_matches_cpu_windowed() {
+    let Some(ctx) = context() else { return };
+    check_attention_windowed(&ctx, 64, SEQ_LEN, 1, 37);
+    check_attention_windowed(&ctx, 128, SEQ_LEN, 1, 37);
 }
 
 /// Longer than `TQA_TILE = 256`, and dispatched in two query chunks, so the

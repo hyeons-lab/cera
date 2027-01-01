@@ -38,12 +38,14 @@ const SLOT_ENCODE_VALUES: usize = 1;
 const SLOT_ROTATE_Q: usize = 2;
 const SLOT_ATTENTION: usize = 3;
 
-/// Bytes actually consumed by either params struct. The slab pads each slot out
-/// to the device's storage-binding offset alignment; this is the size the bind
-/// group binds, so it must equal the struct the shader reads. Asserted against
-/// `TqParams` below (the `TqAttnParams` `[u32; 16]` encoding is the same width),
-/// mirroring the `size_of` guards in `backend/metal/params.rs`.
-const PARAMS_BYTES: usize = 64;
+/// Bytes a slab slot must hold: the larger of the two params encodings
+/// (`TqParams` at 16 words, `TqAttnParams` at 17 since the `window` field).
+/// The slab pads each slot out to the device's storage-binding offset
+/// alignment; this is the size the bind group binds, so it must cover the
+/// struct the shader reads. `TqParams` is asserted below and the attention
+/// encoding asserts its own width at its definition, mirroring the
+/// `size_of` guards in `backend/metal/params.rs`.
+const PARAMS_BYTES: usize = 68;
 
 /// Encode / rotate params. Mirrors the `TqParams` struct in `turboquant.wgsl` —
 /// all 16 fields are 4-byte scalars, so the WGSL and Rust layouts agree without
@@ -80,7 +82,7 @@ pub struct TqParams {
     pub _pad: u32,
 }
 
-const _: () = assert!(size_of::<TqParams>() == PARAMS_BYTES);
+const _: () = assert!(size_of::<TqParams>() <= PARAMS_BYTES);
 
 impl TqParams {
     /// Fill the centroid + boundary fields from a [`TurboQuantConfig`].
@@ -93,7 +95,7 @@ impl TqParams {
     }
 }
 
-/// Params for `flash_attention_tq`. Mirrors the `params: array<u32, 16>` the
+/// Params for `flash_attention_tq`. Mirrors the `params: array<u32, 17>` the
 /// kernel reads; [`Self::to_u32_array`] is the single place that ordering lives.
 #[derive(Clone, Copy)]
 pub struct TqAttnParams {
@@ -117,10 +119,14 @@ pub struct TqAttnParams {
     pub q_base: u32,
     /// Cache capacity in timesteps — the per-head stride of every region.
     pub cache_cap: u32,
+    /// Sliding-window size in positions (`0` = no window; lfm3 layers).
+    pub window: u32,
 }
 
+const _: () = assert!(17 * 4 == PARAMS_BYTES);
+
 impl TqAttnParams {
-    pub fn to_u32_array(self) -> [u32; 16] {
+    pub fn to_u32_array(self) -> [u32; 17] {
         [
             self.n_heads,
             self.n_kv_heads,
@@ -138,6 +144,7 @@ impl TqAttnParams {
             self.centroids[3].to_bits(),
             self.q_base,
             self.cache_cap,
+            self.window,
         ]
     }
 
@@ -186,6 +193,9 @@ pub struct TqGpuCache {
     pub config: TurboQuantConfig,
     pipelines: TqPipelines,
     max_seq_len: usize,
+    /// Per-layer sliding-window sizes in positions (`0` = no window), set
+    /// by the model from its layer weights (`set_layer_windows`).
+    windows: Vec<u32>,
 }
 
 /// Orchestration seam behind [`TqGpuCache::new`] so host tests can verify pipeline
@@ -521,6 +531,7 @@ impl TqGpuCache {
                     config: TurboQuantConfig::for_head_dim(head_dim),
                     pipelines,
                     max_seq_len,
+                    windows: vec![0; n_layers],
                 })
             },
             |stage| ctx.ensure_alive(stage),
@@ -532,6 +543,15 @@ impl TqGpuCache {
     /// This layer's cache, or `None` for a conv layer.
     pub fn layer(&self, layer: usize) -> Option<&TqLayerCache> {
         self.layers[layer].as_ref()
+    }
+
+    /// Record per-layer sliding-window sizes (`None`/`0` = no window), from
+    /// the model's layer weights. Used by the attention params on the next
+    /// `write_params`.
+    pub fn set_layer_windows(&mut self, windows: &[Option<usize>]) {
+        for (dst, src) in self.windows.iter_mut().zip(windows.iter()) {
+            *dst = src.map_or(0, |w| w.min(u32::MAX as usize) as u32);
+        }
     }
 
     /// Stage the params for every layer of one forward pass, in a single
@@ -605,6 +625,7 @@ impl TqGpuCache {
                 // rotated-query scratch is row 0 of this batch.
                 q_base: 0,
                 cache_cap: self.max_seq_len as u32,
+                window: self.windows.get(i).copied().unwrap_or(0),
             };
             self.put(
                 &mut slab,

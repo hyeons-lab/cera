@@ -4436,13 +4436,15 @@ impl Model for MetalLfmModel {
     }
 
     fn turboquant_supported(&self) -> bool {
-        // Gated on `turboquant_capable` (excludes LFM3, whose SWA layers are not
-        // masked in the compressed attention kernels) plus `head_dim`: the
-        // compressed kernels need a power-of-two `head_dim` that is <= 128 and a
-        // multiple of 32. Reporting the real capability here lets the CLI warn
-        // and fall back to f16 up front rather than have `configure_kv_compression`
+        // Gated on `turboquant_capable_cpu` (causal LFM3 included: the
+        // compressed attention kernel masks sliding-window layers through
+        // the `window` param; bidirectional files stay excluded through
+        // `is_causal`) plus `head_dim`: the compressed kernels need a
+        // power-of-two `head_dim` that is <= 128 and a multiple of 32.
+        // Reporting the real capability here lets the CLI warn and fall back
+        // to f16 up front rather than have `configure_kv_compression`
         // silently ignore the request.
-        crate::kv_cache::turboquant_capable(&self.config)
+        crate::kv_cache::turboquant_capable_cpu(&self.config)
             && head_dim_supported(self.config.head_dim)
     }
 
@@ -4506,8 +4508,11 @@ impl Model for MetalLfmModel {
             // The rotated-query scratch only has to cover the largest batch the
             // attention kernel sees, which is one prefill chunk.
             let q_cap = self.state.max_seq_len.min(MAX_PREFILL_TOKENS);
-            let cache =
+            let mut cache =
                 TqMetalCache::new(&self.ctx, &self.config, self.state.max_seq_len, q_cap, mode)?;
+            let windows: Vec<Option<usize>> =
+                self.layers.iter().map(|lw| lw.sliding_window).collect();
+            cache.set_layer_windows(&windows);
             // `set` can only fail if another thread won the race, which
             // `infer_lock` rules out.
             assert!(self.tq.set(cache).is_ok(), "tq cache set race");

@@ -346,8 +346,10 @@ pub struct TqAttnParams {
     pub c3: f32,
     pub q_base: u32,
     pub cache_cap: u32,
+    /// Sliding-window size in positions (`0` = no window; lfm3 layers).
+    pub window: u32,
 }
-const _: () = assert!(size_of::<TqAttnParams>() == 64);
+const _: () = assert!(size_of::<TqAttnParams>() == 68);
 impl MetalParams for TqAttnParams {}
 
 /// Mirror of `SplitParams` in `shaders/attention_splitk.metal`.

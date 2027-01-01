@@ -52,10 +52,10 @@
 //   @binding(1) k_cache:   array<u32>  [polar | jl | norms]
 //   @binding(2) v_cache:   array<u32>  [polar | norms]
 //   @binding(3) out_batch: array<f32>  n_queries × out_stride floats (rw)
-//   @binding(4) params:    array<u32, 16>
+//   @binding(4) params:    array<u32, 17>
 //        ( n_heads, n_kv_heads, head_dim, max_seq, start_pos, scale_bits,
 //          q_cap, out_stride, qjl_scale_bits, sign_off,
-//          c0_bits, c1_bits, c2_bits, c3_bits, q_base, cache_cap )
+//          c0_bits, c1_bits, c2_bits, c3_bits, q_base, cache_cap, window )
 //
 // `max_seq` is the causal clamp (`start_pos + n_queries`); `cache_cap` is the
 // cache's allocated timestep capacity, which is the per-head stride of every
@@ -69,7 +69,7 @@
 @group(0) @binding(1) var<storage, read> k_cache: array<u32>;
 @group(0) @binding(2) var<storage, read> v_cache: array<u32>;
 @group(0) @binding(3) var<storage, read_write> out_batch: array<f32>;
-@group(0) @binding(4) var<storage, read> params: array<u32, 16>;
+@group(0) @binding(4) var<storage, read> params: array<u32, 17>;
 @group(0) @binding(5) var<storage, read> signs: array<f32>;
 
 const TILE: u32 = 256u;
@@ -116,12 +116,17 @@ fn flash_attention_tq(
     );
     let q_base = params[14];
     let cache_cap = params[15];
+    let window = params[16];
 
     let q_global = q_base + q_idx;
     // Per-query causal window: attend over [0..pos_q]. Clamped against max_seq so
     // inconsistent params can only truncate the window, never read OOB.
     let pos_q = start_pos + q_global;
     let seq_len = min(pos_q + 1u, max_seq);
+
+    // Sliding-window layers (lfm3): positions before the window start get
+    // no weight (their score stays NEG_INF through the online softmax).
+    let win_start = select(0u, pos_q + 1u - window, window > 0u && window < pos_q + 1u);
 
     let group_size = n_heads / n_kv_heads;
     let kv_head = head / group_size;
@@ -166,7 +171,7 @@ fn flash_attention_tq(
         // ── score for timestep t = base + tid (one per thread) ──
         let t = base + tid;
         var score = NEG_INF;
-        if t < seq_len {
+        if t < seq_len && t >= win_start {
             let slot = kv_slot_base + t;
             let norms = unpack2x16float(k_cache[k_norm_off + slot]);
             let norm = norms.x;
