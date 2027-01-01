@@ -94,8 +94,18 @@ impl TensorInfo {
     /// (e.g. `[n, 1, 1, 1]` -> `[n]`, `[k, m, 1, 1]` -> `[k, m]`,
     /// `[k, m, n_exp, 1]` -> `[k, m, n_exp]`, `[]` -> `[]`).
     pub fn effective_shape(&self) -> &[usize] {
+        self.effective_shape_at_least(1)
+    }
+
+    /// Returns the tensor shape with trailing singleton padding dimensions (`1`s)
+    /// trimmed while preserving at least `min_rank` dimensions (or the stored
+    /// rank when it is already shorter). Rank-sensitive readers use this so a
+    /// padded shape keeps the rank their contract is written against: a
+    /// single-expert tensor `[ne0, ne1, 1]` must stay rank 3, not collapse to
+    /// the rank-2 `[ne0, ne1]` [`Self::effective_shape`] returns.
+    pub fn effective_shape_at_least(&self, min_rank: usize) -> &[usize] {
         let mut len = self.shape.len();
-        while len > 1 && self.shape[len - 1] == 1 {
+        while len > min_rank && self.shape[len - 1] == 1 {
             len -= 1;
         }
         &self.shape[..len]
@@ -1390,7 +1400,7 @@ impl GgufFile {
             info.ggml_type_id,
             ggml_type_name(info.ggml_type_id)
         );
-        let shape = info.effective_shape();
+        let shape = info.effective_shape_at_least(3);
         let [ne0, ne1, n_expert] = match *shape {
             [ne0, ne1, n_expert] => [ne0, ne1, n_expert],
             _ => bail!(
@@ -2308,6 +2318,34 @@ mod expert_slice_tests {
         assert_eq!(info(vec![1, 1, 1, 1]).effective_shape(), &[1]);
         assert_eq!(info(vec![8, 16, 4]).effective_shape(), &[8, 16, 4]);
         assert_eq!(info(vec![8, 16, 1, 2]).effective_shape(), &[8, 16, 1, 2]);
+
+        // `effective_shape_at_least` keeps the rank the caller's contract needs.
+        assert_eq!(info(vec![]).effective_shape_at_least(2), &[] as &[usize]);
+        assert_eq!(info(vec![8]).effective_shape_at_least(3), &[8]);
+        assert_eq!(info(vec![8, 1, 1, 1]).effective_shape_at_least(2), &[8, 1]);
+        assert_eq!(
+            info(vec![8, 16, 1, 1]).effective_shape_at_least(2),
+            &[8, 16]
+        );
+        assert_eq!(
+            info(vec![8, 16, 1, 1]).effective_shape_at_least(3),
+            &[8, 16, 1]
+        );
+        assert_eq!(
+            info(vec![8, 16, 1]).effective_shape_at_least(3),
+            &[8, 16, 1]
+        );
+        assert_eq!(
+            info(vec![8, 16, 4, 1]).effective_shape_at_least(3),
+            &[8, 16, 4]
+        );
+        // Zero dimensions are data, not padding, and stop the trimming.
+        assert_eq!(info(vec![0, 1, 1, 1]).effective_shape(), &[0]);
+        assert_eq!(info(vec![8, 0, 1, 1]).effective_shape(), &[8, 0]);
+        assert_eq!(
+            info(vec![8, 16, 0, 1]).effective_shape_at_least(3),
+            &[8, 16, 0]
+        );
     }
 
     #[test]
@@ -2327,6 +2365,8 @@ mod expert_slice_tests {
                 &[ne0, ne1, 1, 2],
                 &vec![0.0f32; ne0 * ne1 * 2],
             )
+            .tensor_f32("exps1.weight", &[ne0, ne1, 1], &vec![0.0f32; ne0 * ne1])
+            .tensor_f32("exps1p.weight", &[ne0, ne1, 1, 1], &vec![0.0f32; ne0 * ne1])
             .build();
 
         let (_, rows_v, cols_v, _) = g.tensor_meta("vec4d.weight").unwrap();
@@ -2350,5 +2390,14 @@ mod expert_slice_tests {
         assert_eq!((size0, size1), (slice_bytes, slice_bytes));
         assert_eq!((rows_e, cols_e), (ne1, ne0));
         assert_eq!(dtype_e, DType::F32);
+
+        // A single expert is valid MoE: [ne0, ne1, 1] and its 4D-padded form
+        // stay rank 3 for the expert reader, and expert 1 is out of range.
+        for name in ["exps1.weight", "exps1p.weight"] {
+            let (_, size, rows, cols, _) = g.tensor_meta_expert_u64(name, 0).unwrap();
+            assert_eq!((size, rows, cols), (slice_bytes, ne1, ne0), "{name}");
+            let err = g.tensor_meta_expert_u64(name, 1).unwrap_err().to_string();
+            assert!(err.contains("out of range"), "{name}: {err}");
+        }
     }
 }

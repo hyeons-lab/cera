@@ -762,13 +762,16 @@ impl LfmModel {
             "{prefix}.embedding_length ({hidden_size}) must be a positive multiple of 32"
         );
         let intermediate_size = if let Some(info) = gguf.tensors.get("blk.0.ffn_gate.weight") {
-            let shape = info.effective_shape();
-            if shape.len() > 1 {
-                shape[1]
-            } else {
-                gguf.get_u32(&format!("{prefix}.feed_forward_length"))
+            match info.effective_shape() {
+                [_, m] => *m,
+                [_] => gguf
+                    .get_u32(&format!("{prefix}.feed_forward_length"))
                     .with_context(|| format!("missing {prefix}.feed_forward_length"))?
-                    as usize
+                    as usize,
+                _ => bail!(
+                    "blk.0.ffn_gate.weight has unexpected shape {:?}",
+                    info.shape
+                ),
             }
         } else {
             gguf.get_u32(&format!("{prefix}.feed_forward_length"))
@@ -800,9 +803,7 @@ impl LfmModel {
                         .get("token_embd.weight")
                         .context("missing token_embd.weight (cannot derive lfm3 vocab_size)")?;
                     ensure!(
-                        info.shape.len() >= 2
-                            && info.shape[1] > 0
-                            && info.shape[2..].iter().all(|&d| d == 1),
+                        matches!(info.effective_shape_at_least(2), [_, v] if *v > 0),
                         "token_embd.weight has unexpected shape {:?}",
                         info.shape
                     );
@@ -1709,7 +1710,7 @@ impl LfmModel {
                 shape.len()
             );
             let len = if gguf.mmap_data().is_empty() {
-                info.shape
+                shape
                     .iter()
                     .copied()
                     .try_fold(1usize, |a, b| a.checked_mul(b))

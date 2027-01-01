@@ -11128,6 +11128,20 @@ mod tests {
             "preflight failures must never open the XDNA device: {events:?}"
         );
 
+        // The 4D-padded form a reconversion writes is accepted end to end.
+        // (In its own shim closure: a successful load opens the device, which
+        // is what the closure above asserts never happens on failure.)
+        with_shim(FakeConfig::default(), || {
+            let mut padded_conv = tiny_lfm3_gguf(true);
+            padded_conv
+                .tensors
+                .get_mut("blk.0.shortconv.conv.weight")
+                .expect("conv exists")
+                .shape = vec![LFM3_CONV_TAP, LFM3_H, 1, 1];
+            XdnaLfm3Model::from_gguf_with_id(padded_conv, 128, "padded-conv".to_string())
+                .expect("4D-padded shortconv.conv.weight must load");
+        });
+
         // R3-G6b & R3-G10: Typed errors across entrypoints + greedy scratch sizing.
         with_shim(FakeConfig::default(), || {
             let npu_model = XdnaLfm3Model::from_gguf_with_id(

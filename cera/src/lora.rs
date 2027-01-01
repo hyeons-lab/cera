@@ -999,9 +999,9 @@ impl LoraAdapterWeights {
             // `GgufFile::tensor_meta`, which is deliberately rank-2-only: it
             // backs the 2D `WeightRef` kernels, where quietly flattening a
             // rank-3 tensor would hand a GEMV every expert at once.
-            let (rows, cols, n_slices) = match info.shape[..] {
-                [cols, rows] => (rows, cols, 1),
-                [cols, rows, n_slices] => (rows, cols, n_slices),
+            let (rows, cols, n_slices) = match info.effective_shape_at_least(2) {
+                [cols, rows] => (*rows, *cols, 1),
+                [cols, rows, n_slices] => (*rows, *cols, *n_slices),
                 _ => bail!(
                     "LoRA tensor {name} has rank {}, expected 2 (dense) or 3 (per-expert)",
                     info.shape.len()

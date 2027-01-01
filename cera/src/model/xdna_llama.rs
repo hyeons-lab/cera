@@ -1136,9 +1136,7 @@ fn preflight_xdna_llama(gguf: &GgufFile, context_size: usize) -> Result<()> {
                     .get("token_embd.weight")
                     .context("missing token_embd.weight (cannot derive vocab_size)")?;
                 ensure!(
-                    info.shape.len() >= 2
-                        && info.shape[1] > 0
-                        && info.shape[2..].iter().all(|&d| d == 1),
+                    matches!(info.effective_shape_at_least(2), [_, v] if *v > 0),
                     "token_embd.weight has unexpected shape {:?}",
                     info.shape
                 );
