@@ -555,7 +555,11 @@ fn preflight_xdna_lfm3(gguf: &GgufFile, context_size: usize) -> Result<()> {
                     .iter()
                     .try_fold(1usize, |acc, &d| acc.checked_mul(d))
                     .with_context(|| format!("{conv_name}: shape overflows usize"))?;
-                let valid_conv_shape = match conv_info.shape.as_slice() {
+                // Trailing singleton dimensions are padding (a reconversion writes
+                // [tap, hidden, 1] for the same tensor), so compare the effective
+                // shape the rest of the loader reads, not the stored rank.
+                let conv_shape = conv_info.effective_shape();
+                let valid_conv_shape = match conv_shape {
                     [n] => *n == LFM3_CONV_TAP * LFM3_H,
                     [a, b] => {
                         (*a == LFM3_CONV_TAP && *b == LFM3_H)
@@ -10986,18 +10990,22 @@ mod tests {
                 "unexpected truncated in_proj error: {s_trunc}"
             );
 
-            // 3D shortconv.conv.weight, non-canonical 2D [2, 7168], I32, and Q2_K rejected preflight cleanly.
+            // A rank-3 shortconv.conv.weight whose trailing dimension is not a
+            // singleton, a non-canonical 2D [2, 7168], I32, and Q2_K are rejected
+            // preflight cleanly. ([tap, hidden, 1] is accepted: trailing singleton
+            // dimensions are padding, trimmed by effective_shape like everywhere
+            // else the loader reads shapes.)
             let mut bad_conv_rank = tiny_lfm3_gguf(true);
             bad_conv_rank
                 .tensors
                 .get_mut("blk.0.shortconv.conv.weight")
                 .expect("conv exists")
-                .shape = vec![LFM3_CONV_TAP, LFM3_H, 1];
+                .shape = vec![LFM3_CONV_TAP, LFM3_H, 2];
             let err =
                 XdnaLfm3Model::from_gguf_with_id(bad_conv_rank, 128, "rank3-conv".to_string())
-                    .expect_err("3D shortconv.conv.weight must fail preflight");
+                    .expect_err("non-singleton rank-3 shortconv.conv.weight must fail preflight");
             assert!(
-                format!("{err:#}").contains("rank 3 > 2"),
+                format!("{err:#}").contains("blk.0.shortconv.conv.weight"),
                 "unexpected error: {err:#}"
             );
 
