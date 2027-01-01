@@ -88,6 +88,30 @@ pub struct TensorInfo {
     pub ggml_type_id: u32,
 }
 
+impl TensorInfo {
+    /// Returns the tensor shape with GGML's trailing singleton padding dimensions
+    /// (`1`s) trimmed, preserving at least one dimension for non-empty shapes
+    /// (e.g. `[n, 1, 1, 1]` -> `[n]`, `[k, m, 1, 1]` -> `[k, m]`,
+    /// `[k, m, n_exp, 1]` -> `[k, m, n_exp]`, `[]` -> `[]`).
+    pub fn effective_shape(&self) -> &[usize] {
+        self.effective_shape_at_least(1)
+    }
+
+    /// Returns the tensor shape with trailing singleton padding dimensions (`1`s)
+    /// trimmed while preserving at least `min_rank` dimensions (or the stored
+    /// rank when it is already shorter). Rank-sensitive readers use this so a
+    /// padded shape keeps the rank their contract is written against: a
+    /// single-expert tensor `[ne0, ne1, 1]` must stay rank 3, not collapse to
+    /// the rank-2 `[ne0, ne1]` [`Self::effective_shape`] returns.
+    pub fn effective_shape_at_least(&self, min_rank: usize) -> &[usize] {
+        let mut len = self.shape.len();
+        while len > min_rank && self.shape[len - 1] == 1 {
+            len -= 1;
+        }
+        &self.shape[..len]
+    }
+}
+
 /// How a `GgufFile` owns its underlying bytes. `Mmap` is the zero-copy
 /// default for `open(path)`; `Owned` backs `from_bytes` / `from_reader`
 /// (WASM builds, in-memory buffers, tests). Kept private — callers
@@ -1313,13 +1337,11 @@ impl GgufFile {
     /// For GGUF [ne0, ne1] tensors: rows = ne1 (output dim), cols = ne0 (input dim).
     pub fn tensor_meta(&self, name: &str) -> Result<(usize, usize, usize, DType)> {
         let (info, range) = self.tensor_range(name)?;
-        let (rows, cols) = match info.shape.len() {
-            1 => (1, info.shape[0]),
-            2 => (info.shape[1], info.shape[0]),
-            _ => anyhow::bail!(
-                "tensor_meta: unexpected rank for {name}: {}",
-                info.shape.len()
-            ),
+        let shape = info.effective_shape();
+        let (rows, cols) = match shape.len() {
+            1 => (1, shape[0]),
+            2 => (shape[1], shape[0]),
+            _ => anyhow::bail!("tensor_meta: unexpected rank for {name}: {}", shape.len()),
         };
         Ok((range.start, rows, cols, info.dtype))
     }
@@ -1378,11 +1400,12 @@ impl GgufFile {
             info.ggml_type_id,
             ggml_type_name(info.ggml_type_id)
         );
-        let [ne0, ne1, n_expert] = match info.shape[..] {
+        let shape = info.effective_shape_at_least(3);
+        let [ne0, ne1, n_expert] = match *shape {
             [ne0, ne1, n_expert] => [ne0, ne1, n_expert],
             _ => bail!(
                 "tensor_meta_expert: {name} must be rank 3, got rank {}",
-                info.shape.len()
+                shape.len()
             ),
         };
         ensure!(
@@ -2275,5 +2298,106 @@ mod expert_slice_tests {
         assert!(!emojis.is_char_boundary(100));
         let formatted_e = format_gguf_value(&GgufValue::String(emojis));
         assert!(formatted_e.contains("..."), "{formatted_e}");
+    }
+
+    #[test]
+    fn effective_shape_trims_only_trailing_singletons() {
+        let info = |shape: Vec<usize>| TensorInfo {
+            name: "t".to_string(),
+            shape,
+            dtype: DType::F32,
+            offset: 0,
+            size_bytes: 0,
+            ggml_type_id: GGML_TYPE_F32,
+        };
+        assert_eq!(info(vec![]).effective_shape(), &[] as &[usize]);
+        assert_eq!(info(vec![8]).effective_shape(), &[8]);
+        assert_eq!(info(vec![8, 1, 1, 1]).effective_shape(), &[8]);
+        assert_eq!(info(vec![8, 16, 1, 1]).effective_shape(), &[8, 16]);
+        assert_eq!(info(vec![8, 16, 4, 1]).effective_shape(), &[8, 16, 4]);
+        assert_eq!(info(vec![1, 1, 1, 1]).effective_shape(), &[1]);
+        assert_eq!(info(vec![8, 16, 4]).effective_shape(), &[8, 16, 4]);
+        assert_eq!(info(vec![8, 16, 1, 2]).effective_shape(), &[8, 16, 1, 2]);
+
+        // `effective_shape_at_least` keeps the rank the caller's contract needs.
+        assert_eq!(info(vec![]).effective_shape_at_least(2), &[] as &[usize]);
+        assert_eq!(info(vec![8]).effective_shape_at_least(3), &[8]);
+        assert_eq!(info(vec![8, 1, 1, 1]).effective_shape_at_least(2), &[8, 1]);
+        assert_eq!(
+            info(vec![8, 16, 1, 1]).effective_shape_at_least(2),
+            &[8, 16]
+        );
+        assert_eq!(
+            info(vec![8, 16, 1, 1]).effective_shape_at_least(3),
+            &[8, 16, 1]
+        );
+        assert_eq!(
+            info(vec![8, 16, 1]).effective_shape_at_least(3),
+            &[8, 16, 1]
+        );
+        assert_eq!(
+            info(vec![8, 16, 4, 1]).effective_shape_at_least(3),
+            &[8, 16, 4]
+        );
+        // Zero dimensions are data, not padding, and stop the trimming.
+        assert_eq!(info(vec![0, 1, 1, 1]).effective_shape(), &[0]);
+        assert_eq!(info(vec![8, 0, 1, 1]).effective_shape(), &[8, 0]);
+        assert_eq!(
+            info(vec![8, 16, 0, 1]).effective_shape_at_least(3),
+            &[8, 16, 0]
+        );
+    }
+
+    #[test]
+    fn tensor_meta_and_expert_accept_trailing_singleton_dims() {
+        let (ne0, ne1, n_expert) = (64usize, 32usize, 8usize);
+        let slice_bytes = ne0 * ne1 * 4;
+        let g = GgufBuilder::new()
+            .tensor_f32("vec4d.weight", &[ne0, 1, 1, 1], &vec![0.0f32; ne0])
+            .tensor_f32("mat4d.weight", &[ne0, ne1, 1, 1], &vec![0.0f32; ne0 * ne1])
+            .tensor_f32(
+                "exps4d.weight",
+                &[ne0, ne1, n_expert, 1],
+                &vec![0.0f32; ne0 * ne1 * n_expert],
+            )
+            .tensor_f32(
+                "nonunit4d.weight",
+                &[ne0, ne1, 1, 2],
+                &vec![0.0f32; ne0 * ne1 * 2],
+            )
+            .tensor_f32("exps1.weight", &[ne0, ne1, 1], &vec![0.0f32; ne0 * ne1])
+            .tensor_f32("exps1p.weight", &[ne0, ne1, 1, 1], &vec![0.0f32; ne0 * ne1])
+            .build();
+
+        let (_, rows_v, cols_v, _) = g.tensor_meta("vec4d.weight").unwrap();
+        assert_eq!((rows_v, cols_v), (1, ne0));
+
+        let (_, rows_m, cols_m, _) = g.tensor_meta("mat4d.weight").unwrap();
+        assert_eq!((rows_m, cols_m), (ne1, ne0));
+
+        let err_r3 = g.tensor_meta("exps4d.weight").unwrap_err().to_string();
+        assert!(err_r3.contains("unexpected rank"), "{err_r3}");
+        assert!(err_r3.contains(": 3"), "{err_r3}");
+
+        let err_nu = g.tensor_meta("nonunit4d.weight").unwrap_err().to_string();
+        assert!(err_nu.contains("unexpected rank"), "{err_nu}");
+        assert!(err_nu.contains(": 4"), "{err_nu}");
+
+        let (start0, size0, rows_e, cols_e, dtype_e) =
+            g.tensor_meta_expert_u64("exps4d.weight", 0).unwrap();
+        let (start1, size1, _, _, _) = g.tensor_meta_expert_u64("exps4d.weight", 1).unwrap();
+        assert_eq!(start1 - start0, slice_bytes as u64);
+        assert_eq!((size0, size1), (slice_bytes, slice_bytes));
+        assert_eq!((rows_e, cols_e), (ne1, ne0));
+        assert_eq!(dtype_e, DType::F32);
+
+        // A single expert is valid MoE: [ne0, ne1, 1] and its 4D-padded form
+        // stay rank 3 for the expert reader, and expert 1 is out of range.
+        for name in ["exps1.weight", "exps1p.weight"] {
+            let (_, size, rows, cols, _) = g.tensor_meta_expert_u64(name, 0).unwrap();
+            assert_eq!((size, rows, cols), (slice_bytes, ne1, ne0), "{name}");
+            let err = g.tensor_meta_expert_u64(name, 1).unwrap_err().to_string();
+            assert!(err.contains("out of range"), "{name}: {err}");
+        }
     }
 }

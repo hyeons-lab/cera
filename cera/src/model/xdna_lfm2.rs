@@ -1041,7 +1041,7 @@ fn host_ffn_hint_from_gguf(gguf: &GgufFile) -> bool {
     let ffn_len = gguf
         .tensors
         .get("blk.0.ffn_gate.weight")
-        .and_then(|info| info.shape.get(1).copied())
+        .and_then(|info| info.effective_shape().get(1).copied())
         .or_else(|| {
             arch.as_deref().and_then(|a| {
                 gguf.get_u32(&format!("{a}.feed_forward_length"))

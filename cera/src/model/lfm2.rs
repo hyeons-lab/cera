@@ -762,12 +762,16 @@ impl LfmModel {
             "{prefix}.embedding_length ({hidden_size}) must be a positive multiple of 32"
         );
         let intermediate_size = if let Some(info) = gguf.tensors.get("blk.0.ffn_gate.weight") {
-            if info.shape.len() > 1 {
-                info.shape[1]
-            } else {
-                gguf.get_u32(&format!("{prefix}.feed_forward_length"))
+            match info.effective_shape() {
+                [_, m] => *m,
+                [_] => gguf
+                    .get_u32(&format!("{prefix}.feed_forward_length"))
                     .with_context(|| format!("missing {prefix}.feed_forward_length"))?
-                    as usize
+                    as usize,
+                _ => bail!(
+                    "blk.0.ffn_gate.weight has unexpected shape {:?}",
+                    info.shape
+                ),
             }
         } else {
             gguf.get_u32(&format!("{prefix}.feed_forward_length"))
@@ -799,7 +803,7 @@ impl LfmModel {
                         .get("token_embd.weight")
                         .context("missing token_embd.weight (cannot derive lfm3 vocab_size)")?;
                     ensure!(
-                        info.shape.len() == 2 && info.shape[1] > 0,
+                        matches!(info.effective_shape_at_least(2), [_, v] if *v > 0),
                         "token_embd.weight has unexpected shape {:?}",
                         info.shape
                     );
@@ -1695,17 +1699,18 @@ impl LfmModel {
                 "{name} cannot be read as f32 (unsupported dtype {:?})",
                 info.dtype
             );
+            let shape = info.effective_shape();
             ensure!(
-                !info.shape.is_empty(),
+                !shape.is_empty(),
                 "tensor {name} has rank 0 (expected 1D or 2D)"
             );
             ensure!(
-                info.shape.len() <= 2,
+                shape.len() <= 2,
                 "tensor {name} has rank {} > 2 (expected 1D or 2D)",
-                info.shape.len()
+                shape.len()
             );
             let len = if gguf.mmap_data().is_empty() {
-                info.shape
+                shape
                     .iter()
                     .copied()
                     .try_fold(1usize, |a, b| a.checked_mul(b))
@@ -11543,6 +11548,33 @@ mod padded_vocab_tests {
                 &vec![0.01f32; inter * hs],
             )
             .build()
+    }
+
+    #[test]
+    fn lfm3_loads_4d_padded_tensors_without_vocab_size_kv() {
+        let mut gguf = tiny_cpu_lfm3_gguf(32, 64, 8);
+        gguf.metadata.remove("lfm3.vocab_size");
+        for info in gguf.tensors.values_mut() {
+            while info.shape.len() < 4 {
+                info.shape.push(1);
+            }
+        }
+
+        let cfg = LfmModel::parse_config(&gguf, 32).unwrap();
+        assert_eq!(cfg.vocab_size, 8);
+        assert_eq!(cfg.intermediate_size, 64);
+
+        let model = LfmModel::from_gguf_no_repack(gguf, 32).unwrap();
+        assert_eq!(model.config().vocab_size, 8);
+
+        let mut bad = tiny_cpu_lfm3_gguf(32, 64, 8);
+        bad.metadata.remove("lfm3.vocab_size");
+        bad.tensors.get_mut("token_embd.weight").unwrap().shape = vec![32, 8, 2, 1];
+        let err = LfmModel::parse_config(&bad, 32).unwrap_err().to_string();
+        assert!(
+            err.contains("token_embd.weight has unexpected shape"),
+            "{err}"
+        );
     }
 
     #[test]
