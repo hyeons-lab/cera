@@ -287,6 +287,7 @@ pub(crate) fn linear_m_with<S: OpSink>(
                         run,
                         session.dsp_threads(),
                         h.vtcm_budget,
+                        None,
                     )
                 }
                 _ => None,
@@ -387,6 +388,7 @@ pub(crate) fn f16_mm_kernel_params_in(
                 m,
                 threads,
                 vtcm_budget,
+                None,
             )
         })
         .flatten()
@@ -1706,9 +1708,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.opcodes(), vec![OP_MULMAT; 3]);
-        let hmx =
-            build_hmx_mm_kernel_params_for(HtpDataType::Q8_0, true, 64, 96, 64, 8, VTCM_BUDGET)
-                .expect("a 64-row Q8_0 matmul fits the VTCM");
+        let hmx = build_hmx_mm_kernel_params_for(
+            HtpDataType::Q8_0,
+            true,
+            64,
+            96,
+            64,
+            8,
+            VTCM_BUDGET,
+            None,
+        )
+        .expect("a 64-row Q8_0 matmul fits the VTCM");
         let hvx = build_mul_mat_kernel_params(HtpDataType::Q8_0, 64, 2, 1, 96 * 4, 8, VTCM_BUDGET)
             .expect("2 rows fit");
         assert_eq!(s.ops[0].kparams, hmx);

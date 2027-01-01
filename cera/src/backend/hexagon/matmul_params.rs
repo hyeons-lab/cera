@@ -4027,9 +4027,10 @@ mod tests {
             .unwrap();
         assert_eq!(hvx.kernel_type, MM_KERNEL_HVX_QUANT_BLOCK);
         assert_eq!(hvx.n_hmx, 0);
-        let hmx = build_hmx_mm_kernel_params_for(HtpDataType::Q8_0, true, 1024, 4608, 32, 6, vt)
-            .map(|w| MmKernelParams::from_words(&w))
-            .unwrap();
+        let hmx =
+            build_hmx_mm_kernel_params_for(HtpDataType::Q8_0, true, 1024, 4608, 32, 6, vt, None)
+                .map(|w| MmKernelParams::from_words(&w))
+                .unwrap();
         assert_eq!(hmx.kernel_type, MM_KERNEL_HMX_F16_2D);
         assert_eq!(hmx.n_hmx, 1);
     }
@@ -4051,6 +4052,7 @@ mod tests {
             vt,
             false,
             Some(1e-5),
+            None,
         )
         .map(|w| MmKernelParams::from_words(&w))
         .expect("HVX fused norm at K 64");
@@ -4069,6 +4071,7 @@ mod tests {
                 vt,
                 false,
                 Some(1e-5),
+                None,
             )
             .is_none()
         );
@@ -4081,7 +4084,7 @@ mod tests {
         let vt = 8 << 20;
         for m in 1..HMX_MM_MIN_NROWS {
             assert!(
-                build_hmx_mm_kernel_params_for(HtpDataType::Q4_0, true, 1024, 1024, m, 6, vt)
+                build_hmx_mm_kernel_params_for(HtpDataType::Q4_0, true, 1024, 1024, m, 6, vt, None)
                     .is_none()
             );
             assert!(!mm_is_hmx_eligible_for(
@@ -4100,7 +4103,8 @@ mod tests {
                 1024,
                 HMX_MM_MIN_NROWS,
                 6,
-                vt
+                vt,
+                None,
             )
             .is_some()
         );

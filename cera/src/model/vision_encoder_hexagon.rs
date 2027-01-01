@@ -849,6 +849,7 @@ impl HexagonVisionEncoder {
                     n_tokens,
                     session.dsp_threads(),
                     h.vtcm_budget,
+                    None,
                 )
             })
             .ok_or_else(|| {
