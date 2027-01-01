@@ -511,7 +511,16 @@ impl LlamaModel {
     }
 
     fn validate_state(&self, state: &InferenceState, expected_pos: Option<usize>) {
-        super::assert_valid_forward_state("LlamaModel", state, &self.config, expected_pos, false);
+        // Compressed states are valid on the RMSNorm path, whose attention
+        // block reads them; the LayerNorm path (`ext`) cannot, so it keeps
+        // rejecting them (matching `turboquant_supported`).
+        super::assert_valid_forward_state(
+            "LlamaModel",
+            state,
+            &self.config,
+            expected_pos,
+            !self.ext,
+        );
     }
 
     /// Construct without a model identifier.
@@ -3620,7 +3629,7 @@ impl LlamaModel {
     fn hidden_states_per_token(&self, tokens: &[u32], state: &mut InferenceState) -> Vec<f32> {
         self.validate_state(state, Some(state.seq_len));
         self.assert_valid_tokens(tokens, "hidden_states");
-        if tokens.len() > 1 && !self.ext && !self.is_causal_for(state) {
+        if tokens.len() > 1 && !self.ext && !state.is_compressed() && !self.is_causal_for(state) {
             let mut out = Vec::new();
             self.forward_prefill_batched(tokens, 0, state, Some(&mut out));
             return out;
@@ -3696,6 +3705,15 @@ impl Model for LlamaModel {
         true
     }
 
+    /// TurboQuant runs through the compressed branches of
+    /// `transformer::forward_attn_block`. The LayerNorm path
+    /// (`run_layers_ext`) has no compressed read, so `ext` archs stay
+    /// unsupported; the capability check covers the rest (causal,
+    /// power-of-two `head_dim`).
+    fn turboquant_supported(&self) -> bool {
+        !self.ext && crate::kv_cache::turboquant_capable_cpu(&self.config)
+    }
+
     fn hidden_states(&self, tokens: &[u32], state: &mut InferenceState) -> Vec<f32> {
         assert!(
             !tokens.is_empty(),
@@ -3713,6 +3731,7 @@ impl Model for LlamaModel {
         // visibility (`n > 1`). Single-token (`n == 1`) is identical on both paths.
         if tokens.len() > 1
             && !self.ext
+            && !state.is_compressed()
             && (!self.is_causal_for(state)
                 || cfg!(any(
                     target_arch = "aarch64",
@@ -3742,7 +3761,7 @@ impl Model for LlamaModel {
         let cfg = &self.config;
         self.validate_state(state, Some(pos));
         self.assert_valid_tokens(tokens, "forward_greedy");
-        if tokens.len() > 1 && !self.is_causal_for(state) && !self.ext {
+        if tokens.len() > 1 && !self.is_causal_for(state) && !self.ext && !state.is_compressed() {
             let logits = self.forward_prefill_batched(tokens, pos, state, None);
             return crate::sampler::argmax(&logits);
         }
@@ -3882,8 +3901,11 @@ impl Model for LlamaModel {
         // An active LoRA is applied in-batch (`apply_prefill` after each projection
         // GEMM), so it no longer forces the per-token path; non-gemmable dtypes
         // still fall back to the per-token decode hooks, which apply it too.
+        // A compressed (TurboQuant) state also stays per-token: the batched
+        // path appends uncompressed K/V, which a compressed cache cannot hold.
         if tokens.len() > 1
             && !self.ext
+            && !state.is_compressed()
             && (!self.is_causal_for(state)
                 || (cfg!(any(
                     target_arch = "aarch64",
@@ -3950,6 +3972,7 @@ impl Model for LlamaModel {
         // the per-token path when it is active.
         if n > 1
             && !self.ext
+            && !state.is_compressed()
             && (!self.is_causal_for(state)
                 || (cfg!(any(
                     target_arch = "aarch64",
@@ -5721,7 +5744,7 @@ mod tests {
     }
 
     #[test]
-    fn llama_validate_state_rejects_corrupt_and_compressed_states() {
+    fn llama_validate_state_rejects_corrupt_states() {
         let mut m = build_tiny(Kind::Cohere);
         m.arch = Some("llama");
         for l in 0..NLAYER {
@@ -5749,19 +5772,11 @@ mod tests {
                     };
                     st
                 }
-                "compressed" => crate::kv_cache::InferenceState::from_config_with_compression(
-                    cfg,
-                    &crate::kv_cache::KvCompression::turboquant(5),
-                )
-                .unwrap(),
                 _ => unreachable!(),
             }
         };
 
-        let mut tags = vec!["k_len>v_len", "wrong_layers", "wrong_variant"];
-        if HS / NH > 0 && (HS / NH).is_power_of_two() {
-            tags.push("compressed");
-        }
+        let tags = vec!["k_len>v_len", "wrong_layers", "wrong_variant"];
 
         for tag in tags {
             let mut st = make_bad_state(tag);
@@ -5852,6 +5867,21 @@ mod tests {
                 &format!("diverged op={op}"),
             );
             assert_eq!(diverged.seq_len, 0, "diverged op={op} mutated seq_len");
+        }
+
+        // A compressed (TurboQuant) state is valid for this model: the
+        // dense attention block compresses on append and reads compressed.
+        // (State validation used to reject it outright.)
+        if HS / NH > 0 && (HS / NH).is_power_of_two() {
+            let mut st = crate::kv_cache::InferenceState::from_config_with_compression(
+                cfg,
+                &crate::kv_cache::KvCompression::turboquant(5),
+            )
+            .unwrap();
+            assert!(st.is_compressed());
+            let logits = model.forward(&[0], 0, &mut st);
+            assert_eq!(logits.len(), cfg.vocab_size);
+            assert_eq!(st.seq_len, 1);
         }
     }
 

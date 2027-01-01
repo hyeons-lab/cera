@@ -5,9 +5,10 @@
 // `forward_ffn_block`).
 //
 // LFM2 shares the `WeightRef` type, the plumbing helpers, and `forward_ffn_block`.
-// Its attention stays in `lfm2.rs` because of the TurboQuant KV-compression branches
-// (compressed key/value caches + the GQA-batched TQ path), which don't belong in this
-// generic helper; likewise LFM2's batched/BLAS prefill is model-specific.
+// Its attention stays in `lfm2.rs` (hybrid conv layers, batched/BLAS prefill, and
+// its own TurboQuant read), while `forward_attn_block` carries the TurboQuant
+// branches for the dense models: they key off the compressed caches on the
+// layer state, so an uncompressed state runs exactly the f32/f16 path below.
 
 use anyhow::{Context, Result, ensure};
 
@@ -3470,38 +3471,78 @@ pub(crate) fn forward_attn_block(
         slot.extend_from_slice(q);
     }
 
-    // Append K, V to the cache (f16 or f32). `kv_f16` is read before the
-    // mutable layer borrow; the f32 `scratch` fields are a disjoint borrow.
+    // Append K, V to the cache. Whichever side has a compressed cache gets
+    // the TurboQuant encode (mirrors the LFM2 append); the other side falls
+    // through to f16 or f32. Compression and f16 are distinct
+    // `KvCompression` variants, so `use_f16` is never set alongside them.
+    let tq_rotation = state.tq_rotations.get(layer).and_then(|r| r.as_ref());
+    let tq_config = state.tq_configs.get(layer).and_then(|c| c.as_ref());
     let use_f16 = state.kv_f16;
     if let LayerState::Attention {
         key_cache,
         value_cache,
         key_cache_f16,
         value_cache_f16,
-        ..
+        compressed_keys,
+        compressed_values,
     }
     | LayerState::ParallelAttentionMamba2 {
         key_cache,
         value_cache,
         key_cache_f16,
         value_cache_f16,
+        compressed_keys,
+        compressed_values,
         ..
     } = &mut state.layers[layer]
     {
-        if use_f16 {
-            key_cache_f16.extend(
-                state.scratch.k[..kv_dim]
-                    .iter()
-                    .map(|&x| crate::quant::f32_to_f16(x)),
-            );
-            value_cache_f16.extend(
-                state.scratch.v[..kv_dim]
-                    .iter()
-                    .map(|&x| crate::quant::f32_to_f16(x)),
-            );
-        } else {
-            key_cache.extend_from_slice(&state.scratch.k[..kv_dim]);
-            value_cache.extend_from_slice(&state.scratch.v[..kv_dim]);
+        let tq_ok =
+            tq_rotation.is_some() && tq_config.is_some() && state.tq_encode_scratch.is_some();
+        match (tq_ok, compressed_keys.as_mut()) {
+            (true, Some(k_cache_tq)) => {
+                crate::turboquant::compress_and_append_keys(
+                    &state.scratch.k[..kv_dim],
+                    n_kv_heads,
+                    head_dim,
+                    tq_rotation.unwrap(),
+                    &tq_config.unwrap().keys,
+                    k_cache_tq,
+                    state.tq_encode_scratch.as_mut().unwrap(),
+                );
+            }
+            _ if use_f16 => {
+                key_cache_f16.extend(
+                    state.scratch.k[..kv_dim]
+                        .iter()
+                        .map(|&x| crate::quant::f32_to_f16(x)),
+                );
+            }
+            _ => {
+                key_cache.extend_from_slice(&state.scratch.k[..kv_dim]);
+            }
+        }
+        match (tq_ok, compressed_values.as_mut()) {
+            (true, Some(v_cache_tq)) => {
+                crate::turboquant::compress_and_append_values(
+                    &state.scratch.v[..kv_dim],
+                    n_kv_heads,
+                    head_dim,
+                    tq_rotation.unwrap(),
+                    &tq_config.unwrap().values,
+                    v_cache_tq,
+                    state.tq_encode_scratch.as_mut().unwrap(),
+                );
+            }
+            _ if use_f16 => {
+                value_cache_f16.extend(
+                    state.scratch.v[..kv_dim]
+                        .iter()
+                        .map(|&x| crate::quant::f32_to_f16(x)),
+                );
+            }
+            _ => {
+                value_cache.extend_from_slice(&state.scratch.v[..kv_dim]);
+            }
         }
     }
 
@@ -3512,24 +3553,29 @@ pub(crate) fn forward_attn_block(
         .attn_scale
         .unwrap_or_else(|| 1.0 / (head_dim as f32).sqrt());
     {
-        // Bind both representations; only the active one is non-empty. The
-        // `use_f16` choice is made once below, when building the `KvView` : the
-        // head loop itself no longer carries the discriminant.
-        let (k_cache, v_cache, k_cache_f16, v_cache_f16) = match &state.layers[layer] {
+        // Bind every representation; only the active one is non-empty. The
+        // `use_f16` choice is made once below, when building the `KvView`:
+        // the head loop itself no longer carries the discriminant.
+        let (ck, cv, k_cache, v_cache, k_cache_f16, v_cache_f16) = match &state.layers[layer] {
             LayerState::Attention {
                 key_cache,
                 value_cache,
                 key_cache_f16,
                 value_cache_f16,
-                ..
+                compressed_keys,
+                compressed_values,
             }
             | LayerState::ParallelAttentionMamba2 {
                 key_cache,
                 value_cache,
                 key_cache_f16,
                 value_cache_f16,
+                compressed_keys,
+                compressed_values,
                 ..
             } => (
+                compressed_keys.as_ref(),
+                compressed_values.as_ref(),
                 key_cache.as_slice(),
                 value_cache.as_slice(),
                 key_cache_f16.as_slice(),
@@ -3537,39 +3583,141 @@ pub(crate) fn forward_attn_block(
             ),
             _ => panic!("expected Attention state for layer {layer}"),
         };
-        let seq_len = if use_f16 {
+        // Keys and values are compressed independently — determine which
+        // side of the read uses TurboQuant (same rule as the append above).
+        let tq_rotation = state.tq_rotations.get(layer).and_then(|r| r.as_ref());
+        let tq_config = state.tq_configs.get(layer).and_then(|c| c.as_ref());
+        let tq_prereq =
+            tq_rotation.is_some() && tq_config.is_some() && state.tq_query_scratch.is_some();
+        let use_tq_keys = tq_prereq && ck.is_some();
+        let use_tq_values = tq_prereq && cv.is_some();
+        let seq_len = if use_tq_keys {
+            ck.unwrap().seq_len()
+        } else if use_tq_values {
+            cv.unwrap().seq_len()
+        } else if use_f16 {
             k_cache_f16.len() / kv_dim
         } else {
             k_cache.len() / kv_dim
         };
         let attn_out = &mut state.scratch.attn_out[..q_dim];
         let q = &state.scratch.q[..q_dim];
-        let kv = if use_f16 {
-            KvView::F16 {
-                k: k_cache_f16,
-                v: v_cache_f16,
+        if use_tq_keys || use_tq_values {
+            // Compressed read, mirroring LFM2's: one shared score buffer of
+            // `group_size * seq_len` per KV head. The sliding window rides
+            // in as `first_pos` (the TQ score kernel writes `-inf` before
+            // it); on the plain-side fallback the same positions are masked
+            // after scoring. Softcapping matches `decode_attention`: after
+            // scores, before softmax.
+            let group_size = n_heads / n_kv_heads;
+            let rotation = tq_rotation.unwrap();
+            let cfg_tq = tq_config.unwrap();
+            let qr_scratch = state.tq_query_scratch.as_mut().unwrap();
+            let scores = &mut state.scratch.scores;
+            if use_tq_keys {
+                crate::turboquant::rotate_queries(q, n_heads, head_dim, rotation, qr_scratch);
+            }
+            let first_pos = dims.sliding_window.map_or(0, |w| seq_len.saturating_sub(w));
+            scores.resize(seq_len * group_size, 0.0);
+            for kv_h in 0..n_kv_heads {
+                let group_start = kv_h * group_size;
+                let kv_h_offset = kv_h * head_dim;
+                if use_tq_keys {
+                    crate::turboquant::attn_scores_turboquant_gqa(
+                        ck.unwrap(),
+                        kv_h,
+                        group_start,
+                        group_size,
+                        scores,
+                        head_dim,
+                        scale,
+                        seq_len,
+                        first_pos,
+                        &cfg_tq.keys,
+                        qr_scratch,
+                    );
+                } else {
+                    for g in 0..group_size {
+                        let h = group_start + g;
+                        let q_head = &q[h * head_dim..(h + 1) * head_dim];
+                        let head_scores = &mut scores[g * seq_len..(g + 1) * seq_len];
+                        cpu::attn_scores(
+                            q_head,
+                            k_cache,
+                            head_scores,
+                            kv_dim,
+                            kv_h_offset,
+                            head_dim,
+                            scale,
+                            seq_len,
+                        );
+                        head_scores[..first_pos].fill(f32::NEG_INFINITY);
+                    }
+                }
+                for g in 0..group_size {
+                    let head_scores = &mut scores[g * seq_len..(g + 1) * seq_len];
+                    if let Some(cap) = dims.attn_logit_softcapping {
+                        cpu::softcap_inplace(head_scores, cap);
+                    }
+                    cpu::softmax_inplace(head_scores);
+                }
+                if use_tq_values {
+                    crate::turboquant::attn_values_turboquant_gqa(
+                        cv.unwrap(),
+                        kv_h,
+                        group_start,
+                        group_size,
+                        scores,
+                        attn_out,
+                        head_dim,
+                        seq_len,
+                        rotation,
+                        &cfg_tq.values,
+                    );
+                } else {
+                    for g in 0..group_size {
+                        let h = group_start + g;
+                        let head_scores = &scores[g * seq_len..(g + 1) * seq_len];
+                        cpu::attn_values(
+                            head_scores,
+                            v_cache,
+                            &mut attn_out[h * head_dim..(h + 1) * head_dim],
+                            kv_dim,
+                            kv_h_offset,
+                            head_dim,
+                            seq_len,
+                        );
+                    }
+                }
             }
         } else {
-            KvView::F32 {
-                k: k_cache,
-                v: v_cache,
-            }
-        };
-        decode_attention(
-            q,
-            &kv,
-            &DecodeAttnDims {
-                n_heads,
-                n_kv_heads,
-                head_dim,
-                scale,
-                seq_len,
-                attn_logit_softcapping: dims.attn_logit_softcapping,
-                sliding_window: dims.sliding_window,
-            },
-            attn_out,
-            &mut state.scratch.scores,
-        );
+            let kv = if use_f16 {
+                KvView::F16 {
+                    k: k_cache_f16,
+                    v: v_cache_f16,
+                }
+            } else {
+                KvView::F32 {
+                    k: k_cache,
+                    v: v_cache,
+                }
+            };
+            decode_attention(
+                q,
+                &kv,
+                &DecodeAttnDims {
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    scale,
+                    seq_len,
+                    attn_logit_softcapping: dims.attn_logit_softcapping,
+                    sliding_window: dims.sliding_window,
+                },
+                attn_out,
+                &mut state.scratch.scores,
+            );
+        }
     }
 
     // Output projection: attn_out (n_heads * head_dim) -> out (hidden_size).
