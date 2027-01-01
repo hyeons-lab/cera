@@ -523,13 +523,7 @@ pub fn resolve_weight(gguf: &GgufFile, name: &str) -> Result<WeightRef> {
 
     let size = info.size_bytes;
     let dtype = info.dtype;
-    let effective_shape = {
-        let mut end = info.shape.len();
-        while end > 1 && info.shape[end - 1] == 1 {
-            end -= 1;
-        }
-        &info.shape[..end]
-    };
+    let effective_shape = info.effective_shape();
     ensure!(
         (1..=2).contains(&effective_shape.len()),
         "tensor {name} has rank {} (effective rank {}, shape {:?}; resolve_weight supports only 1D or 2D tensors)",
@@ -5330,6 +5324,34 @@ mod repack_flag_tests {
             err_i32.contains("unsupported") || err_i32.contains("row dequant"),
             "{err_i32}"
         );
+    }
+
+    #[test]
+    fn resolve_weight_accepts_trailing_singleton_dims_and_rejects_higher_rank() {
+        let g = crate::gguf::GgufBuilder::new()
+            .tensor_f32("vec4d.weight", &[64, 1, 1, 1], &vec![1.0f32; 64])
+            .tensor_f32("mat4d.weight", &[64, 32, 1, 1], &vec![1.0f32; 64 * 32])
+            .tensor_f32("rank3.weight", &[64, 32, 8], &vec![0.0f32; 64 * 32 * 8])
+            .tensor_f32(
+                "nonunit4d.weight",
+                &[64, 32, 1, 2],
+                &vec![0.0f32; 64 * 32 * 2],
+            )
+            .build();
+
+        let vec_w = resolve_weight(&g, "vec4d.weight").unwrap();
+        assert_eq!((vec_w.m, vec_w.k), (1, 64));
+
+        let mat_w = resolve_weight(&g, "mat4d.weight").unwrap();
+        assert_eq!((mat_w.m, mat_w.k), (32, 64));
+
+        let err_r3 = resolve_weight(&g, "rank3.weight").unwrap_err().to_string();
+        assert!(err_r3.contains("rank 3"), "{err_r3}");
+
+        let err_nu = resolve_weight(&g, "nonunit4d.weight")
+            .unwrap_err()
+            .to_string();
+        assert!(err_nu.contains("rank 4"), "{err_nu}");
     }
 
     #[test]
