@@ -5,11 +5,11 @@
 // whether a load consumes the bytes it is given.
 //
 // The middle rule is the one worth centralizing. Testing `file.path` for null
-// reads as the obvious way to ask whether a path is available, and it is wrong
-// on the web, where the picker manufactures a `blob:` URL and puts it in that
-// field: every browser load then goes to `Cera.openPath`, which the web does
-// not implement. A rule written once can still be wrong, but it cannot be
-// wrong in one place and right in another.
+// reads as the obvious way to ask whether a path is available, and it is the
+// wrong question on the web, where a pick's URI is a `blob:` URL the engine
+// cannot open: asking `Cera.supportsPaths` keeps every browser load out of
+// `Cera.openPath`, which the web does not implement. A rule written once can
+// still be wrong, but it cannot be wrong in one place and right in another.
 
 import 'dart:typed_data';
 
@@ -127,39 +127,28 @@ class UnreadableModel implements Exception {
 /// read, and lets the picker's own failures (a denied permission, a platform
 /// channel that threw) propagate, so a caller has one place to report both.
 Future<ModelSource?> pickModelSource({required String dialogTitle}) async {
-  // `withData` matters on the web, where there is no path to open and the
-  // picker has to hand over the bytes themselves. On native it would mean
-  // reading a multi-gigabyte file into the Dart heap when the engine could have
-  // mapped it, so ask for it only where it is the only option.
-  final result = await FilePicker.platform.pickFiles(
+  final files = await FilePicker.pickFiles(
     dialogTitle: dialogTitle,
     type: FileType.any,
-    withData: !Cera.supportsPaths,
   );
-  final file = result?.files.single;
-  if (file == null) return null;
+  if (files.isEmpty) return null;
+  final file = files.single;
 
-  // `Cera.supportsPaths`, not `file.path != null`. On the web the picker
-  // manufactures a `blob:` URL for the bytes it just read and puts it in `path`
-  // (`file_picker`'s `addPickedFile`: `path: path ?? blobUrl`), so that field is
-  // non-null in a browser, and testing it would send every web load into
+  // `Cera.supportsPaths`, not `file.path != null`. On the web there is no
+  // path to open, and testing the field would send every web load into
   // `Cera.openPath`, which is the one call the web does not have. Ask the API
-  // which mode it supports instead, the same question `withData` just asked.
+  // which mode it supports instead.
   final path = Cera.supportsPaths ? file.path : null;
-  final bytes = file.bytes;
-  if (path == null && bytes == null) {
-    // Neither form came back. No picker backend is known to do this off the
-    // web, since they all set a path, but the alternative to checking is a
-    // bang on `bytes` that would crash instead of explaining.
-    throw UnreadableModel(file.name);
+  Uint8List? bytes;
+  if (path == null) {
+    // Read on demand only where bytes are the only option: on native the
+    // engine maps the file at [path], so reading a multi-gigabyte file into
+    // the Dart heap here would pay twice for one model.
+    try {
+      bytes = await file.readAsBytes();
+    } catch (_) {
+      throw UnreadableModel(file.name);
+    }
   }
-  return ModelSource._(
-    name: file.name,
-    path: path,
-    // Dropped where a path is available: the engine maps the file, so keeping a
-    // second copy of the weights in the heap would be paying twice for one
-    // model. `withData` above already avoids reading them, this is the case
-    // where the picker returned them anyway.
-    bytes: path == null ? bytes : null,
-  );
+  return ModelSource._(name: file.name, path: path, bytes: bytes);
 }

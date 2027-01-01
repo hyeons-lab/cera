@@ -47,7 +47,7 @@ dependencies:
 dev_dependencies:
   # Only for analyzing this package's one re-export file; `analysis_options.yaml`
   # includes it. The Dart API and its test suite live in `cera_ffi`.
-  lints: ^4.0.0
+  lints: ^6.1.0
 
 flutter:
   plugin:
