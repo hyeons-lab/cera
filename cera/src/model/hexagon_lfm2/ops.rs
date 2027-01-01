@@ -2765,7 +2765,7 @@ fn f16_needs_hmx_rows(rows: usize, cols: usize, n_rows: usize) -> CeraError {
 }
 
 /// `out[rows, w.out_dim] = in[rows, w.in_dim] . W` with `w` a plain row-major F16 matrix on the
-/// HMX (`HTP_MM_KERNEL_HMX_2D`, no repack: `nb1` is the row stride in bytes).
+/// HMX (`MM_KERNEL_HMX_F16_2D`, no repack: `nb1` is the row stride in bytes).
 ///
 /// The kernel's smallest run is [`HMX_MM_MIN_NROWS`] rows (below it the HMX worker is racy and
 /// the HVX path has no F16 weight kernel), so a pass of fewer rows is an error here: the encoder

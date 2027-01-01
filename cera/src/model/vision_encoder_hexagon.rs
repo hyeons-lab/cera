@@ -832,7 +832,13 @@ impl HexagonVisionEncoder {
         let (ne0, ne1) = (w_desc.cols, w_desc.rows);
         let hmx_kparams = vit_hmx(session)
             .filter(|_| {
-                crate::backend::hexagon::mm_is_hmx_eligible(HtpDataType::F16, ne0, ne1, n_tokens)
+                crate::backend::hexagon::mm_is_hmx_eligible_for(
+                    HtpDataType::F16,
+                    false,
+                    ne0,
+                    ne1,
+                    n_tokens,
+                )
             })
             .and_then(|h| {
                 crate::backend::hexagon::build_hmx_mm_kernel_params_for(
@@ -944,8 +950,9 @@ impl HexagonVisionEncoder {
         // The HMX matmul beats the fused HVX kernel once there are rows to feed it.
         let hmx_matmul = vit_hmx(session).is_some()
             && fused_quant.is_some_and(|(fused_dtype, _, _)| {
-                crate::backend::hexagon::mm_is_hmx_eligible(
+                crate::backend::hexagon::mm_is_hmx_eligible_for(
                     fused_dtype,
+                    true,
                     q_w.cols,
                     q_w.rows,
                     n_tokens,

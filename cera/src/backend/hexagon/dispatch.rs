@@ -15,7 +15,7 @@ use super::{
     HMX_MM_MIN_NROWS, HTP_TENSOR_COMPUTE, HTP_TENSOR_TILED, HTP_TENSOR_WEIGHT, HexagonQueueSession,
     HexagonWeightDesc, HexagonWeightFormat, HtpDataType, HtpOpCode, MulMatF32Shape, RpcmemBuffer,
     build_hmx_mm_kernel_params_for, build_layer_norm_params, build_mul_mat_f32_kernel_params,
-    build_mul_mat_kernel_params, mm_hmx_nb1, mm_is_hmx_eligible,
+    build_mul_mat_kernel_params, mm_hmx_nb1, mm_is_hmx_eligible_for,
 };
 use crate::session::CeraError;
 
@@ -278,7 +278,7 @@ pub(crate) fn linear_m_with<S: OpSink>(
     let plan: Vec<(usize, usize, [i32; 32], bool)> = token_runs(n_tokens, tile)
         .map(|(start, run)| {
             let hmx_kparams = match hmx {
-                Some(h) if mm_is_hmx_eligible(w_dtype, cols, rows, run) => {
+                Some(h) if mm_is_hmx_eligible_for(w_dtype, true, cols, rows, run) => {
                     build_hmx_mm_kernel_params_for(
                         w_dtype,
                         true,

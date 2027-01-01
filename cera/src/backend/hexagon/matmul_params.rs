@@ -3121,6 +3121,12 @@ fn hmx_mm_kernel_params_in(
 
 /// Whether `m` rows against a `[k, n]` weight (K and N padded to 32) may take the HMX at all,
 /// before any chunking is tried: the solver's eligibility rule at cera's row floor.
+///
+/// Deprecated: the layout is inferred from the dtype here, while new code states it
+/// through [`mm_is_hmx_eligible_for`]; the two must move in lockstep, or a caller
+/// pairing this check with [`build_hmx_mm_kernel_params_for`] can silently diverge
+/// from the solver it guards.
+#[deprecated = "state the weight layout explicitly with mm_is_hmx_eligible_for"]
 pub fn mm_is_hmx_eligible(wtype: HtpDataType, k: usize, n: usize, m: usize) -> bool {
     mm_is_hmx_eligible_for(wtype, wtype != HtpDataType::F16, k, n, m)
 }
@@ -3187,9 +3193,10 @@ pub fn build_mul_mat_nx_glu_kernel_params(
 /// which the params are sized for). HMX per `hmx` and the row floor, else the fused HVX kernel.
 /// `None` when the solver or the DSP's fused kernels do not take it; the caller then runs the
 /// weights as separate matmuls. With `norm_eps` the activation is the un-normed input and the op
-/// applies the RMS norm itself on either kernel path (HMX or HVX), its weight registered after
-/// the activation as input `n_weights + 1`: a caller passing `norm_eps` must register that
-/// weight even when the HVX kernel is the one selected.
+/// applies the RMS norm itself on either kernel path (HMX or HVX; HVX requires `ne10` to be a
+/// multiple of 64, and `n_weights < u8::MAX` on both paths), its weight registered after the
+/// activation as input `n_weights + 1`: a caller passing `norm_eps` must register that weight
+/// even when the HVX kernel is the one selected.
 /// `w8a8` as in [`build_hmx_mm_kernel_params_for`].
 #[allow(clippy::too_many_arguments)]
 pub fn build_mul_mat_nx_kernel_params(
@@ -3828,6 +3835,9 @@ mod tests {
         );
         assert!(reach.has(MM_KERNEL_HMX_F16_2D, 1) > 300);
         assert!(reach.has(MM_KERNEL_HMX_W8A8_2D, 1) > 300);
+        // The HVX fused-norm path is reached too, not only the two HMX kernels:
+        // dropping it from the solver would still pass the two asserts above.
+        assert!(reach.has(MM_KERNEL_HVX_QUANT_BLOCK, 0) > 100);
     }
 
     /// Every case of `testdata/hmx_chunks_golden.txt`: llama.cpp's `htp_mm_hmx_compute_chunks`
@@ -4024,6 +4034,46 @@ mod tests {
         assert_eq!(hmx.n_hmx, 1);
     }
 
+    /// The NX builder's fused-norm contract on the HVX path: at a multiple-of-64
+    /// K it solves with the norm weight at input `n_weights + 1`, and below that
+    /// K it refuses rather than solving without the norm.
+    #[test]
+    fn nx_builder_fuses_the_norm_on_hvx_only_at_a_multiple_of_64() {
+        let vt = 8 << 20;
+        let kp = build_mul_mat_nx_kernel_params(
+            HtpDataType::Q8_0,
+            64,
+            64,
+            64,
+            2,
+            1,
+            6,
+            vt,
+            false,
+            Some(1e-5),
+        )
+        .map(|w| MmKernelParams::from_words(&w))
+        .expect("HVX fused norm at K 64");
+        assert_eq!(kp.n_hmx, 0);
+        assert_eq!(kp.norm_w_idx, 3);
+        assert_eq!(kp.norm_eps, 1e-5);
+        assert!(
+            build_mul_mat_nx_kernel_params(
+                HtpDataType::Q8_0,
+                32,
+                32,
+                64,
+                2,
+                1,
+                6,
+                vt,
+                false,
+                Some(1e-5),
+            )
+            .is_none()
+        );
+    }
+
     /// Below cera's row floor the builder never takes the HMX (the HMX worker was racy there),
     /// though the host solver itself would from 5 rows.
     #[test]
@@ -4034,7 +4084,13 @@ mod tests {
                 build_hmx_mm_kernel_params_for(HtpDataType::Q4_0, true, 1024, 1024, m, 6, vt)
                     .is_none()
             );
-            assert!(!mm_is_hmx_eligible(HtpDataType::Q4_0, 1024, 1024, m));
+            assert!(!mm_is_hmx_eligible_for(
+                HtpDataType::Q4_0,
+                true,
+                1024,
+                1024,
+                m
+            ));
         }
         assert!(
             build_hmx_mm_kernel_params_for(
