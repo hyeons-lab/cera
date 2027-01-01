@@ -614,6 +614,24 @@ enum Command {
         out: Option<PathBuf>,
     },
 
+    /// Needle-retrieval quality gate: run single-needle and multi-key
+    /// retrieval cases under f32, uniform tq3, and (with `--table`) a
+    /// mixed-precision tier table, and report pass rates per mode.
+    KvNeedle {
+        /// Path to the GGUF model file.
+        #[arg(short, long)]
+        model: String,
+
+        /// Mixed-precision tier table JSON from `kv-probe` (optional;
+        /// without it only f32 and tq3 run).
+        #[arg(long)]
+        table: Option<PathBuf>,
+
+        /// Tokens generated per case when checking the answer.
+        #[arg(long, default_value_t = 12)]
+        gen_tokens: usize,
+    },
+
     /// Print the resolved CPU backend tier + detected SIMD features for this
     /// host (no model required). Same line `inspect` shows under "CPU Backend".
     Cpu,
@@ -3607,6 +3625,159 @@ const KV_PROBE_DEFAULT_PROMPTS: &[&str] = &[
     "In 1969 the Apollo 11 mission landed on the Moon. In 1971 Apollo 15 carried the first lunar rover. By 1972 the Apollo program had ended, and no human has returned to the lunar surface since then.",
 ];
 
+/// One needle-retrieval test case for `kv-needle`.
+struct NeedleCase {
+    name: &'static str,
+    prompt: String,
+    expected: &'static str,
+}
+
+/// Build the `kv-needle` case set: single-needle retrieval at three depths
+/// and multi-key retrieval (four passcodes, one queried) at two sizes.
+/// Filler sentences are numbered so positions stay distinguishable.
+fn needle_cases() -> Vec<NeedleCase> {
+    let filler = |n: usize| -> String {
+        let mut s = String::new();
+        for i in 0..n {
+            s.push_str(&format!(
+                "Filler entry {i}: the committee reviewed the quarterly report and noted routine progress on ordinary items.\n"
+            ));
+        }
+        s
+    };
+    let needle = |key: &str, code: &str| format!("The secret passcode for {key} is {code}.\n");
+    let mut cases = Vec::new();
+    // Single needle at ~10%, ~50%, ~90% depth in ~600-token haystacks.
+    for (name, pre, post) in [
+        ("single@10%", 6usize, 54usize),
+        ("single@50%", 30, 30),
+        ("single@90%", 54, 6),
+    ] {
+        let prompt = format!(
+            "{}{}{}What is the secret passcode for alpha? Answer with just the passcode:",
+            filler(pre),
+            needle("alpha", "73104"),
+            filler(post)
+        );
+        cases.push(NeedleCase {
+            name,
+            prompt,
+            expected: "73104",
+        });
+    }
+    // Multi-key: four passcodes in the haystack, one queried.
+    for (name, n_filler, query, code) in [
+        ("multi4@600", 55usize, "charlie", "50917"),
+        ("multi4@1500", 140, "bravo", "28460"),
+    ] {
+        let mut hay = String::new();
+        hay.push_str(&filler(n_filler / 4));
+        hay.push_str(&needle("alpha", "73104"));
+        hay.push_str(&filler(n_filler / 4));
+        hay.push_str(&needle("bravo", "28460"));
+        hay.push_str(&filler(n_filler / 4));
+        hay.push_str(&needle("charlie", "50917"));
+        hay.push_str(&filler(n_filler / 4));
+        hay.push_str(&needle("delta", "92635"));
+        hay.push_str(&format!(
+            "What is the secret passcode for {query}? Answer with just the passcode:"
+        ));
+        cases.push(NeedleCase {
+            name,
+            prompt: hay,
+            expected: code,
+        });
+    }
+    cases
+}
+
+/// Greedy-decode `gen_tokens` after `prompt_tokens` under `compression`;
+/// returns the decoded text. Direct CPU model driving, like `kv-probe`.
+fn needle_generate(
+    model: &dyn cera::model::Model,
+    tokenizer: &BpeTokenizer,
+    config: &cera::model::ModelConfig,
+    compression: &cera::kv_cache::KvCompression,
+    prompt_tokens: &[u32],
+    gen_tokens: usize,
+) -> Result<String> {
+    let mut state =
+        cera::kv_cache::InferenceState::from_config_with_compression(config, compression)?;
+    let mut logits: Vec<f32> = Vec::new();
+    for (pos, tok) in prompt_tokens.iter().enumerate() {
+        logits = model.forward(&[*tok], pos, &mut state);
+    }
+    let mut out: Vec<u32> = Vec::new();
+    for pos in (prompt_tokens.len()..).take(gen_tokens) {
+        let next = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+        out.push(next);
+        logits = model.forward(&[next], pos, &mut state);
+    }
+    Ok(tokenizer.decode(&out))
+}
+
+/// `kv-needle` implementation: score each KV mode on the needle case set
+/// and print pass rates. A case passes when the generated text contains
+/// the expected passcode.
+fn run_kv_needle(model_path: &str, table: Option<&Path>, gen_tokens: usize) -> Result<()> {
+    use cera::kv_cache::KvCompression;
+    let gguf = cera::gguf::GgufFile::open(Path::new(model_path))?;
+    let tokenizer = BpeTokenizer::from_gguf(&gguf)?;
+    let model = cera::model::load_model(gguf, Some(Path::new(model_path)), 4096)?;
+    let config = model.config().clone();
+
+    let mut modes: Vec<(&str, KvCompression)> = vec![
+        ("f32", KvCompression::None),
+        ("tq3", KvCompression::turboquant(42)),
+    ];
+    if let Some(p) = table {
+        let text = std::fs::read_to_string(p)
+            .with_context(|| format!("reading KV tier table {}", p.display()))?;
+        let value: serde_json::Value = serde_json::from_str(&text)?;
+        let tiers: Vec<cera::kv_cache::TqLayerTiers> =
+            serde_json::from_value(value["tiers"].clone())
+                .context("KV tier table has no usable `tiers` array")?;
+        modes.push(("mixed", KvCompression::turboquant_mixed(42, tiers)));
+    }
+
+    let cases = needle_cases();
+    let case_tokens: Vec<Vec<u32>> = cases.iter().map(|c| tokenizer.encode(&c.prompt)).collect();
+    for (case, toks) in cases.iter().zip(case_tokens.iter()) {
+        eprintln!("case {}: {} prompt tokens", case.name, toks.len());
+    }
+
+    for (mode_name, compression) in &modes {
+        let mut passed = 0usize;
+        for (case, toks) in cases.iter().zip(case_tokens.iter()) {
+            let text = needle_generate(
+                model.as_ref(),
+                &tokenizer,
+                &config,
+                compression,
+                toks,
+                gen_tokens,
+            )?;
+            let ok = text.contains(case.expected);
+            if ok {
+                passed += 1;
+            }
+            println!(
+                "[{mode_name}] {}: {} (got: {})",
+                case.name,
+                if ok { "PASS" } else { "FAIL" },
+                text.trim().replace('\n', " ")
+            );
+        }
+        println!("[{mode_name}] {passed}/{} cases passed", cases.len());
+    }
+    Ok(())
+}
+
 /// `kv-probe` implementation: run the calibration prompts through an
 /// uncompressed state, measure per-(layer, side) TurboQuant distortion,
 /// allocate a tier table to the target average bit budget, and emit JSON.
@@ -4871,6 +5042,13 @@ fn main() -> Result<()> {
                 prompts.as_deref(),
                 out.as_deref(),
             )?;
+        }
+        Command::KvNeedle {
+            model,
+            table,
+            gen_tokens,
+        } => {
+            run_kv_needle(&model, table.as_deref(), gen_tokens)?;
         }
         Command::Inspect { model } => {
             let gguf = cera::gguf::GgufFile::open(Path::new(&model))?;
