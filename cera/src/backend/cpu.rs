@@ -6392,7 +6392,7 @@ fn dot_f32_neon(a: &[f32], b: &[f32]) -> f32 {
 /// The four dot products of two rows of `A` with two rows of `B`, `[a0.b0, a0.b1, a1.b0, a1.b1]`,
 /// each equal bit for bit to [`dot_f32`] of the same rows.
 ///
-/// On aarch64 it is [`dot_f32_neon`]'s arithmetic for four outputs at once (the same four
+/// On aarch64 it is `dot_f32_neon`'s arithmetic for four outputs at once (the same four
 /// accumulators per output, the same reduction, the same scalar tail), with each 4-lane load
 /// feeding two multiply-adds instead of one: a GEMM made of single dots is bound by its loads.
 /// Elsewhere it is four calls to [`dot_f32`].
