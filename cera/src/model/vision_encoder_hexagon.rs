@@ -835,8 +835,9 @@ impl HexagonVisionEncoder {
                 crate::backend::hexagon::mm_is_hmx_eligible(HtpDataType::F16, ne0, ne1, n_tokens)
             })
             .and_then(|h| {
-                crate::backend::hexagon::build_hmx_mm_kernel_params(
+                crate::backend::hexagon::build_hmx_mm_kernel_params_for(
                     HtpDataType::F16,
+                    false,
                     ne0,
                     ne1,
                     n_tokens,

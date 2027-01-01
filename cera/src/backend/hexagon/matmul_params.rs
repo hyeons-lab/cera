@@ -56,6 +56,12 @@ pub const MM_SELECT_W8A8: i32 = 3;
 pub const MM_KERNEL_UNSUPPORTED: u8 = 0;
 pub const MM_KERNEL_HMX_F16_2D: u8 = 1;
 pub const MM_KERNEL_HMX_F16_BATCHED: u8 = 2;
+/// The pre-`87fc32a54` name of [`MM_KERNEL_HMX_F16_2D`] (same wire value).
+#[deprecated = "renamed to MM_KERNEL_HMX_F16_2D in the 87fc32a54 port"]
+pub const MM_KERNEL_HMX_2D: u8 = MM_KERNEL_HMX_F16_2D;
+/// The pre-`87fc32a54` name of [`MM_KERNEL_HMX_F16_BATCHED`] (same wire value).
+#[deprecated = "renamed to MM_KERNEL_HMX_F16_BATCHED in the 87fc32a54 port"]
+pub const MM_KERNEL_HMX_BATCHED: u8 = MM_KERNEL_HMX_F16_BATCHED;
 pub const MM_KERNEL_HMX_W8A8_2D: u8 = 3;
 pub const MM_KERNEL_HMX_W8A8_BATCHED: u8 = 4;
 pub const MM_KERNEL_HVX_F16_F16_VTCM: u8 = 5;
@@ -3041,6 +3047,11 @@ pub fn build_mul_mat_add_kernel_params(
 /// (`k` and `n` padded to 32): tiled for the quantized types, plain row-major for F16. `None`
 /// when the HMX cannot take it (too few rows, an ineligible shape, or no chunking that fits
 /// `vtcm_budget`); the caller then takes the HVX builder.
+///
+/// Deprecated: the layout is inferred from the dtype here, while new code states it
+/// through [`build_hmx_mm_kernel_params_for`]; an F16 caller that repacked its weights
+/// into tiles would silently solve for the plain layout through this form.
+#[deprecated = "state the weight layout explicitly with build_hmx_mm_kernel_params_for"]
 pub fn build_hmx_mm_kernel_params(
     wtype: HtpDataType,
     k: usize,
@@ -3176,7 +3187,9 @@ pub fn build_mul_mat_nx_glu_kernel_params(
 /// which the params are sized for). HMX per `hmx` and the row floor, else the fused HVX kernel.
 /// `None` when the solver or the DSP's fused kernels do not take it; the caller then runs the
 /// weights as separate matmuls. With `norm_eps` the activation is the un-normed input and the op
-/// applies the RMS norm itself (HMX only), its weight registered after the activation.
+/// applies the RMS norm itself on either kernel path (HMX or HVX), its weight registered after
+/// the activation as input `n_weights + 1`: a caller passing `norm_eps` must register that
+/// weight even when the HVX kernel is the one selected.
 /// `w8a8` as in [`build_hmx_mm_kernel_params_for`].
 #[allow(clippy::too_many_arguments)]
 pub fn build_mul_mat_nx_kernel_params(
@@ -3351,6 +3364,15 @@ pub fn build_mul_mat_id_kernel_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The deprecated pre-port kernel names keep the wire values of the F16
+    /// kernels they were renamed to in the `87fc32a54` port.
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_kernel_aliases_match_the_f16_values() {
+        assert_eq!(MM_KERNEL_HMX_2D, MM_KERNEL_HMX_F16_2D);
+        assert_eq!(MM_KERNEL_HMX_BATCHED, MM_KERNEL_HMX_F16_BATCHED);
+    }
 
     #[test]
     fn mm_options_take_only_valid_values_and_otherwise_keep_the_defaults() {
@@ -3995,7 +4017,7 @@ mod tests {
             .unwrap();
         assert_eq!(hvx.kernel_type, MM_KERNEL_HVX_QUANT_BLOCK);
         assert_eq!(hvx.n_hmx, 0);
-        let hmx = build_hmx_mm_kernel_params(HtpDataType::Q8_0, 1024, 4608, 32, 6, vt)
+        let hmx = build_hmx_mm_kernel_params_for(HtpDataType::Q8_0, true, 1024, 4608, 32, 6, vt)
             .map(|w| MmKernelParams::from_words(&w))
             .unwrap();
         assert_eq!(hmx.kernel_type, MM_KERNEL_HMX_F16_2D);
@@ -4008,12 +4030,23 @@ mod tests {
     fn the_hmx_needs_cera_s_minimum_rows() {
         let vt = 8 << 20;
         for m in 1..HMX_MM_MIN_NROWS {
-            assert!(build_hmx_mm_kernel_params(HtpDataType::Q4_0, 1024, 1024, m, 6, vt).is_none());
+            assert!(
+                build_hmx_mm_kernel_params_for(HtpDataType::Q4_0, true, 1024, 1024, m, 6, vt)
+                    .is_none()
+            );
             assert!(!mm_is_hmx_eligible(HtpDataType::Q4_0, 1024, 1024, m));
         }
         assert!(
-            build_hmx_mm_kernel_params(HtpDataType::Q4_0, 1024, 1024, HMX_MM_MIN_NROWS, 6, vt)
-                .is_some()
+            build_hmx_mm_kernel_params_for(
+                HtpDataType::Q4_0,
+                true,
+                1024,
+                1024,
+                HMX_MM_MIN_NROWS,
+                6,
+                vt
+            )
+            .is_some()
         );
         // the unmodified solver takes the HMX from 5 rows
         let mut sess = MmSession::new(6, vt, 1);
