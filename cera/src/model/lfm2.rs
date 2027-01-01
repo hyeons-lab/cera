@@ -4468,6 +4468,12 @@ impl LfmModel {
             None => cpu::rope(q, k, pos, cfg.n_heads, n_kv_heads, head_dim, cfg.rope_theta),
         }
 
+        // KV sensitivity probe capture: stash the final post-RoPE query
+        // for this token when enabled.
+        if let Some(slot) = state.q_capture.as_mut().and_then(|cap| cap.get_mut(layer)) {
+            slot.extend_from_slice(&q[..q_dim]);
+        }
+
         // Grab per-model TurboQuant state once (None when disabled)
         // TurboQuant rotation state lives on InferenceState now (since PR #12
         // refactor). A single KvCompression::TurboQuant { seed, ... } config
@@ -4614,6 +4620,9 @@ impl LfmModel {
                             head_dim,
                             scale,
                             seq_len,
+                            lfm3_attn
+                                .and_then(|a| a.window)
+                                .map_or(0, |w| seq_len.saturating_sub(w)),
                             &cfg_tq.keys,
                             qr_scratch,
                         );
@@ -5008,6 +5017,7 @@ impl LfmModel {
                             head_dim,
                             scale,
                             seq_len,
+                            0,
                             &cfg_tq.keys,
                             qr_scratch,
                         );
@@ -7390,6 +7400,7 @@ impl LfmModel {
                                             head_dim,
                                             scale,
                                             seq_len,
+                                            sliding_window.map_or(0, |w| seq_len.saturating_sub(w)),
                                             &cfg_tq.keys,
                                             qr_scratch,
                                         );
@@ -8996,9 +9007,10 @@ impl Model for LfmModel {
         &self.config
     }
 
-    /// Not `lfm3`: the TurboQuant attention read has no sliding-window mask.
+    /// Causal `lfm3` included: the compressed read masks sliding-window
+    /// layers (`first_pos`). Bidirectional `d1` files stay excluded.
     fn turboquant_supported(&self) -> bool {
-        crate::kv_cache::turboquant_capable(&self.config)
+        crate::kv_cache::turboquant_capable_cpu(&self.config)
     }
 
     fn supports_kv_shift(&self) -> bool {

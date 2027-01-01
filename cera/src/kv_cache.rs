@@ -130,9 +130,11 @@ fn deltanet_conv_dim(ssm: &crate::model::SsmConfig) -> Result<usize, CeraError> 
 /// `head_dim` their kernels can't handle, warns and falls back to the backend's
 /// uncompressed KV (f32 on wgpu, f16 on Metal).
 ///
-/// An `lfm3` model (its sliding-window layers are not masked on the compressed
-/// read) and any `head_dim` that is not a power of two resolve to the plain cache
-/// on every backend; `Session::new` logs the downgrade (see
+/// A causal `lfm3` model is honored on the CPU backend (its sliding-window
+/// layers are masked on the compressed read); the GPU backends still resolve
+/// it to their uncompressed cache until their kernels mask windows, and a
+/// bidirectional model or a `head_dim` that is not a power of two resolves to
+/// the plain cache on every backend. `Session::new` logs the downgrade (see
 /// [`KvCompression::is_downgraded_for`]).
 #[derive(Clone, Debug, Default)]
 pub enum KvCompression {
@@ -178,6 +180,16 @@ pub enum KvCompression {
 /// compressed state for a model that cannot read one.
 pub(crate) fn turboquant_capable(config: &ModelConfig) -> bool {
     config.is_causal && config.head_dim.is_power_of_two() && config.architecture != "lfm3"
+}
+
+/// Whether the CPU compressed read can serve this config: causal `lfm3`
+/// included, because its sliding-window layers are masked on the
+/// compressed read (`attn_scores_turboquant_gqa`'s `first_pos`). The GPU
+/// backends keep using [`turboquant_capable`] until their kernels mask
+/// windows the same way. Bidirectional `lfm3` (the `d1` files) stays
+/// excluded through `is_causal`.
+pub(crate) fn turboquant_capable_cpu(config: &ModelConfig) -> bool {
+    config.is_causal && config.head_dim.is_power_of_two()
 }
 
 impl KvCompression {
@@ -237,14 +249,14 @@ impl KvCompression {
     /// The mode a state built from `config` will *actually* use.
     ///
     /// `from_config_capped` silently downgrades TurboQuant to plain f32 when
-    /// `head_dim` isn't a power of two (the Walsh-Hadamard transform needs it) or the
-    /// architecture is `lfm3` (see `turboquant_capable`), so
+    /// `head_dim` isn't a power of two (the Walsh-Hadamard transform needs it) or
+    /// the model is bidirectional (see `turboquant_capable_cpu`), so
     /// anything deriving identity from the mode — the prefix-cache tag especially —
     /// has to ask what was resolved, not what was requested. Keeping that rule here
     /// beside the allocator that applies it stops the two from drifting.
     pub fn resolved_for(&self, config: &ModelConfig) -> Self {
         let (keys, values) = self.flags();
-        if (keys || values) && !turboquant_capable(config) {
+        if (keys || values) && !turboquant_capable_cpu(config) {
             Self::None
         } else {
             self.clone()
@@ -1052,6 +1064,12 @@ pub struct InferenceState {
     /// Per-layer TurboQuant configs (Lloyd-Max centroids per side, derived
     /// from head_dim and the layer's tier). Parallel to `tq_rotations`.
     pub tq_configs: Vec<Option<TqLayerConfig>>,
+    /// Optional per-layer query capture for the KV sensitivity probe
+    /// (`cera::kv_probe`): when enabled via [`Self::enable_q_capture`], the
+    /// CPU decode paths append each token's post-RoPE query vector
+    /// (`[n_heads * head_dim]` per token) per layer. Off by default and
+    /// untouched by production inference.
+    pub q_capture: Option<Vec<Vec<f32>>>,
     /// Whether the attention KV caches are stored in f16 (`KvCompression::F16`).
     /// Set once at construction; the CPU forward paths read it to choose the
     /// f16 append + f16-widening attention kernels over the f32 path. Reliable
@@ -1110,6 +1128,7 @@ impl InferenceState {
             tq_query_scratch: None,
             tq_rotations: Vec::new(),
             tq_configs: Vec::new(),
+            q_capture: None,
             prefill_scratch: PrefillScratch::default(),
             lora: None,
             kv_f16: false,
@@ -1248,7 +1267,7 @@ impl InferenceState {
         // TurboQuant needs a power-of-2 head_dim for the Walsh-Hadamard Transform, and an
         // architecture whose attention read it can serve (see `turboquant_capable`).
         // If the requirement isn't met, silently fall back to uncompressed f32.
-        let tq_enabled = (compress_keys || compress_values) && turboquant_capable(config);
+        let tq_enabled = (compress_keys || compress_values) && turboquant_capable_cpu(config);
         let (compress_keys, compress_values) = if tq_enabled {
             (compress_keys, compress_values)
         } else {
@@ -1562,6 +1581,7 @@ impl InferenceState {
             },
             tq_rotations,
             tq_configs,
+            q_capture: None,
             prefill_scratch: PrefillScratch::default(),
             lora: None,
             kv_f16: use_f16,
@@ -1675,6 +1695,22 @@ impl InferenceState {
     /// `None` for conv layers and uncompressed states.
     pub fn tq_config_for(&self, layer: usize) -> Option<&TqLayerConfig> {
         self.tq_configs.get(layer).and_then(|c| c.as_ref())
+    }
+
+    /// Enable per-layer query capture for the KV sensitivity probe. The
+    /// CPU decode paths append each token's post-RoPE queries per layer
+    /// while this is set.
+    pub fn enable_q_capture(&mut self, n_layers: usize) {
+        self.q_capture = Some(vec![Vec::new(); n_layers]);
+    }
+
+    /// Captured post-RoPE queries for `layer`, flat `[tokens][n_heads * head_dim]`.
+    pub fn captured_queries(&self, layer: usize) -> Option<&[f32]> {
+        self.q_capture
+            .as_ref()?
+            .get(layer)
+            .map(|v| v.as_slice())
+            .filter(|v| !v.is_empty())
     }
 
     /// Whether any layer carries TurboQuant configs.
@@ -4205,11 +4241,12 @@ mod tests {
         assert_ne!(tag_a, KvCompression::turboquant(3).cache_tag());
     }
 
-    /// `lfm3` is never TurboQuant-capable (its sliding-window layers are not masked on the
-    /// compressed read), whatever its `head_dim`; the request resolves to the plain cache
-    /// and the allocator builds no compressed buffers, so no entry point (a model's
-    /// `configure_kv_compression`, `Session`, or a direct state build) can disagree. A
-    /// power-of-two `lfm2` stays capable, and a non-power-of-two one is not.
+    /// A causal `lfm3` IS TurboQuant-capable on the CPU path (its
+    /// sliding-window layers are masked on the compressed read), so the
+    /// request resolves to compression and the allocator builds compressed
+    /// buffers. The GPU gate (`turboquant_capable`) still excludes `lfm3`
+    /// until the GPU kernels mask windows. A bidirectional model and a
+    /// non-power-of-two `head_dim` are never capable.
     #[test]
     fn turboquant_is_not_offered_to_lfm3_or_odd_head_dims() {
         let tq = KvCompression::turboquant(1);
@@ -4238,13 +4275,22 @@ mod tests {
         assert!(compressed(&cfg));
 
         cfg.architecture = "lfm3".into();
-        assert!(!turboquant_capable(&cfg));
-        assert_eq!(tq.resolved_for(&cfg).cache_tag(), "");
-        assert_ne!(tq.cache_tag(), "");
         assert!(
-            !compressed(&cfg),
-            "an lfm3 state must hold no TurboQuant cache"
+            !turboquant_capable(&cfg),
+            "the GPU gate must still exclude lfm3"
         );
+        assert!(turboquant_capable_cpu(&cfg), "the CPU path serves lfm3");
+        assert_eq!(tq.resolved_for(&cfg).cache_tag(), tq.cache_tag());
+        assert!(
+            compressed(&cfg),
+            "a causal lfm3 state must hold TurboQuant caches"
+        );
+        cfg.is_causal = false;
+        assert!(
+            !turboquant_capable_cpu(&cfg),
+            "bidirectional stays excluded"
+        );
+        assert!(!compressed(&cfg));
 
         let odd = tiny_config(2, 96); // head_dim 24, not a power of two
         assert!(!turboquant_capable(&odd));

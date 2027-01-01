@@ -3820,6 +3820,7 @@ fn run_kv_probe(
     }
 
     let mut state = cera::kv_cache::InferenceState::from_config(&config)?;
+    state.enable_q_capture(config.n_layers);
     // Single-token decode steps: each appends one position to every
     // layer's KV cache, which is what the probe then measures.
     for (pos, tok) in tokens.iter().enumerate() {
@@ -3853,7 +3854,7 @@ fn run_kv_probe(
     for lp in &report.layers {
         let t = tiers[lp.layer];
         eprintln!(
-            "  layer {}: K {}b{} (relMSE@2bit {:.4})  V {}b (relMSE@2bit {:.4})",
+            "  layer {}: K {}b{} (relErr@3bit {:.4})  V {}b (relErr@2bit {:.4})",
             lp.layer,
             t.keys.polar_bits,
             if t.keys.qjl { "+qjl" } else { "" },

@@ -1093,6 +1093,10 @@ pub fn rotate_queries(
 /// Query heads are `group_start..group_start+group_size` in the pre-rotated scratch buffers.
 /// Output: `scores_flat[g * seq_len + t]` for g in 0..group_size, t in 0..seq_len.
 ///
+/// Positions before `first_pos` (a sliding-window layer's window start)
+/// are written as `-inf`, so the caller's softmax gives them zero weight
+/// and the values weighted-sum can keep its full-range indexing.
+///
 /// No heap allocations — takes a flat scores buffer directly.
 #[allow(clippy::too_many_arguments)]
 pub fn attn_scores_turboquant_gqa(
@@ -1104,6 +1108,7 @@ pub fn attn_scores_turboquant_gqa(
     head_dim: usize,
     scale: f32,
     seq_len: usize,
+    first_pos: usize,
     config: &TurboQuantConfig,
     scratch: &mut QueryRotationScratch,
 ) {
@@ -1119,6 +1124,10 @@ pub fn attn_scores_turboquant_gqa(
     if seq_len == 0 || group_size == 0 {
         return;
     }
+    assert!(
+        first_pos <= seq_len,
+        "attn_scores_turboquant_gqa: first_pos ({first_pos}) > seq_len ({seq_len})"
+    );
 
     assert_eq!(
         compressed.head_dim, head_dim,
@@ -1170,10 +1179,11 @@ pub fn attn_scores_turboquant_gqa(
     );
 
     // NEON fast path on aarch64 — only for head_dim <= 128 (stack arrays are MAX_VECS=32)
-    // and only for the 2-bit tier the kernel was written for. Larger head_dim
-    // or a mixed-precision tier falls through to the scalar fallback.
+    // and only for the 2-bit tier the kernel was written for. Larger head_dim,
+    // a mixed-precision tier, or a windowed read (first_pos > 0) falls through
+    // to the scalar fallback.
     #[cfg(target_arch = "aarch64")]
-    if head_dim <= 128 && config.polar_bits == 2 {
+    if head_dim <= 128 && config.polar_bits == 2 && first_pos == 0 {
         unsafe {
             crate::backend::cpu::attn_scores_turboquant_neon(
                 &scratch.q_rot,
@@ -1204,7 +1214,14 @@ pub fn attn_scores_turboquant_gqa(
         // quantized to centroid l, so the polar dot is one dot per level.
         // The 2-bit case keeps the symmetric-centroid shortcut below.
         let mut indices = vec![0u8; head_dim];
-        for t in 0..seq_len {
+        // Windowed read: positions before first_pos get -inf so the
+        // caller's softmax zeroes them.
+        for g in 0..group_size {
+            for t in 0..first_pos {
+                scores_flat[g * seq_len + t] = f32::NEG_INFINITY;
+            }
+        }
+        for t in first_pos..seq_len {
             let polar_slice = &polar_data[t * polar_bytes..(t + 1) * polar_bytes];
             let jl_slice = &jl_data[t * jl_bytes..(t + 1) * jl_bytes];
             let norm = norms_f32[t];
@@ -2426,6 +2443,7 @@ mod tests {
             head_dim,
             1.0, // scale = 1.0 for raw dot product
             n_trials,
+            0,
             &config,
             &mut qr_scratch,
         );
@@ -2945,6 +2963,7 @@ mod tests {
                 head_dim,
                 1.0,
                 2,
+                0,
                 &cfg,
                 &mut scratch,
             );
@@ -2978,6 +2997,7 @@ mod tests {
                 head_dim,
                 1.0,
                 2,
+                0,
                 &cfg,
                 &mut scratch,
             );

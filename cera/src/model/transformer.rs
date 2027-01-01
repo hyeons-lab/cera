@@ -3464,6 +3464,12 @@ pub(crate) fn forward_attn_block(
         cpu::scale_inplace(q, q_scale);
     }
 
+    // KV sensitivity probe capture: stash the final post-RoPE query for
+    // this token (after any attention-temperature scaling) when enabled.
+    if let Some(slot) = state.q_capture.as_mut().and_then(|cap| cap.get_mut(layer)) {
+        slot.extend_from_slice(q);
+    }
+
     // Append K, V to the cache (f16 or f32). `kv_f16` is read before the
     // mutable layer borrow; the f32 `scratch` fields are a disjoint borrow.
     let use_f16 = state.kv_f16;

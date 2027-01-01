@@ -5293,7 +5293,16 @@ mod tests {
         cfg.architecture = "lfm2".into();
         assert!(!tq.is_downgraded_for(&cfg));
         cfg.architecture = "lfm3".into();
-        assert!(tq.is_downgraded_for(&cfg));
+        assert!(
+            !tq.is_downgraded_for(&cfg),
+            "a causal lfm3 is served on the CPU path now"
+        );
+        cfg.is_causal = false;
+        assert!(
+            tq.is_downgraded_for(&cfg),
+            "a bidirectional lfm3 still downgrades"
+        );
+        cfg.is_causal = true;
         cfg.architecture = "lfm2".into();
         cfg.head_dim = 24; // not a power of two
         assert!(tq.is_downgraded_for(&cfg));
