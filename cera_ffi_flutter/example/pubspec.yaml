@@ -19,9 +19,11 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 version: 1.0.0+1
 
 environment:
-  # path_provider 2.1.7 needs ^3.13.0; keep this at the lowest constraint
-  # the dependencies resolve under.
-  sdk: ^3.13.0
+  # The example is an app, not a published package, so track the current
+  # stable Dart: CI's format gate runs without `pub get` and formats at
+  # the latest language version, and this floor keeps local formatting
+  # in agreement with it. path_provider 2.1.7 needs ^3.13.0.
+  sdk: ^3.14.0
 
 # Dependencies specify other packages that your package needs in order to work.
 # To automatically upgrade your package dependencies to the latest versions

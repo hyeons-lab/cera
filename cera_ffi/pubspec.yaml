@@ -19,10 +19,10 @@ environment:
   # so the runtime floor is lower than this. 3.7 is the *formatting* floor: the
   # `dart format` gate in CI picks its style from this constraint, and below
   # 3.7 it applies the pre-tall-style rules, which would rewrite this package's
-  # modern formatting backwards. The dev dependencies now set the effective
-  # floor higher (`test` needs ^3.11.0), so the constraint matches the lowest
-  # Dart this package can actually be developed on.
-  sdk: ^3.11.0
+  # modern formatting backwards. Raising it keeps the code as written and the
+  # gate honest. Dev dependencies are pinned to versions that resolve at
+  # this floor so `pub get` succeeds on the lowest supported Dart.
+  sdk: ^3.7.0
   # No `flutter:` constraint, and that absence is the entire point of this
   # package existing separately from `cera_ffi_flutter`. Declaring one is what
   # makes pub treat a package as requiring the Flutter SDK, after which
@@ -38,5 +38,7 @@ dependencies:
   ffi: ^2.2.0
 
 dev_dependencies:
-  lints: ^6.1.0
-  test: ^1.34.0
+  # Latest releases that still resolve at the Dart 3.7 floor above
+  # (lints 6 needs ^3.8.0, test 1.32 needs ^3.11.0).
+  lints: ^5.1.1
+  test: ^1.31.0

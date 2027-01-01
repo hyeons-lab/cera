@@ -90,19 +90,16 @@ void main() {
     expect(read, isFalse);
   });
 
-  test(
-    'content-URI pick on a path platform is refused unread',
-    () async {
-      var read = false;
-      picker.result = _FakePlatformFile(
-        Uri.parse('content://downloads/model.gguf'),
-        onRead: () => read = true,
-      );
-      await expectLater(
-        pickModelSource(dialogTitle: 'Pick'),
-        throwsA(isA<UnreadableModel>()),
-      );
-      expect(read, isFalse);
-    },
-  );
+  test('content-URI pick on a path platform is refused unread', () async {
+    var read = false;
+    picker.result = _FakePlatformFile(
+      Uri.parse('content://downloads/model.gguf'),
+      onRead: () => read = true,
+    );
+    await expectLater(
+      pickModelSource(dialogTitle: 'Pick'),
+      throwsA(isA<UnreadableModel>()),
+    );
+    expect(read, isFalse);
+  });
 }
