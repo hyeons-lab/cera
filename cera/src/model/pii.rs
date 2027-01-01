@@ -1423,8 +1423,10 @@ mod tests {
         }
     }
 
-    /// Every output of the blocked product is `dot_f32` of its rows plus its bias, bit for bit,
+    /// Every output of the blocked product is `dot_f32` of its rows plus its bias, bit for bit
     /// on the calling thread and on the pool, with odd edges, short and long `k` and no bias.
+    /// Under BLAS (`has_blas`, macOS workspace builds) sgemm sums in its own order, so the
+    /// comparison there is a tight tolerance rather than bit equality.
     #[test]
     fn test_matmul_nt_f32_is_dot_f32_per_output() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -1459,11 +1461,19 @@ mod tests {
                         if with_bias {
                             want += bias[j];
                         }
-                        assert_eq!(
-                            c[i * n + j].to_bits(),
-                            want.to_bits(),
-                            "({m}, {n}, {k}) bias {with_bias}: output [{i}, {j}]"
-                        );
+                        if cfg!(has_blas) {
+                            assert!(
+                                (c[i * n + j] - want).abs() <= want.abs().max(1.0) * 1e-5,
+                                "({m}, {n}, {k}) bias {with_bias}: output [{i}, {j}]: {} vs {want}",
+                                c[i * n + j]
+                            );
+                        } else {
+                            assert_eq!(
+                                c[i * n + j].to_bits(),
+                                want.to_bits(),
+                                "({m}, {n}, {k}) bias {with_bias}: output [{i}, {j}]"
+                            );
+                        }
                     }
                 }
             }

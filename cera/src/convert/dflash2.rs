@@ -462,7 +462,10 @@ mod tests {
         let n = convert_dflash2_safetensors(&st_path, &cfg, &out_path).unwrap();
         assert_eq!(n, 0);
 
-        let gguf = crate::gguf::GgufFile::open(&out_path).unwrap();
+        // `from_bytes`, not `open`: `open` needs the `mmap` feature, and this
+        // test must also compile in the no-`mmap` feature combinations.
+        let gguf =
+            crate::gguf::GgufFile::from_bytes(std::fs::read(&out_path).unwrap().into()).unwrap();
         assert_eq!(gguf.get_i32_array("dflash.target_layers"), Some(vec![3, 7]));
         assert_eq!(gguf.get_u32("dflash.block_size"), Some(4));
         std::fs::remove_dir_all(&dir).ok();

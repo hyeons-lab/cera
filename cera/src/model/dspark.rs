@@ -339,8 +339,8 @@ pub struct DSparkDraftModel {
     pub(crate) output_norm_weight: Arc<[f32]>,
     pub(crate) base_embd_ref: WeightRef,
     pub(crate) base_output_ref: Option<WeightRef>,
-    // Read only by `dflash_head_ref` in the no-BLAS configuration.
-    #[cfg_attr(has_blas, allow(dead_code))]
+    // Read only by `dflash_head_ref` in the native no-BLAS configuration.
+    #[cfg_attr(any(has_blas, target_arch = "wasm32"), allow(dead_code))]
     pub(crate) base_head_repacked: Arc<std::sync::OnceLock<WeightRef>>,
     pub(crate) markov_a: Option<WeightRef>,
     pub(crate) markov_b: Option<WeightRef>,
@@ -1278,6 +1278,13 @@ fn parse_dspark_pmin(raw: Option<&str>) -> f32 {
     }
 }
 
+// The Q8 scratch vectors are only touched by the native no-BLAS block below,
+// which resizes them (hence `&mut Vec`, not slices); on every other target the
+// parameters are inert.
+#[cfg_attr(
+    not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas))),
+    allow(unused_variables, clippy::ptr_arg)
+)]
 fn project_rows_scratch(
     gguf: &GgufFile,
     wref: &WeightRef,
