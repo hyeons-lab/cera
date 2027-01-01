@@ -303,6 +303,12 @@ class EngineConfig {
     /// `CERA_GPU_DF=1`). Accelerators trusted by default (Hexagon NPU) run their
     /// depthformer regardless of this flag.
     this.gpuDepthformer = false,
+    /// Hexagon NPU only: this model's quantized matmuls take the W8A8 int8 HMX kernels
+    /// (`true`) or stay on F16 (`false`), for this engine alone. `None` follows
+    /// `CERA_HEXAGON_MM_SELECT`, which applies to the whole process (default: F16). W8A8
+    /// quantizes the activations to 8 bits, so it changes the numerics; it is faster on long
+    /// prefills. Other backends ignore it.
+    this.hexagonW8a8 = null,
   });
 
   /// KV-cache capacity in tokens. Capped by the model's own
@@ -324,6 +330,12 @@ class EngineConfig {
   /// `CERA_GPU_DF=1`). Accelerators trusted by default (Hexagon NPU) run their
   /// depthformer regardless of this flag.
   final bool gpuDepthformer;
+  /// Hexagon NPU only: this model's quantized matmuls take the W8A8 int8 HMX kernels
+  /// (`true`) or stay on F16 (`false`), for this engine alone. `None` follows
+  /// `CERA_HEXAGON_MM_SELECT`, which applies to the whole process (default: F16). W8A8
+  /// quantizes the activations to 8 bits, so it changes the numerics; it is faster on long
+  /// prefills. Other backends ignore it.
+  final bool? hexagonW8a8;
 
   Map<String, dynamic> toJson() {
     return {
@@ -332,6 +344,7 @@ class EngineConfig {
       'bundleRepo': this.bundleRepo == null ? null : (() { final __tmp = this.bundleRepo!; return BundleRepoFfiCodec.lower(__tmp); })(),
       'draftModel': this.draftModel,
       'gpuDepthformer': this.gpuDepthformer,
+      'hexagonW8a8': this.hexagonW8a8,
     };
   }
 
@@ -342,6 +355,7 @@ class EngineConfig {
       bundleRepo: json.containsKey('bundleRepo') ? json['bundleRepo'] == null ? null : (() { final __tmp = json['bundleRepo']; return BundleRepoFfiCodec.lift((__tmp as num).toInt()); })() : null,
       draftModel: json.containsKey('draftModel') ? json['draftModel'] == null ? null : json['draftModel'] as String : null,
       gpuDepthformer: json.containsKey('gpuDepthformer') ? json['gpuDepthformer'] as bool : false,
+      hexagonW8a8: json.containsKey('hexagonW8a8') ? json['hexagonW8a8'] == null ? null : json['hexagonW8a8'] as bool : null,
     );
   }
 
@@ -351,6 +365,7 @@ class EngineConfig {
     Object? bundleRepo = _sentinel,
     Object? draftModel = _sentinel,
     bool? gpuDepthformer,
+    Object? hexagonW8a8 = _sentinel,
   }) {
     return EngineConfig(
       contextSize: contextSize ?? this.contextSize,
@@ -358,21 +373,22 @@ class EngineConfig {
       bundleRepo: bundleRepo == _sentinel ? this.bundleRepo : bundleRepo as BundleRepo?,
       draftModel: draftModel == _sentinel ? this.draftModel : draftModel as String?,
       gpuDepthformer: gpuDepthformer ?? this.gpuDepthformer,
+      hexagonW8a8: hexagonW8a8 == _sentinel ? this.hexagonW8a8 : hexagonW8a8 as bool?,
     );
   }
 
   @override
   String toString() {
-    return 'EngineConfig(contextSize: $contextSize, backend: $backend, bundleRepo: $bundleRepo, draftModel: $draftModel, gpuDepthformer: $gpuDepthformer)';
+    return 'EngineConfig(contextSize: $contextSize, backend: $backend, bundleRepo: $bundleRepo, draftModel: $draftModel, gpuDepthformer: $gpuDepthformer, hexagonW8a8: $hexagonW8a8)';
   }
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is EngineConfig && contextSize == other.contextSize && backend == other.backend && bundleRepo == other.bundleRepo && draftModel == other.draftModel && gpuDepthformer == other.gpuDepthformer;
+      other is EngineConfig && contextSize == other.contextSize && backend == other.backend && bundleRepo == other.bundleRepo && draftModel == other.draftModel && gpuDepthformer == other.gpuDepthformer && hexagonW8a8 == other.hexagonW8a8;
 
   @override
-  int get hashCode => Object.hash(contextSize, backend, bundleRepo, draftModel, gpuDepthformer);
+  int get hashCode => Object.hash(contextSize, backend, bundleRepo, draftModel, gpuDepthformer, hexagonW8a8);
 }
 
 /// An identified PII entity span in source text.

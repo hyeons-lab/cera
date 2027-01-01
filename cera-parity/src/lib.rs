@@ -231,6 +231,7 @@ fn engine_config_with_repo(cache_dir: &Path) -> cera::EngineConfig {
         backend: cera::BackendPreference::Cpu,
         draft_model: None,
         gpu_depthformer: false,
+        hexagon_w8a8: None,
         bundle_repo: Some(cera::bundle::BundleRepo::new(cache_dir)),
     }
 }
@@ -303,6 +304,7 @@ pub fn run_ffi(args: &RunArgs<'_>) -> Result<(Vec<u32>, Option<u64>)> {
         bundle_repo: Some(repo),
         draft_model: None,
         gpu_depthformer: false,
+        hexagon_w8a8: None,
     };
     let engine =
         cera_ffi::CeraEngine::from_bundle_id(args.bundle.to_string(), args.quant.to_string(), cfg)

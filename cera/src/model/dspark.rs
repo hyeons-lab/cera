@@ -39,7 +39,7 @@ impl DSparkConfig {
     /// Parse DSpark configuration from a GGUF file.
     pub fn from_gguf(gguf: &GgufFile, base_vocab: usize, base_hidden: usize) -> Result<Self> {
         let arch = gguf.get_str("general.architecture").unwrap_or("dspark");
-        let rope_type = if arch.starts_with("qwen") {
+        let rope_type = if arch == "dflash" || arch.starts_with("qwen") {
             cpu::RopeType::Neox
         } else {
             cpu::RopeType::Norm
@@ -215,6 +215,120 @@ pub(crate) struct DSparkLayer {
     pub(crate) ffn_down: WeightRef,
 }
 
+/// Per-layer dynamic grouped depthwise convolution weights for DFlash2.
+#[derive(Clone)]
+pub(crate) struct DFlashConvWeights {
+    pub(crate) attn_base: Arc<[f32]>,
+    pub(crate) attn_proj: WeightRef,
+    pub(crate) ffn_base: Arc<[f32]>,
+    pub(crate) ffn_proj: WeightRef,
+}
+
+/// Pairwise transition selector weights for DFlash2.
+#[derive(Clone)]
+pub(crate) struct DFlashSelectorWeights {
+    pub(crate) hidden: WeightRef,
+    pub(crate) prev: WeightRef,
+    pub(crate) next: WeightRef,
+    pub(crate) rank: usize,
+    pub(crate) top_k: usize,
+}
+
+/// Optional per-layer extras for DFlash / DSpark / DFlash2 draft blocks.
+#[derive(Clone)]
+pub(crate) struct DFlashLayerExtras {
+    pub(crate) attn_q_norm: Option<Arc<[f32]>>,
+    pub(crate) attn_k_norm: Option<Arc<[f32]>>,
+    pub(crate) conv: Option<DFlashConvWeights>,
+}
+
+/// Extra metadata and tensors for target-conditioned DFlash / DSpark / DFlash2 drafters.
+#[derive(Clone)]
+pub(crate) struct DFlashModelExtras {
+    pub(crate) target_layers: Vec<usize>,
+    pub(crate) fc: WeightRef,
+    pub(crate) fc_norm: Option<Arc<[f32]>>,
+    pub(crate) enc_output_norm: Arc<[f32]>,
+    pub(crate) layer_extras: Arc<[DFlashLayerExtras]>,
+    pub(crate) mask_token_id: u32,
+    pub(crate) sample_from_anchor: bool,
+    pub(crate) conv_kernel_size: usize,
+    pub(crate) conv_group_size: usize,
+    pub(crate) selector: Option<DFlashSelectorWeights>,
+    pub(crate) markov_w2_bias: Option<Arc<[f32]>>,
+    pub(crate) conf_proj_weight: Option<Arc<[f32]>>,
+    pub(crate) conf_proj_bias: f32,
+    pub(crate) p_min: f32,
+}
+
+/// Target-feature KV cache for one DFlash/DSpark/DFlash2 drafting session.
+struct DFlashLayerKv {
+    k: Vec<f32>,
+    v: Vec<f32>,
+}
+
+struct DFlashKvCache {
+    layers: Vec<DFlashLayerKv>,
+    kv_dim: usize,
+    seq_len: usize,
+}
+
+impl DFlashKvCache {
+    fn new(num_layers: usize, kv_dim: usize) -> Self {
+        let layers = (0..num_layers)
+            .map(|_| DFlashLayerKv {
+                k: Vec::new(),
+                v: Vec::new(),
+            })
+            .collect();
+        Self {
+            layers,
+            kv_dim,
+            seq_len: 0,
+        }
+    }
+
+    fn truncate(&mut self, pos: usize) {
+        if pos < self.seq_len {
+            let keep = pos * self.kv_dim;
+            for layer in &mut self.layers {
+                layer.k.truncate(keep);
+                layer.v.truncate(keep);
+            }
+            self.seq_len = pos;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.truncate(0);
+    }
+}
+
+/// Reusable scratch buffers for target-conditioned DFlash / DSpark / DFlash2 drafting.
+#[derive(Default)]
+struct DFlashScratch {
+    hidden: Vec<f32>,
+    normed: Vec<f32>,
+    conv_out: Vec<f32>,
+    q_buf: Vec<f32>,
+    k_blk: Vec<f32>,
+    v_blk: Vec<f32>,
+    ctx_buf: Vec<f32>,
+    attn_out: Vec<f32>,
+    gate_buf: Vec<f32>,
+    up_buf: Vec<f32>,
+    ffn_out: Vec<f32>,
+    scores: Vec<f32>,
+    base_logits: Vec<f32>,
+    bias: Vec<f32>,
+    w1_prev: Vec<f32>,
+    dyn_buf: Vec<f32>,
+    #[allow(dead_code)]
+    q8_scales: Vec<f32>,
+    #[allow(dead_code)]
+    q8_quants: Vec<i8>,
+}
+
 /// Pure-Rust CPU DSpark draft sidecar model.
 #[derive(Clone)]
 pub struct DSparkDraftModel {
@@ -225,15 +339,21 @@ pub struct DSparkDraftModel {
     pub(crate) output_norm_weight: Arc<[f32]>,
     pub(crate) base_embd_ref: WeightRef,
     pub(crate) base_output_ref: Option<WeightRef>,
+    // Read only by `dflash_head_ref` in the native no-BLAS configuration.
+    #[cfg_attr(any(has_blas, target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) base_head_repacked: Arc<std::sync::OnceLock<WeightRef>>,
     pub(crate) markov_a: Option<WeightRef>,
     pub(crate) markov_b: Option<WeightRef>,
     pub(crate) confidence_weight: Option<Arc<[f32]>>,
+    pub(crate) dflash: Option<Arc<DFlashModelExtras>>,
 }
 
 /// Session-isolated DSpark drafter holding stateful KV cache and preallocated scratch buffers.
 pub struct DSparkSessionDrafter {
     model: Arc<DSparkDraftModel>,
     state: Option<InferenceState>,
+    dflash_kv: Option<DFlashKvCache>,
+    dflash_scratch: Option<DFlashScratch>,
     capacity: usize,
     synced_pos: usize,
     synced_tokens: Vec<u32>,
@@ -263,9 +383,18 @@ impl DSparkSessionDrafter {
             0
         };
         let markov_vocab = if has_markov { vocab } else { 0 };
+        let dflash_kv = model.dflash.as_ref().map(|_| {
+            DFlashKvCache::new(
+                model.config.num_layers,
+                model.config.num_kv_heads * model.config.head_dim,
+            )
+        });
+        let dflash_scratch = model.dflash.as_ref().map(|_| DFlashScratch::default());
         Self {
             model,
             state: None,
+            dflash_kv,
+            dflash_scratch,
             capacity: 0,
             synced_pos: 0,
             synced_tokens: Vec::with_capacity(4096),
@@ -437,6 +566,8 @@ impl DSparkDraftModel {
             );
         }
         let config = DSparkConfig::from_gguf(&draft_gguf, base_embd_ref.m, base_embd_ref.k)?;
+        let raw_target_layers = draft_gguf.get_i32_array("dflash.target_layers");
+        let is_dflash = raw_target_layers.is_some();
         let mut layers = Vec::with_capacity(config.num_layers);
 
         let arch = draft_gguf
@@ -462,7 +593,12 @@ impl DSparkDraftModel {
                 ]);
             }
             let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-            transformer::resolve_first_weight(&draft_gguf, &refs)
+            let w = transformer::resolve_first_weight(&draft_gguf, &refs)?;
+            Ok(if is_dflash {
+                w.with_repack(&draft_gguf)
+            } else {
+                w
+            })
         };
         let get_layer_norm = |l: usize, name: &str| -> Result<Vec<f32>> {
             draft_gguf
@@ -644,7 +780,14 @@ impl DSparkDraftModel {
                 "model.markov_head.markov_w2.weight",
                 "model.markov_head.markov_w2",
             ],
-        )?;
+        )?
+        .map(|w| {
+            if is_dflash {
+                w.with_repack(&draft_gguf)
+            } else {
+                w
+            }
+        });
 
         ensure!(
             markov_a.is_some() == markov_b.is_some(),
@@ -682,23 +825,21 @@ impl DSparkDraftModel {
             );
         }
 
-        let confidence_weight: Option<Arc<[f32]>> = draft_gguf
-            .load_first_optional_f32_vec(&[
-                "confidence_head.weight",
-                "confidence.weight",
-                "model.confidence_head.weight",
-                "model.confidence_head.proj.weight",
-                "conf_proj.weight",
-                "conf_proj",
-                "dflash.confidence.weight",
-                "dspark.confidence.weight",
-                &format!("{arch}.confidence.weight"),
-            ])?
+        let raw_conf_vec = draft_gguf.load_first_optional_f32_vec(&[
+            "confidence_head.weight",
+            "confidence.weight",
+            "model.confidence_head.weight",
+            "model.confidence_head.proj.weight",
+            "conf_proj.weight",
+            "conf_proj",
+            "dflash.confidence.weight",
+            "dspark.confidence.weight",
+            &format!("{arch}.confidence.weight"),
+        ])?;
+        let confidence_weight: Option<Arc<[f32]>> = raw_conf_vec
+            .as_ref()
             .map(|data| {
                 if data.len() >= config.hidden_size {
-                    // PyTorch trains the confidence head over [draft_features; prev_w1] (size hidden_size + markov_rank).
-                    // To keep inference zero-copy and lock-free in the speculative hot path, we slice the primary
-                    // `hidden_size` features which carry the main draft representation.
                     Ok(Arc::from(&data[..config.hidden_size]))
                 } else {
                     bail!(
@@ -710,6 +851,264 @@ impl DSparkDraftModel {
             })
             .transpose()?;
 
+        let dflash = if let Some(raw_ids) = raw_target_layers {
+            ensure!(
+                !raw_ids.is_empty(),
+                "dflash.target_layers must not be empty"
+            );
+            let mut target_layers = Vec::with_capacity(raw_ids.len());
+            for &id in &raw_ids {
+                ensure!(
+                    id >= 0,
+                    "dflash.target_layers contains negative layer index {id}"
+                );
+                target_layers.push(id as usize);
+            }
+            let n_extract = target_layers.len();
+            let hs = config.hidden_size;
+            let n_embd_inp = n_extract
+                .checked_mul(hs)
+                .context("dflash target feature width overflow")?;
+
+            let fc =
+                transformer::resolve_first_weight(&draft_gguf, &["fc.weight", "dflash.fc.weight"])?
+                    .with_repack(&draft_gguf);
+            ensure!(
+                fc.k == n_embd_inp && fc.m == hs,
+                "dflash fc.weight shape mismatch: expected [{n_embd_inp}, {hs}], got [{}, {}]",
+                fc.k,
+                fc.m
+            );
+
+            let fc_norm = draft_gguf
+                .load_first_optional_f32_vec(&["fc_norm.weight", "dflash.fc_norm.weight"])?
+                .map(|v| {
+                    ensure!(
+                        v.len() == n_embd_inp,
+                        "dflash fc_norm.weight length ({}) != {}",
+                        v.len(),
+                        n_embd_inp
+                    );
+                    Ok::<Arc<[f32]>, anyhow::Error>(Arc::from(v))
+                })
+                .transpose()?;
+
+            let enc_output_norm = draft_gguf
+                .load_first_f32_vec(&["enc.output_norm.weight", "dflash.enc.output_norm.weight"])?;
+            ensure!(
+                enc_output_norm.len() == hs,
+                "dflash enc.output_norm.weight length ({}) != hidden_size ({hs})",
+                enc_output_norm.len()
+            );
+
+            let conv_kernel_size =
+                draft_gguf.get_u32("dflash.conv_kernel_size").unwrap_or(0) as usize;
+            let conv_group_size =
+                draft_gguf.get_u32("dflash.conv_group_size").unwrap_or(0) as usize;
+            // Any conv signal at all turns the conv path on, so partial
+            // metadata (e.g. kernel size without group size) hits the
+            // `ensure!` below instead of silently drafting without conv.
+            let has_conv = conv_kernel_size > 0
+                || conv_group_size > 0
+                || draft_gguf.tensors.contains_key("blk.0.attn_conv_base");
+            if has_conv {
+                ensure!(
+                    conv_kernel_size > 0 && conv_group_size > 0,
+                    "dflash conv weights require positive dflash.conv_kernel_size and dflash.conv_group_size"
+                );
+                ensure!(
+                    hs.is_multiple_of(conv_group_size),
+                    "dflash hidden_size ({hs}) must be divisible by conv_group_size ({conv_group_size})"
+                );
+            }
+
+            let mut layer_extras = Vec::with_capacity(config.num_layers);
+            for l in 0..config.num_layers {
+                let attn_q_norm = draft_gguf
+                    .load_first_optional_f32_vec(&[
+                        format!("blk.{l}.attn_q_norm.weight"),
+                        format!("layers.{l}.attn_q_norm.weight"),
+                    ])?
+                    .map(|v| {
+                        ensure!(
+                            v.len() == config.head_dim,
+                            "layer {l} attn_q_norm length ({}) != head_dim ({})",
+                            v.len(),
+                            config.head_dim
+                        );
+                        Ok::<Arc<[f32]>, anyhow::Error>(Arc::from(v))
+                    })
+                    .transpose()?;
+                let attn_k_norm = draft_gguf
+                    .load_first_optional_f32_vec(&[
+                        format!("blk.{l}.attn_k_norm.weight"),
+                        format!("layers.{l}.attn_k_norm.weight"),
+                    ])?
+                    .map(|v| {
+                        ensure!(
+                            v.len() == config.head_dim,
+                            "layer {l} attn_k_norm length ({}) != head_dim ({})",
+                            v.len(),
+                            config.head_dim
+                        );
+                        Ok::<Arc<[f32]>, anyhow::Error>(Arc::from(v))
+                    })
+                    .transpose()?;
+                let conv = if has_conv {
+                    let n_groups = hs / conv_group_size;
+                    let projected = 2 * conv_kernel_size * n_groups;
+                    let expected_base = hs * conv_kernel_size * 2;
+                    let attn_base = draft_gguf.load_f32_vec(&format!("blk.{l}.attn_conv_base"))?;
+                    ensure!(
+                        attn_base.len() == expected_base,
+                        "layer {l} attn_conv_base length ({}) != {expected_base}",
+                        attn_base.len()
+                    );
+                    let attn_proj = transformer::resolve_weight(
+                        &draft_gguf,
+                        &format!("blk.{l}.attn_conv_proj.weight"),
+                    )?
+                    .with_repack(&draft_gguf);
+                    ensure!(
+                        attn_proj.k == hs && attn_proj.m == projected,
+                        "layer {l} attn_conv_proj shape mismatch: expected [{hs}, {projected}], got [{}, {}]",
+                        attn_proj.k,
+                        attn_proj.m
+                    );
+                    let ffn_base = draft_gguf.load_f32_vec(&format!("blk.{l}.ffn_conv_base"))?;
+                    ensure!(
+                        ffn_base.len() == expected_base,
+                        "layer {l} ffn_conv_base length ({}) != {expected_base}",
+                        ffn_base.len()
+                    );
+                    let ffn_proj = transformer::resolve_weight(
+                        &draft_gguf,
+                        &format!("blk.{l}.ffn_conv_proj.weight"),
+                    )?
+                    .with_repack(&draft_gguf);
+                    ensure!(
+                        ffn_proj.k == hs && ffn_proj.m == projected,
+                        "layer {l} ffn_conv_proj shape mismatch: expected [{hs}, {projected}], got [{}, {}]",
+                        ffn_proj.k,
+                        ffn_proj.m
+                    );
+                    Some(DFlashConvWeights {
+                        attn_base: Arc::from(attn_base),
+                        attn_proj,
+                        ffn_base: Arc::from(ffn_base),
+                        ffn_proj,
+                    })
+                } else {
+                    None
+                };
+                layer_extras.push(DFlashLayerExtras {
+                    attn_q_norm,
+                    attn_k_norm,
+                    conv,
+                });
+            }
+
+            let selector = if draft_gguf.tensors.contains_key("selector_hidden.weight") {
+                let rank = draft_gguf.get_u32("dflash.selector_rank").unwrap_or(0) as usize;
+                let top_k = draft_gguf.get_u32("dflash.selector_top_k").unwrap_or(0) as usize;
+                ensure!(
+                    rank > 0 && top_k > 0,
+                    "dflash selector requires positive dflash.selector_rank and dflash.selector_top_k"
+                );
+                let hidden = transformer::resolve_weight(&draft_gguf, "selector_hidden.weight")?
+                    .with_repack(&draft_gguf);
+                ensure!(
+                    hidden.k == hs && hidden.m == rank,
+                    "selector_hidden.weight shape mismatch: expected [{hs}, {rank}], got [{}, {}]",
+                    hidden.k,
+                    hidden.m
+                );
+                let prev = transformer::resolve_weight(&draft_gguf, "selector_predecessor.weight")?;
+                ensure!(
+                    prev.k == rank && prev.m == config.vocab_size,
+                    "selector_predecessor.weight shape mismatch: expected [{rank}, {}], got [{}, {}]",
+                    config.vocab_size,
+                    prev.k,
+                    prev.m
+                );
+                let next = transformer::resolve_weight(&draft_gguf, "selector_successor.weight")?;
+                ensure!(
+                    next.k == rank && next.m == config.vocab_size,
+                    "selector_successor.weight shape mismatch: expected [{rank}, {}], got [{}, {}]",
+                    config.vocab_size,
+                    next.k,
+                    next.m
+                );
+                Some(DFlashSelectorWeights {
+                    hidden,
+                    prev,
+                    next,
+                    rank,
+                    top_k,
+                })
+            } else {
+                None
+            };
+
+            let markov_w2_bias = draft_gguf
+                .load_first_optional_f32_vec(&["markov_w2.bias", "dflash.markov_w2.bias"])?
+                .map(|v| {
+                    ensure!(
+                        v.len() == config.vocab_size,
+                        "markov_w2.bias length ({}) != vocab_size ({})",
+                        v.len(),
+                        config.vocab_size
+                    );
+                    Ok::<Arc<[f32]>, anyhow::Error>(Arc::from(v))
+                })
+                .transpose()?;
+
+            let conf_proj_weight = raw_conf_vec.map(Arc::from);
+            let conf_proj_bias = draft_gguf
+                .load_first_optional_f32_vec(&["conf_proj.bias", "dflash.conf_proj.bias"])?
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0.0);
+            let mask_token_id = draft_gguf
+                .get_u32("tokenizer.ggml.mask_token_id")
+                .unwrap_or_else(|| {
+                    tracing::warn!(
+                        target: "cera::dspark",
+                        "dflash GGUF has no tokenizer.ggml.mask_token_id; drafting with mask token 0"
+                    );
+                    0
+                });
+            let sample_from_anchor = draft_gguf
+                .get_bool("dflash.sample_from_anchor")
+                .unwrap_or(markov_a.is_some() && selector.is_none());
+            // Host tests keep the default, whatever the shell sets (the
+            // `HexagonDevice::new` env-seam convention).
+            let p_min_raw = if cfg!(test) {
+                None
+            } else {
+                std::env::var("CERA_DSPARK_PMIN").ok()
+            };
+            let p_min = parse_dspark_pmin(p_min_raw.as_deref());
+
+            Some(Arc::new(DFlashModelExtras {
+                target_layers,
+                fc,
+                fc_norm,
+                enc_output_norm: Arc::from(enc_output_norm),
+                layer_extras: Arc::from(layer_extras),
+                mask_token_id,
+                sample_from_anchor,
+                conv_kernel_size,
+                conv_group_size,
+                selector,
+                markov_w2_bias,
+                conf_proj_weight,
+                conf_proj_bias,
+                p_min,
+            }))
+        } else {
+            None
+        };
+
         Ok(Self {
             gguf: draft_gguf,
             base_gguf,
@@ -718,9 +1117,11 @@ impl DSparkDraftModel {
             output_norm_weight: Arc::from(output_norm_weight),
             base_embd_ref,
             base_output_ref,
+            base_head_repacked: Arc::new(std::sync::OnceLock::new()),
             markov_a,
             markov_b,
             confidence_weight,
+            dflash,
         })
     }
 
@@ -823,6 +1224,870 @@ impl DSparkDraftModel {
         cpu::rmsnorm(hidden, &self.output_norm_weight, self.config.rms_norm_eps);
         state.seq_len = pos + 1;
     }
+
+    pub(crate) fn dflash_max_draft(&self) -> usize {
+        let Some(df) = self.dflash.as_deref() else {
+            return self.config.block_size;
+        };
+        if df.selector.is_none() && self.markov_a.is_some() && df.sample_from_anchor {
+            self.config.block_size
+        } else {
+            self.config.block_size.saturating_sub(1)
+        }
+    }
+
+    pub(crate) fn dflash_head_ref(&self) -> &WeightRef {
+        let base = self.base_output_ref.as_ref().unwrap_or(&self.base_embd_ref);
+        #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas)))]
+        {
+            if base.repacked.is_some() {
+                return base;
+            }
+            self.base_head_repacked.get_or_init(|| {
+                WeightRef::new(base.start, base.size, base.dtype, base.m, base.k)
+                    .with_repack_if(&self.base_gguf, true)
+            })
+        }
+        #[cfg(not(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(has_blas))))]
+        {
+            base
+        }
+    }
+}
+
+/// Batched row-major linear projection `out[n, m] = x[n, k] @ w^T` reusing Q8_0 scratch.
+#[allow(unused_variables)]
+/// Parse `CERA_DSPARK_PMIN`: a finite, non-negative probability floor, or
+/// `0.0` (disabled) when unset. Invalid values warn once per call site
+/// decision — silently treating a typo as "disabled" would change draft
+/// acceptance with no trace of why.
+fn parse_dspark_pmin(raw: Option<&str>) -> f32 {
+    let Some(raw) = raw else {
+        return 0.0;
+    };
+    match raw.trim().parse::<f32>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => v,
+        _ => {
+            tracing::warn!(
+                target: "cera::dspark",
+                value = raw,
+                "ignoring invalid CERA_DSPARK_PMIN (want a finite, non-negative float)"
+            );
+            0.0
+        }
+    }
+}
+
+// The Q8 scratch vectors are only touched by the native no-BLAS block below,
+// which resizes them (hence `&mut Vec`, not slices); on every other target the
+// parameters are inert.
+#[cfg_attr(
+    not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas))),
+    allow(unused_variables, clippy::ptr_arg)
+)]
+fn project_rows_scratch(
+    gguf: &GgufFile,
+    wref: &WeightRef,
+    x: &[f32],
+    out: &mut [f32],
+    n: usize,
+    q8_scales: &mut Vec<f32>,
+    q8_quants: &mut Vec<i8>,
+) {
+    let k = wref.k;
+    let m = wref.m;
+    if n == 0 || m == 0 || k == 0 {
+        return;
+    }
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
+    {
+        if n > 1 && k.is_multiple_of(32) {
+            if matches!(
+                wref.dtype,
+                crate::tensor::DType::Q4_0
+                    | crate::tensor::DType::Q8_0
+                    | crate::tensor::DType::Q4KM
+                    | crate::tensor::DType::Q5KM
+                    | crate::tensor::DType::Q6K
+            ) {
+                let nb = k / 32;
+                let need_s = n * nb;
+                let need_q = n * k;
+                if q8_scales.len() < need_s {
+                    q8_scales.resize(need_s, 0.0);
+                }
+                if q8_quants.len() < need_q {
+                    q8_quants.resize(need_q, 0);
+                }
+                transformer::quantize_rows(
+                    x,
+                    k,
+                    n,
+                    &mut q8_scales[..need_s],
+                    &mut q8_quants[..need_q],
+                );
+                if transformer::gemm_preq_rowmajor(
+                    gguf,
+                    wref,
+                    &q8_scales[..need_s],
+                    &q8_quants[..need_q],
+                    out,
+                    n,
+                    m,
+                    k,
+                ) {
+                    return;
+                }
+            }
+            if transformer::gemm_f32_act_rowmajor(gguf, wref, x, out, n, m, k) {
+                return;
+            }
+        }
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if n == 1 && k.is_multiple_of(32) {
+        let nb = k / 32;
+        if q8_scales.len() < nb {
+            q8_scales.resize(nb, 0.0);
+        }
+        if q8_quants.len() < k {
+            q8_quants.resize(k, 0);
+        }
+        cpu::quantize_f32_to_q8_0_into(&x[..k], &mut q8_scales[..nb], &mut q8_quants[..k]);
+        transformer::gemv_preq(
+            gguf,
+            wref,
+            &x[..k],
+            &q8_scales[..nb],
+            &q8_quants[..k],
+            &mut out[..m],
+        );
+        return;
+    }
+    for i in 0..n {
+        gemv(
+            gguf,
+            wref,
+            &x[i * k..(i + 1) * k],
+            &mut out[i * m..(i + 1) * m],
+        );
+    }
+}
+
+/// Batched row-major linear projection `out[n, m] = x[n, k] @ w^T`.
+fn project_rows(gguf: &GgufFile, wref: &WeightRef, x: &[f32], out: &mut [f32], n: usize) {
+    let mut q8_scales = Vec::new();
+    let mut q8_quants = Vec::new();
+    project_rows_scratch(gguf, wref, x, out, n, &mut q8_scales, &mut q8_quants);
+}
+
+fn apply_dflash_rope(
+    head: &mut [f32],
+    pos: usize,
+    head_dim: usize,
+    rope_theta: f32,
+    rope_type: cpu::RopeType,
+) {
+    match rope_type {
+        cpu::RopeType::Neox => cpu::apply_rope_to_head(head, pos, head_dim, rope_theta),
+        cpu::RopeType::Norm => cpu::apply_rope_norm_to_head(head, pos, head_dim, rope_theta, None),
+    }
+}
+
+/// Dynamic grouped depthwise convolution matching `llama.cpp`'s `build_dflash2_conv`.
+///
+/// Layout:
+/// - `inp`, `out`: `[n_tokens, hs]`
+/// - `dynamic`: `[n_tokens, 2, kernel_size, n_groups]`
+/// - `base`: `[2, kernel_size, hs]`
+#[allow(clippy::too_many_arguments)]
+fn apply_dflash2_conv(
+    inp: &[f32],
+    dynamic: &[f32],
+    base: &[f32],
+    n_tokens: usize,
+    hs: usize,
+    kernel_size: usize,
+    group_size: usize,
+    side: usize,
+    out: &mut [f32],
+) {
+    let n_groups = hs / group_size;
+    let side_stride = kernel_size * n_groups;
+    let dyn_tok_stride = 2 * side_stride;
+    let base_side_off = side * kernel_size * hs;
+    for t in 0..n_tokens {
+        let out_row = &mut out[t * hs..(t + 1) * hs];
+        out_row.fill(0.0);
+        let n_taps = kernel_size.min(t + 1);
+        for tap in 0..n_taps {
+            let src_row = &inp[(t - tap) * hs..(t - tap + 1) * hs];
+            let dyn_row = &dynamic[t * dyn_tok_stride + side * side_stride + tap * n_groups..];
+            let base_row = &base[base_side_off + tap * hs..];
+            for (g, &d_val) in dyn_row.iter().enumerate().take(n_groups) {
+                let c_start = g * group_size;
+                for c in c_start..c_start + group_size {
+                    out_row[c] += (d_val + base_row[c]) * src_row[c];
+                }
+            }
+        }
+    }
+}
+
+impl DSparkSessionDrafter {
+    fn ingest_dflash_features(&mut self, features: &[f32], start_pos: usize, n_tokens: usize) {
+        if n_tokens == 0 {
+            return;
+        }
+        let Some(df) = self.model.dflash.as_deref() else {
+            return;
+        };
+        let Some(kv) = self.dflash_kv.as_mut() else {
+            return;
+        };
+        let hs = self.model.config.hidden_size;
+        let n_extract = df.target_layers.len();
+        let n_embd_inp = n_extract * hs;
+        let expected = n_tokens.saturating_mul(n_embd_inp);
+        if features.len() < expected {
+            tracing::warn!(
+                target: "cera::dflash",
+                got = features.len(),
+                expected,
+                "ignoring truncated DFlash target feature batch"
+            );
+            return;
+        }
+        if start_pos < kv.seq_len {
+            kv.truncate(start_pos);
+        } else if start_pos > kv.seq_len {
+            tracing::warn!(
+                target: "cera::dflash",
+                start_pos,
+                kv_seq_len = kv.seq_len,
+                "ignoring misaligned DFlash target feature batch"
+            );
+            return;
+        }
+
+        let eps = self.model.config.rms_norm_eps;
+        let fc_buf: Vec<f32>;
+        let fc_in: &[f32] = if let Some(fc_norm) = df.fc_norm.as_deref() {
+            let mut buf = features[..expected].to_vec();
+            for t in 0..n_tokens {
+                for e in 0..n_extract {
+                    let off = t * n_embd_inp + e * hs;
+                    cpu::rmsnorm(&mut buf[off..off + hs], &fc_norm[e * hs..(e + 1) * hs], eps);
+                }
+            }
+            fc_buf = buf;
+            &fc_buf
+        } else {
+            &features[..expected]
+        };
+
+        let mut inp_g = vec![0.0f32; n_tokens * hs];
+        project_rows(&self.model.gguf, &df.fc, fc_in, &mut inp_g, n_tokens);
+        for t in 0..n_tokens {
+            cpu::rmsnorm(&mut inp_g[t * hs..(t + 1) * hs], &df.enc_output_norm, eps);
+        }
+
+        let n_kv = self.model.config.num_kv_heads;
+        let hd = self.model.config.head_dim;
+        let kv_dim = n_kv * hd;
+        let rope_theta = self.model.config.rope_theta;
+        let rope_type = self.model.config.rope_type;
+
+        let mut k_buf = vec![0.0f32; n_tokens * kv_dim];
+        let mut v_buf = vec![0.0f32; n_tokens * kv_dim];
+        for (l, layer) in self.model.layers.iter().enumerate() {
+            project_rows(
+                &self.model.gguf,
+                &layer.attn_k,
+                &inp_g,
+                &mut k_buf,
+                n_tokens,
+            );
+            project_rows(
+                &self.model.gguf,
+                &layer.attn_v,
+                &inp_g,
+                &mut v_buf,
+                n_tokens,
+            );
+            let k_norm = df
+                .layer_extras
+                .get(l)
+                .and_then(|le| le.attn_k_norm.as_deref());
+            for t in 0..n_tokens {
+                let pos = start_pos + t;
+                let row = &mut k_buf[t * kv_dim..(t + 1) * kv_dim];
+                for h in 0..n_kv {
+                    let head = &mut row[h * hd..(h + 1) * hd];
+                    if let Some(kn) = k_norm {
+                        cpu::rmsnorm(head, kn, eps);
+                    }
+                    apply_dflash_rope(head, pos, hd, rope_theta, rope_type);
+                }
+            }
+            kv.layers[l].k.extend_from_slice(&k_buf);
+            kv.layers[l].v.extend_from_slice(&v_buf);
+        }
+        kv.seq_len = start_pos + n_tokens;
+    }
+
+    fn draft_dflash_block(&mut self, tokens: &[u32], max_k: usize) -> Vec<u32> {
+        let Some(df) = self.model.dflash.as_deref() else {
+            return Vec::new();
+        };
+        let Some(kv) = self.dflash_kv.as_ref() else {
+            return Vec::new();
+        };
+        if tokens.is_empty() || max_k == 0 {
+            return Vec::new();
+        }
+        let n_draft_max = self.model.dflash_max_draft();
+        let n_draft = max_k.min(n_draft_max);
+        if n_draft == 0 {
+            return Vec::new();
+        }
+        let i_draft_beg =
+            if df.selector.is_none() && self.model.markov_a.is_some() && df.sample_from_anchor {
+                0
+            } else {
+                1
+            };
+        let n_block = n_draft + i_draft_beg;
+        let pos0 = kv.seq_len;
+        if pos0 + 1 != tokens.len() {
+            tracing::debug!(
+                target: "cera::dflash",
+                kv_seq_len = pos0,
+                tokens_len = tokens.len(),
+                "skipping DFlash draft due to target KV mismatch"
+            );
+            return Vec::new();
+        }
+
+        let cfg = &self.model.config;
+        let hs = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        let nh = cfg.num_heads;
+        let n_kv = cfg.num_kv_heads;
+        let hd = cfg.head_dim;
+        let q_dim = nh * hd;
+        let kv_dim = n_kv * hd;
+        let gqa = nh / n_kv;
+        let eps = cfg.rms_norm_eps;
+        let rope_theta = cfg.rope_theta;
+        let rope_type = cfg.rope_type;
+        let vocab = cfg.vocab_size;
+
+        let anchor = tokens[tokens.len() - 1];
+        let sc = self
+            .dflash_scratch
+            .get_or_insert_with(DFlashScratch::default);
+        let ensure_len = |v: &mut Vec<f32>, need: usize| {
+            if v.len() < need {
+                v.resize(need, 0.0);
+            }
+        };
+        ensure_len(&mut sc.hidden, n_block * hs);
+        ensure_len(&mut sc.normed, n_block * hs);
+        ensure_len(&mut sc.conv_out, n_block * hs);
+        ensure_len(&mut sc.q_buf, n_block * q_dim);
+        ensure_len(&mut sc.k_blk, n_block * kv_dim);
+        ensure_len(&mut sc.v_blk, n_block * kv_dim);
+        ensure_len(&mut sc.ctx_buf, n_block * q_dim);
+        ensure_len(&mut sc.attn_out, n_block * hs);
+        ensure_len(&mut sc.gate_buf, n_block * inter);
+        ensure_len(&mut sc.up_buf, n_block * inter);
+        ensure_len(&mut sc.ffn_out, n_block * hs);
+        let total_kv = pos0 + n_block;
+        ensure_len(&mut sc.scores, total_kv);
+
+        let hidden = &mut sc.hidden[..n_block * hs];
+        for t in 0..n_block {
+            let tok = if t == 0 { anchor } else { df.mask_token_id } as usize;
+            let row = &mut hidden[t * hs..(t + 1) * hs];
+            if tok < self.model.base_embd_ref.m {
+                transformer::dequantize_row_into(
+                    &self.model.base_gguf,
+                    &self.model.base_embd_ref,
+                    tok,
+                    row,
+                );
+            } else {
+                row.fill(0.0);
+            }
+        }
+
+        let normed = &mut sc.normed[..n_block * hs];
+        let conv_out = &mut sc.conv_out[..n_block * hs];
+        let q_buf = &mut sc.q_buf[..n_block * q_dim];
+        let k_blk = &mut sc.k_blk[..n_block * kv_dim];
+        let v_blk = &mut sc.v_blk[..n_block * kv_dim];
+        let ctx_buf = &mut sc.ctx_buf[..n_block * q_dim];
+        let attn_out = &mut sc.attn_out[..n_block * hs];
+        let gate_buf = &mut sc.gate_buf[..n_block * inter];
+        let up_buf = &mut sc.up_buf[..n_block * inter];
+        let ffn_out = &mut sc.ffn_out[..n_block * hs];
+        let scores = &mut sc.scores[..total_kv];
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        for (l, layer) in self.model.layers.iter().enumerate() {
+            let extras = df.layer_extras.get(l);
+            for t in 0..n_block {
+                cpu::rmsnorm_into(
+                    &hidden[t * hs..(t + 1) * hs],
+                    &mut normed[t * hs..(t + 1) * hs],
+                    &layer.attn_norm,
+                    eps,
+                );
+            }
+            let attn_dyn_len = if let Some(conv) = extras.and_then(|e| e.conv.as_ref()) {
+                let need = n_block * conv.attn_proj.m;
+                ensure_len(&mut sc.dyn_buf, need);
+                project_rows_scratch(
+                    &self.model.gguf,
+                    &conv.attn_proj,
+                    normed,
+                    &mut sc.dyn_buf[..need],
+                    n_block,
+                    &mut sc.q8_scales,
+                    &mut sc.q8_quants,
+                );
+                apply_dflash2_conv(
+                    normed,
+                    &sc.dyn_buf[..need],
+                    &conv.attn_base,
+                    n_block,
+                    hs,
+                    df.conv_kernel_size,
+                    df.conv_group_size,
+                    0,
+                    conv_out,
+                );
+                normed.copy_from_slice(conv_out);
+                Some(need)
+            } else {
+                None
+            };
+
+            project_rows_scratch(
+                &self.model.gguf,
+                &layer.attn_q,
+                normed,
+                q_buf,
+                n_block,
+                &mut sc.q8_scales,
+                &mut sc.q8_quants,
+            );
+            project_rows_scratch(
+                &self.model.gguf,
+                &layer.attn_k,
+                normed,
+                k_blk,
+                n_block,
+                &mut sc.q8_scales,
+                &mut sc.q8_quants,
+            );
+            project_rows_scratch(
+                &self.model.gguf,
+                &layer.attn_v,
+                normed,
+                v_blk,
+                n_block,
+                &mut sc.q8_scales,
+                &mut sc.q8_quants,
+            );
+
+            let q_norm = extras.and_then(|e| e.attn_q_norm.as_deref());
+            let k_norm = extras.and_then(|e| e.attn_k_norm.as_deref());
+            for t in 0..n_block {
+                let pos = pos0 + t;
+                let q_row = &mut q_buf[t * q_dim..(t + 1) * q_dim];
+                for h in 0..nh {
+                    let qh = &mut q_row[h * hd..(h + 1) * hd];
+                    if let Some(qn) = q_norm {
+                        cpu::rmsnorm(qh, qn, eps);
+                    }
+                    apply_dflash_rope(qh, pos, hd, rope_theta, rope_type);
+                }
+                let k_row = &mut k_blk[t * kv_dim..(t + 1) * kv_dim];
+                for h in 0..n_kv {
+                    let kh = &mut k_row[h * hd..(h + 1) * hd];
+                    if let Some(kn) = k_norm {
+                        cpu::rmsnorm(kh, kn, eps);
+                    }
+                    apply_dflash_rope(kh, pos, hd, rope_theta, rope_type);
+                }
+            }
+
+            // Non-causal GQA attention over cached target KV plus the ephemeral draft block.
+            let cache_k = &kv.layers[l].k;
+            let cache_v = &kv.layers[l].v;
+            for t in 0..n_block {
+                let q_row = &q_buf[t * q_dim..(t + 1) * q_dim];
+                let out_row = &mut ctx_buf[t * q_dim..(t + 1) * q_dim];
+                for h in 0..nh {
+                    let kvh = h / gqa;
+                    let qh = &q_row[h * hd..(h + 1) * hd];
+                    let mut max_s = f32::NEG_INFINITY;
+                    for s in 0..pos0 {
+                        let ks = &cache_k[s * kv_dim + kvh * hd..s * kv_dim + (kvh + 1) * hd];
+                        let sc_val = cpu::dot_f32(qh, ks) * scale;
+                        scores[s] = sc_val;
+                        if sc_val > max_s {
+                            max_s = sc_val;
+                        }
+                    }
+                    for b in 0..n_block {
+                        let kb = &k_blk[b * kv_dim + kvh * hd..b * kv_dim + (kvh + 1) * hd];
+                        let sc_val = cpu::dot_f32(qh, kb) * scale;
+                        scores[pos0 + b] = sc_val;
+                        if sc_val > max_s {
+                            max_s = sc_val;
+                        }
+                    }
+                    let mut sum = 0.0f32;
+                    for s in &mut scores[..total_kv] {
+                        let e = (*s - max_s).exp();
+                        *s = e;
+                        sum += e;
+                    }
+                    let inv_sum = if sum > 0.0 && sum.is_finite() {
+                        1.0 / sum
+                    } else {
+                        0.0
+                    };
+                    let oh = &mut out_row[h * hd..(h + 1) * hd];
+                    oh.fill(0.0);
+                    for s in 0..pos0 {
+                        let w = scores[s] * inv_sum;
+                        let vs = &cache_v[s * kv_dim + kvh * hd..s * kv_dim + (kvh + 1) * hd];
+                        for d in 0..hd {
+                            oh[d] += w * vs[d];
+                        }
+                    }
+                    for b in 0..n_block {
+                        let w = scores[pos0 + b] * inv_sum;
+                        let vb = &v_blk[b * kv_dim + kvh * hd..b * kv_dim + (kvh + 1) * hd];
+                        for d in 0..hd {
+                            oh[d] += w * vb[d];
+                        }
+                    }
+                }
+            }
+
+            project_rows_scratch(
+                &self.model.gguf,
+                &layer.attn_output,
+                ctx_buf,
+                attn_out,
+                n_block,
+                &mut sc.q8_scales,
+                &mut sc.q8_quants,
+            );
+            if let (Some(conv), Some(dyn_len)) =
+                (extras.and_then(|e| e.conv.as_ref()), attn_dyn_len)
+            {
+                apply_dflash2_conv(
+                    attn_out,
+                    &sc.dyn_buf[..dyn_len],
+                    &conv.attn_base,
+                    n_block,
+                    hs,
+                    df.conv_kernel_size,
+                    df.conv_group_size,
+                    1,
+                    conv_out,
+                );
+                attn_out.copy_from_slice(conv_out);
+            }
+            cpu::add_inplace(hidden, attn_out);
+
+            for t in 0..n_block {
+                cpu::rmsnorm_into(
+                    &hidden[t * hs..(t + 1) * hs],
+                    &mut normed[t * hs..(t + 1) * hs],
+                    &layer.ffn_norm,
+                    eps,
+                );
+            }
+            let ffn_dyn_len = if let Some(conv) = extras.and_then(|e| e.conv.as_ref()) {
+                let need = n_block * conv.ffn_proj.m;
+                ensure_len(&mut sc.dyn_buf, need);
+                project_rows_scratch(
+                    &self.model.gguf,
+                    &conv.ffn_proj,
+                    normed,
+                    &mut sc.dyn_buf[..need],
+                    n_block,
+                    &mut sc.q8_scales,
+                    &mut sc.q8_quants,
+                );
+                apply_dflash2_conv(
+                    normed,
+                    &sc.dyn_buf[..need],
+                    &conv.ffn_base,
+                    n_block,
+                    hs,
+                    df.conv_kernel_size,
+                    df.conv_group_size,
+                    0,
+                    conv_out,
+                );
+                normed.copy_from_slice(conv_out);
+                Some(need)
+            } else {
+                None
+            };
+
+            project_rows_scratch(
+                &self.model.gguf,
+                &layer.ffn_gate,
+                normed,
+                gate_buf,
+                n_block,
+                &mut sc.q8_scales,
+                &mut sc.q8_quants,
+            );
+            project_rows_scratch(
+                &self.model.gguf,
+                &layer.ffn_up,
+                normed,
+                up_buf,
+                n_block,
+                &mut sc.q8_scales,
+                &mut sc.q8_quants,
+            );
+            cpu::silu_mul_inplace(gate_buf, up_buf);
+            project_rows_scratch(
+                &self.model.gguf,
+                &layer.ffn_down,
+                gate_buf,
+                ffn_out,
+                n_block,
+                &mut sc.q8_scales,
+                &mut sc.q8_quants,
+            );
+            if let (Some(conv), Some(dyn_len)) = (extras.and_then(|e| e.conv.as_ref()), ffn_dyn_len)
+            {
+                apply_dflash2_conv(
+                    ffn_out,
+                    &sc.dyn_buf[..dyn_len],
+                    &conv.ffn_base,
+                    n_block,
+                    hs,
+                    df.conv_kernel_size,
+                    df.conv_group_size,
+                    1,
+                    conv_out,
+                );
+                ffn_out.copy_from_slice(conv_out);
+            }
+            cpu::add_inplace(hidden, ffn_out);
+        }
+
+        for t in 0..n_block {
+            cpu::rmsnorm(
+                &mut hidden[t * hs..(t + 1) * hs],
+                &self.model.output_norm_weight,
+                eps,
+            );
+        }
+
+        // Short-circuit the 128k LM head GEMM when DSpark confidence at the first draft
+        // slot is already below `p_min`.
+        if df.selector.is_none()
+            && df.p_min > 0.0
+            && let (Some(ma), Some(cw)) = (&self.model.markov_a, df.conf_proj_weight.as_deref())
+        {
+            ensure_len(&mut sc.w1_prev, ma.k);
+            let w1_prev = &mut sc.w1_prev[..ma.k];
+            if (anchor as usize) < ma.m {
+                transformer::dequantize_row_into(&self.model.gguf, ma, anchor as usize, w1_prev);
+            } else {
+                w1_prev.fill(0.0);
+            }
+            let res_embd = &hidden[i_draft_beg * hs..(i_draft_beg + 1) * hs];
+            let mut dot = cpu::dot_f32(&cw[..hs], res_embd) + df.conf_proj_bias;
+            if cw.len() >= hs + ma.k {
+                dot += cpu::dot_f32(&cw[hs..hs + ma.k], w1_prev);
+            }
+            let prob = if dot.is_finite() {
+                1.0 / (1.0 + (-dot).clamp(-80.0, 80.0).exp())
+            } else {
+                0.0
+            };
+            if !prob.is_finite() || prob < df.p_min {
+                return Vec::new();
+            }
+        }
+
+        let head_ref = self.model.dflash_head_ref();
+        let n_logit_rows = n_block - i_draft_beg;
+        ensure_len(&mut sc.base_logits, n_logit_rows * vocab);
+        let base_logits = &mut sc.base_logits[..n_logit_rows * vocab];
+        project_rows_scratch(
+            &self.model.base_gguf,
+            head_ref,
+            &hidden[i_draft_beg * hs..],
+            base_logits,
+            n_logit_rows,
+            &mut sc.q8_scales,
+            &mut sc.q8_quants,
+        );
+
+        let mut drafted = Vec::with_capacity(n_logit_rows);
+        if let Some(sel) = df.selector.as_ref() {
+            let mut prev_tok = anchor;
+            let top_k = sel.top_k.min(vocab);
+            let mut cand_ids = vec![0u32; top_k];
+            let mut cand_unary = vec![0.0f32; top_k];
+            let mut gate = vec![0.0f32; sel.rank];
+            let mut pred = vec![0.0f32; sel.rank];
+            let mut cond = vec![0.0f32; sel.rank];
+            let mut succ = vec![0.0f32; sel.rank];
+            let mut cand_scores = vec![0.0f32; top_k];
+
+            for i in i_draft_beg..n_block {
+                let row_logits =
+                    &base_logits[(i - i_draft_beg) * vocab..(i - i_draft_beg + 1) * vocab];
+                let mut filled = 0usize;
+                for (tok_idx, &val) in row_logits.iter().enumerate() {
+                    if filled < top_k {
+                        let mut p = filled;
+                        while p > 0 && val > cand_unary[p - 1] {
+                            cand_unary[p] = cand_unary[p - 1];
+                            cand_ids[p] = cand_ids[p - 1];
+                            p -= 1;
+                        }
+                        cand_unary[p] = val;
+                        cand_ids[p] = tok_idx as u32;
+                        filled += 1;
+                    } else if val > cand_unary[top_k - 1] {
+                        let mut p = top_k - 1;
+                        while p > 0 && val > cand_unary[p - 1] {
+                            cand_unary[p] = cand_unary[p - 1];
+                            cand_ids[p] = cand_ids[p - 1];
+                            p -= 1;
+                        }
+                        cand_unary[p] = val;
+                        cand_ids[p] = tok_idx as u32;
+                    }
+                }
+                let res_embd = &hidden[i * hs..(i + 1) * hs];
+                gemv(&self.model.gguf, &sel.hidden, res_embd, &mut gate);
+                if (prev_tok as usize) < sel.prev.m {
+                    transformer::dequantize_row_into(
+                        &self.model.gguf,
+                        &sel.prev,
+                        prev_tok as usize,
+                        &mut pred,
+                    );
+                } else {
+                    pred.fill(0.0);
+                }
+                for d in 0..sel.rank {
+                    cond[d] = pred[d] * gate[d];
+                }
+                let mut best_c = 0usize;
+                let mut best_s = f32::NEG_INFINITY;
+                for c in 0..filled {
+                    let cid = cand_ids[c] as usize;
+                    if cid < sel.next.m {
+                        transformer::dequantize_row_into(
+                            &self.model.gguf,
+                            &sel.next,
+                            cid,
+                            &mut succ,
+                        );
+                    } else {
+                        succ.fill(0.0);
+                    }
+                    let sc_val = cpu::dot_f32(&succ, &cond) + cand_unary[c];
+                    cand_scores[c] = sc_val;
+                    if sc_val > best_s {
+                        best_s = sc_val;
+                        best_c = c;
+                    }
+                }
+                if df.p_min > 0.0 {
+                    let mut sum = 0.0f32;
+                    for &sc_val in &cand_scores[..filled] {
+                        sum += (sc_val - best_s).exp();
+                    }
+                    if sum <= 0.0 || !sum.is_finite() || (1.0 / sum) < df.p_min {
+                        break;
+                    }
+                }
+                let next_tok = cand_ids[best_c];
+                drafted.push(next_tok);
+                prev_tok = next_tok;
+            }
+        } else if let (Some(ma), Some(mb)) = (&self.model.markov_a, &self.model.markov_b) {
+            let mut prev_tok = anchor;
+            ensure_len(&mut sc.w1_prev, ma.k);
+            ensure_len(&mut sc.bias, vocab);
+            let w1_prev = &mut sc.w1_prev[..ma.k];
+            let bias = &mut sc.bias[..vocab];
+            for i in i_draft_beg..n_block {
+                let r = i - i_draft_beg;
+                if (prev_tok as usize) < ma.m {
+                    transformer::dequantize_row_into(
+                        &self.model.gguf,
+                        ma,
+                        prev_tok as usize,
+                        w1_prev,
+                    );
+                } else {
+                    w1_prev.fill(0.0);
+                }
+                if df.p_min > 0.0
+                    && let Some(cw) = df.conf_proj_weight.as_deref()
+                {
+                    let res_embd = &hidden[i * hs..(i + 1) * hs];
+                    let mut dot = cpu::dot_f32(&cw[..hs], res_embd) + df.conf_proj_bias;
+                    if cw.len() >= hs + ma.k {
+                        dot += cpu::dot_f32(&cw[hs..hs + ma.k], w1_prev);
+                    }
+                    let prob = if dot.is_finite() {
+                        1.0 / (1.0 + (-dot).clamp(-80.0, 80.0).exp())
+                    } else {
+                        0.0
+                    };
+                    if !prob.is_finite() || prob < df.p_min {
+                        break;
+                    }
+                }
+                project_rows_scratch(
+                    &self.model.gguf,
+                    mb,
+                    w1_prev,
+                    bias,
+                    1,
+                    &mut sc.q8_scales,
+                    &mut sc.q8_quants,
+                );
+                let row_logits = &mut base_logits[r * vocab..(r + 1) * vocab];
+                cpu::add_inplace(row_logits, bias);
+                if let Some(mb_bias) = df.markov_w2_bias.as_deref() {
+                    cpu::add_inplace(row_logits, mb_bias);
+                }
+                let next_tok = crate::sampler::argmax(row_logits);
+                drafted.push(next_tok);
+                prev_tok = next_tok;
+            }
+        } else {
+            for r in 0..n_logit_rows {
+                let row_logits = &base_logits[r * vocab..(r + 1) * vocab];
+                drafted.push(crate::sampler::argmax(row_logits));
+            }
+        }
+        drafted
+    }
 }
 
 impl Drafter for DSparkDraftModel {
@@ -838,7 +2103,11 @@ impl Drafter for DSparkDraftModel {
     }
 
     fn suggested_k(&self) -> Option<usize> {
-        Some(self.config.block_size)
+        Some(self.dflash_max_draft())
+    }
+
+    fn target_layers(&self) -> Option<&[usize]> {
+        self.dflash.as_deref().map(|d| d.target_layers.as_slice())
     }
 }
 
@@ -849,16 +2118,36 @@ impl Drafter for DSparkSessionDrafter {
 
     fn reset(&mut self) {
         self.state = None;
+        if let Some(kv) = self.dflash_kv.as_mut() {
+            kv.clear();
+        }
         self.capacity = 0;
         self.synced_pos = 0;
         self.synced_tokens.clear();
     }
 
     fn suggested_k(&self) -> Option<usize> {
-        Some(self.model.config.block_size)
+        Some(self.model.dflash_max_draft())
+    }
+
+    fn target_layers(&self) -> Option<&[usize]> {
+        self.model.target_layers()
+    }
+
+    fn ingest_target_features(&mut self, features: &[f32], start_pos: usize, n_tokens: usize) {
+        self.ingest_dflash_features(features, start_pos, n_tokens);
+    }
+
+    fn truncate_target_kv(&mut self, pos: usize) {
+        if let Some(kv) = self.dflash_kv.as_mut() {
+            kv.truncate(pos);
+        }
     }
 
     fn draft(&mut self, tokens: &[u32], max_k: usize) -> Vec<u32> {
+        if self.model.dflash.is_some() {
+            return self.draft_dflash_block(tokens, max_k);
+        }
         let k = max_k.min(self.model.config.block_size);
         if k == 0 || tokens.is_empty() {
             return Vec::new();
@@ -1251,11 +2540,15 @@ mod tests {
                 output_norm_weight: Arc::from([]),
                 base_embd_ref: transformer::WeightRef::new(0, 100 * 64 * 4, DType::F32, 100, 64),
                 base_output_ref: None,
+                base_head_repacked: Arc::new(std::sync::OnceLock::new()),
                 markov_a: None,
                 markov_b: None,
                 confidence_weight: None,
+                dflash: None,
             }),
             state: Some(InferenceState::from_config(&cfg.to_model_config(256)).unwrap()),
+            dflash_kv: None,
+            dflash_scratch: None,
             capacity: 256,
             synced_pos: 42,
             synced_tokens: Vec::new(),
@@ -1303,9 +2596,11 @@ mod tests {
             output_norm_weight: Arc::from(vec![1.0f32; 32]),
             base_embd_ref: transformer::WeightRef::new(0, 10 * 32 * 4, DType::F32, 10, 32),
             base_output_ref: None,
+            base_head_repacked: Arc::new(std::sync::OnceLock::new()),
             markov_a: None,
             markov_b: None,
             confidence_weight: None,
+            dflash: None,
         });
 
         let mut drafter = DSparkSessionDrafter::new(model);
@@ -1351,9 +2646,11 @@ mod tests {
             output_norm_weight: Arc::from(vec![1.0f32; 32]),
             base_embd_ref: transformer::WeightRef::new(0, 10 * 32 * 4, DType::F32, 10, 32),
             base_output_ref: None,
+            base_head_repacked: Arc::new(std::sync::OnceLock::new()),
             markov_a: None,
             markov_b: None,
             confidence_weight: Some(conf_w),
+            dflash: None,
         });
 
         let mut drafter = DSparkSessionDrafter::new(model);
@@ -1386,9 +2683,11 @@ mod tests {
             output_norm_weight: Arc::from(vec![1.0f32; 32]),
             base_embd_ref: transformer::WeightRef::new(0, 10 * 32 * 4, DType::F32, 10, 32),
             base_output_ref: None,
+            base_head_repacked: Arc::new(std::sync::OnceLock::new()),
             markov_a: None,
             markov_b: None,
             confidence_weight: None,
+            dflash: None,
         });
 
         let mut drafter = DSparkSessionDrafter::new(model);
@@ -1451,6 +2750,7 @@ mod tests {
             output_norm_weight: Arc::from(vec![1.0f32; 32]),
             base_embd_ref: transformer::WeightRef::new(0, 4 * 32 * 4, DType::F32, 4, 32),
             base_output_ref: None,
+            base_head_repacked: Arc::new(std::sync::OnceLock::new()),
             markov_a: Some(transformer::WeightRef::new(
                 offset as u64,
                 4 * 2 * 4,
@@ -1466,6 +2766,7 @@ mod tests {
                 2,
             )),
             confidence_weight: None,
+            dflash: None,
         });
 
         let mut drafter = DSparkSessionDrafter::new(model);
@@ -1501,9 +2802,11 @@ mod tests {
             output_norm_weight: Arc::from(vec![1.0f32; 32]),
             base_embd_ref: transformer::WeightRef::new(0, 4 * 32 * 4, DType::F32, 4, 32),
             base_output_ref: None,
+            base_head_repacked: Arc::new(std::sync::OnceLock::new()),
             markov_a: None,
             markov_b: None,
             confidence_weight: Some(conf_w),
+            dflash: None,
         });
 
         let mut drafter = DSparkSessionDrafter::new(model);
@@ -1539,9 +2842,11 @@ mod tests {
             output_norm_weight: Arc::from(vec![1.0f32; 32]),
             base_embd_ref: transformer::WeightRef::new(0, 4 * 32 * 4, DType::F32, 4, 32),
             base_output_ref: None,
+            base_head_repacked: Arc::new(std::sync::OnceLock::new()),
             markov_a: None,
             markov_b: None,
             confidence_weight: Some(conf_high),
+            dflash: None,
         });
         let mut drafter_high = DSparkSessionDrafter::new(model_high);
         let drafted_high = drafter_high.draft(&[1], 3);
@@ -1557,9 +2862,11 @@ mod tests {
             output_norm_weight: Arc::from(vec![1.0f32; 32]),
             base_embd_ref: transformer::WeightRef::new(0, 4 * 32 * 4, DType::F32, 4, 32),
             base_output_ref: None,
+            base_head_repacked: Arc::new(std::sync::OnceLock::new()),
             markov_a: None,
             markov_b: None,
             confidence_weight: Some(conf_nan),
+            dflash: None,
         });
         let mut drafter_nan = DSparkSessionDrafter::new(model_nan);
         let drafted_nan = drafter_nan.draft(&[1], 3);
@@ -1575,9 +2882,11 @@ mod tests {
             output_norm_weight: Arc::from(vec![1.0f32; 32]),
             base_embd_ref: transformer::WeightRef::new(0, 4 * 32 * 4, DType::F32, 4, 32),
             base_output_ref: None,
+            base_head_repacked: Arc::new(std::sync::OnceLock::new()),
             markov_a: None,
             markov_b: None,
             confidence_weight: Some(conf_neginf),
+            dflash: None,
         });
         let mut drafter_neginf = DSparkSessionDrafter::new(model_neginf);
         let drafted_neginf = drafter_neginf.draft(&[1], 3);
@@ -1609,9 +2918,11 @@ mod tests {
             output_norm_weight: Arc::from(vec![1.0f32; 32]),
             base_embd_ref: transformer::WeightRef::new(0, 4 * 32 * 4, DType::F32, 4, 32),
             base_output_ref: None,
+            base_head_repacked: Arc::new(std::sync::OnceLock::new()),
             markov_a: None,
             markov_b: None,
             confidence_weight: None,
+            dflash: None,
         });
 
         let mut drafter = DSparkSessionDrafter::new(model);
@@ -1650,9 +2961,11 @@ mod tests {
             output_norm_weight: Arc::from(vec![1.0f32; 32]),
             base_embd_ref: transformer::WeightRef::new(0, 4 * 32 * 4, DType::F32, 4, 32),
             base_output_ref: None,
+            base_head_repacked: Arc::new(std::sync::OnceLock::new()),
             markov_a: None,
             markov_b: None,
             confidence_weight: None,
+            dflash: None,
         });
 
         let mut drafter = DSparkSessionDrafter::new(model);
@@ -1821,9 +3134,11 @@ mod tests {
             output_norm_weight: Arc::from(vec![1.0f32; 32]),
             base_embd_ref: transformer::WeightRef::new(0, 4 * 32 * 4, DType::F32, 4, 32),
             base_output_ref: None,
+            base_head_repacked: Arc::new(std::sync::OnceLock::new()),
             markov_a: None,
             markov_b: None,
             confidence_weight: None,
+            dflash: None,
         });
         let mut drafter = DSparkSessionDrafter::new(model);
         drafter.capacity = 16;
@@ -2080,5 +3395,324 @@ mod tests {
         let drafted = drafter.draft(&[0, 1], 2);
         assert_eq!(drafted.len(), 2);
         assert!(drafted.iter().all(|&tok| (tok as usize) < vocab));
+    }
+
+    #[test]
+    fn dflash_dspark_ingests_features_drafts_truncates_and_checks_confidence() {
+        let hs = 32usize;
+        let inter = 64usize;
+        let nh = 2usize;
+        let nkv = 1usize;
+        let hd = 16usize;
+        let vocab = 8usize;
+        let rank = 4usize;
+        let block_size = 4usize;
+        let n_extract = 2usize;
+
+        let embd_vals: Vec<f32> = (0..vocab * hs)
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.05)
+            .collect();
+        let base_gguf = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .tensor_f32("token_embd.weight", &[hs, vocab], &embd_vals)
+                .build(),
+        );
+        let base_resolved = transformer::resolve_weight(&base_gguf, "token_embd.weight").unwrap();
+
+        let build_draft = |conf_w: Vec<f32>, conf_b: f32| {
+            let mut markov_w1 = vec![0.0f32; rank * vocab];
+            markov_w1[rank] = 1.0; // token 1 -> rank[0] = 1.0
+            let mut markov_w2 = vec![0.0f32; rank * vocab];
+            markov_w2[5 * rank] = 25.0; // rank[0] -> boosts token 5
+            Arc::new(
+                crate::gguf::GgufBuilder::new()
+                    .kv_str("general.architecture", "dflash")
+                    .kv_u32("dflash.block_count", 1)
+                    .kv_u32("dflash.embedding_length", hs as u32)
+                    .kv_u32("dflash.feed_forward_length", inter as u32)
+                    .kv_u32("dflash.attention.head_count", nh as u32)
+                    .kv_u32("dflash.attention.head_count_kv", nkv as u32)
+                    .kv_u32("dflash.attention.key_length", hd as u32)
+                    .kv_u32("dflash.block_size", block_size as u32)
+                    .kv_u32("dflash.markov_rank", rank as u32)
+                    .kv_u32("dflash.vocab_size", vocab as u32)
+                    .kv_u32("tokenizer.ggml.mask_token_id", 7)
+                    .kv_bool("dflash.sample_from_anchor", true)
+                    .kv_i32_array("dflash.target_layers", vec![0, 1])
+                    .tensor_f32(
+                        "fc.weight",
+                        &[n_extract * hs, hs],
+                        &vec![0.01; n_extract * hs * hs],
+                    )
+                    .tensor_f32("enc.output_norm.weight", &[hs], &vec![1.0; hs])
+                    .tensor_f32("output_norm.weight", &[hs], &vec![1.0; hs])
+                    .tensor_f32("blk.0.attn_norm.weight", &[hs], &vec![1.0; hs])
+                    .tensor_f32("blk.0.attn_q_norm.weight", &[hd], &vec![1.0; hd])
+                    .tensor_f32("blk.0.attn_k_norm.weight", &[hd], &vec![1.0; hd])
+                    .tensor_f32(
+                        "blk.0.attn_q.weight",
+                        &[hs, nh * hd],
+                        &vec![0.02; hs * nh * hd],
+                    )
+                    .tensor_f32(
+                        "blk.0.attn_k.weight",
+                        &[hs, nkv * hd],
+                        &vec![0.02; hs * nkv * hd],
+                    )
+                    .tensor_f32(
+                        "blk.0.attn_v.weight",
+                        &[hs, nkv * hd],
+                        &vec![0.02; hs * nkv * hd],
+                    )
+                    .tensor_f32(
+                        "blk.0.attn_output.weight",
+                        &[nh * hd, hs],
+                        &vec![0.02; nh * hd * hs],
+                    )
+                    .tensor_f32("blk.0.ffn_norm.weight", &[hs], &vec![1.0; hs])
+                    .tensor_f32(
+                        "blk.0.ffn_gate.weight",
+                        &[hs, inter],
+                        &vec![0.02; hs * inter],
+                    )
+                    .tensor_f32("blk.0.ffn_up.weight", &[hs, inter], &vec![0.02; hs * inter])
+                    .tensor_f32(
+                        "blk.0.ffn_down.weight",
+                        &[inter, hs],
+                        &vec![0.02; inter * hs],
+                    )
+                    .tensor_f32("markov_w1.weight", &[rank, vocab], &markov_w1)
+                    .tensor_f32("markov_w2.weight", &[rank, vocab], &markov_w2)
+                    .tensor_f32("conf_proj.weight", &[hs + rank], &conf_w)
+                    .tensor_f32("conf_proj.bias", &[1], &[conf_b])
+                    .build(),
+            )
+        };
+
+        let mut model = DSparkDraftModel::from_gguf(
+            build_draft(vec![0.0; hs + rank], 0.0),
+            base_gguf.clone(),
+            base_resolved.clone(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(model.config.rope_type, cpu::RopeType::Neox);
+        assert_eq!(model.target_layers(), Some(&[0, 1][..]));
+        assert_eq!(model.suggested_k(), Some(block_size));
+
+        // Force p_min = 0.0 via extras override to verify full block drafting + Markov boost.
+        let mut extras = (**model.dflash.as_ref().unwrap()).clone();
+        extras.p_min = 0.0;
+        model.dflash = Some(Arc::new(extras));
+
+        let mut drafter = DSparkSessionDrafter::new(Arc::new(model));
+        let feats = vec![0.1f32; 2 * n_extract * hs];
+        drafter.ingest_target_features(&feats, 0, 2);
+        assert_eq!(drafter.dflash_kv.as_ref().unwrap().seq_len, 2);
+
+        let drafted = drafter.draft(&[0, 2, 1], block_size);
+        assert_eq!(drafted.len(), block_size);
+        assert_eq!(drafted[0], 5);
+
+        drafter.truncate_target_kv(1);
+        assert_eq!(drafter.dflash_kv.as_ref().unwrap().seq_len, 1);
+
+        // Verify confidence head with bias and rank tail stops drafting immediately.
+        let mut model_stop = DSparkDraftModel::from_gguf(
+            build_draft(vec![0.0; hs + rank], -20.0),
+            base_gguf,
+            base_resolved,
+            None,
+        )
+        .unwrap();
+        let mut extras_stop = (**model_stop.dflash.as_ref().unwrap()).clone();
+        extras_stop.p_min = 0.5;
+        model_stop.dflash = Some(Arc::new(extras_stop));
+        let mut drafter_stop = DSparkSessionDrafter::new(Arc::new(model_stop));
+        drafter_stop.ingest_target_features(&feats, 0, 2);
+        assert!(drafter_stop.draft(&[0, 2, 1], block_size).is_empty());
+    }
+
+    #[test]
+    fn dflash2_dynamic_conv_and_selector_draft_valid_tokens() {
+        let hs = 32usize;
+        let inter = 64usize;
+        let nh = 2usize;
+        let nkv = 1usize;
+        let hd = 16usize;
+        let vocab = 8usize;
+        let block_size = 5usize;
+        let n_extract = 2usize;
+        let kernel = 2usize;
+        let group_size = 16usize;
+        let n_groups = hs / group_size;
+        let proj = 2 * kernel * n_groups;
+        let sel_rank = 8usize;
+        let sel_top_k = 4usize;
+
+        let embd_vals: Vec<f32> = (0..vocab * hs)
+            .map(|i| ((i % 11) as f32 - 5.0) * 0.04)
+            .collect();
+        let base_gguf = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .tensor_f32("token_embd.weight", &[hs, vocab], &embd_vals)
+                .build(),
+        );
+        let base_resolved = transformer::resolve_weight(&base_gguf, "token_embd.weight").unwrap();
+
+        let draft_gguf = Arc::new(
+            crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "dflash")
+                .kv_u32("dflash.block_count", 1)
+                .kv_u32("dflash.embedding_length", hs as u32)
+                .kv_u32("dflash.feed_forward_length", inter as u32)
+                .kv_u32("dflash.attention.head_count", nh as u32)
+                .kv_u32("dflash.attention.head_count_kv", nkv as u32)
+                .kv_u32("dflash.attention.key_length", hd as u32)
+                .kv_u32("dflash.block_size", block_size as u32)
+                .kv_u32("dflash.conv_kernel_size", kernel as u32)
+                .kv_u32("dflash.conv_group_size", group_size as u32)
+                .kv_u32("dflash.selector_rank", sel_rank as u32)
+                .kv_u32("dflash.selector_top_k", sel_top_k as u32)
+                .kv_u32("tokenizer.ggml.mask_token_id", 7)
+                .kv_i32_array("dflash.target_layers", vec![0, 1])
+                .tensor_f32(
+                    "fc.weight",
+                    &[n_extract * hs, hs],
+                    &vec![0.01; n_extract * hs * hs],
+                )
+                .tensor_f32("enc.output_norm.weight", &[hs], &vec![1.0; hs])
+                .tensor_f32("output_norm.weight", &[hs], &vec![1.0; hs])
+                .tensor_f32("blk.0.attn_norm.weight", &[hs], &vec![1.0; hs])
+                .tensor_f32("blk.0.attn_q_norm.weight", &[hd], &vec![1.0; hd])
+                .tensor_f32("blk.0.attn_k_norm.weight", &[hd], &vec![1.0; hd])
+                .tensor_f32(
+                    "blk.0.attn_conv_base",
+                    &[hs, kernel, 2],
+                    &vec![0.25; hs * kernel * 2],
+                )
+                .tensor_f32(
+                    "blk.0.attn_conv_proj.weight",
+                    &[hs, proj],
+                    &vec![0.01; hs * proj],
+                )
+                .tensor_f32(
+                    "blk.0.ffn_conv_base",
+                    &[hs, kernel, 2],
+                    &vec![0.25; hs * kernel * 2],
+                )
+                .tensor_f32(
+                    "blk.0.ffn_conv_proj.weight",
+                    &[hs, proj],
+                    &vec![0.01; hs * proj],
+                )
+                .tensor_f32(
+                    "blk.0.attn_q.weight",
+                    &[hs, nh * hd],
+                    &vec![0.02; hs * nh * hd],
+                )
+                .tensor_f32(
+                    "blk.0.attn_k.weight",
+                    &[hs, nkv * hd],
+                    &vec![0.02; hs * nkv * hd],
+                )
+                .tensor_f32(
+                    "blk.0.attn_v.weight",
+                    &[hs, nkv * hd],
+                    &vec![0.02; hs * nkv * hd],
+                )
+                .tensor_f32(
+                    "blk.0.attn_output.weight",
+                    &[nh * hd, hs],
+                    &vec![0.02; nh * hd * hs],
+                )
+                .tensor_f32("blk.0.ffn_norm.weight", &[hs], &vec![1.0; hs])
+                .tensor_f32(
+                    "blk.0.ffn_gate.weight",
+                    &[hs, inter],
+                    &vec![0.02; hs * inter],
+                )
+                .tensor_f32("blk.0.ffn_up.weight", &[hs, inter], &vec![0.02; hs * inter])
+                .tensor_f32(
+                    "blk.0.ffn_down.weight",
+                    &[inter, hs],
+                    &vec![0.02; inter * hs],
+                )
+                .tensor_f32(
+                    "selector_hidden.weight",
+                    &[hs, sel_rank],
+                    &vec![0.05; hs * sel_rank],
+                )
+                .tensor_f32(
+                    "selector_predecessor.weight",
+                    &[sel_rank, vocab],
+                    &vec![0.1; sel_rank * vocab],
+                )
+                .tensor_f32(
+                    "selector_successor.weight",
+                    &[sel_rank, vocab],
+                    &vec![0.1; sel_rank * vocab],
+                )
+                .build(),
+        );
+
+        let model = Arc::new(
+            DSparkDraftModel::from_gguf(draft_gguf, base_gguf, base_resolved, None).unwrap(),
+        );
+        assert_eq!(model.suggested_k(), Some(block_size - 1));
+
+        let mut drafter = DSparkSessionDrafter::new(model);
+        let feats = vec![0.05f32; 3 * n_extract * hs];
+        drafter.ingest_target_features(&feats, 0, 3);
+        let drafted = drafter.draft(&[1, 2, 3, 4], block_size);
+        assert_eq!(drafted.len(), block_size - 1);
+        assert!(drafted.iter().all(|&tok| (tok as usize) < vocab));
+    }
+
+    #[test]
+    fn dflash2_conv_matches_left_padded_reference() {
+        let hs = 4usize;
+        let kernel = 2usize;
+        let group_size = 2usize;
+        let n_tokens = 3usize;
+        let inp = vec![
+            1.0, 2.0, 3.0, 4.0, // t=0
+            5.0, 6.0, 7.0, 8.0, // t=1
+            9.0, 10.0, 11.0, 12.0, // t=2
+        ];
+        // [n_tokens, side=2, tap=2, group=2]
+        let mut dyn_w = vec![0.0f32; n_tokens * 2 * kernel * 2];
+        // At t=1, side=1, tap=1, group=0 -> 1.0
+        let (t, side, tap, group) = (1usize, 1usize, 1usize, 0usize);
+        dyn_w[((t * 2 + side) * kernel + tap) * 2 + group] = 1.0;
+        let mut base = vec![0.0f32; 2 * kernel * hs];
+        // Side=1, tap=0 -> 0.5 on all channels
+        for c in 0..hs {
+            base[kernel * hs + c] = 0.5;
+        }
+        let mut out = vec![0.0f32; n_tokens * hs];
+        apply_dflash2_conv(
+            &inp, &dyn_w, &base, n_tokens, hs, kernel, group_size, 1, &mut out,
+        );
+        // t=0: 0.5 * [1, 2, 3, 4]
+        assert_eq!(&out[0..4], &[0.5, 1.0, 1.5, 2.0]);
+        // t=1: 0.5 * [5, 6, 7, 8] + [1.0, 1.0, 0.0, 0.0] * [1, 2, 3, 4]
+        assert_eq!(&out[4..8], &[3.5, 5.0, 3.5, 4.0]);
+        // t=2: 0.5 * [9, 10, 11, 12]
+        assert_eq!(&out[8..12], &[4.5, 5.0, 5.5, 6.0]);
+    }
+
+    #[test]
+    fn dspark_pmin_parsing_rejects_invalid_values() {
+        assert_eq!(super::parse_dspark_pmin(None), 0.0);
+        assert_eq!(super::parse_dspark_pmin(Some("0.25")), 0.25);
+        assert_eq!(super::parse_dspark_pmin(Some(" 0.5 ")), 0.5);
+        assert_eq!(super::parse_dspark_pmin(Some("0")), 0.0);
+        // Invalid inputs disable the floor instead of propagating.
+        assert_eq!(super::parse_dspark_pmin(Some("-0.1")), 0.0);
+        assert_eq!(super::parse_dspark_pmin(Some("nan")), 0.0);
+        assert_eq!(super::parse_dspark_pmin(Some("inf")), 0.0);
+        assert_eq!(super::parse_dspark_pmin(Some("banana")), 0.0);
+        assert_eq!(super::parse_dspark_pmin(Some("")), 0.0);
     }
 }

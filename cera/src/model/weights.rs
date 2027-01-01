@@ -220,8 +220,10 @@ impl MmapWeight {
 
     /// The weight repacked for the smmla (i8mm) GEMM, built on first call and kept: `(packed,
     /// scales)` in the layout `repack_q8_0_smmla_8x8` documents. Supports `Q8_0` weights (`cols %
-    /// 32 == 0`) and `F16` weights (zero-padded to `cols.next_multiple_of(32)` and quantized to
-    /// `Q8_0`, matching the GPU and Hexagon ViT paths for unaligned `ffn_down` layers).
+    /// 32 == 0`), `F16` weights (zero-padded to `cols.next_multiple_of(32)` and quantized to
+    /// `Q8_0`, matching the GPU and Hexagon ViT paths for unaligned `ffn_down` layers) and `Q4_0`
+    /// weights (requantized to `Q8_0`, which a Q4_0 value fits within a fraction of its own step).
+    /// The last two keep a Q8_0-sized copy resident, about twice a Q4_0 weight's bytes.
     pub(crate) fn smmla_repacked(&self) -> Option<(&[u8], &[f32])> {
         #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
         {
@@ -234,37 +236,14 @@ impl MmapWeight {
                         self.rows,
                         self.cols,
                     ))
-                } else if self.dtype == DType::F16 && self.cols > 0 {
+                } else if matches!(self.dtype, DType::F16 | DType::Q4_0) && self.cols > 0 {
                     let cols_pad = self.cols.next_multiple_of(32);
                     crate::backend::cpu::q8_0_smmla_repack_supported(self.rows, cols_pad).then(
                         || {
-                            let nb = cols_pad / 32;
-                            let bsz = std::mem::size_of::<crate::quant::BlockQ8_0>();
-                            let mut q8_bytes = vec![0u8; self.rows * nb * bsz];
-                            let mut row_f32 = vec![0.0f32; cols_pad];
-                            let mut scales = vec![0.0f32; nb];
-                            let mut quants = vec![0i8; cols_pad];
-                            for r in 0..self.rows {
-                                row_f32[self.cols..].fill(0.0);
-                                self.dequantize_row(r, &mut row_f32[..self.cols]);
-                                crate::backend::cpu::quantize_f32_to_q8_0_into(
-                                    &row_f32,
-                                    &mut scales,
-                                    &mut quants,
-                                );
-                                let dst_row = &mut q8_bytes[r * nb * bsz..(r + 1) * nb * bsz];
-                                for (b, &d) in scales.iter().enumerate() {
-                                    let dst_blk = &mut dst_row[b * bsz..(b + 1) * bsz];
-                                    dst_blk[..2].copy_from_slice(
-                                        &half::f16::from_f32(d).to_bits().to_le_bytes(),
-                                    );
-                                    dst_blk[2..].copy_from_slice(bytemuck::cast_slice::<i8, u8>(
-                                        &quants[b * 32..(b + 1) * 32],
-                                    ));
-                                }
-                            }
                             crate::backend::cpu::repack_q8_0_smmla_8x8(
-                                &q8_bytes, self.rows, cols_pad,
+                                &self.q8_0_rows_padded(cols_pad),
+                                self.rows,
+                                cols_pad,
                             )
                         },
                     )
@@ -278,6 +257,35 @@ impl MmapWeight {
         {
             None
         }
+    }
+
+    /// Every row dequantized, zero-padded to `cols_pad` columns (a multiple of 32) and quantized to
+    /// `Q8_0` blocks: what [`Self::smmla_repacked`] repacks for an `F16` or `Q4_0` weight.
+    #[cfg_attr(
+        not(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas))),
+        allow(dead_code)
+    )]
+    fn q8_0_rows_padded(&self, cols_pad: usize) -> Vec<u8> {
+        let nb = cols_pad / 32;
+        let bsz = std::mem::size_of::<crate::quant::BlockQ8_0>();
+        let mut q8_bytes = vec![0u8; self.rows * nb * bsz];
+        let mut row_f32 = vec![0.0f32; cols_pad];
+        let mut scales = vec![0.0f32; nb];
+        let mut quants = vec![0i8; cols_pad];
+        for r in 0..self.rows {
+            row_f32[self.cols..].fill(0.0);
+            self.dequantize_row(r, &mut row_f32[..self.cols]);
+            crate::backend::cpu::quantize_f32_to_q8_0_into(&row_f32, &mut scales, &mut quants);
+            let dst_row = &mut q8_bytes[r * nb * bsz..(r + 1) * nb * bsz];
+            for (b, &d) in scales.iter().enumerate() {
+                let dst_blk = &mut dst_row[b * bsz..(b + 1) * bsz];
+                dst_blk[..2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+                dst_blk[2..].copy_from_slice(bytemuck::cast_slice::<i8, u8>(
+                    &quants[b * 32..(b + 1) * 32],
+                ));
+            }
+        }
+        q8_bytes
     }
 
     /// Raw byte slice of the tensor data. Mmap-backed weights view
@@ -793,6 +801,45 @@ mod tests {
         }
         for &v in &row[18..32] {
             assert!(v.abs() < 1e-4);
+        }
+    }
+
+    /// A Q4_0 weight requantized to Q8_0 blocks (what the vision tower's int8 GEMM reads) lands within
+    /// a few hundredths of the Q4_0 step of the weight it came from: the largest value is at most 8
+    /// steps, so a Q8_0 step is at most 8/127 of a Q4_0 one and rounding adds half of it.
+    #[test]
+    fn q8_0_rows_padded_reproduces_a_q4_0_weight() {
+        let (rows, cols) = (3usize, 96usize);
+        let mut bytes = Vec::new();
+        let mut steps = Vec::new();
+        for r in 0..rows {
+            for b in 0..cols / 32 {
+                let d = half::f16::from_f32(0.05 * (1 + r + b) as f32);
+                steps.push(d.to_f32());
+                bytes.extend_from_slice(&d.to_bits().to_le_bytes());
+                // Nibbles walk the whole 0..=15 range, shifted by row and block.
+                for j in 0..16 {
+                    let lo = ((j + r + b) % 16) as u8;
+                    let hi = ((15 + 2 * j + r) % 16) as u8;
+                    bytes.push(lo | (hi << 4));
+                }
+            }
+        }
+        let q4 = MmapWeight::from_owned_bytes(bytes, DType::Q4_0, rows, cols);
+        let q8 = MmapWeight::from_owned_bytes(q4.q8_0_rows_padded(cols), DType::Q8_0, rows, cols);
+        let (mut a, mut b) = (vec![0f32; cols], vec![0f32; cols]);
+        for r in 0..rows {
+            q4.dequantize_row(r, &mut a);
+            q8.dequantize_row(r, &mut b);
+            for c in 0..cols {
+                let step = steps[r * (cols / 32) + c / 32];
+                assert!(
+                    (a[c] - b[c]).abs() <= 0.04 * step,
+                    "row {r} col {c}: Q4_0 {} vs Q8_0 {} (step {step})",
+                    a[c],
+                    b[c]
+                );
+            }
         }
     }
 

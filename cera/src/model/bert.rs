@@ -43,17 +43,26 @@ pub fn layer_norm_no_bias_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
     }
 }
 
+/// QKV projection weights: separate tensors or fused `[Q; K; V]`.
+pub enum BertQkvWeights {
+    Separate {
+        attn_q: WeightRef,
+        attn_k: WeightRef,
+        attn_v: WeightRef,
+    },
+    Fused(WeightRef),
+}
+
 /// Per-layer weight references for one BERT / ModernBERT encoder layer.
 pub struct BertLayerWeightRefs {
-    pub attn_q: WeightRef,
-    pub attn_k: WeightRef,
-    pub attn_v: WeightRef,
+    pub qkv: BertQkvWeights,
     pub attn_output: WeightRef,
     pub attn_q_bias: Option<Vec<f32>>,
     pub attn_k_bias: Option<Vec<f32>>,
     pub attn_v_bias: Option<Vec<f32>>,
+    pub attn_qkv_bias: Option<Vec<f32>>,
     pub attn_output_bias: Option<Vec<f32>>,
-    pub attn_norm_weight: Vec<f32>,
+    pub attn_norm_weight: Option<Vec<f32>>,
     pub attn_norm_bias: Option<Vec<f32>>,
 
     pub ffn_up: WeightRef,
@@ -62,6 +71,8 @@ pub struct BertLayerWeightRefs {
     pub ffn_down_bias: Option<Vec<f32>>,
     pub ffn_gate: Option<WeightRef>,
     pub ffn_gate_bias: Option<Vec<f32>>,
+    /// True when `ffn_up` is fused `[input; gate]` (`2 * intermediate_size` rows) with exact `gelu_erf`.
+    pub ffn_fused_geglu: bool,
     pub ffn_norm_weight: Vec<f32>,
     pub ffn_norm_bias: Option<Vec<f32>>,
 
@@ -105,8 +116,9 @@ impl BertModel {
             .to_string();
         let prefix = arch.as_str();
 
-        let is_modernbert =
-            prefix == "modernbert" || gguf.tensors.contains_key("blk.0.ffn_gate.weight");
+        let is_modernbert = prefix == "modernbert"
+            || prefix == "modern-bert"
+            || gguf.tensors.contains_key("blk.0.ffn_gate.weight");
 
         let n_layers =
             gguf.get_u32(&format!("{prefix}.block_count"))
@@ -167,10 +179,14 @@ impl BertModel {
         ensure!(vocab_size > 0, "vocab_size must be > 0");
 
         let sliding_window_size = gguf
-            .get_u32(&format!("{prefix}.sliding_window"))
+            .get_u32(&format!("{prefix}.attention.sliding_window"))
+            .or_else(|| gguf.get_u32(&format!("{prefix}.sliding_window")))
             .or_else(|| gguf.get_u32("modernbert.sliding_window"))
             .unwrap_or(128) as usize;
         let half_window = sliding_window_size / 2;
+        let swa_pattern = gguf.get_u32(&format!("{prefix}.attention.sliding_window_pattern"));
+        let use_mod0_global = prefix == "modern-bert" || swa_pattern.is_some();
+        let swa_pattern_val = swa_pattern.unwrap_or(3) as usize;
 
         let gguf_max_seq_len = gguf
             .get_u32(&format!("{prefix}.context_length"))
@@ -178,18 +194,30 @@ impl BertModel {
         let mut max_seq_len = context_size.min(gguf_max_seq_len);
         ensure!(max_seq_len > 0, "max_seq_len must be > 0");
 
-        let rope_theta = gguf
-            .get_f32(&format!("{prefix}.rope.freq_base"))
-            .unwrap_or(10_000.0);
+        let (rope_theta, global_rope_theta) = if prefix == "modern-bert" {
+            // In llama.cpp's canonical `modern-bert` GGUF schema, `rope.freq_base` is GLOBAL
+            // (e.g. 160000) and `rope.freq_base_swa` is LOCAL sliding-window (e.g. 10000).
+            let global = gguf
+                .get_f32(&format!("{prefix}.rope.freq_base"))
+                .unwrap_or(160_000.0);
+            let local = gguf
+                .get_f32(&format!("{prefix}.rope.freq_base_swa"))
+                .unwrap_or(global);
+            (local, global)
+        } else {
+            let local = gguf
+                .get_f32(&format!("{prefix}.rope.freq_base"))
+                .unwrap_or(10_000.0);
+            let global = gguf
+                .get_f32(&format!("{prefix}.rope.global_freq_base"))
+                .or_else(|| gguf.get_f32("modernbert.global_rope_theta"))
+                .unwrap_or(160_000.0);
+            (local, global)
+        };
         ensure!(
             rope_theta.is_finite() && rope_theta > 0.0,
             "rope_theta must be positive and finite: {rope_theta}"
         );
-
-        let global_rope_theta = gguf
-            .get_f32(&format!("{prefix}.rope.global_freq_base"))
-            .or_else(|| gguf.get_f32("modernbert.global_rope_theta"))
-            .unwrap_or(160_000.0);
         ensure!(
             global_rope_theta.is_finite() && global_rope_theta > 0.0,
             "global_rope_theta must be positive and finite: {global_rope_theta}"
@@ -289,36 +317,55 @@ impl BertModel {
 
         let mut layer_refs = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
-            let attn_q = transformer::resolve_weight(&gguf, &format!("blk.{i}.attn_q.weight"))?
-                .with_repack(&gguf);
-            ensure!(
-                attn_q.k == hidden_size && attn_q.m == hidden_size,
-                "layer {i} attn_q dimensions mismatch: [{}, {}] != [{}, {}]",
-                attn_q.m,
-                attn_q.k,
-                hidden_size,
-                hidden_size
-            );
-            let attn_k = transformer::resolve_weight(&gguf, &format!("blk.{i}.attn_k.weight"))?
-                .with_repack(&gguf);
-            ensure!(
-                attn_k.k == hidden_size && attn_k.m == hidden_size,
-                "layer {i} attn_k dimensions mismatch: [{}, {}] != [{}, {}]",
-                attn_k.m,
-                attn_k.k,
-                hidden_size,
-                hidden_size
-            );
-            let attn_v = transformer::resolve_weight(&gguf, &format!("blk.{i}.attn_v.weight"))?
-                .with_repack(&gguf);
-            ensure!(
-                attn_v.k == hidden_size && attn_v.m == hidden_size,
-                "layer {i} attn_v dimensions mismatch: [{}, {}] != [{}, {}]",
-                attn_v.m,
-                attn_v.k,
-                hidden_size,
-                hidden_size
-            );
+            let qkv_key = format!("blk.{i}.attn_qkv.weight");
+            let qkv = if gguf.tensors.contains_key(&qkv_key) {
+                let w = transformer::resolve_weight(&gguf, &qkv_key)?.with_repack(&gguf);
+                ensure!(
+                    w.k == hidden_size && w.m == 3 * hidden_size,
+                    "layer {i} attn_qkv dimensions mismatch: [{}, {}] != [{}, {}]",
+                    w.m,
+                    w.k,
+                    3 * hidden_size,
+                    hidden_size
+                );
+                BertQkvWeights::Fused(w)
+            } else {
+                let attn_q = transformer::resolve_weight(&gguf, &format!("blk.{i}.attn_q.weight"))?
+                    .with_repack(&gguf);
+                ensure!(
+                    attn_q.k == hidden_size && attn_q.m == hidden_size,
+                    "layer {i} attn_q dimensions mismatch: [{}, {}] != [{}, {}]",
+                    attn_q.m,
+                    attn_q.k,
+                    hidden_size,
+                    hidden_size
+                );
+                let attn_k = transformer::resolve_weight(&gguf, &format!("blk.{i}.attn_k.weight"))?
+                    .with_repack(&gguf);
+                ensure!(
+                    attn_k.k == hidden_size && attn_k.m == hidden_size,
+                    "layer {i} attn_k dimensions mismatch: [{}, {}] != [{}, {}]",
+                    attn_k.m,
+                    attn_k.k,
+                    hidden_size,
+                    hidden_size
+                );
+                let attn_v = transformer::resolve_weight(&gguf, &format!("blk.{i}.attn_v.weight"))?
+                    .with_repack(&gguf);
+                ensure!(
+                    attn_v.k == hidden_size && attn_v.m == hidden_size,
+                    "layer {i} attn_v dimensions mismatch: [{}, {}] != [{}, {}]",
+                    attn_v.m,
+                    attn_v.k,
+                    hidden_size,
+                    hidden_size
+                );
+                BertQkvWeights::Separate {
+                    attn_q,
+                    attn_k,
+                    attn_v,
+                }
+            };
             let attn_output =
                 transformer::resolve_weight(&gguf, &format!("blk.{i}.attn_output.weight"))?
                     .with_repack(&gguf);
@@ -358,6 +405,15 @@ impl BertModel {
                     hidden_size
                 );
             }
+            let attn_qkv_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.attn_qkv.bias"))?;
+            if let Some(ref b) = attn_qkv_bias {
+                ensure!(
+                    b.len() == 3 * hidden_size,
+                    "layer {i} attn_qkv_bias len ({}) != 3 * hidden_size ({})",
+                    b.len(),
+                    3 * hidden_size
+                );
+            }
             let attn_output_bias =
                 gguf.load_optional_f32_vec(&format!("blk.{i}.attn_output.bias"))?;
             if let Some(ref b) = attn_output_bias {
@@ -369,15 +425,16 @@ impl BertModel {
                 );
             }
 
-            let attn_norm_weight = gguf
-                .load_optional_f32_vec(&format!("blk.{i}.attn_norm.weight"))?
-                .unwrap_or_else(|| vec![1.0; hidden_size]);
-            ensure!(
-                attn_norm_weight.len() == hidden_size,
-                "layer {i} attn_norm_weight len ({}) != hidden_size ({})",
-                attn_norm_weight.len(),
-                hidden_size
-            );
+            let attn_norm_weight =
+                gguf.load_optional_f32_vec(&format!("blk.{i}.attn_norm.weight"))?;
+            if let Some(ref w) = attn_norm_weight {
+                ensure!(
+                    w.len() == hidden_size,
+                    "layer {i} attn_norm_weight len ({}) != hidden_size ({})",
+                    w.len(),
+                    hidden_size
+                );
+            }
             let attn_norm_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.attn_norm.bias"))?;
             if let Some(ref b) = attn_norm_bias {
                 ensure!(
@@ -390,21 +447,30 @@ impl BertModel {
 
             let ffn_up = transformer::resolve_weight(&gguf, &format!("blk.{i}.ffn_up.weight"))?
                 .with_repack(&gguf);
+            let has_separate_gate = gguf
+                .tensors
+                .contains_key(&format!("blk.{i}.ffn_gate.weight"));
+            let ffn_fused_geglu = !has_separate_gate && ffn_up.m == 2 * intermediate_size;
+            let expected_up_m = if ffn_fused_geglu {
+                2 * intermediate_size
+            } else {
+                intermediate_size
+            };
             ensure!(
-                ffn_up.k == hidden_size && ffn_up.m == intermediate_size,
+                ffn_up.k == hidden_size && ffn_up.m == expected_up_m,
                 "layer {i} ffn_up dimensions mismatch: [{}, {}] != [{}, {}]",
                 ffn_up.m,
                 ffn_up.k,
-                intermediate_size,
+                expected_up_m,
                 hidden_size
             );
             let ffn_up_bias = gguf.load_optional_f32_vec(&format!("blk.{i}.ffn_up.bias"))?;
             if let Some(ref b) = ffn_up_bias {
                 ensure!(
-                    b.len() == intermediate_size,
-                    "layer {i} ffn_up_bias len ({}) != intermediate_size ({})",
+                    b.len() == expected_up_m,
+                    "layer {i} ffn_up_bias len ({}) != expected ({})",
                     b.len(),
-                    intermediate_size
+                    expected_up_m
                 );
             }
 
@@ -475,18 +541,22 @@ impl BertModel {
                 );
             }
 
-            // ModernBERT: layers 0, 1, 3, 4, 6, 7 are sliding window (128 toks);
-            // every 3rd layer (2, 5, 8...) is global attention.
-            let is_sliding = is_modernbert && (i % 3 != 2);
+            // ModernBERT: canonical `modern-bert` (or explicit `sliding_window_pattern`) puts global
+            // attention at `i % pattern == 0`; legacy `modernbert` without pattern uses `i % 3 == 2`.
+            let is_sliding = is_modernbert
+                && if use_mod0_global {
+                    swa_pattern_val == 0 || (i % swa_pattern_val != 0)
+                } else {
+                    i % 3 != 2
+                };
 
             layer_refs.push(BertLayerWeightRefs {
-                attn_q,
-                attn_k,
-                attn_v,
+                qkv,
                 attn_output,
                 attn_q_bias,
                 attn_k_bias,
                 attn_v_bias,
+                attn_qkv_bias,
                 attn_output_bias,
                 attn_norm_weight,
                 attn_norm_bias,
@@ -496,6 +566,7 @@ impl BertModel {
                 ffn_down_bias,
                 ffn_gate,
                 ffn_gate_bias,
+                ffn_fused_geglu,
                 ffn_norm_weight,
                 ffn_norm_bias,
                 is_sliding,
@@ -647,15 +718,28 @@ impl Model for BertModel {
         let down_row = &mut scratch.conv_proj[..d];
         let scores = &mut scratch.scores[..n_tokens];
 
+        // Fused-layout scratch, sized 0 when no layer uses the fused form
+        // (classic BERT everywhere) so plain forwards don't pay for it.
+        let any_fused_qkv = self
+            .layer_refs
+            .iter()
+            .any(|l| matches!(l.qkv, BertQkvWeights::Fused(_)));
+        let any_fused_geglu = self.layer_refs.iter().any(|l| l.ffn_fused_geglu);
+        let mut qkv_row = vec![0.0f32; if any_fused_qkv { 3 * d } else { 0 }];
+        let mut ffn_fused_row = vec![0.0f32; if any_fused_geglu { 2 * inter } else { 0 }];
+
         for layer in &self.layer_refs {
             norm_x.copy_from_slice(&x);
 
-            // Pre-LN for ModernBERT; for Classic BERT, normalization is post-residual
-            if self.is_modernbert {
+            // Pre-LN for ModernBERT (skipped when omitted, e.g. layer 0 after token_embd_norm);
+            // for Classic BERT, normalization is post-residual.
+            if self.is_modernbert
+                && let Some(ref w) = layer.attn_norm_weight
+            {
                 for i in 0..n_tokens {
                     layer_norm_no_bias_inplace(
                         &mut norm_x[i * d..(i + 1) * d],
-                        &layer.attn_norm_weight,
+                        w,
                         self.config.rms_norm_eps,
                     );
                 }
@@ -668,9 +752,26 @@ impl Model for BertModel {
                 let k_row = &mut k_mat[i * d..(i + 1) * d];
                 let v_row = &mut v_mat[i * d..(i + 1) * d];
 
-                transformer::gemv(&self.gguf, &layer.attn_q, row, q_row);
-                transformer::gemv(&self.gguf, &layer.attn_k, row, k_row);
-                transformer::gemv(&self.gguf, &layer.attn_v, row, v_row);
+                match layer.qkv {
+                    BertQkvWeights::Fused(ref wqkv) => {
+                        transformer::gemv(&self.gguf, wqkv, row, &mut qkv_row);
+                        if let Some(ref b) = layer.attn_qkv_bias {
+                            cpu::add_inplace(&mut qkv_row, b);
+                        }
+                        q_row.copy_from_slice(&qkv_row[..d]);
+                        k_row.copy_from_slice(&qkv_row[d..2 * d]);
+                        v_row.copy_from_slice(&qkv_row[2 * d..3 * d]);
+                    }
+                    BertQkvWeights::Separate {
+                        ref attn_q,
+                        ref attn_k,
+                        ref attn_v,
+                    } => {
+                        transformer::gemv(&self.gguf, attn_q, row, q_row);
+                        transformer::gemv(&self.gguf, attn_k, row, k_row);
+                        transformer::gemv(&self.gguf, attn_v, row, v_row);
+                    }
+                }
 
                 if let Some(ref b) = layer.attn_q_bias {
                     cpu::add_inplace(q_row, b);
@@ -769,18 +870,20 @@ impl Model for BertModel {
                 cpu::add_inplace(&mut x[i * d..(i + 1) * d], proj_out);
 
                 // Post-LN for Classic BERT
-                if !self.is_modernbert {
+                if !self.is_modernbert
+                    && let Some(ref w) = layer.attn_norm_weight
+                {
                     if let Some(ref b) = layer.attn_norm_bias {
                         cpu::layer_norm_inplace(
                             &mut x[i * d..(i + 1) * d],
-                            &layer.attn_norm_weight,
+                            w,
                             b,
                             self.config.rms_norm_eps,
                         );
                     } else {
                         layer_norm_no_bias_inplace(
                             &mut x[i * d..(i + 1) * d],
-                            &layer.attn_norm_weight,
+                            w,
                             self.config.rms_norm_eps,
                         );
                     }
@@ -799,7 +902,24 @@ impl Model for BertModel {
                 }
             }
 
-            if let Some(ref gate_ref) = layer.ffn_gate {
+            if layer.ffn_fused_geglu {
+                // Canonical ModernBERT fused GeGLU: ffn_up = [input; gate], ffn_down(gelu_erf(input) * gate)
+                for i in 0..n_tokens {
+                    let row = &ffn_norm_x[i * d..(i + 1) * d];
+                    transformer::gemv(&self.gguf, &layer.ffn_up, row, &mut ffn_fused_row);
+                    if let Some(ref b) = layer.ffn_up_bias {
+                        cpu::add_inplace(&mut ffn_fused_row, b);
+                    }
+                    let (inp, gate) = ffn_fused_row.split_at_mut(inter);
+                    cpu::gelu_erf_inplace(inp);
+                    cpu::mul_inplace(inp, gate);
+                    transformer::gemv(&self.gguf, &layer.ffn_down, inp, &mut *down_row);
+                    if let Some(ref b) = layer.ffn_down_bias {
+                        cpu::add_inplace(&mut *down_row, b);
+                    }
+                    cpu::add_inplace(&mut x[i * d..(i + 1) * d], down_row);
+                }
+            } else if let Some(ref gate_ref) = layer.ffn_gate {
                 // ModernBERT GeGLU path: ffn_down(gelu(ffn_gate(x)) * ffn_up(x))
                 for i in 0..n_tokens {
                     let row = &ffn_norm_x[i * d..(i + 1) * d];
@@ -1182,5 +1302,114 @@ mod tests {
             err_odd_gate.contains("must be even for RoPE"),
             "unexpected error: {err_odd_gate}"
         );
+    }
+
+    #[test]
+    fn modern_bert_fused_qkv_fused_geglu_omitted_layer0_norm_and_swa_rope() {
+        let hs = 8usize;
+        let inter = 16usize;
+        let vocab = 16usize;
+        let gguf = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "modern-bert")
+            .kv_u32("modern-bert.block_count", 4)
+            .kv_u32("modern-bert.embedding_length", hs as u32)
+            .kv_u32("modern-bert.feed_forward_length", inter as u32)
+            .kv_u32("modern-bert.attention.head_count", 2)
+            .kv_u32("modern-bert.attention.sliding_window", 128)
+            .kv_u32("modern-bert.attention.sliding_window_pattern", 3)
+            .kv_f32("modern-bert.rope.freq_base", 160_000.0)
+            .kv_f32("modern-bert.rope.freq_base_swa", 10_000.0)
+            .tensor_f32("token_embd.weight", &[hs, vocab], &vec![0.05; hs * vocab])
+            .tensor_f32("token_embd_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32("output_norm.weight", &[hs], &vec![1.0; hs])
+            // Layer 0 intentionally omits attn_norm.weight (follows token_embd_norm).
+            .tensor_f32(
+                "blk.0.attn_qkv.weight",
+                &[hs, 3 * hs],
+                &vec![0.02; hs * 3 * hs],
+            )
+            .tensor_f32("blk.0.attn_output.weight", &[hs, hs], &vec![0.02; hs * hs])
+            .tensor_f32("blk.0.ffn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32(
+                "blk.0.ffn_up.weight",
+                &[hs, 2 * inter],
+                &vec![0.02; hs * 2 * inter],
+            )
+            .tensor_f32(
+                "blk.0.ffn_down.weight",
+                &[inter, hs],
+                &vec![0.02; inter * hs],
+            )
+            .tensor_f32("blk.1.attn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32(
+                "blk.1.attn_qkv.weight",
+                &[hs, 3 * hs],
+                &vec![0.02; hs * 3 * hs],
+            )
+            .tensor_f32("blk.1.attn_output.weight", &[hs, hs], &vec![0.02; hs * hs])
+            .tensor_f32("blk.1.ffn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32(
+                "blk.1.ffn_up.weight",
+                &[hs, 2 * inter],
+                &vec![0.02; hs * 2 * inter],
+            )
+            .tensor_f32(
+                "blk.1.ffn_down.weight",
+                &[inter, hs],
+                &vec![0.02; inter * hs],
+            )
+            .tensor_f32("blk.2.attn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32(
+                "blk.2.attn_qkv.weight",
+                &[hs, 3 * hs],
+                &vec![0.02; hs * 3 * hs],
+            )
+            .tensor_f32("blk.2.attn_output.weight", &[hs, hs], &vec![0.02; hs * hs])
+            .tensor_f32("blk.2.ffn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32(
+                "blk.2.ffn_up.weight",
+                &[hs, 2 * inter],
+                &vec![0.02; hs * 2 * inter],
+            )
+            .tensor_f32(
+                "blk.2.ffn_down.weight",
+                &[inter, hs],
+                &vec![0.02; inter * hs],
+            )
+            .tensor_f32("blk.3.attn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32(
+                "blk.3.attn_qkv.weight",
+                &[hs, 3 * hs],
+                &vec![0.02; hs * 3 * hs],
+            )
+            .tensor_f32("blk.3.attn_output.weight", &[hs, hs], &vec![0.02; hs * hs])
+            .tensor_f32("blk.3.ffn_norm.weight", &[hs], &vec![1.0; hs])
+            .tensor_f32(
+                "blk.3.ffn_up.weight",
+                &[hs, 2 * inter],
+                &vec![0.02; hs * 2 * inter],
+            )
+            .tensor_f32(
+                "blk.3.ffn_down.weight",
+                &[inter, hs],
+                &vec![0.02; inter * hs],
+            )
+            .build();
+
+        let model = BertModel::from_gguf_with_id(gguf, 32, "modern-bert-test".into()).unwrap();
+        assert!(model.is_modernbert);
+        assert_eq!(model.config().rope_theta, 10_000.0);
+        assert_eq!(model.global_rope_theta, 160_000.0);
+        assert!(model.layer_refs[0].attn_norm_weight.is_none());
+        assert!(model.layer_refs[0].ffn_fused_geglu);
+        assert!(!model.layer_refs[0].is_sliding);
+        assert!(model.layer_refs[1].is_sliding);
+        assert!(model.layer_refs[2].is_sliding);
+        assert!(!model.layer_refs[3].is_sliding);
+
+        let mut state = InferenceState::new(model.config().n_layers);
+        let hs_out = model.hidden_states(&[2, 5, 3], &mut state);
+        assert_eq!(hs_out.len(), 3 * hs);
+        assert!(hs_out.iter().all(|v| v.is_finite()));
     }
 }

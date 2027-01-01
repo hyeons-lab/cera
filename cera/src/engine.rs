@@ -118,6 +118,12 @@ pub struct EngineConfig {
     /// `CERA_GPU_DF=1`). Accelerators trusted by default (Hexagon NPU) run their
     /// depthformer regardless of this flag.
     pub gpu_depthformer: bool,
+    /// Hexagon NPU only: this model's quantized matmuls take the W8A8 int8 HMX kernels
+    /// (`Some(true)`) or stay on F16 (`Some(false)`), whatever the process says. `None` follows
+    /// `CERA_HEXAGON_MM_SELECT`, which applies to every model in the process (default: F16).
+    /// W8A8 quantizes the activations to 8 bits, so it changes the numerics; it is faster on
+    /// long prefills. Other backends ignore it.
+    pub hexagon_w8a8: Option<bool>,
     /// Optional repository used to resolve `http(s)://` URLs found in a
     /// manifest's `files` entries. When `None`, remote URLs fail with a
     /// clear error asking the caller to either set this field or
@@ -133,6 +139,7 @@ impl Default for EngineConfig {
             backend: BackendPreference::Auto,
             draft_model: None,
             gpu_depthformer: false,
+            hexagon_w8a8: None,
             #[cfg(feature = "remote")]
             bundle_repo: None,
         }
@@ -2543,7 +2550,7 @@ fn inference_type_for_arch(arch: &str) -> InferenceType {
         | "bailingmoe2" => InferenceType::LlamaCppTextToText,
         "lfm2vl" => InferenceType::LlamaCppImageToText,
         "lfm2-audio" => InferenceType::LlamaCppLfm2AudioV1,
-        "bert" | "modernbert" => {
+        "bert" | "modernbert" | "modern-bert" => {
             InferenceType::Unknown(format!("encoder-only architecture: {arch}"))
         }
         // Unknown arch → assume text. Callers who need a different
@@ -2552,10 +2559,37 @@ fn inference_type_for_arch(arch: &str) -> InferenceType {
     }
 }
 
+/// Load a text model ([`load_text_model_on_backend`]) and hand it the engine's per-model
+/// options before any pass ([`apply_model_options`]). Every text load goes through here.
+fn load_text_model(
+    gguf: GgufFile,
+    path: Option<&Path>,
+    cfg: &EngineConfig,
+) -> Result<Box<dyn Model>, CeraError> {
+    let model = load_text_model_on_backend(gguf, path, cfg)?;
+    apply_model_options(model.as_ref(), cfg);
+    Ok(model)
+}
+
+/// Hands a freshly loaded model the engine's per-model options: [`EngineConfig::hexagon_w8a8`],
+/// when set. A backend without W8A8 kernels ignores it and says so on stderr too, since `cera-ffi`
+/// installs no tracing subscriber.
+fn apply_model_options(model: &dyn Model, cfg: &EngineConfig) {
+    if let Some(on) = cfg.hexagon_w8a8
+        && !model.set_hexagon_w8a8(on)
+    {
+        let msg = format!("hexagon_w8a8 = {on} ignored: this backend has no W8A8 kernels");
+        tracing::warn!("cera::engine: {msg}");
+        eprintln!("cera: {msg}");
+    }
+}
+
 /// Dispatch the text-model loader on [`BackendPreference`]. Single source
 /// of truth for "how to turn a `GgufFile` + a preference into a
 /// `Box<dyn Model>`" — the CLI used to carry this logic.
-fn load_text_model(
+/// Callers go through [`load_text_model`], which applies the per-model
+/// options; this only dispatches on the backend.
+fn load_text_model_on_backend(
     gguf: GgufFile,
     path: Option<&Path>,
     cfg: &EngineConfig,
@@ -2851,6 +2885,71 @@ pub use loading_prototype::{
 
 #[cfg(test)]
 mod tests {
+    /// `apply_model_options` hands `hexagon_w8a8` to the model when it is set, and leaves the
+    /// model alone when it is not.
+    #[test]
+    fn the_engine_hands_hexagon_w8a8_to_the_model() {
+        use crate::kv_cache::InferenceState;
+        use crate::model::{BlockType, Model, ModelConfig, ScalarMultipliers};
+        use std::sync::Mutex;
+        struct Recorder {
+            cfg: ModelConfig,
+            calls: Mutex<Vec<bool>>,
+            accepts: bool,
+        }
+        impl Model for Recorder {
+            fn config(&self) -> &ModelConfig {
+                &self.cfg
+            }
+            fn forward(&self, _: &[u32], _: usize, _: &mut InferenceState) -> Vec<f32> {
+                Vec::new()
+            }
+            fn set_hexagon_w8a8(&self, on: bool) -> bool {
+                self.calls.lock().unwrap().push(on);
+                self.accepts
+            }
+        }
+        let cfg = ModelConfig {
+            architecture: "llama".to_string(),
+            n_layers: 1,
+            hidden_size: 16,
+            intermediate_size: 32,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 8,
+            vocab_size: 16,
+            max_seq_len: 16,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            block_types: vec![BlockType::Attention],
+            conv_kernel_size: None,
+            ssm: None,
+            kv_heads_per_layer: vec![2],
+            scalars: ScalarMultipliers::default(),
+            moe: None,
+            is_causal: true,
+            class_labels: Vec::new(),
+        };
+        for (option, accepts, want) in [
+            (Some(true), true, vec![true]),
+            (Some(false), true, vec![false]),
+            (Some(true), false, vec![true]),
+            (None, true, vec![]),
+        ] {
+            let model = Recorder {
+                cfg: cfg.clone(),
+                calls: Mutex::new(Vec::new()),
+                accepts,
+            };
+            let engine_cfg = super::EngineConfig {
+                hexagon_w8a8: option,
+                ..super::EngineConfig::default()
+            };
+            super::apply_model_options(&model, &engine_cfg);
+            assert_eq!(*model.calls.lock().unwrap(), want, "{option:?}");
+        }
+    }
+
     // Plain `{e}` would print only "outer".
     #[test]
     fn backend_chain_prints_the_whole_anyhow_chain() {

@@ -132,6 +132,8 @@ pub(super) fn f16_matmul_plans_exist(
                 m,
                 threads,
                 vtcm_budget,
+                // an F16 weight never takes the W8A8 kernels, so the model's choice cannot matter
+                None,
             )
             .is_some()
         } else {

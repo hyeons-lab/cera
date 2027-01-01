@@ -5261,13 +5261,38 @@ class _UniffiFfiConverterBoolean:
     def write(cls, value, buf):
         buf.write_u8(value)
 
+class _UniffiFfiConverterOptionalBoolean(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterBoolean.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterBoolean.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterBoolean.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 @dataclass
 class EngineConfig:
     """
     Per-engine configuration at load time. Mirrors [`cera::EngineConfig`]
     with `u64` fields (UniFFI doesn't marshal `usize`).
 """
-    def __init__(self, *, context_size:int = 4096, backend:BackendPreference, bundle_repo:typing.Optional[BundleRepo] = _DEFAULT, draft_model:typing.Optional[str] = _DEFAULT, gpu_depthformer:bool = False):
+    def __init__(self, *, context_size:int = 4096, backend:BackendPreference, bundle_repo:typing.Optional[BundleRepo] = _DEFAULT, draft_model:typing.Optional[str] = _DEFAULT, gpu_depthformer:bool = False, hexagon_w8a8:typing.Optional[bool] = _DEFAULT):
         self.context_size = context_size
         self.backend = backend
         if bundle_repo is _DEFAULT:
@@ -5279,12 +5304,16 @@ class EngineConfig:
         else:
             self.draft_model = draft_model
         self.gpu_depthformer = gpu_depthformer
+        if hexagon_w8a8 is _DEFAULT:
+            self.hexagon_w8a8 = None
+        else:
+            self.hexagon_w8a8 = hexagon_w8a8
         
         
 
     
     def __str__(self):
-        return "EngineConfig(context_size={}, backend={}, bundle_repo={}, draft_model={}, gpu_depthformer={})".format(self.context_size, self.backend, self.bundle_repo, self.draft_model, self.gpu_depthformer)
+        return "EngineConfig(context_size={}, backend={}, bundle_repo={}, draft_model={}, gpu_depthformer={}, hexagon_w8a8={})".format(self.context_size, self.backend, self.bundle_repo, self.draft_model, self.gpu_depthformer, self.hexagon_w8a8)
     def __eq__(self, other):
         if self.context_size != other.context_size:
             return False
@@ -5295,6 +5324,8 @@ class EngineConfig:
         if self.draft_model != other.draft_model:
             return False
         if self.gpu_depthformer != other.gpu_depthformer:
+            return False
+        if self.hexagon_w8a8 != other.hexagon_w8a8:
             return False
         return True
 
@@ -5307,6 +5338,7 @@ class _UniffiFfiConverterTypeEngineConfig(_UniffiConverterRustBuffer):
             bundle_repo=_UniffiFfiConverterOptionalTypeBundleRepo.read(buf),
             draft_model=_UniffiFfiConverterOptionalString.read(buf),
             gpu_depthformer=_UniffiFfiConverterBoolean.read(buf),
+            hexagon_w8a8=_UniffiFfiConverterOptionalBoolean.read(buf),
         )
 
     @staticmethod
@@ -5316,6 +5348,7 @@ class _UniffiFfiConverterTypeEngineConfig(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeBundleRepo.check_lower(value.bundle_repo)
         _UniffiFfiConverterOptionalString.check_lower(value.draft_model)
         _UniffiFfiConverterBoolean.check_lower(value.gpu_depthformer)
+        _UniffiFfiConverterOptionalBoolean.check_lower(value.hexagon_w8a8)
 
     @staticmethod
     def write(value, buf):
@@ -5324,6 +5357,7 @@ class _UniffiFfiConverterTypeEngineConfig(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalTypeBundleRepo.write(value.bundle_repo, buf)
         _UniffiFfiConverterOptionalString.write(value.draft_model, buf)
         _UniffiFfiConverterBoolean.write(value.gpu_depthformer, buf)
+        _UniffiFfiConverterOptionalBoolean.write(value.hexagon_w8a8, buf)
 
 class _UniffiFfiConverterOptionalUInt32(_UniffiConverterRustBuffer):
     @classmethod

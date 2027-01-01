@@ -19,6 +19,15 @@ pub trait Drafter: Send + Sync {
     fn suggested_k(&self) -> Option<usize> {
         None
     }
+    /// Target layer indices whose pre-norm inputs must be captured for this drafter.
+    /// `None` means a standalone drafter (token-only AR or prompt-lookup).
+    fn target_layers(&self) -> Option<&[usize]> {
+        None
+    }
+    /// Ingest interleaved `[n_tokens][n_extract][hidden_size]` target features starting at `start_pos`.
+    fn ingest_target_features(&mut self, _features: &[f32], _start_pos: usize, _n_tokens: usize) {}
+    /// Rewind any target-feature KV cache held by this drafter to `pos`.
+    fn truncate_target_kv(&mut self, _pos: usize) {}
 }
 
 /// Prompt-lookup (n-gram) drafter implementation.

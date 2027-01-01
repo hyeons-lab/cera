@@ -7752,6 +7752,14 @@ public struct EngineConfig {
      * depthformer regardless of this flag.
      */
     public var gpuDepthformer: Bool
+    /**
+     * Hexagon NPU only: this model's quantized matmuls take the W8A8 int8 HMX kernels
+     * (`true`) or stay on F16 (`false`), for this engine alone. `None` follows
+     * `CERA_HEXAGON_MM_SELECT`, which applies to the whole process (default: F16). W8A8
+     * quantizes the activations to 8 bits, so it changes the numerics; it is faster on long
+     * prefills. Other backends ignore it.
+     */
+    public var hexagonW8a8: Bool?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7777,12 +7785,20 @@ public struct EngineConfig {
          * Opt in to the experimental accelerated depthformers (Metal, wgpu; also
          * `CERA_GPU_DF=1`). Accelerators trusted by default (Hexagon NPU) run their
          * depthformer regardless of this flag.
-         */gpuDepthformer: Bool = false) {
+         */gpuDepthformer: Bool = false, 
+        /**
+         * Hexagon NPU only: this model's quantized matmuls take the W8A8 int8 HMX kernels
+         * (`true`) or stay on F16 (`false`), for this engine alone. `None` follows
+         * `CERA_HEXAGON_MM_SELECT`, which applies to the whole process (default: F16). W8A8
+         * quantizes the activations to 8 bits, so it changes the numerics; it is faster on long
+         * prefills. Other backends ignore it.
+         */hexagonW8a8: Bool? = nil) {
         self.contextSize = contextSize
         self.backend = backend
         self.bundleRepo = bundleRepo
         self.draftModel = draftModel
         self.gpuDepthformer = gpuDepthformer
+        self.hexagonW8a8 = hexagonW8a8
     }
 
     
@@ -7805,7 +7821,8 @@ public struct FfiConverterTypeEngineConfig: FfiConverterRustBuffer {
                 backend: FfiConverterTypeBackendPreference.read(from: &buf), 
                 bundleRepo: FfiConverterOptionTypeBundleRepo.read(from: &buf), 
                 draftModel: FfiConverterOptionString.read(from: &buf), 
-                gpuDepthformer: FfiConverterBool.read(from: &buf)
+                gpuDepthformer: FfiConverterBool.read(from: &buf), 
+                hexagonW8a8: FfiConverterOptionBool.read(from: &buf)
         )
     }
 
@@ -7815,6 +7832,7 @@ public struct FfiConverterTypeEngineConfig: FfiConverterRustBuffer {
         FfiConverterOptionTypeBundleRepo.write(value.bundleRepo, into: &buf)
         FfiConverterOptionString.write(value.draftModel, into: &buf)
         FfiConverterBool.write(value.gpuDepthformer, into: &buf)
+        FfiConverterOptionBool.write(value.hexagonW8a8, into: &buf)
     }
 }
 
@@ -12948,6 +12966,30 @@ fileprivate struct FfiConverterOptionFloat: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterFloat.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionBool: FfiConverterRustBuffer {
+    typealias SwiftType = Bool?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterBool.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterBool.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }

@@ -153,7 +153,7 @@ impl BpeTokenizer {
             })
             .unwrap_or("gpt2");
         let pretokenize_re = build_pretokenize_regex(pre_type);
-        let digits_split_bare = pre_type == "refact";
+        let digits_split_bare = matches!(pre_type, "refact" | "smollm");
         let byte_to_unicode = build_byte_to_unicode();
         let unicode_to_byte = build_unicode_to_byte();
 
@@ -446,16 +446,17 @@ impl BpeTokenizer {
             .find_iter(s)
             .map(|m| (m.start(), m.end()))
             .collect();
+        // The LLAMA3 family claims a whitespace run that ends in a newline whole
+        // with `\s*[\r\n]+`; the GPT-2 family (gpt2, refact, smollm) has no such
+        // arm, so `\s+(?!\S)` splits the run before its last character there.
+        let newline_arm = self.pretokenize_re.as_str().contains(r"[\r\n]+");
+        let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len() + 1);
         for i in 0..ranges.len() {
             let (a, b) = ranges[i];
             // Whitespace runs are ASCII, so the last char is one byte — `b - 1`
             // is a valid boundary.
             let is_ws_run = b - a >= 2 && s.as_bytes()[a..b].iter().all(u8::is_ascii_whitespace);
-            // Only hand a trailing *space/tab* to the next chunk. A run ending in
-            // a newline is normally claimed by the earlier `\s*[\r\n]+`
-            // alternative, but guard anyway: the lookahead applies to a space
-            // before a word, never to a newline.
-            let last_is_spacetab = matches!(s.as_bytes()[b - 1], b' ' | b'\t');
+            let last = s.as_bytes()[b - 1];
             let next_char = s[b..].chars().next();
             let next_non_ws = next_char.is_some_and(|c| !c.is_whitespace());
             // REFACT keeps digits bare, so don't donate a space to a following
@@ -464,17 +465,24 @@ impl BpeTokenizer {
             // space-absorbing ` ?\p{N}+`); see `digits_split_bare`.
             let next_takes_space =
                 !(self.digits_split_bare && next_char.is_some_and(char::is_numeric));
-            if is_ws_run
-                && last_is_spacetab
-                && next_non_ws
-                && next_takes_space
-                && i + 1 < ranges.len()
-            {
-                ranges[i].1 = b - 1;
-                ranges[i + 1].0 = b - 1;
+            if is_ws_run && next_non_ws && next_takes_space && i + 1 < ranges.len() {
+                if matches!(last, b' ' | b'\t') {
+                    // Hand the trailing space/tab to the next chunk.
+                    out.push((a, b - 1));
+                    ranges[i + 1].0 = b - 1;
+                    continue;
+                } else if matches!(last, b'\n' | b'\r') && !newline_arm {
+                    // Nothing absorbs a newline (those arms lead with a plain
+                    // space only), so the run minus its last character is one
+                    // chunk and that character is another.
+                    out.push((a, b - 1));
+                    out.push((b - 1, b));
+                    continue;
+                }
             }
+            out.push((a, b));
         }
-        ranges.into_iter().map(|(a, b)| (&s[a..b], a, b)).collect()
+        out.into_iter().map(|(a, b)| (&s[a..b], a, b)).collect()
     }
 
     fn pretokenize<'a>(&self, s: &'a str) -> Vec<&'a str> {
@@ -1251,7 +1259,7 @@ fn build_pretokenize_regex(pre_type: &str) -> Regex {
         // `\s+(?!\S)` trailing-space lookahead emulated in `encode`), NOT the
         // LLAMA3 `\s*[\r\n]+` newline handling - that distinction is what makes
         // indentation (`\n    `) tokenize correctly for code.
-        "refact" => concat!(
+        "refact" | "smollm" => concat!(
             r"(?:'s|'t|'re|'ve|'m|'ll|'d)",
             r"| ?\p{L}+",
             r"|\p{N}",
@@ -1742,6 +1750,46 @@ mod tests {
     }
 
     #[test]
+    fn test_newline_runs_split_before_their_last_char_without_a_newline_arm() {
+        // llama.cpp: `\s+(?!\S)` leaves a run's last character, and the GPT-2 family has no
+        // `\s*[\r\n]+` arm to claim a newline run whole. Checked against llama-tokenize on
+        // SmolLM-135M (`line1\n\n\nline4`, `x\n \ny`, `a\r\nb`).
+        for pre in ["smollm", "refact", "gpt2"] {
+            let tok = make_pretok_tokenizer(pre);
+            assert_eq!(
+                tok.pretokenize("x\n\ny"),
+                vec!["x", "\n", "\n", "y"],
+                "{pre}"
+            );
+            assert_eq!(
+                tok.pretokenize("x\n \ny"),
+                vec!["x", "\n ", "\n", "y"],
+                "{pre}"
+            );
+            assert_eq!(
+                tok.pretokenize("a\r\nb"),
+                vec!["a", "\r", "\n", "b"],
+                "{pre}"
+            );
+        }
+        // before a bare digit the run ends its segment and stays whole (two-pass split) ...
+        for pre in ["smollm", "refact"] {
+            let tok = make_pretok_tokenizer(pre);
+            assert_eq!(tok.pretokenize("\n\n3"), vec!["\n\n", "3"], "{pre}");
+        }
+        // ... but not where numbers are not split first
+        assert_eq!(
+            make_pretok_tokenizer("gpt2").pretokenize("\n\n3"),
+            vec!["\n", "\n", "3"]
+        );
+        // the LLAMA3 family claims the run whole with `\s*[\r\n]+`
+        for pre in ["lfm2", "llama3", "qwen2"] {
+            let tok = make_pretok_tokenizer(pre);
+            assert_eq!(tok.pretokenize("x\n\ny"), vec!["x", "\n\n", "y"], "{pre}");
+        }
+    }
+
+    #[test]
     fn test_gpt2_digit_absorbs_donated_space() {
         // The GPT-2 pretokenizer's number arm is ` ?\p{N}+`, so a digit genuinely
         // takes the donated leading space (matching llama.cpp's GPT-2 split) —
@@ -1765,7 +1813,7 @@ mod tests {
             add_eos: false,
             chat_template: None,
             pretokenize_re: build_pretokenize_regex(pre),
-            digits_split_bare: pre == "refact",
+            digits_split_bare: matches!(pre, "refact" | "smollm"),
             byte_to_unicode: build_byte_to_unicode(),
             unicode_to_byte: build_unicode_to_byte(),
         }

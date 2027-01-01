@@ -86,7 +86,7 @@
       "kind": "record",
       "owner": "EngineConfig",
       "retained_home": "Rust core; retain existing engine and raw helpers",
-      "expected": "pub struct EngineConfig { pub context_size: usize, pub backend: BackendPreference, pub draft_model: Option<PathBuf>, pub gpu_depthformer: bool, #[cfg(feature = \"remote\")] pub bundle_repo: Option<crate::bundle::BundleRepo>, }"
+      "expected": "pub struct EngineConfig { pub context_size: usize, pub backend: BackendPreference, pub draft_model: Option<PathBuf>, pub gpu_depthformer: bool, pub hexagon_w8a8: Option<bool>, #[cfg(feature = \"remote\")] pub bundle_repo: Option<crate::bundle::BundleRepo>, }"
     },
     {
       "source": "cera/src/engine.rs",
@@ -369,7 +369,7 @@
       "kind": "record",
       "owner": "EngineConfig",
       "retained_home": "Existing UniFFI Swift/Kotlin/Python/Dart API",
-      "expected": "pub struct EngineConfig { #[uniffi(default = 4096)] pub context_size: u64, pub backend: BackendPreference, #[uniffi(default = None)] pub bundle_repo: Option<Arc<BundleRepo>>, #[uniffi(default = None)] pub draft_model: Option<String>, #[uniffi(default = false)] pub gpu_depthformer: bool, }"
+      "expected": "pub struct EngineConfig { #[uniffi(default = 4096)] pub context_size: u64, pub backend: BackendPreference, #[uniffi(default = None)] pub bundle_repo: Option<Arc<BundleRepo>>, #[uniffi(default = None)] pub draft_model: Option<String>, #[uniffi(default = false)] pub gpu_depthformer: bool, #[uniffi(default = None)] pub hexagon_w8a8: Option<bool>, }"
     },
     {
       "source": "cera-ffi/src/lib.rs",

@@ -43,6 +43,7 @@ fn from_bundle_id_loads_lfm2_q4_0() {
             backend: BackendPreference::Cpu,
             draft_model: None,
             gpu_depthformer: false,
+            hexagon_w8a8: None,
             bundle_repo: Some(repo),
         },
     )
@@ -74,6 +75,7 @@ fn from_bundle_id_fails_without_bundle_repo() {
             backend: BackendPreference::Cpu,
             draft_model: None,
             gpu_depthformer: false,
+            hexagon_w8a8: None,
             bundle_repo: None,
         },
     );

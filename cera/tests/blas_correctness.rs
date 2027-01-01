@@ -91,6 +91,7 @@ fn blas_prefill_matches_aarch64_reference() {
             backend: BackendPreference::Cpu,
             draft_model: None,
             gpu_depthformer: false,
+            hexagon_w8a8: None,
             bundle_repo: Some(repo),
         },
     )

@@ -657,6 +657,12 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Whether this model populates `state.target_capture` during forward/prefill
+    /// calls for target-conditioned DFlash/DSpark/DFlash2 drafters.
+    fn supports_target_feature_capture(&self) -> bool {
+        false
+    }
+
     /// Optional speculative-verification cost hint for backends whose batched
     /// verify forward runs a fixed-size tile (e.g. XDNA2 NPU `B=64` prefill).
     /// Returns `(min_draft_len, adaptive_k_cap)` for the current `pos`:
@@ -1053,6 +1059,15 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Let this model's quantized matmuls take the Hexagon NPU's W8A8 int8 HMX kernels
+    /// (`opt_mm_select` 3), or keep them on F16 (2), whatever `CERA_HEXAGON_MM_SELECT` says for
+    /// the process. W8A8 quantizes the activations to 8 bits, so it changes the numerics. Called
+    /// once by the engine after the model loads, when `EngineConfig::hexagon_w8a8` is set, before
+    /// any pass. Returns whether this backend acts on it: only the Hexagon LFM2 family does.
+    fn set_hexagon_w8a8(&self, _on: bool) -> bool {
+        false
+    }
+
     /// Static capability probe: does this backend implement
     /// [`Self::hidden_states_with_prefix`]? Default `false`.
     fn supports_media_prefix(&self) -> bool {
@@ -1349,7 +1364,7 @@ pub fn load_model(
             | "deepseek" | "cohere" | "command-r" | "openelm" => Box::new(
                 llama::LlamaModel::from_gguf_with_id(gguf, context_size, model_id)?,
             ),
-            "bert" | "modernbert" => Box::new(bert::BertModel::from_gguf_with_id(
+            "bert" | "modernbert" | "modern-bert" => Box::new(bert::BertModel::from_gguf_with_id(
                 gguf,
                 context_size,
                 model_id,

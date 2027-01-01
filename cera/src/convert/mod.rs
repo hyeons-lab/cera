@@ -6,6 +6,8 @@ mod cache;
 mod checkpoint;
 pub mod config;
 pub mod d1;
+#[cfg(feature = "std-fs")]
+pub mod dflash2;
 pub mod mmproj;
 pub mod parity;
 #[cfg(feature = "std-fs")]

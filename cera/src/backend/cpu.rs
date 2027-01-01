@@ -6389,6 +6389,83 @@ fn dot_f32_neon(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// The four dot products of two rows of `A` with two rows of `B`, `[a0.b0, a0.b1, a1.b0, a1.b1]`,
+/// each equal bit for bit to [`dot_f32`] of the same rows.
+///
+/// On aarch64 it is `dot_f32_neon`'s arithmetic for four outputs at once (the same four
+/// accumulators per output, the same reduction, the same scalar tail), with each 4-lane load
+/// feeding two multiply-adds instead of one: a GEMM made of single dots is bound by its loads.
+/// Elsewhere it is four calls to [`dot_f32`].
+#[inline(always)]
+pub fn dot2x2_f32(a0: &[f32], a1: &[f32], b0: &[f32], b1: &[f32]) -> [f32; 4] {
+    let k = a0.len();
+    assert!(
+        a1.len() == k && b0.len() == k && b1.len() == k,
+        "dot2x2_f32 input lengths must match"
+    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: the four rows hold `k` elements each, checked above
+        unsafe { dot2x2_f32_neon(a0, a1, b0, b1) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        [
+            dot_f32(a0, b0),
+            dot_f32(a0, b1),
+            dot_f32(a1, b0),
+            dot_f32(a1, b1),
+        ]
+    }
+}
+
+/// See [`dot2x2_f32`].
+///
+/// # Safety
+/// The four rows have the same length.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+// `s` names dot_f32_neon's accumulator, which is what pins the order of the sums
+#[allow(clippy::needless_range_loop)]
+unsafe fn dot2x2_f32_neon(a0: &[f32], a1: &[f32], b0: &[f32], b1: &[f32]) -> [f32; 4] {
+    use std::arch::aarch64::*;
+    let k = a0.len();
+    let full = k - k % 16;
+    // acc[o][s]: output `o` (a0.b0, a0.b1, a1.b0, a1.b1), accumulator `s` of dot_f32_neon's four
+    // SAFETY (whole body): every load reads 4 lanes at an offset below `full <= k`
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); 4]; 4];
+        let (pa0, pa1, pb0, pb1) = (a0.as_ptr(), a1.as_ptr(), b0.as_ptr(), b1.as_ptr());
+        let mut p = 0;
+        while p < full {
+            for s in 0..4 {
+                let off = p + 4 * s;
+                let x0 = vld1q_f32(pa0.add(off));
+                let x1 = vld1q_f32(pa1.add(off));
+                let y0 = vld1q_f32(pb0.add(off));
+                let y1 = vld1q_f32(pb1.add(off));
+                acc[0][s] = vfmaq_f32(acc[0][s], x0, y0);
+                acc[1][s] = vfmaq_f32(acc[1][s], x0, y1);
+                acc[2][s] = vfmaq_f32(acc[2][s], x1, y0);
+                acc[3][s] = vfmaq_f32(acc[3][s], x1, y1);
+            }
+            p += 16;
+        }
+        let rows = [(a0, b0), (a0, b1), (a1, b0), (a1, b1)];
+        let mut out = [0f32; 4];
+        for (o, ((x, y), a)) in out.iter_mut().zip(rows.iter().zip(acc.iter())) {
+            let v01 = vaddq_f32(a[0], a[1]);
+            let v23 = vaddq_f32(a[2], a[3]);
+            let mut sum = vaddvq_f32(vaddq_f32(v01, v23));
+            for (&xv, &yv) in x[full..].iter().zip(&y[full..]) {
+                sum += xv * yv;
+            }
+            *o = sum;
+        }
+        out
+    }
+}
+
 /// Vector dot product using WASM SIMD128.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -6491,6 +6568,60 @@ unsafe fn dot_f32_avx_fma(a: &[f32], b: &[f32]) -> f32 {
             sum += x * y;
         }
         sum
+    }
+}
+
+/// Four dot products against one `f32` row: `[w . x0, w . x1, w . x2, w . x3]`.
+///
+/// The weight row is loaded once for the four activation rows, which is what makes the
+/// float-activation GEMM (`gemm_f32_act_rowmajor` in `model::transformer`) usable
+/// without BLAS. All five slices have the same length.
+#[inline(always)]
+pub fn dot4_f32(w: &[f32], x0: &[f32], x1: &[f32], x2: &[f32], x3: &[f32]) -> [f32; 4] {
+    assert!(
+        [x0.len(), x1.len(), x2.len(), x3.len()]
+            .iter()
+            .all(|&l| l == w.len()),
+        "dot4_f32 input lengths must match"
+    );
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // Two accumulators per row: eight independent fmla chains hide the FMA latency.
+        let mut acc = [[unsafe { vdupq_n_f32(0.0) }; 2]; 4];
+        let xs = [x0, x1, x2, x3];
+        let mut base = 0;
+        while base + 8 <= w.len() {
+            // SAFETY: `base + 8 <= w.len()` and every row has `w.len()` elements.
+            unsafe {
+                let w0 = vld1q_f32(w.as_ptr().add(base));
+                let w1 = vld1q_f32(w.as_ptr().add(base + 4));
+                for (a, x) in acc.iter_mut().zip(xs) {
+                    a[0] = vfmaq_f32(a[0], w0, vld1q_f32(x.as_ptr().add(base)));
+                    a[1] = vfmaq_f32(a[1], w1, vld1q_f32(x.as_ptr().add(base + 4)));
+                }
+            }
+            base += 8;
+        }
+        let mut out = [0.0f32; 4];
+        for (o, a) in out.iter_mut().zip(acc) {
+            *o = unsafe { vaddvq_f32(vaddq_f32(a[0], a[1])) };
+        }
+        for (i, &wv) in w.iter().enumerate().skip(base) {
+            for (o, x) in out.iter_mut().zip(xs) {
+                *o += wv * x[i];
+            }
+        }
+        out
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        [
+            dot_f32(w, x0),
+            dot_f32(w, x1),
+            dot_f32(w, x2),
+            dot_f32(w, x3),
+        ]
     }
 }
 
@@ -21704,6 +21835,61 @@ mod f16_gemv_tests {
             |h| half::f16::from_bits(h).to_f32(),
             gemv_f16,
         );
+    }
+
+    /// `dot4_f32` is four `dot_f32`s: same values at every length, including the
+    /// lengths that leave a tail after the 8-wide loop.
+    #[test]
+    fn dot4_f32_matches_dot_f32() {
+        for len in [0usize, 1, 7, 8, 9, 31, 32, 33, 64, 100, 1024, 1027] {
+            let w: Vec<f32> = (0..len)
+                .map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.07)
+                .collect();
+            let xs: Vec<Vec<f32>> = (0..4)
+                .map(|r| {
+                    (0..len)
+                        .map(|i| ((i * (r + 3) % 11) as f32 - 5.0) * 0.11 + r as f32 * 0.01)
+                        .collect()
+                })
+                .collect();
+            let got = dot4_f32(&w, &xs[0], &xs[1], &xs[2], &xs[3]);
+            for (r, x) in xs.iter().enumerate() {
+                let want: f64 = w
+                    .iter()
+                    .zip(x)
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum();
+                assert!(
+                    (f64::from(got[r]) - want).abs() <= 1e-4 * want.abs().max(1.0),
+                    "len {len} row {r}: {} vs {want}",
+                    got[r]
+                );
+            }
+        }
+    }
+
+    /// `dot2x2_f32` is four `dot_f32`s bit for bit, at lengths with and without a tail after
+    /// the 16-wide loop.
+    #[test]
+    fn dot2x2_f32_is_four_dot_f32() {
+        for len in [0usize, 1, 3, 15, 16, 17, 31, 32, 33, 100, 1024, 1031] {
+            let row = |r: usize| -> Vec<f32> {
+                (0..len)
+                    .map(|i| ((i * (r + 5) % 17) as f32 - 8.0) * 0.093 + r as f32 * 0.013)
+                    .collect()
+            };
+            let (a0, a1, b0, b1) = (row(0), row(1), row(2), row(3));
+            let got = dot2x2_f32(&a0, &a1, &b0, &b1);
+            let want = [
+                dot_f32(&a0, &b0),
+                dot_f32(&a0, &b1),
+                dot_f32(&a1, &b0),
+                dot_f32(&a1, &b1),
+            ];
+            for (o, (g, w)) in got.iter().zip(want).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "len {len} output {o}: {g} vs {w}");
+            }
+        }
     }
 
     /// `dot_f32` must compute correct dot products across varied vector lengths,

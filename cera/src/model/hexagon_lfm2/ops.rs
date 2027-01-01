@@ -1491,10 +1491,14 @@ impl HexagonLfmModel {
                 n_rows,
                 session.dsp_threads(),
                 self.vtcm_budget,
+                self.w8a8(),
             )
         } else {
             None
         };
+        if let Some(kp) = &hmx_kparams {
+            self.w8a8.note("matmul", wtype, kp, (ne0, ne1, n_rows));
+        }
         // A tiled F16 weight is planned only where every chunk takes the HMX
         // (`f16_matmul_plans_exist`; the encoder pads chunks to `HMX_MM_MIN_NROWS`), so refuse
         // with a typed error instead of taking the HVX row kernel.
@@ -1686,6 +1690,7 @@ impl HexagonLfmModel {
             self.vtcm_budget,
             self.use_hmx,
             norm.map(|(_, _, eps)| eps),
+            self.w8a8(),
         ) else {
             if crate::backend::hexagon::queue::debug_enabled() {
                 eprintln!(
@@ -1698,6 +1703,12 @@ impl HexagonLfmModel {
         if wtype == HtpDataType::F16 && !hmx_path {
             return Ok(false);
         }
+        self.w8a8.note(
+            "fused QKV matmul",
+            wtype,
+            &kparams,
+            (pad32(k), pad32(w0.out_dim), n_rows),
+        );
         let tiled_row_bytes = (pad32(k) / 32) * w0.tile_size;
         let w_nb1 = if hmx_path {
             mm_hmx_nb1(wtype, pad32(k))
@@ -1829,6 +1840,7 @@ impl HexagonLfmModel {
             session.dsp_threads(),
             self.vtcm_budget,
             norm.map(|(_, _, eps)| eps),
+            self.w8a8(),
         ) else {
             if crate::backend::hexagon::queue::debug_enabled() {
                 eprintln!(
@@ -1837,6 +1849,8 @@ impl HexagonLfmModel {
             }
             return Ok(false);
         };
+        self.w8a8
+            .note("fused FFN matmul", wtype, &kparams, (k, n0, n_rows));
         let tiled_row_bytes = (k / 32) * gate.tile_size;
         let w_bytes = (n0 / 32) * tiled_row_bytes;
         let w_nb1 = mm_hmx_nb1(wtype, k);

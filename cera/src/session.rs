@@ -2346,13 +2346,19 @@ impl Session {
         } else {
             self.config.ubatch_size as usize
         };
-        let (consumed, logits) = self.model.forward_prefill_chunked(
-            tokens,
-            self.current_pos,
-            &mut self.state,
-            ubatch,
-            &self.cancel,
-        );
+        let old_pos = self.current_pos;
+        let cap_layers = self.target_layers_for_capture();
+        let (consumed, logits, captured) = {
+            let mut guard = TargetCaptureGuard::enter(&mut self.state, cap_layers.clone());
+            let (consumed, logits) = self.model.forward_prefill_chunked(
+                tokens,
+                old_pos,
+                guard.state(),
+                ubatch,
+                &self.cancel,
+            );
+            (consumed, logits, guard.take())
+        };
         // Drain the sticky decode-error slot BEFORE advancing any session
         // accounting: a backend failure mid-prefill records the error
         // out-of-band while `consumed` still counts every chunk (only the
@@ -2363,7 +2369,21 @@ impl Session {
         // the short path below: without this, logits from a previous
         // successful append would survive and seed the next `generate()`
         // from pre-append state.
-        self.check_decode_error_clearing_logits()?;
+        if let Err(err) = self.check_decode_error_clearing_logits() {
+            if let Some(drafter) = &mut self.drafter {
+                drafter.truncate_target_kv(self.current_pos);
+            }
+            return Err(err);
+        }
+        if consumed > 0 {
+            Self::ingest_captured_features(
+                self.drafter.as_mut(),
+                captured,
+                old_pos,
+                consumed,
+                "append_tokens",
+            );
+        }
         self.prefill_elapsed += prefill_start.elapsed();
         self.prefill_tokens = self.prefill_tokens.saturating_add(consumed as u32);
         self.current_pos += consumed;
@@ -2470,6 +2490,66 @@ impl Session {
         err
     }
 
+    fn target_layers_for_capture(&self) -> Option<Vec<usize>> {
+        let layers = self.drafter.as_ref()?.target_layers()?;
+        // Capture records pre-norm layer inputs for ids in `0..n_layers`
+        // only. A tap at or past `n_layers` (the final-output tap in file
+        // numbering) has no recording site, so its slot would silently feed
+        // stale/zero features to the drafter; refuse capture instead.
+        let n_layers = self.model.config().n_layers;
+        if let Some(&bad) = layers.iter().find(|&&lid| lid >= n_layers) {
+            tracing::warn!(
+                target: "cera::dflash",
+                layer_id = bad,
+                n_layers,
+                "drafter taps a target layer outside the capturable range; drafting without target conditioning"
+            );
+            return None;
+        }
+        if self.model.supports_target_feature_capture() {
+            Some(layers.to_vec())
+        } else {
+            tracing::warn!(
+                target: "cera::dflash",
+                backend = self.model.backend_label(),
+                "attached drafter requires target feature capture, which this backend does not support"
+            );
+            None
+        }
+    }
+
+    fn ingest_captured_features(
+        drafter: Option<&mut Box<dyn crate::spec::Drafter>>,
+        captured: Option<crate::kv_cache::TargetFeatureCapture>,
+        start_pos: usize,
+        n_keep: usize,
+        label: &str,
+    ) {
+        let (Some(mut cap), Some(drafter)) = (captured, drafter) else {
+            return;
+        };
+        if n_keep == 0 {
+            drafter.truncate_target_kv(start_pos);
+            return;
+        }
+        let n_extract = cap.layer_ids.len();
+        let hs = cap.hidden_size;
+        let (feats, n_cap) = cap.take_features();
+        let stride = n_extract * hs;
+        if n_cap >= n_keep && stride > 0 && feats.len() >= n_keep * stride {
+            drafter.ingest_target_features(&feats[..n_keep * stride], start_pos, n_keep);
+        } else if n_extract > 0 {
+            tracing::warn!(
+                target: "cera::dflash",
+                n_keep,
+                captured = n_cap,
+                context = label,
+                "target feature capture short; truncating drafter KV"
+            );
+            drafter.truncate_target_kv(start_pos);
+        }
+    }
+
     /// Reconcile KV state and session frontier when speculative verification
     /// faults after `forward_prefill_logits_all` or its rejection rewind.
     fn recover_verify_fault(
@@ -2489,6 +2569,9 @@ impl Session {
             self.usable = false;
         }
         let target_pos = self.state.seq_len;
+        if let Some(drafter) = &mut self.drafter {
+            drafter.truncate_target_kv(target_pos);
+        }
         let history_len = spec_history_len.min(target_pos);
         Self::sync_frontier_on_err(
             &mut self.current_pos,
@@ -4621,6 +4704,12 @@ impl Session {
         let mut effective_k = sd.k;
         let mut consecutive_rejects: u32 = 0;
         let mut spec_cooldown: u32 = 0;
+        let drafter_needs_features = self
+            .drafter
+            .as_ref()
+            .is_some_and(|d| d.target_layers().is_some());
+        let cap_layers = self.target_layers_for_capture();
+        let can_use_drafter = !drafter_needs_features || cap_layers.is_some();
 
         loop {
             if self.cancel.load(Ordering::Relaxed) {
@@ -4665,12 +4754,23 @@ impl Session {
                 // to mirror the normal greedy loop's final step — on GPU backends
                 // with a native argmax it also skips the vocab-sized readback we'd
                 // only discard (on CPU it costs the same as `forward`).
-                let _ = self
-                    .model
-                    .forward_greedy(&[t], self.current_pos, &mut self.state);
+                let captured = {
+                    let mut guard = TargetCaptureGuard::enter(&mut self.state, cap_layers.clone());
+                    let _ = self
+                        .model
+                        .forward_greedy(&[t], self.current_pos, guard.state());
+                    guard.take()
+                };
                 if let Err(e) = self.check_decode_error() {
                     return Err(self.recover_verify_fault(spec_pos, spec_history_len, e));
                 }
+                Self::ingest_captured_features(
+                    self.drafter.as_mut(),
+                    captured,
+                    spec_pos,
+                    1,
+                    "decode",
+                );
                 self.current_pos += 1;
                 self.position_atomic
                     .store(self.current_pos as u32, Ordering::Relaxed);
@@ -4692,7 +4792,11 @@ impl Session {
             let gen_room = (opts.max_tokens as usize).saturating_sub(generated as usize);
             let max_draft = room.min(gen_room);
             let mut draft = if let Some(drafter) = &mut self.drafter {
-                drafter.draft(&self.token_history, sd.k)
+                if can_use_drafter {
+                    drafter.draft(&self.token_history, sd.k)
+                } else {
+                    Vec::new()
+                }
             } else if let Some((min_draft, _)) = npu_hint {
                 if spec_cooldown > 0 {
                     spec_cooldown -= 1;
@@ -4734,10 +4838,22 @@ impl Session {
                 draft.clear();
             }
             if draft.is_empty() {
-                next_logits = self.model.forward(&[t], self.current_pos, &mut self.state);
+                let (logits_step, captured) = {
+                    let mut guard = TargetCaptureGuard::enter(&mut self.state, cap_layers.clone());
+                    let logits_step = self.model.forward(&[t], self.current_pos, guard.state());
+                    (logits_step, guard.take())
+                };
+                next_logits = logits_step;
                 if let Err(e) = self.check_decode_error() {
                     return Err(self.recover_verify_fault(spec_pos, spec_history_len, e));
                 }
+                Self::ingest_captured_features(
+                    self.drafter.as_mut(),
+                    captured,
+                    spec_pos,
+                    1,
+                    "decode",
+                );
                 self.current_pos += 1;
                 self.position_atomic
                     .store(self.current_pos as u32, Ordering::Relaxed);
@@ -4750,15 +4866,20 @@ impl Session {
             stats.rounds += 1;
             stats.drafted += draft.len();
             let ban_slice: &[u32] = ban_ids.as_ref().map_or(&[], |ids| &ids[..]);
-            let vr = match crate::spec::verify_draft_observed(
-                self.model.as_ref(),
-                &mut self.state,
-                t,
-                &draft,
-                vocab,
-                ban_slice,
-                &mut rewinds_proven,
-            ) {
+            let (vr_res, captured) = {
+                let mut guard = TargetCaptureGuard::enter(&mut self.state, cap_layers.clone());
+                let vr_res = crate::spec::verify_draft_observed(
+                    self.model.as_ref(),
+                    guard.state(),
+                    t,
+                    &draft,
+                    vocab,
+                    ban_slice,
+                    &mut rewinds_proven,
+                );
+                (vr_res, guard.take())
+            };
+            let vr = match vr_res {
                 Ok(vr) => match self.check_decode_error() {
                     Ok(()) => vr,
                     Err(e) => {
@@ -4832,6 +4953,13 @@ impl Session {
                     ));
                 }
             }
+            Self::ingest_captured_features(
+                self.drafter.as_mut(),
+                captured,
+                old,
+                1 + kept,
+                "decode",
+            );
             self.current_pos = old + 1 + kept;
             // Publish progress per round (not just once at the end) so external
             // `position()` readers track a spec run the way they track the
@@ -4945,6 +5073,33 @@ impl Session {
         // `generate(N/2)`) hold only at `repetition_penalty == 1.0`; with a
         // penalty active the chained calls see a smaller history window each.
         self.sampler.reset_history();
+    }
+}
+
+/// RAII guard that attaches `TargetFeatureCapture` to `InferenceState` for one
+/// forward/prefill call and guarantees it is cleared on return or unwind.
+struct TargetCaptureGuard<'a> {
+    state: &'a mut InferenceState,
+}
+
+impl<'a> TargetCaptureGuard<'a> {
+    fn enter(state: &'a mut InferenceState, layer_ids: Option<Vec<usize>>) -> Self {
+        state.target_capture = layer_ids.map(crate::kv_cache::TargetFeatureCapture::new);
+        Self { state }
+    }
+
+    fn state(&mut self) -> &mut InferenceState {
+        self.state
+    }
+
+    fn take(&mut self) -> Option<crate::kv_cache::TargetFeatureCapture> {
+        self.state.target_capture.take()
+    }
+}
+
+impl Drop for TargetCaptureGuard<'_> {
+    fn drop(&mut self) {
+        self.state.target_capture = None;
     }
 }
 

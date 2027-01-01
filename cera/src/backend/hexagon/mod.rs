@@ -32,7 +32,17 @@ macro_rules! hexagon_error {
     }};
 }
 
-pub(crate) use {hexagon_error, hexagon_warn};
+/// [`hexagon_warn!`] at info level, for a configured state worth one line in a device log (a
+/// model's kernel choice): stderr carries it on Android, as for the warnings.
+macro_rules! hexagon_info {
+    ($($arg:tt)*) => {{
+        let msg = format!($($arg)*);
+        tracing::info!(target: "cera::hexagon", "{msg}");
+        eprintln!("cera-hexagon: {msg}");
+    }};
+}
+
+pub(crate) use {hexagon_error, hexagon_info, hexagon_warn};
 
 pub mod adpf;
 pub mod device;

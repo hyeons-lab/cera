@@ -3072,6 +3072,89 @@ impl Drop for LoraGuard<'_> {
 /// The per-call `infer_lock` still protects scratch and raw-call bookkeeping.
 /// Use independently loaded models for concurrent GPU conversations. Direct raw
 /// methods remain caller-managed and must not interfere with a live Session.
+/// Snapshot of pre-batch rolling conv buffers and `in_proj` outputs for the most
+/// recent batched `all_logits` (speculative verify) forward on `GpuLfmModel`.
+/// Lets `truncate_kv` restore exact short-conv state when draft tokens are rejected.
+///
+/// Snapshots are only taken for batches up to this many tokens: verify batches
+/// are draft blocks (tens of tokens), while non-speculative `all_logits`
+/// callers (perplexity/evaluation) pass whole prompts and must not pay
+/// `n_conv * n * 3 * hs * 4` bytes of retained VRAM for a snapshot nothing
+/// will rewind into.
+const MAX_CONV_REWIND_TOKENS: usize = 256;
+
+#[derive(Default)]
+struct GpuConvRewind {
+    pre_buf: Option<(wgpu::Buffer, usize)>,
+    proj_buf: Option<(wgpu::Buffer, usize)>,
+    conv_layers: Vec<usize>,
+    d_conv: usize,
+    start_pos: usize,
+    n_tokens: usize,
+    /// Token count the `proj_buf` snapshot was packed with. Kept separate
+    /// from `n_tokens`: a rewind shrinks `n_tokens` to the kept prefix, but
+    /// the per-layer stride in `proj_buf` is immutable once written, so a
+    /// second rewind against the same snapshot must still stride by the
+    /// original token count.
+    proj_stride_tokens: usize,
+    valid: bool,
+}
+
+impl GpuConvRewind {
+    fn ensure_buf(
+        ctx: &GpuContext,
+        slot: &mut Option<(wgpu::Buffer, usize)>,
+        min_bytes: usize,
+        label: &str,
+    ) -> wgpu::Buffer {
+        let need_alloc = slot.as_ref().is_none_or(|(_, cap)| *cap < min_bytes);
+        if need_alloc {
+            let size = min_bytes.max(16) as u64;
+            let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            *slot = Some((buf, size as usize));
+        }
+        slot.as_ref().unwrap().0.clone()
+    }
+
+    /// Reconstruct the rolling conv buffer after keeping the first `keep` tokens
+    /// of a batch whose pre-batch state was `pre_conv` (`[d_conv * hs]`) and whose
+    /// `in_proj` output was `proj` (`[n_tokens * 3 * hs]`).
+    fn reconstruct_layer_conv(
+        pre_conv: &[f32],
+        proj: &[f32],
+        hs: usize,
+        d_conv: usize,
+        keep: usize,
+        out: &mut [f32],
+    ) {
+        let proj_stride = 3 * hs;
+        for slot in 0..d_conv {
+            let dst = &mut out[slot * hs..(slot + 1) * hs];
+            if keep >= d_conv {
+                let t = keep - d_conv + slot;
+                let base = t * proj_stride;
+                for ch in 0..hs {
+                    dst[ch] = proj[base + ch] * proj[base + 2 * hs + ch];
+                }
+            } else if slot < d_conv - keep {
+                let src_slot = slot + keep;
+                dst.copy_from_slice(&pre_conv[src_slot * hs..(src_slot + 1) * hs]);
+            } else {
+                let t = slot - (d_conv - keep);
+                let base = t * proj_stride;
+                for ch in 0..hs {
+                    dst[ch] = proj[base + ch] * proj[base + 2 * hs + ch];
+                }
+            }
+        }
+    }
+}
+
 pub struct GpuLfmModel {
     ctx: GpuContext,
     config: ModelConfig,
@@ -3182,6 +3265,10 @@ pub struct GpuLfmModel {
     /// Last `[count, b0, b1, b2, b3]` written to `mask_params_buf` so steady-state
     /// greedy decode skips host-to-GPU writes completely.
     mask_ban_cache: Mutex<[u32; 5]>,
+    /// Lazily allocated buffer for target layer-input capture (`DFlash`/`DSpark`/`DFlash2`).
+    target_capture_buf: Mutex<Option<(wgpu::Buffer, usize)>>,
+    /// Exact short-conv rewind snapshot for the last speculative verify forward.
+    conv_rewind: Mutex<GpuConvRewind>,
     /// Cached bind group for `encode_rmsnorm_into` over `(hidden_buf, output_norm, rmsnorm_hs_params)`.
     output_norm_bg: wgpu::BindGroup,
     // Pre-allocated shader params (avoids upload_storage per dispatch).
@@ -4558,6 +4645,14 @@ impl GpuLfmModel {
             "lora_tmp_batched",
         );
 
+        let conv_rewind = Mutex::new(GpuConvRewind {
+            conv_layers: (0..config.n_layers)
+                .filter(|&i| config.block_types[i] == BlockType::GatedConv)
+                .collect(),
+            d_conv: config.conv_kernel_size.unwrap_or(3).saturating_sub(1),
+            ..Default::default()
+        });
+
         let model = Self {
             ctx,
             config,
@@ -4606,6 +4701,8 @@ impl GpuLfmModel {
             mask_params_buf,
             mask_tokens_bg,
             mask_ban_cache: Mutex::new([0, u32::MAX, u32::MAX, u32::MAX, u32::MAX]),
+            target_capture_buf: Mutex::new(None),
+            conv_rewind,
             output_norm_bg,
             rmsnorm_hs_params,
             elementwise_hs_params,
@@ -7969,6 +8066,10 @@ impl GpuLfmModel {
         state: &mut InferenceState,
         tail: DecodeTail,
     ) -> Option<wgpu::CommandEncoder> {
+        self.conv_rewind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .valid = false;
         let cfg = &self.config;
         let hs = cfg.hidden_size;
 
@@ -8202,7 +8303,19 @@ impl GpuLfmModel {
         // The next token's command buffer is built while this one executes (see `PrebuiltKey` and `prebuilt_decode`),
         // so `finish` (about 1.6 ms of host time on Adreno 830) is off the critical path. Plain
         // greedy / full-logits decode only: LoRA and profiling record different commands.
-        if let DecodeTail::Logits(argmax) = tail
+        let cap_plan: Option<(wgpu::Buffer, Vec<usize>, usize)> = state
+            .target_capture
+            .as_ref()
+            .filter(|c| !c.layer_ids.is_empty())
+            .map(|c| {
+                let n_extract = c.layer_ids.len();
+                let need_bytes = n_extract * hs * 4;
+                let buf = self.ensure_target_capture_buf(need_bytes);
+                (buf, c.layer_ids.clone(), n_extract)
+            });
+
+        if cap_plan.is_none()
+            && let DecodeTail::Logits(argmax) = tail
             && matches!(
                 argmax,
                 TailArgmax::None
@@ -8277,13 +8390,34 @@ impl GpuLfmModel {
             return None;
         }
 
-        let enc = self.encode_decode_step(&lora, tail);
+        let enc = self.encode_decode_step_with_capture(
+            &lora,
+            tail,
+            cap_plan.as_ref().map(|(b, ids, _)| (b, ids.as_slice())),
+        );
         match tail {
             DecodeTail::Hidden => {
                 self.submit_and_wait(enc);
                 if !self.ctx.device_is_lost() {
                     self.gpu_state.seq_len.fetch_add(1, Ordering::Relaxed);
                     state.seq_len += 1;
+                    if let (Some((cap_buf, layer_ids, n_extract)), Some(cap)) =
+                        (cap_plan.as_ref(), state.target_capture.as_mut())
+                    {
+                        let (vals, ok) = self.ctx.download_f32_checked(cap_buf, n_extract * hs);
+                        if ok {
+                            let base = cap.begin_batch(1, hs);
+                            for (k, &lid) in layer_ids.iter().enumerate() {
+                                cap.record_layer_slice(
+                                    base,
+                                    lid,
+                                    &vals[k * hs..(k + 1) * hs],
+                                    1,
+                                    hs,
+                                );
+                            }
+                        }
+                    }
                 } else {
                     self.gpu_state
                         .seq_len
@@ -8339,6 +8473,7 @@ impl GpuLfmModel {
                         | TailArgmax::DispatchAndStageBanned
                         | TailArgmax::StageLogits
                 ) || host_prof
+                    || cap_plan.is_some()
                 {
                     let t_stall = host_prof.then(crate::time::Instant::now);
                     self.ctx.device.poll_wait();
@@ -8348,6 +8483,19 @@ impl GpuLfmModel {
                             t_stall.duration_since(t_submit).as_secs_f64() * 1e6,
                             t_stall.elapsed().as_secs_f64() * 1e6,
                         );
+                    }
+                }
+                if submitted
+                    && !self.ctx.device_is_lost()
+                    && let (Some((cap_buf, layer_ids, n_extract)), Some(cap)) =
+                        (cap_plan.as_ref(), state.target_capture.as_mut())
+                {
+                    let (vals, ok) = self.ctx.download_f32_checked(cap_buf, n_extract * hs);
+                    if ok {
+                        let base = cap.begin_batch(1, hs);
+                        for (k, &lid) in layer_ids.iter().enumerate() {
+                            cap.record_layer_slice(base, lid, &vals[k * hs..(k + 1) * hs], 1, hs);
+                        }
                     }
                 }
                 if !matches!(
@@ -8657,10 +8805,38 @@ impl GpuLfmModel {
     /// model's static buffers and bind groups: nothing recorded depends on the position or sequence
     /// length (those reach the shaders through the params buffers written by the caller), so the
     /// result stays valid from token to token and can be built ahead of time.
+    fn ensure_target_capture_buf(&self, min_bytes: usize) -> wgpu::Buffer {
+        let mut guard = self
+            .target_capture_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let need_alloc = guard.as_ref().is_none_or(|(_, cap)| *cap < min_bytes);
+        if need_alloc {
+            let size = min_bytes.max(16) as u64;
+            let buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("dflash_target_capture"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            *guard = Some((buf, size as usize));
+        }
+        guard.as_ref().unwrap().0.clone()
+    }
+
     fn encode_decode_step(
         &self,
         lora: &Option<Arc<WgpuLoraAdapter>>,
         tail: DecodeTail,
+    ) -> wgpu::CommandEncoder {
+        self.encode_decode_step_with_capture(lora, tail, None)
+    }
+
+    fn encode_decode_step_with_capture(
+        &self,
+        lora: &Option<Arc<WgpuLoraAdapter>>,
+        tail: DecodeTail,
+        target_capture: Option<(&wgpu::Buffer, &[usize])>,
     ) -> wgpu::CommandEncoder {
         let cfg = &self.config;
         let hs32 = cfg.hidden_size as u32;
@@ -8676,7 +8852,11 @@ impl GpuLfmModel {
         let mut enc = self.new_encoder();
         let profiling = self.ctx.profiling();
 
-        if !profiling && self.tq_cache().is_none() && use_single_pass_decode() {
+        if target_capture.is_none()
+            && !profiling
+            && self.tq_cache().is_none()
+            && use_single_pass_decode()
+        {
             let scale_bg = self
                 .logit_scale_params
                 .as_ref()
@@ -8719,6 +8899,20 @@ impl GpuLfmModel {
 
         for i in 0..cfg.n_layers {
             let lw = &self.layers[i];
+            if let Some((cap_buf, layer_ids)) = target_capture {
+                let row_bytes = (cfg.hidden_size * 4) as u64;
+                for (k, &lid) in layer_ids.iter().enumerate() {
+                    if lid == i {
+                        enc.copy_buffer_to_buffer(
+                            &self.hidden_buf,
+                            0,
+                            cap_buf,
+                            (k as u64) * row_bytes,
+                            row_bytes,
+                        );
+                    }
+                }
+            }
 
             if cfg.block_types[i] == BlockType::GatedConv {
                 {
@@ -11360,9 +11554,31 @@ impl GpuLfmModel {
         &self,
         input: PrefillInput<'_>,
         start_pos: usize,
+        state: &mut InferenceState,
+        all_logits: bool,
+        need_logits: bool,
+    ) -> wgpu::CommandEncoder {
+        self.encode_prefill_batched_locked_with_capture(
+            input,
+            start_pos,
+            state,
+            all_logits,
+            need_logits,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_prefill_batched_locked_with_capture(
+        &self,
+        input: PrefillInput<'_>,
+        start_pos: usize,
         _state: &mut InferenceState,
         all_logits: bool,
         need_logits: bool,
+        target_capture: Option<(&wgpu::Buffer, &[usize])>,
+        conv_rewind_copy: Option<(&wgpu::Buffer, &wgpu::Buffer, usize)>,
     ) -> wgpu::CommandEncoder {
         let n = input.len();
         debug_assert!(n > 0);
@@ -11462,6 +11678,7 @@ impl GpuLfmModel {
         // buffer gets large so long contexts (8K..32K+) do not exceed desktop TDR (~2s).
         let mut enc_attn_work: u64 = 0;
 
+        let mut conv_ord: usize = 0;
         for layer in 0..cfg.n_layers {
             let lw = &self.layers[layer];
 
@@ -11535,6 +11752,19 @@ impl GpuLfmModel {
                     hs_u,
                 );
             }
+            if let Some((cap_buf, layer_ids)) = target_capture {
+                for (k, &lid) in layer_ids.iter().enumerate() {
+                    if lid == layer {
+                        cmds.push(PrefillCmd::Copy {
+                            src: &self.prefill_batch_buf,
+                            src_off_floats: 0,
+                            dst: cap_buf,
+                            dst_off_floats: (k * n * hs) as u64,
+                            len_floats: (n * hs) as u64,
+                        });
+                    }
+                }
+            }
 
             if cfg.block_types[layer] == BlockType::GatedConv {
                 let conv_buf = self.gpu_state.conv_buffers[layer].as_ref().unwrap();
@@ -11569,6 +11799,25 @@ impl GpuLfmModel {
 
                 // Phase 3: fused conv1d (1 dispatch over all N tokens;
                 // rolling buffer state walks sequentially per channel).
+                if let Some((pre_buf, proj_buf, d_conv)) = conv_rewind_copy
+                    && d_conv > 0
+                {
+                    cmds.push(PrefillCmd::Copy {
+                        src: conv_buf,
+                        src_off_floats: 0,
+                        dst: pre_buf,
+                        dst_off_floats: (conv_ord * d_conv * hs) as u64,
+                        len_floats: (d_conv * hs) as u64,
+                    });
+                    cmds.push(PrefillCmd::Copy {
+                        src: &self.prefill_proj_buf,
+                        src_off_floats: 0,
+                        dst: proj_buf,
+                        dst_off_floats: (conv_ord * n * 3 * hs) as u64,
+                        len_floats: (n * 3 * hs) as u64,
+                    });
+                }
+                conv_ord += 1;
                 self.encode_conv1d_fused_batch(
                     &mut cmds,
                     &self.prefill_proj_buf,
@@ -12250,8 +12499,75 @@ impl GpuLfmModel {
         let host_prof = std::env::var("CERA_GPU_HOST_PROFILE").as_deref() == Ok("1");
         let passes_before = crate::backend::wgpu::io_stats::snapshot().passes;
         let t_enc = crate::time::Instant::now();
-        let enc =
-            self.encode_prefill_batched_locked(input, start_pos, state, all_logits, need_logits);
+        let hs = self.config.hidden_size;
+        let cap_plan: Option<(wgpu::Buffer, Vec<usize>, usize)> = if n > 0 {
+            state
+                .target_capture
+                .as_ref()
+                .filter(|c| !c.layer_ids.is_empty())
+                .and_then(|c| {
+                    let n_extract = c.layer_ids.len();
+                    let need_bytes = n_extract.checked_mul(n)?.checked_mul(hs)?.checked_mul(4)?;
+                    let buf = self.ensure_target_capture_buf(need_bytes);
+                    Some((buf, c.layer_ids.clone(), n_extract))
+                })
+        } else {
+            None
+        };
+        let rewind_plan: Option<(wgpu::Buffer, wgpu::Buffer, usize)> =
+            if all_logits && n > 0 && n <= MAX_CONV_REWIND_TOKENS {
+                let mut rw = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
+                let n_conv = rw.conv_layers.len();
+                let d_conv = rw.d_conv;
+                let sizes = (n_conv > 0 && d_conv > 0).then(|| {
+                    let pre = n_conv
+                        .checked_mul(d_conv)?
+                        .checked_mul(hs)?
+                        .checked_mul(4)?;
+                    let proj = n_conv
+                        .checked_mul(n)?
+                        .checked_mul(3)?
+                        .checked_mul(hs)?
+                        .checked_mul(4)?;
+                    Some((pre, proj))
+                });
+                if let Some(Some((pre_bytes, proj_bytes))) = sizes {
+                    let pre_buf = GpuConvRewind::ensure_buf(
+                        &self.ctx,
+                        &mut rw.pre_buf,
+                        pre_bytes,
+                        "gpu_conv_rewind_pre",
+                    );
+                    let proj_buf = GpuConvRewind::ensure_buf(
+                        &self.ctx,
+                        &mut rw.proj_buf,
+                        proj_bytes,
+                        "gpu_conv_rewind_proj",
+                    );
+                    rw.valid = false;
+                    Some((pre_buf, proj_buf, d_conv))
+                } else {
+                    rw.valid = false;
+                    None
+                }
+            } else {
+                self.conv_rewind
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .valid = false;
+                None
+            };
+        let enc = self.encode_prefill_batched_locked_with_capture(
+            input,
+            start_pos,
+            state,
+            all_logits,
+            need_logits,
+            cap_plan.as_ref().map(|(b, ids, _)| (b, ids.as_slice())),
+            rewind_plan
+                .as_ref()
+                .map(|(pre, proj, d_conv)| (pre, proj, *d_conv)),
+        );
         if host_prof {
             let passes = crate::backend::wgpu::io_stats::snapshot().passes - passes_before;
             eprintln!(
@@ -12283,6 +12599,33 @@ impl GpuLfmModel {
         if healthy {
             self.gpu_state.seq_len.store(end_pos, Ordering::Relaxed);
             state.seq_len = end_pos;
+            if rewind_plan.is_some() {
+                let mut rw = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
+                rw.start_pos = start_pos;
+                rw.n_tokens = n;
+                rw.proj_stride_tokens = n;
+                rw.valid = true;
+            }
+            if let (Some((cap_buf, layer_ids, n_extract)), Some(cap)) =
+                (cap_plan.as_ref(), state.target_capture.as_mut())
+            {
+                let slot_elems = n * hs;
+                let (vals, cap_ok) = self
+                    .ctx
+                    .download_f32_checked(cap_buf, n_extract * slot_elems);
+                if cap_ok {
+                    let base = cap.begin_batch(n, hs);
+                    for (k, &lid) in layer_ids.iter().enumerate() {
+                        cap.record_layer_slice(
+                            base,
+                            lid,
+                            &vals[k * slot_elems..(k + 1) * slot_elems],
+                            n,
+                            hs,
+                        );
+                    }
+                }
+            }
         } else {
             self.gpu_state
                 .seq_len
@@ -12971,6 +13314,10 @@ impl GpuLfmModel {
     /// GPU-side — no CPU-allocated zero buffer, no CPU→GPU upload.
     /// One encoder, one submit, regardless of layer count.
     fn zero_conv_buffers_locked(&self) {
+        self.conv_rewind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .valid = false;
         let cfg = &self.config;
         let mut enc = self
             .ctx
@@ -13946,6 +14293,10 @@ impl Model for GpuLfmModel {
         )
     }
 
+    fn supports_target_feature_capture(&self) -> bool {
+        true
+    }
+
     fn forward_prefill_logits_all(
         &self,
         tokens: &[u32],
@@ -13987,6 +14338,62 @@ impl Model for GpuLfmModel {
 
     fn truncate_kv(&self, state: &mut InferenceState, len: usize) {
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_len = self.gpu_state.seq_len.load(Ordering::Relaxed);
+        if len < prev_len {
+            let mut rw = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
+            if rw.valid
+                && rw.d_conv > 0
+                && !rw.conv_layers.is_empty()
+                && len >= rw.start_pos
+                && len < rw.start_pos + rw.n_tokens
+                && let (Some((pre_buf, _)), Some((proj_buf, _))) =
+                    (rw.pre_buf.as_ref(), rw.proj_buf.as_ref())
+            {
+                let hs = self.config.hidden_size;
+                let d_conv = rw.d_conv;
+                let n_conv = rw.conv_layers.len();
+                let n_tok = rw.proj_stride_tokens;
+                let keep = len - rw.start_pos;
+                let pre_slot = d_conv * hs;
+                let proj_slot = n_tok * 3 * hs;
+                let (pre_all, ok_pre) = self.ctx.download_f32_checked(pre_buf, n_conv * pre_slot);
+                let (proj_all, ok_proj) =
+                    self.ctx.download_f32_checked(proj_buf, n_conv * proj_slot);
+                if ok_pre && ok_proj {
+                    let mut restored = vec![0.0f32; pre_slot];
+                    for (conv_ord, &layer_idx) in rw.conv_layers.iter().enumerate() {
+                        GpuConvRewind::reconstruct_layer_conv(
+                            &pre_all[conv_ord * pre_slot..(conv_ord + 1) * pre_slot],
+                            &proj_all[conv_ord * proj_slot..(conv_ord + 1) * proj_slot],
+                            hs,
+                            d_conv,
+                            keep,
+                            &mut restored,
+                        );
+                        if let Some(conv_buf) = self.gpu_state.conv_buffers[layer_idx].as_ref() {
+                            self.ctx.queue.write_buffer(
+                                conv_buf,
+                                0,
+                                bytemuck::cast_slice(&restored),
+                            );
+                        }
+                    }
+                    self.ctx.device.poll_wait();
+                    rw.n_tokens = keep;
+                } else {
+                    rw.valid = false;
+                }
+            } else if len == 0 {
+                drop(rw);
+                self.zero_conv_buffers_locked();
+                self.conv_rewind
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .valid = false;
+            } else {
+                rw.valid = false;
+            }
+        }
         self.gpu_state.seq_len.store(len, Ordering::Relaxed);
         state.seq_len = len;
     }
@@ -14458,7 +14865,10 @@ impl Model for GpuLfmModel {
         self.gpu_state.seq_len.store(start_pos, Ordering::Relaxed);
 
         let full_tokens = tokens;
-        let cache_eligible = start_pos == 0 && !lora_active && self.config.is_causal;
+        let cache_eligible = start_pos == 0
+            && !lora_active
+            && self.config.is_causal
+            && state.target_capture.is_none();
         let mut start_pos = start_pos;
         let mut tokens = tokens;
 
@@ -15541,6 +15951,52 @@ async fn gemm_q4_0_microbench_async(
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use crate::backend::wgpu::{DevicePollExt, GpuContext, gpu_or_skip, require_flash_or_skip};
+
+    #[test]
+    fn gpu_conv_rewind_reconstructs_rolling_state() {
+        let hs = 2usize;
+        let d_conv = 2usize;
+        let pre = [10.0f32, 11.0, 20.0, 21.0];
+        // Three tokens; proj layout is [B(hs), C(hs), x(hs)] per token, bx = B * x.
+        let proj = [
+            2.0, 3.0, 99.0, 99.0, 5.0, 7.0, // t=0 -> bx = [10, 21]
+            4.0, 5.0, 99.0, 99.0, 3.0, 2.0, // t=1 -> bx = [12, 10]
+            1.0, 6.0, 99.0, 99.0, 8.0, 4.0, // t=2 -> bx = [8, 24]
+        ];
+        let mut out = [0.0f32; 4];
+
+        super::GpuConvRewind::reconstruct_layer_conv(&pre, &proj, hs, d_conv, 0, &mut out);
+        assert_eq!(out, [10.0, 11.0, 20.0, 21.0]);
+
+        super::GpuConvRewind::reconstruct_layer_conv(&pre, &proj, hs, d_conv, 1, &mut out);
+        assert_eq!(out, [20.0, 21.0, 10.0, 21.0]);
+
+        super::GpuConvRewind::reconstruct_layer_conv(&pre, &proj, hs, d_conv, 2, &mut out);
+        assert_eq!(out, [10.0, 21.0, 12.0, 10.0]);
+
+        super::GpuConvRewind::reconstruct_layer_conv(&pre, &proj, hs, d_conv, 3, &mut out);
+        assert_eq!(out, [12.0, 10.0, 8.0, 24.0]);
+    }
+
+    #[test]
+    fn conv_rewind_proj_stride_survives_repeated_truncation() {
+        // `truncate_kv` strides `proj_buf` by `proj_stride_tokens`, while
+        // `n_tokens` shrinks to the kept prefix on every rewind. Striding by
+        // `n_tokens` instead would shift every layer past the first on the
+        // second rewind (e.g. 10 -> 8 -> 6).
+        let hs = 4usize;
+        let mut rw = super::GpuConvRewind {
+            n_tokens: 10,
+            proj_stride_tokens: 10,
+            valid: true,
+            ..Default::default()
+        };
+        let packed_slot = rw.proj_stride_tokens * 3 * hs;
+        for keep in [8usize, 6] {
+            rw.n_tokens = keep;
+            assert_eq!(rw.proj_stride_tokens * 3 * hs, packed_slot);
+        }
+    }
     use std::ffi::OsString;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 

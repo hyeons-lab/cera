@@ -1145,7 +1145,11 @@ pub fn quantize_q6_k(input: &[f32], output: &mut [u8]) -> Result<(), CeraError> 
             }
         }
 
-        let d = max_all / (128.0 * 32.0);
+        // Quantized values span -32..=31 (q - 32 for q in 0..=63), so the
+        // largest magnitude maps to 31, not 32: targeting 32 saturates the
+        // block maximum by ~1/32. The super-scale puts the largest sub-block
+        // scale at the i8 ceiling (127) under that same 31 target.
+        let d = max_all / (127.0 * 31.0);
         let d_f16 = f32_to_f16(d);
         block_out[208..210].copy_from_slice(&d_f16.to_le_bytes());
 
@@ -1154,7 +1158,7 @@ pub fn quantize_q6_k(input: &[f32], output: &mut [u8]) -> Result<(), CeraError> 
 
         let mut q_scales = [0i8; 16];
         for sb in 0..16 {
-            let qs = safe_clamp((sub_maxs[sb] * id / 32.0).round(), -128.0, 127.0) as i8;
+            let qs = safe_clamp((sub_maxs[sb] * id / 31.0).round(), -128.0, 127.0) as i8;
             q_scales[sb] = qs;
             block_out[192 + sb] = qs as u8;
         }
@@ -1392,6 +1396,29 @@ mod tests {
             let diff = (orig - deq).abs();
             assert!(diff < 0.25, "at {i}: orig {orig} vs dequant {deq}");
         }
+    }
+
+    #[test]
+    fn test_quantize_q6_k_spike_not_saturated() {
+        // Single dominant element: the block maximum must survive round-trip
+        // within half a quantization step. A scale targeting 32 where the
+        // format tops out at 31 clips it by ~1/32 of the block max.
+        let mut input = vec![0.0f32; 256];
+        input[0] = 1.0;
+        for (i, v) in input.iter_mut().enumerate().skip(1) {
+            *v = ((i as f32) * 0.01).sin() * 0.01;
+        }
+        let mut output = vec![0u8; 210];
+        quantize_q6_k(&input, &mut output).unwrap();
+        let mut dequant = vec![0.0f32; 256];
+        crate::quant::dequantize_q6_k_row(&output, &mut dequant);
+        let step = 1.0 / 31.0;
+        assert!(
+            (dequant[0] - 1.0).abs() <= step * 0.6,
+            "spike dequantized to {}, expected ~1.0 within {}",
+            dequant[0],
+            step * 0.6
+        );
     }
 
     #[test]
