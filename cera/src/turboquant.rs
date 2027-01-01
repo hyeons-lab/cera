@@ -8,6 +8,8 @@
 
 use std::f32::consts::PI;
 
+use serde::{Deserialize, Serialize};
+
 use crate::CeraError;
 use crate::kv_cache::{checked_elems, try_alloc, zeroed};
 
@@ -178,42 +180,103 @@ pub fn rht_inverse(x: &mut [f32], signs: &[f32]) {
 
 // ── Lloyd-Max Quantizer for Beta distribution ──────────────────────────────
 
-/// Configuration for TurboQuant quantization.
+/// One side's TurboQuant precision tier: PolarQuant bit-width plus whether
+/// the 1-bit QJL residual stage is applied (keys only; values ignore it).
+///
+/// Mixed-precision KV allocation assigns one tier per (layer, side). The
+/// legacy uniform mode is keys `{ polar_bits: 2, qjl: true }` (3 bits/elem)
+/// and values `{ polar_bits: 2, qjl: false }` (2 bits/elem).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TqTier {
+    pub polar_bits: u8,
+    pub qjl: bool,
+}
+
+impl TqTier {
+    /// The production key tier: 2-bit PolarQuant + QJL (3 bits/elem).
+    pub const KEYS_DEFAULT: Self = Self {
+        polar_bits: 2,
+        qjl: true,
+    };
+    /// The production value tier: 2-bit PolarQuant only (2 bits/elem).
+    pub const VALUES_DEFAULT: Self = Self {
+        polar_bits: 2,
+        qjl: false,
+    };
+
+    /// Stored bits per element for this tier on the given side.
+    pub fn bits_per_elem(&self, is_key: bool) -> f32 {
+        self.polar_bits as f32 + if is_key && self.qjl { 1.0 } else { 0.0 }
+    }
+}
+
+/// Per-layer mixed-precision assignment: one tier per side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TqLayerTiers {
+    pub keys: TqTier,
+    pub values: TqTier,
+}
+
+impl Default for TqLayerTiers {
+    fn default() -> Self {
+        Self {
+            keys: TqTier::KEYS_DEFAULT,
+            values: TqTier::VALUES_DEFAULT,
+        }
+    }
+}
+
+/// Resolved per-layer quantizer configs (one per side), built from
+/// [`TqLayerTiers`] at state-construction time.
+pub struct TqLayerConfig {
+    pub keys: TurboQuantConfig,
+    pub values: TurboQuantConfig,
+}
+
+impl TqLayerConfig {
+    pub fn for_tiers(head_dim: usize, tiers: TqLayerTiers) -> Self {
+        Self {
+            keys: TurboQuantConfig::for_tier(head_dim, tiers.keys),
+            values: TurboQuantConfig::for_tier(head_dim, tiers.values),
+        }
+    }
+}
+
+/// Configuration for TurboQuant quantization at one PolarQuant bit-width.
 pub struct TurboQuantConfig {
-    /// 4 Lloyd-Max centroids for 2-bit PolarQuant, sorted ascending.
-    /// These are for the unit-norm distribution (coordinates of a rotated unit vector).
-    pub centroids: [f32; 4],
-    /// Decision boundaries between centroids (3 values).
-    pub boundaries: [f32; 3],
+    /// Lloyd-Max centroids for the unit-norm distribution (coordinates of a
+    /// rotated unit vector), sorted ascending. Length is `2^polar_bits`.
+    pub centroids: Vec<f32>,
+    /// Decision boundaries between centroids (`centroids.len() - 1` values).
+    pub boundaries: Vec<f32>,
     pub head_dim: usize,
+    /// PolarQuant bits per element (1, 2, or 4 in the packed layouts).
+    pub polar_bits: u8,
+    /// Whether the QJL residual stage applies (key side only).
+    pub qjl: bool,
 }
 
 impl TurboQuantConfig {
-    /// Compute optimal 2-bit Lloyd-Max centroids for head_dim.
+    /// The legacy production config: 2-bit PolarQuant with QJL available.
+    pub fn for_head_dim(head_dim: usize) -> Self {
+        Self::for_head_dim_bits(head_dim, 2)
+    }
+
+    /// Compute Lloyd-Max centroids for `polar_bits`-bit PolarQuant.
     ///
     /// After random rotation, each coordinate of a unit vector in R^d follows
     /// Beta((d-1)/2, (d-1)/2) rescaled to [-1, 1], with pdf:
     ///   f(x) = Gamma(d/2) / (sqrt(pi) * Gamma((d-1)/2)) * (1 - x^2)^((d-3)/2)
     ///
     /// For large d this is approximately N(0, 1/d).
-    pub fn for_head_dim(head_dim: usize) -> Self {
+    pub fn for_head_dim_bits(head_dim: usize, polar_bits: u8) -> Self {
+        assert!(
+            matches!(polar_bits, 1 | 2 | 4),
+            "polar_bits must be 1, 2, or 4, got {polar_bits}"
+        );
+        let levels = 1usize << polar_bits;
         let d = head_dim as f64;
-
-        // For d >= 64, the Beta distribution is well-approximated by N(0, 1/d).
-        // Lloyd-Max for N(0, sigma^2) with 4 levels has known optimal centroids:
-        //   {±0.4528, ±1.5104} * sigma
-        // where sigma = 1/sqrt(d).
-        //
-        // For exactness we run a few iterations of Lloyd-Max on the actual Beta pdf.
         let sigma = 1.0 / d.sqrt();
-
-        // Initial centroids from Gaussian approximation
-        let mut centroids = [
-            -1.5104 * sigma,
-            -0.4528 * sigma,
-            0.4528 * sigma,
-            1.5104 * sigma,
-        ];
 
         // Lloyd-Max iterations on the Beta pdf
         let half_d_minus_3 = (d - 3.0) / 2.0;
@@ -225,48 +288,109 @@ impl TurboQuantConfig {
             (1.0 - x * x).powf(half_d_minus_3)
         };
 
+        // Initial centroids: for 4 levels keep the known Gaussian-optimal
+        // seed the production path has always used; other level counts start
+        // from equal-probability slice means of the Beta pdf.
+        let mut centroids: Vec<f64> = if levels == 4 {
+            vec![
+                -1.5104 * sigma,
+                -0.4528 * sigma,
+                0.4528 * sigma,
+                1.5104 * sigma,
+            ]
+        } else {
+            equal_probability_centroids(levels, &beta_pdf)
+        };
+
         // Run 50 iterations of Lloyd-Max
         for _ in 0..50 {
-            // Compute boundaries (midpoints between centroids)
-            let bounds = [
-                (centroids[0] + centroids[1]) / 2.0,
-                (centroids[1] + centroids[2]) / 2.0,
-                (centroids[2] + centroids[3]) / 2.0,
-            ];
-
-            // Update each centroid as E[X | X in region] using numerical integration
-            let regions: [(f64, f64); 4] = [
-                (-1.0, bounds[0]),
-                (bounds[0], bounds[1]),
-                (bounds[1], bounds[2]),
-                (bounds[2], 1.0),
-            ];
-
-            for (c, &(lo, hi)) in centroids.iter_mut().zip(regions.iter()) {
-                let (num, den) = integrate_moments(lo, hi, &beta_pdf);
+            let bounds: Vec<f64> = centroids.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
+            let mut edges: Vec<f64> = Vec::with_capacity(levels + 1);
+            edges.push(-1.0);
+            edges.extend_from_slice(&bounds);
+            edges.push(1.0);
+            for (i, c) in centroids.iter_mut().enumerate() {
+                let (num, den) = integrate_moments(edges[i], edges[i + 1], &beta_pdf);
                 if den > 1e-30 {
                     *c = num / den;
                 }
             }
         }
 
-        let boundaries = [
-            ((centroids[0] + centroids[1]) / 2.0) as f32,
-            ((centroids[1] + centroids[2]) / 2.0) as f32,
-            ((centroids[2] + centroids[3]) / 2.0) as f32,
-        ];
-
+        let boundaries: Vec<f32> = centroids
+            .windows(2)
+            .map(|w| ((w[0] + w[1]) / 2.0) as f32)
+            .collect();
         Self {
-            centroids: [
-                centroids[0] as f32,
-                centroids[1] as f32,
-                centroids[2] as f32,
-                centroids[3] as f32,
-            ],
+            centroids: centroids.iter().map(|&c| c as f32).collect(),
             boundaries,
             head_dim,
+            polar_bits,
+            qjl: true,
         }
     }
+
+    /// Build the config for one side's tier.
+    pub fn for_tier(head_dim: usize, tier: TqTier) -> Self {
+        let mut cfg = Self::for_head_dim_bits(head_dim, tier.polar_bits);
+        cfg.qjl = tier.qjl;
+        cfg
+    }
+
+    /// Number of quantization levels (`2^polar_bits`).
+    pub fn levels(&self) -> usize {
+        self.centroids.len()
+    }
+
+    /// Packed PolarQuant bytes per vector at this bit-width.
+    pub fn polar_bytes_per_vector(&self) -> usize {
+        self.head_dim * self.polar_bits as usize / 8
+    }
+
+    /// The 4 centroids as an array, for the legacy 2-bit NEON/GPU kernels.
+    /// Only valid when `polar_bits == 2`.
+    pub fn centroids4(&self) -> [f32; 4] {
+        debug_assert_eq!(self.polar_bits, 2);
+        [
+            self.centroids[0],
+            self.centroids[1],
+            self.centroids[2],
+            self.centroids[3],
+        ]
+    }
+}
+
+/// Initial Lloyd-Max centroids: conditional means of `levels` equal-probability
+/// slices of `pdf` over [-1, 1], found by numeric integration on a fixed grid.
+fn equal_probability_centroids(levels: usize, pdf: &dyn Fn(f64) -> f64) -> Vec<f64> {
+    const GRID: usize = 4096;
+    let h = 2.0 / GRID as f64;
+    let mut total = 0.0f64;
+    let mut cumulative: Vec<f64> = Vec::with_capacity(GRID + 1);
+    cumulative.push(0.0);
+    for i in 0..GRID {
+        let x = -1.0 + (i as f64 + 0.5) * h;
+        total += pdf(x) * h;
+        cumulative.push(total);
+    }
+    let mut centroids = Vec::with_capacity(levels);
+    for level in 0..levels {
+        let lo_p = total * level as f64 / levels as f64;
+        let hi_p = total * (level + 1) as f64 / levels as f64;
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for i in 0..GRID {
+            let (c_lo, c_hi) = (cumulative[i], cumulative[i + 1]);
+            if c_hi <= lo_p || c_lo >= hi_p {
+                continue;
+            }
+            let x = -1.0 + (i as f64 + 0.5) * h;
+            let w = pdf(x) * h;
+            num += x * w;
+            den += w;
+        }
+        centroids.push(if den > 1e-30 { num / den } else { 0.0 });
+    }
+    centroids
 }
 
 /// Numerical integration for Lloyd-Max: returns (integral of x*f(x), integral of f(x))
@@ -294,17 +418,58 @@ fn integrate_moments(lo: f64, hi: f64, pdf: &dyn Fn(f64) -> f64) -> (f64, f64) {
 
 // ── PolarQuant (2-bit) ─────────────────────────────────────────────────────
 
-/// Quantize a single coordinate to the nearest of 4 centroids.
-/// Returns 2-bit index (0..3).
+/// Quantize a single coordinate to the nearest centroid index.
+/// `boundaries` holds `levels - 1` ascending decision boundaries; the result
+/// is in `0..levels`. Works for any bit-width.
 #[inline]
-pub fn quantize_scalar(val: f32, boundaries: &[f32; 3]) -> u8 {
-    // Binary search through 3 boundaries
-    if val < boundaries[1] {
-        if val < boundaries[0] { 0 } else { 1 }
-    } else if val < boundaries[2] {
-        2
-    } else {
-        3
+pub fn quantize_scalar(val: f32, boundaries: &[f32]) -> u8 {
+    boundaries.iter().take_while(|&&b| val >= b).count() as u8
+}
+
+/// Pack `bits`-wide indices LSB-first into bytes as one continuous bit
+/// stream: index `i` occupies bits `[i*bits, (i+1)*bits)` of the stream.
+/// For `bits == 2` this is byte-identical to [`pack_2bit`]; for `bits == 1`
+/// it matches [`pack_1bit`] over 0/1 indices. `indices.len() * bits` must be
+/// a multiple of 8 and `out` must hold exactly that many bytes.
+pub fn pack_bits(indices: &[u8], bits: u8, out: &mut [u8]) {
+    assert!(matches!(bits, 1 | 2 | 4), "bits must be 1, 2, or 4");
+    assert_eq!(
+        out.len() * 8,
+        indices.len() * bits as usize,
+        "out must hold indices.len() * bits / 8 bytes"
+    );
+    out.fill(0);
+    let mut bit_pos = 0usize;
+    for &idx in indices {
+        debug_assert!((idx as usize) < (1usize << bits));
+        let byte = bit_pos / 8;
+        let shift = bit_pos % 8;
+        out[byte] |= idx << shift;
+        if shift + bits as usize > 8 {
+            out[byte + 1] |= idx >> (8 - shift);
+        }
+        bit_pos += bits as usize;
+    }
+}
+
+/// Inverse of [`pack_bits`]: unpack `out.len()` indices of `bits` width.
+pub fn unpack_bits(packed: &[u8], bits: u8, out: &mut [u8]) {
+    assert!(matches!(bits, 1 | 2 | 4), "bits must be 1, 2, or 4");
+    assert_eq!(
+        packed.len() * 8,
+        out.len() * bits as usize,
+        "packed must hold out.len() * bits / 8 bytes"
+    );
+    let mask = (1u16 << bits) - 1;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let bit_pos = i * bits as usize;
+        let byte = bit_pos / 8;
+        let shift = bit_pos % 8;
+        let mut v = (packed[byte] >> shift) as u16;
+        if shift + bits as usize > 8 {
+            v |= (packed[byte + 1] as u16) << (8 - shift);
+        }
+        *slot = (v & mask) as u8;
     }
 }
 
@@ -396,6 +561,8 @@ pub struct CompressedKeyCache {
     pub residual_norms_f32: Vec<Vec<f32>>,
     pub head_dim: usize,
     pub n_kv_heads: usize,
+    /// PolarQuant bits per element this cache was packed with (2 = legacy).
+    pub polar_bits: u8,
 }
 
 /// Allocate `n` per-head buffers, each an empty `Vec<T>` with `inner_len`
@@ -426,7 +593,17 @@ impl CompressedKeyCache {
     /// `n_kv_heads`) and the `capacity`-scaled inner buffers go through the
     /// fallible path.
     pub fn try_new(n_kv_heads: usize, head_dim: usize, capacity: usize) -> Result<Self, CeraError> {
-        let polar_len = checked_elems::<u8>(capacity, head_dim / 4)?;
+        Self::try_new_with_bits(n_kv_heads, head_dim, capacity, 2)
+    }
+
+    /// Fallible constructor at a non-default PolarQuant bit-width.
+    pub fn try_new_with_bits(
+        n_kv_heads: usize,
+        head_dim: usize,
+        capacity: usize,
+        polar_bits: u8,
+    ) -> Result<Self, CeraError> {
+        let polar_len = checked_elems::<u8>(capacity, head_dim * polar_bits as usize / 8)?;
         let jl_len = checked_elems::<u8>(capacity, head_dim / 8)?;
         Ok(Self {
             polar_data: per_head_bufs::<u8>(n_kv_heads, polar_len)?,
@@ -437,6 +614,7 @@ impl CompressedKeyCache {
             residual_norms_f32: per_head_bufs::<f32>(n_kv_heads, capacity)?,
             head_dim,
             n_kv_heads,
+            polar_bits,
         })
     }
 
@@ -464,7 +642,7 @@ impl CompressedKeyCache {
 
     /// Bytes of packed PolarQuant data per key vector.
     pub fn polar_bytes_per_key(&self) -> usize {
-        self.head_dim / 4
+        self.head_dim * self.polar_bits as usize / 8
     }
 
     /// Bytes of packed QJL sign data per key vector.
@@ -496,6 +674,8 @@ pub struct CompressedValueCache {
     pub norms_f32: Vec<Vec<f32>>,
     pub head_dim: usize,
     pub n_kv_heads: usize,
+    /// PolarQuant bits per element this cache was packed with (2 = legacy).
+    pub polar_bits: u8,
 }
 
 impl CompressedValueCache {
@@ -507,13 +687,24 @@ impl CompressedValueCache {
 
     /// Fallible constructor — see [`CompressedKeyCache::try_new`].
     pub fn try_new(n_kv_heads: usize, head_dim: usize, capacity: usize) -> Result<Self, CeraError> {
-        let polar_len = checked_elems::<u8>(capacity, head_dim / 4)?;
+        Self::try_new_with_bits(n_kv_heads, head_dim, capacity, 2)
+    }
+
+    /// Fallible constructor at a non-default PolarQuant bit-width.
+    pub fn try_new_with_bits(
+        n_kv_heads: usize,
+        head_dim: usize,
+        capacity: usize,
+        polar_bits: u8,
+    ) -> Result<Self, CeraError> {
+        let polar_len = checked_elems::<u8>(capacity, head_dim * polar_bits as usize / 8)?;
         Ok(Self {
             polar_data: per_head_bufs::<u8>(n_kv_heads, polar_len)?,
             norms: per_head_bufs::<u16>(n_kv_heads, capacity)?,
             norms_f32: per_head_bufs::<f32>(n_kv_heads, capacity)?,
             head_dim,
             n_kv_heads,
+            polar_bits,
         })
     }
 
@@ -531,7 +722,7 @@ impl CompressedValueCache {
 
     /// Bytes of packed PolarQuant data per value vector.
     pub fn polar_bytes_per_value(&self) -> usize {
-        self.head_dim / 4
+        self.head_dim * self.polar_bits as usize / 8
     }
 }
 
@@ -541,10 +732,14 @@ impl CompressedValueCache {
 pub struct EncodeScratch {
     /// Rotation scratch, length = head_dim.
     pub rot: Vec<f32>,
-    /// Packed PolarQuant output, length = head_dim / 4.
+    /// Packed PolarQuant output, sized for the widest tier (4 bits/elem =
+    /// head_dim / 2 bytes); only the tier's prefix is appended.
     pub polar_packed: Vec<u8>,
     /// Packed QJL sign output, length = head_dim / 8.
     pub jl_packed: Vec<u8>,
+    /// Per-coordinate centroid indices for the generic (non-2-bit) encode
+    /// path, length = head_dim.
+    pub indices: Vec<u8>,
 }
 
 impl EncodeScratch {
@@ -561,8 +756,9 @@ impl EncodeScratch {
     pub fn try_new(head_dim: usize) -> Result<Self, CeraError> {
         Ok(Self {
             rot: zeroed(head_dim, 0.0f32)?,
-            polar_packed: zeroed(head_dim / 4, 0u8)?,
+            polar_packed: zeroed(head_dim / 2, 0u8)?,
             jl_packed: zeroed(head_dim / 8, 0u8)?,
+            indices: zeroed(head_dim, 0u8)?,
         })
     }
 }
@@ -583,8 +779,9 @@ pub fn compress_and_append_keys(
 ) {
     debug_assert_eq!(k.len(), n_kv_heads * head_dim);
 
-    let polar_bytes = head_dim / 4;
+    let polar_bytes = config.polar_bytes_per_vector();
     let jl_bytes = head_dim / 8;
+    debug_assert_eq!(cache.polar_bits, config.polar_bits);
 
     for h in 0..n_kv_heads {
         let k_head = &k[h * head_dim..(h + 1) * head_dim];
@@ -612,26 +809,48 @@ pub fn compress_and_append_keys(
         }
         rht_forward(rot, &rotation.polar_signs);
 
-        // 3. Fused quantize + pack + residual computation (Issue 7)
-        // Directly builds packed bytes and computes residual in one pass
+        // 3. Quantize + pack + residual computation. The 2-bit production
+        // tier keeps the fused byte loop; other tiers go through the generic
+        // index buffer and bit-stream packer.
         let mut residual_sq = 0.0f32;
-        for (byte_idx, packed_byte) in scratch.polar_packed[..polar_bytes].iter_mut().enumerate() {
-            let base = byte_idx * 4;
-            let mut byte = 0u8;
-            for j in 0..4 {
-                let idx = quantize_scalar(rot[base + j], &config.boundaries);
-                byte |= idx << (j * 2);
-                let approx = config.centroids[idx as usize];
-                let r = rot[base + j] - approx;
-                rot[base + j] = r; // reuse for residual
+        if config.polar_bits == 2 {
+            for (byte_idx, packed_byte) in
+                scratch.polar_packed[..polar_bytes].iter_mut().enumerate()
+            {
+                let base = byte_idx * 4;
+                let mut byte = 0u8;
+                for j in 0..4 {
+                    let idx = quantize_scalar(rot[base + j], &config.boundaries);
+                    byte |= idx << (j * 2);
+                    let approx = config.centroids[idx as usize];
+                    let r = rot[base + j] - approx;
+                    rot[base + j] = r; // reuse for residual
+                    residual_sq += r * r;
+                }
+                *packed_byte = byte;
+            }
+        } else {
+            let indices = &mut scratch.indices[..head_dim];
+            for i in 0..head_dim {
+                let idx = quantize_scalar(rot[i], &config.boundaries);
+                indices[i] = idx;
+                let r = rot[i] - config.centroids[idx as usize];
+                rot[i] = r; // reuse for residual
                 residual_sq += r * r;
             }
-            *packed_byte = byte;
+            let indices: &[u8] = indices;
+            pack_bits(
+                indices,
+                config.polar_bits,
+                &mut scratch.polar_packed[..polar_bytes],
+            );
         }
         let residual_norm = residual_sq.sqrt();
 
-        // 4. QJL: normalize residual, apply second RHT, pack signs directly
-        if residual_norm.is_finite() && residual_norm > 1e-12 {
+        // 4. QJL: normalize residual, apply second RHT, pack signs directly.
+        // A tier with `qjl == false` stores a zero residual norm so the read
+        // path's correction term vanishes.
+        if config.qjl && residual_norm.is_finite() && residual_norm > 1e-12 {
             let inv_rnorm = 1.0 / residual_norm;
             for v in rot[..head_dim].iter_mut() {
                 *v *= inv_rnorm;
@@ -652,12 +871,13 @@ pub fn compress_and_append_keys(
             scratch.jl_packed[..jl_bytes].fill(0);
         }
 
+        let stored_residual_norm = if config.qjl { residual_norm } else { 0.0 };
         cache.append(
             h,
             &scratch.polar_packed[..polar_bytes],
             &scratch.jl_packed[..jl_bytes],
             crate::quant::f32_to_f16(norm),
-            crate::quant::f32_to_f16(residual_norm),
+            crate::quant::f32_to_f16(stored_residual_norm),
         );
     }
 }
@@ -679,7 +899,8 @@ pub fn compress_and_append_values(
 ) {
     debug_assert_eq!(v.len(), n_kv_heads * head_dim);
 
-    let polar_bytes = head_dim / 4;
+    let polar_bytes = config.polar_bytes_per_vector();
+    debug_assert_eq!(cache.polar_bits, config.polar_bits);
 
     for h in 0..n_kv_heads {
         let v_head = &v[h * head_dim..(h + 1) * head_dim];
@@ -706,16 +927,32 @@ pub fn compress_and_append_values(
         }
         rht_forward(rot, &rotation.polar_signs);
 
-        // 3. Fused quantize + pack. No residual pass, no JL step — values
-        // don't need either.
-        for (byte_idx, packed_byte) in scratch.polar_packed[..polar_bytes].iter_mut().enumerate() {
-            let base = byte_idx * 4;
-            let mut byte = 0u8;
-            for j in 0..4 {
-                let idx = quantize_scalar(rot[base + j], &config.boundaries);
-                byte |= idx << (j * 2);
+        // 3. Quantize + pack. No residual pass, no JL step — values don't
+        // need either. The 2-bit tier keeps the fused byte loop; other tiers
+        // use the generic bit-stream packer.
+        if config.polar_bits == 2 {
+            for (byte_idx, packed_byte) in
+                scratch.polar_packed[..polar_bytes].iter_mut().enumerate()
+            {
+                let base = byte_idx * 4;
+                let mut byte = 0u8;
+                for j in 0..4 {
+                    let idx = quantize_scalar(rot[base + j], &config.boundaries);
+                    byte |= idx << (j * 2);
+                }
+                *packed_byte = byte;
             }
-            *packed_byte = byte;
+        } else {
+            let indices = &mut scratch.indices[..head_dim];
+            for i in 0..head_dim {
+                indices[i] = quantize_scalar(rot[i], &config.boundaries);
+            }
+            let indices: &[u8] = indices;
+            pack_bits(
+                indices,
+                config.polar_bits,
+                &mut scratch.polar_packed[..polar_bytes],
+            );
         }
 
         cache.append(
@@ -752,7 +989,7 @@ pub fn dequantize_key(
 
     // Reconstruct PolarQuant in rotated space
     let mut indices = vec![0u8; head_dim];
-    unpack_2bit(polar_packed, &mut indices);
+    unpack_bits(polar_packed, config.polar_bits, &mut indices);
     for i in 0..head_dim {
         out[i] = config.centroids[indices[i] as usize];
     }
@@ -932,10 +1169,11 @@ pub fn attn_scores_turboquant_gqa(
         "attn_scores_turboquant_gqa: compressed key cache too small"
     );
 
-    // NEON fast path on aarch64 — only for head_dim <= 128 (stack arrays are MAX_VECS=32).
-    // Larger head_dim falls through to the scalar fallback.
+    // NEON fast path on aarch64 — only for head_dim <= 128 (stack arrays are MAX_VECS=32)
+    // and only for the 2-bit tier the kernel was written for. Larger head_dim
+    // or a mixed-precision tier falls through to the scalar fallback.
     #[cfg(target_arch = "aarch64")]
-    if head_dim <= 128 {
+    if head_dim <= 128 && config.polar_bits == 2 {
         unsafe {
             crate::backend::cpu::attn_scores_turboquant_neon(
                 &scratch.q_rot,
@@ -949,7 +1187,7 @@ pub fn attn_scores_turboquant_gqa(
                 group_size,
                 scores_flat,
                 head_dim,
-                &config.centroids,
+                &config.centroids4(),
                 scale,
                 qjl_scale,
                 seq_len,
@@ -958,34 +1196,46 @@ pub fn attn_scores_turboquant_gqa(
         return;
     }
 
-    // Scalar fallback (non-aarch64 or head_dim > 128)
+    // Scalar fallback (non-aarch64, head_dim > 128, or non-2-bit tier)
     {
         let polar_bytes = compressed.polar_bytes_per_key();
         let jl_bytes = compressed.jl_bytes_per_key();
-        // Symmetric centroid optimization: c[0]=-c[3], c[1]=-c[2]
-        let c3 = config.centroids[3];
-        let c2 = config.centroids[2];
+        // Per-level query buckets: bucket[l] sums q_rot over coordinates
+        // quantized to centroid l, so the polar dot is one dot per level.
+        // The 2-bit case keeps the symmetric-centroid shortcut below.
+        let mut indices = vec![0u8; head_dim];
         for t in 0..seq_len {
             let polar_slice = &polar_data[t * polar_bytes..(t + 1) * polar_bytes];
             let jl_slice = &jl_data[t * jl_bytes..(t + 1) * jl_bytes];
             let norm = norms_f32[t];
             let residual_norm = residual_norms_f32[t];
+            unpack_bits(polar_slice, config.polar_bits, &mut indices);
 
             for g in 0..group_size {
                 let h = group_start + g;
                 let q_rot = &scratch.q_rot[h * head_dim..(h + 1) * head_dim];
                 let q_jl = &scratch.q_jl[h * head_dim..(h + 1) * head_dim];
 
-                let mut bucket = [0.0f32; 4];
-                for (byte_idx, &byte) in polar_slice.iter().enumerate() {
-                    let base = byte_idx * 4;
-                    bucket[(byte & 0x03) as usize] += q_rot[base];
-                    bucket[((byte >> 2) & 0x03) as usize] += q_rot[base + 1];
-                    bucket[((byte >> 4) & 0x03) as usize] += q_rot[base + 2];
-                    bucket[((byte >> 6) & 0x03) as usize] += q_rot[base + 3];
-                }
-                let polar_dot =
-                    (c3 * (bucket[3] - bucket[0]) + c2 * (bucket[2] - bucket[1])) * norm;
+                let polar_dot = if config.polar_bits == 2 {
+                    // Symmetric centroid optimization: c[0]=-c[3], c[1]=-c[2]
+                    let c3 = config.centroids[3];
+                    let c2 = config.centroids[2];
+                    let mut bucket = [0.0f32; 4];
+                    for (byte_idx, &byte) in polar_slice.iter().enumerate() {
+                        let base = byte_idx * 4;
+                        bucket[(byte & 0x03) as usize] += q_rot[base];
+                        bucket[((byte >> 2) & 0x03) as usize] += q_rot[base + 1];
+                        bucket[((byte >> 4) & 0x03) as usize] += q_rot[base + 2];
+                        bucket[((byte >> 6) & 0x03) as usize] += q_rot[base + 3];
+                    }
+                    (c3 * (bucket[3] - bucket[0]) + c2 * (bucket[2] - bucket[1])) * norm
+                } else {
+                    let mut acc = 0.0f32;
+                    for i in 0..head_dim {
+                        acc += q_rot[i] * config.centroids[indices[i] as usize];
+                    }
+                    acc * norm
+                };
 
                 // total_sum pre-computed in rotate_queries (Comment #12)
                 let total_sum = scratch.q_jl_total_sums[h];
@@ -1091,7 +1341,7 @@ pub fn attn_values_turboquant_gqa(
     );
 
     #[cfg(target_arch = "aarch64")]
-    if head_dim <= 128 {
+    if head_dim <= 128 && config.polar_bits == 2 {
         unsafe {
             crate::backend::cpu::attn_values_turboquant_neon(
                 polar_data,
@@ -1102,7 +1352,7 @@ pub fn attn_values_turboquant_gqa(
                 group_size,
                 head_dim,
                 seq_len,
-                &config.centroids,
+                &config.centroids4(),
             );
         }
         // Single rht_inverse per head moves the accumulator back to the original basis.
@@ -1144,8 +1394,9 @@ fn attn_values_turboquant_gqa_scalar(
 ) {
     let polar_data = &compressed.polar_data[kv_head_idx];
     let norms_f32 = &compressed.norms_f32[kv_head_idx];
-    let polar_bytes = head_dim / 4;
-    let c = config.centroids;
+    let polar_bytes = compressed.polar_bytes_per_value();
+    let c = &config.centroids;
+    let mut indices = vec![0u8; head_dim];
 
     for g in 0..group_size {
         let h = group_start + g;
@@ -1158,13 +1409,13 @@ fn attn_values_turboquant_gqa_scalar(
         for t in 0..seq_len {
             let w = head_scores[t] * norms_f32[t];
             let base = t * polar_bytes;
-            for byte_idx in 0..polar_bytes {
-                let b = polar_data[base + byte_idx];
-                let d = byte_idx * 4;
-                out_head[d] += w * c[(b & 0b11) as usize];
-                out_head[d + 1] += w * c[((b >> 2) & 0b11) as usize];
-                out_head[d + 2] += w * c[((b >> 4) & 0b11) as usize];
-                out_head[d + 3] += w * c[((b >> 6) & 0b11) as usize];
+            unpack_bits(
+                &polar_data[base..base + polar_bytes],
+                config.polar_bits,
+                &mut indices,
+            );
+            for d in 0..head_dim {
+                out_head[d] += w * c[indices[d] as usize];
             }
         }
 
@@ -1184,6 +1435,47 @@ fn attn_values_turboquant_gqa_scalar(
 
 const TQK1_MAGIC: [u8; 4] = *b"TQK1";
 const TQV1_MAGIC: [u8; 4] = *b"TQV1";
+/// v2 magics: same body layout as v1, with a `u32 LE polar_bits` appended to
+/// the header. Written only for non-2-bit tiers; 2-bit caches keep the v1
+/// bytes so existing prefix-cache snapshots stay valid.
+const TQK2_MAGIC: [u8; 4] = *b"TQK2";
+const TQV2_MAGIC: [u8; 4] = *b"TQV2";
+const TQ2_HEADER_SIZE: usize = Tq1Header::SIZE + 4;
+
+/// Parse either header version. Returns (n_kv_heads, head_dim, seq_len,
+/// polar_bits, header_size); v1 implies 2-bit.
+fn parse_tq_header(
+    buf: &[u8],
+    v1_magic: &[u8; 4],
+    v2_magic: &[u8; 4],
+) -> Option<(usize, usize, usize, u8, usize)> {
+    if buf.len() >= 4 && &buf[0..4] == v2_magic {
+        if buf.len() < TQ2_HEADER_SIZE {
+            return None;
+        }
+        let h = Tq1Header::parse(buf, v2_magic)?;
+        let bits = u32::from_le_bytes(buf[16..20].try_into().unwrap());
+        if !matches!(bits, 1 | 2 | 4) {
+            return None;
+        }
+        Some((
+            h.n_kv_heads as usize,
+            h.head_dim as usize,
+            h.seq_len as usize,
+            bits as u8,
+            TQ2_HEADER_SIZE,
+        ))
+    } else {
+        let h = Tq1Header::parse(buf, v1_magic)?;
+        Some((
+            h.n_kv_heads as usize,
+            h.head_dim as usize,
+            h.seq_len as usize,
+            2,
+            Tq1Header::SIZE,
+        ))
+    }
+}
 
 /// Header for a v1 encoded compressed cache (keys or values).
 ///
@@ -1242,13 +1534,18 @@ pub fn encode_compressed_keys(cache: &CompressedKeyCache) -> Vec<u8> {
     let polar_per = cache.polar_bytes_per_key();
     let jl_per = cache.jl_bytes_per_key();
     let body = cache.n_kv_heads * (seq_len * (polar_per + jl_per) + 4 * seq_len);
-    let mut out = Vec::with_capacity(Tq1Header::SIZE + body);
+    let v2 = cache.polar_bits != 2;
+    let header_size = if v2 { TQ2_HEADER_SIZE } else { Tq1Header::SIZE };
+    let mut out = Vec::with_capacity(header_size + body);
     Tq1Header {
         n_kv_heads: cache.n_kv_heads as u32,
         head_dim: cache.head_dim as u32,
         seq_len: seq_len as u32,
     }
-    .write(&TQK1_MAGIC, &mut out);
+    .write(if v2 { &TQK2_MAGIC } else { &TQK1_MAGIC }, &mut out);
+    if v2 {
+        out.extend_from_slice(&(cache.polar_bits as u32).to_le_bytes());
+    }
     for h in 0..cache.n_kv_heads {
         out.extend_from_slice(&cache.polar_data[h]);
     }
@@ -1275,19 +1572,18 @@ pub const MAX_TQ1_KV_HEADS: usize = 4096;
 
 fn validate_tq1_header(
     buf: &[u8],
-    magic: &[u8; 4],
+    v1_magic: &[u8; 4],
+    v2_magic: &[u8; 4],
     head_dim_align: usize,
     jl_div: usize,
     norm_bytes_per_tok: usize,
 ) -> Option<(usize, usize, usize)> {
-    let h = Tq1Header::parse(buf, magic)?;
-    let n_kv_heads = h.n_kv_heads as usize;
-    let head_dim = h.head_dim as usize;
-    let seq_len = h.seq_len as usize;
+    let (n_kv_heads, head_dim, seq_len, polar_bits, header_size) =
+        parse_tq_header(buf, v1_magic, v2_magic)?;
     // Reject corrupted headers up front: n_kv_heads must be in 1..=MAX_TQ1_KV_HEADS
     // (so seq_len > 0 cannot collapse body_len to 0, and seq_len == 0 cannot reserve
-    // unbounded head vectors), polar packs 4 elements per byte (head_dim/4), keys
-    // also store jl_bytes = head_dim/8, and head_dim must be > 0.
+    // unbounded head vectors), keys also store jl_bytes = head_dim/8, and
+    // head_dim must be > 0.
     if n_kv_heads == 0
         || n_kv_heads > MAX_TQ1_KV_HEADS
         || head_dim == 0
@@ -1295,23 +1591,24 @@ fn validate_tq1_header(
     {
         return None;
     }
-    let payload_per = head_dim / 4 + head_dim.checked_div(jl_div).unwrap_or(0);
+    let payload_per =
+        head_dim * polar_bits as usize / 8 + head_dim.checked_div(jl_div).unwrap_or(0);
     let per_head = seq_len
         .checked_mul(payload_per)?
         .checked_add(norm_bytes_per_tok.checked_mul(seq_len)?)?;
     let body_len = n_kv_heads.checked_mul(per_head)?;
-    let expected_len = Tq1Header::SIZE.checked_add(body_len)?;
+    let expected_len = header_size.checked_add(body_len)?;
     if buf.len() != expected_len {
         return None;
     }
     Some((n_kv_heads, head_dim, seq_len))
 }
 
-/// Validate a `TQK1` compressed keys buffer without allocating or decoding its body.
+/// Validate a `TQK1`/`TQK2` compressed keys buffer without allocating or decoding its body.
 ///
 /// Returns `(n_kv_heads, head_dim, seq_len)` when magic, shape, and byte length match.
 pub fn validate_compressed_keys_header(buf: &[u8]) -> Option<(usize, usize, usize)> {
-    validate_tq1_header(buf, &TQK1_MAGIC, 8, 8, 4)
+    validate_tq1_header(buf, &TQK1_MAGIC, &TQK2_MAGIC, 8, 8, 4)
 }
 
 /// Inverse of [`encode_compressed_keys`]. Re-derives the f32 norm caches
@@ -1319,9 +1616,10 @@ pub fn validate_compressed_keys_header(buf: &[u8]) -> Option<(usize, usize, usiz
 /// per-call f16→f32 conversion.
 pub fn decode_compressed_keys(buf: &[u8]) -> Option<CompressedKeyCache> {
     let (n_kv_heads, head_dim, seq_len) = validate_compressed_keys_header(buf)?;
-    let polar_per = head_dim / 4;
+    let (_, _, _, polar_bits, header_size) = parse_tq_header(buf, &TQK1_MAGIC, &TQK2_MAGIC)?;
+    let polar_per = head_dim * polar_bits as usize / 8;
     let jl_per = head_dim / 8;
-    let mut o = Tq1Header::SIZE;
+    let mut o = header_size;
 
     let mut polar_data: Vec<Vec<u8>> = Vec::with_capacity(n_kv_heads);
     for _ in 0..n_kv_heads {
@@ -1370,6 +1668,7 @@ pub fn decode_compressed_keys(buf: &[u8]) -> Option<CompressedKeyCache> {
         residual_norms_f32,
         head_dim,
         n_kv_heads,
+        polar_bits,
     })
 }
 
@@ -1389,13 +1688,18 @@ pub fn encode_compressed_values(cache: &CompressedValueCache) -> Vec<u8> {
     let seq_len = cache.seq_len();
     let polar_per = cache.polar_bytes_per_value();
     let body = cache.n_kv_heads * (seq_len * polar_per + 2 * seq_len);
-    let mut out = Vec::with_capacity(Tq1Header::SIZE + body);
+    let v2 = cache.polar_bits != 2;
+    let header_size = if v2 { TQ2_HEADER_SIZE } else { Tq1Header::SIZE };
+    let mut out = Vec::with_capacity(header_size + body);
     Tq1Header {
         n_kv_heads: cache.n_kv_heads as u32,
         head_dim: cache.head_dim as u32,
         seq_len: seq_len as u32,
     }
-    .write(&TQV1_MAGIC, &mut out);
+    .write(if v2 { &TQV2_MAGIC } else { &TQV1_MAGIC }, &mut out);
+    if v2 {
+        out.extend_from_slice(&(cache.polar_bits as u32).to_le_bytes());
+    }
     for h in 0..cache.n_kv_heads {
         out.extend_from_slice(&cache.polar_data[h]);
     }
@@ -1411,14 +1715,15 @@ pub fn encode_compressed_values(cache: &CompressedValueCache) -> Vec<u8> {
 ///
 /// Returns `(n_kv_heads, head_dim, seq_len)` when magic, shape, and byte length match.
 pub fn validate_compressed_values_header(buf: &[u8]) -> Option<(usize, usize, usize)> {
-    validate_tq1_header(buf, &TQV1_MAGIC, 4, 0, 2)
+    validate_tq1_header(buf, &TQV1_MAGIC, &TQV2_MAGIC, 4, 0, 2)
 }
 
 /// Inverse of [`encode_compressed_values`].
 pub fn decode_compressed_values(buf: &[u8]) -> Option<CompressedValueCache> {
     let (n_kv_heads, head_dim, seq_len) = validate_compressed_values_header(buf)?;
-    let polar_per = head_dim / 4;
-    let mut o = Tq1Header::SIZE;
+    let (_, _, _, polar_bits, header_size) = parse_tq_header(buf, &TQV1_MAGIC, &TQV2_MAGIC)?;
+    let polar_per = head_dim * polar_bits as usize / 8;
+    let mut o = header_size;
 
     let mut polar_data: Vec<Vec<u8>> = Vec::with_capacity(n_kv_heads);
     for _ in 0..n_kv_heads {
@@ -1445,6 +1750,7 @@ pub fn decode_compressed_values(buf: &[u8]) -> Option<CompressedValueCache> {
         norms_f32,
         head_dim,
         n_kv_heads,
+        polar_bits,
     })
 }
 
@@ -1505,6 +1811,7 @@ impl TqMode {
                 seed,
                 keys: true,
                 values: true,
+                tiers: None,
             } if head_dim_supported(head_dim) => Some(Self { seed: *seed }),
             _ => None,
         }
@@ -1779,6 +2086,164 @@ mod tests {
             rel_err < 1e-5,
             "RHT norm not preserved: {original_norm} -> {rotated_norm} (rel_err={rel_err})"
         );
+    }
+
+    #[test]
+    fn test_pack_bits_matches_legacy_2bit_and_roundtrips_all_tiers() {
+        // Deterministic pseudo-random indices per width.
+        let mut state = 0x1234_5678u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        };
+        for bits in [1u8, 2, 4] {
+            let levels = 1u8 << bits;
+            let indices: Vec<u8> = (0..128).map(|_| next() % levels).collect();
+            let mut packed = vec![0u8; 128 * bits as usize / 8];
+            pack_bits(&indices, bits, &mut packed);
+            let mut back = vec![0u8; 128];
+            unpack_bits(&packed, bits, &mut back);
+            assert_eq!(indices, back, "pack_bits roundtrip failed at {bits} bits");
+            if bits == 2 {
+                let mut legacy = vec![0u8; 32];
+                pack_2bit(&indices, &mut legacy);
+                assert_eq!(packed, legacy, "pack_bits must match pack_2bit bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn test_lloyd_max_centroids_all_tiers() {
+        for bits in [1u8, 2, 4] {
+            let config = TurboQuantConfig::for_head_dim_bits(128, bits);
+            let levels = 1usize << bits;
+            assert_eq!(config.centroids.len(), levels);
+            assert_eq!(config.boundaries.len(), levels - 1);
+            for w in config.centroids.windows(2) {
+                assert!(w[0] < w[1], "centroids not sorted at {bits} bits");
+            }
+            // Symmetric distribution: outer centroids mirror each other
+            // (to the numeric-integration grid's precision).
+            assert!(
+                (config.centroids[0] + config.centroids[levels - 1]).abs() < 1e-4,
+                "centroids not symmetric at {bits} bits: {:?}",
+                config.centroids
+            );
+        }
+    }
+
+    #[test]
+    fn test_tier_distortion_decreases_with_bits() {
+        // Same vectors through each tier: reconstruction MSE must drop as
+        // bits rise. Uses the value path (PolarQuant only) for a clean
+        // per-tier comparison.
+        let head_dim = 128;
+        let rotation = RotationState::from_seed(7, head_dim);
+        let mut state = 0xdead_beefu32;
+        let mut next_f32 = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        };
+        let vectors: Vec<Vec<f32>> = (0..64)
+            .map(|_| (0..head_dim).map(|_| next_f32()).collect())
+            .collect();
+
+        let mut prev_mse = f64::INFINITY;
+        for bits in [1u8, 2, 4] {
+            let config = TurboQuantConfig::for_head_dim_bits(head_dim, bits);
+            let mut cache = CompressedValueCache::try_new_with_bits(1, head_dim, 64, bits).unwrap();
+            let mut scratch = EncodeScratch::new(head_dim);
+            for v in &vectors {
+                compress_and_append_values(
+                    v,
+                    1,
+                    head_dim,
+                    &rotation,
+                    &config,
+                    &mut cache,
+                    &mut scratch,
+                );
+            }
+            // Decode each vector back and accumulate MSE.
+            let mut mse = 0.0f64;
+            let mut indices = vec![0u8; head_dim];
+            for (t, v) in vectors.iter().enumerate() {
+                let per = cache.polar_bytes_per_value();
+                unpack_bits(
+                    &cache.polar_data[0][t * per..(t + 1) * per],
+                    bits,
+                    &mut indices,
+                );
+                let mut rec = vec![0.0f32; head_dim];
+                for i in 0..head_dim {
+                    rec[i] = config.centroids[indices[i] as usize];
+                }
+                rht_inverse(&mut rec, &rotation.polar_signs);
+                let norm = crate::quant::f16_to_f32(cache.norms[0][t]);
+                for i in 0..head_dim {
+                    let d = (rec[i] * norm - v[i]) as f64;
+                    mse += d * d;
+                }
+            }
+            mse /= (vectors.len() * head_dim) as f64;
+            assert!(
+                mse < prev_mse,
+                "MSE must decrease with bits: {bits}-bit MSE {mse} not < previous {prev_mse}"
+            );
+            prev_mse = mse;
+        }
+    }
+
+    #[test]
+    fn test_snapshot_roundtrip_nondefault_tiers() {
+        let head_dim = 64;
+        let rotation = RotationState::from_seed(3, head_dim);
+        let mut scratch = EncodeScratch::new(head_dim);
+        let vec_in: Vec<f32> = (0..head_dim).map(|i| (i as f32 * 0.37).sin()).collect();
+        for bits in [1u8, 4] {
+            let kcfg = TurboQuantConfig::for_head_dim_bits(head_dim, bits);
+            let mut kc = CompressedKeyCache::try_new_with_bits(1, head_dim, 2, bits).unwrap();
+            compress_and_append_keys(
+                &vec_in,
+                1,
+                head_dim,
+                &rotation,
+                &kcfg,
+                &mut kc,
+                &mut scratch,
+            );
+            let kblob = encode_compressed_keys(&kc);
+            assert_eq!(&kblob[0..4], b"TQK2", "non-2-bit keys must use v2 magic");
+            assert_eq!(
+                validate_compressed_keys_header(&kblob),
+                Some((1, head_dim, 1))
+            );
+            let kc2 = decode_compressed_keys(&kblob).expect("decode keys");
+            assert_eq!(kc2.polar_bits, bits);
+            assert_eq!(kc2.polar_data, kc.polar_data);
+
+            let vcfg = TurboQuantConfig::for_head_dim_bits(head_dim, bits);
+            let mut vc = CompressedValueCache::try_new_with_bits(1, head_dim, 2, bits).unwrap();
+            compress_and_append_values(
+                &vec_in,
+                1,
+                head_dim,
+                &rotation,
+                &vcfg,
+                &mut vc,
+                &mut scratch,
+            );
+            let vblob = encode_compressed_values(&vc);
+            assert_eq!(&vblob[0..4], b"TQV2");
+            let vc2 = decode_compressed_values(&vblob).expect("decode values");
+            assert_eq!(vc2.polar_bits, bits);
+            assert_eq!(vc2.polar_data, vc.polar_data);
+        }
+        // The 2-bit production tier keeps the v1 bytes.
+        let cfg = TurboQuantConfig::for_head_dim(head_dim);
+        let mut kc = CompressedKeyCache::try_new(1, head_dim, 2).unwrap();
+        compress_and_append_keys(&vec_in, 1, head_dim, &rotation, &cfg, &mut kc, &mut scratch);
+        assert_eq!(&encode_compressed_keys(&kc)[0..4], b"TQK1");
     }
 
     #[test]
@@ -2594,6 +3059,7 @@ mod tests {
             residual_norms_f32: vec![vec![0.0; seq]; n_kv],
             head_dim: hd,
             n_kv_heads: n_kv,
+            polar_bits: 2,
         };
         let vc = CompressedValueCache {
             polar_data: vec![vec![0u8; seq * (hd / 4)]; n_kv],
@@ -2601,6 +3067,7 @@ mod tests {
             norms_f32: vec![vec![0.0; seq]; n_kv],
             head_dim: hd,
             n_kv_heads: n_kv,
+            polar_bits: 2,
         };
         let k_blob = encode_compressed_keys(&kc);
         let v_blob = encode_compressed_values(&vc);
@@ -2629,6 +3096,7 @@ mod tests {
             norms_f32: vec![vec![0.0; 1]; n_kv],
             head_dim: hd,
             n_kv_heads: n_kv,
+            polar_bits: 2,
         };
         let v_short = encode_compressed_values(&vc_mismatch);
         assert_eq!(

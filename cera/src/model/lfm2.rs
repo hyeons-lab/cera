@@ -4473,7 +4473,7 @@ impl LfmModel {
         // refactor). A single KvCompression::TurboQuant { seed, ... } config
         // on the state is enough — no separate model-side enable needed.
         let tq_rotation = state.tq_rotations.get(layer).and_then(|r| r.as_ref());
-        let tq_config = state.tq_config.as_ref();
+        let tq_config = state.tq_configs.get(layer).and_then(|c| c.as_ref());
 
         // f16 KV: append converts to half + the naive read path widens on read.
         // Mutually exclusive with TurboQuant (a distinct KvCompression variant),
@@ -4501,7 +4501,7 @@ impl LfmModel {
                         n_kv_heads,
                         head_dim,
                         tq_rotation.unwrap(),
-                        tq_config.unwrap(),
+                        &tq_config.unwrap().keys,
                         k_cache_tq,
                         state.tq_encode_scratch.as_mut().unwrap(),
                     );
@@ -4524,7 +4524,7 @@ impl LfmModel {
                         n_kv_heads,
                         head_dim,
                         tq_rotation.unwrap(),
-                        tq_config.unwrap(),
+                        &tq_config.unwrap().values,
                         v_cache_tq,
                         state.tq_encode_scratch.as_mut().unwrap(),
                     );
@@ -4614,7 +4614,7 @@ impl LfmModel {
                             head_dim,
                             scale,
                             seq_len,
-                            cfg_tq,
+                            &cfg_tq.keys,
                             qr_scratch,
                         );
                     } else {
@@ -4653,7 +4653,7 @@ impl LfmModel {
                             head_dim,
                             seq_len,
                             rotation,
-                            cfg_tq,
+                            &cfg_tq.values,
                         );
                     } else {
                         for g in 0..group_size {
@@ -4862,7 +4862,7 @@ impl LfmModel {
             }
             let (tq_rotation, tq_config, mut tq_enc_scratch, kv_f16, layer_state) = (
                 state.tq_rotations.get(layer).and_then(|r| r.as_ref()),
-                state.tq_config.as_ref(),
+                state.tq_configs.get(layer).and_then(|c| c.as_ref()),
                 state.tq_encode_scratch.as_mut(),
                 state.kv_f16,
                 &mut state.layers[layer],
@@ -4885,7 +4885,7 @@ impl LfmModel {
                             n_kv_heads,
                             head_dim,
                             tq_rotation.unwrap(),
-                            tq_config.unwrap(),
+                            &tq_config.unwrap().keys,
                             k_cache_tq,
                             tq_enc_scratch.as_deref_mut().unwrap(),
                         );
@@ -4904,7 +4904,7 @@ impl LfmModel {
                             n_kv_heads,
                             head_dim,
                             tq_rotation.unwrap(),
-                            tq_config.unwrap(),
+                            &tq_config.unwrap().values,
                             v_cache_tq,
                             tq_enc_scratch.unwrap(),
                         );
@@ -4920,7 +4920,7 @@ impl LfmModel {
         }
 
         let tq_rotation = state.tq_rotations.get(layer).and_then(|r| r.as_ref());
-        let tq_config = state.tq_config.as_ref();
+        let tq_config = state.tq_configs.get(layer).and_then(|c| c.as_ref());
         let tq_prereq =
             tq_rotation.is_some() && tq_config.is_some() && state.tq_query_scratch.is_some();
         let (use_tq_keys, use_tq_values, k_cache_vec, v_cache_vec) = match &state.layers[layer] {
@@ -5008,7 +5008,7 @@ impl LfmModel {
                             head_dim,
                             scale,
                             seq_len,
-                            cfg_tq,
+                            &cfg_tq.keys,
                             qr_scratch,
                         );
                     } else {
@@ -5043,7 +5043,7 @@ impl LfmModel {
                             head_dim,
                             seq_len,
                             rotation,
-                            cfg_tq,
+                            &cfg_tq.values,
                         );
                     } else {
                         for g in 0..group_size {
@@ -5798,8 +5798,8 @@ impl LfmModel {
                     let gate_ok = lfm3_attn
                         .is_none_or(|a| transformer::batched_gemm_supports(a.gate.dtype, a.gate.k));
                     let dims_ok = cfg.n_heads * cfg.head_dim == hs;
-                    let tq_sliding_ok =
-                        lfm3_attn.and_then(|a| a.window).is_none() || state.tq_config.is_none();
+                    let tq_sliding_ok = lfm3_attn.and_then(|a| a.window).is_none()
+                        || state.tq_configs.iter().all(|c| c.is_none());
                     if blas_ok
                         && gate_ok
                         && dims_ok
@@ -6836,7 +6836,7 @@ impl LfmModel {
 
                         // Phase 2: Per-token attention (QK norm, RoPE, KV cache, scores)
                         let tq_rotation = state.tq_rotations.get(layer).and_then(|r| r.as_ref());
-                        let tq_config = state.tq_config.as_ref();
+                        let tq_config = state.tq_configs.get(layer).and_then(|c| c.as_ref());
                         let will_compress_kv = tq_rotation.is_some()
                             && tq_config.is_some()
                             && state.tq_encode_scratch.is_some();
@@ -7041,7 +7041,7 @@ impl LfmModel {
                                                 n_kv_heads,
                                                 head_dim,
                                                 tq_rotation.unwrap(),
-                                                tq_config.unwrap(),
+                                                &tq_config.unwrap().keys,
                                                 k_cache_tq,
                                                 state.tq_encode_scratch.as_mut().unwrap(),
                                             );
@@ -7063,7 +7063,7 @@ impl LfmModel {
                                                 n_kv_heads,
                                                 head_dim,
                                                 tq_rotation.unwrap(),
-                                                tq_config.unwrap(),
+                                                &tq_config.unwrap().values,
                                                 v_cache_tq,
                                                 state.tq_encode_scratch.as_mut().unwrap(),
                                             );
@@ -7390,7 +7390,7 @@ impl LfmModel {
                                             head_dim,
                                             scale,
                                             seq_len,
-                                            cfg_tq,
+                                            &cfg_tq.keys,
                                             qr_scratch,
                                         );
                                     } else {
@@ -7429,7 +7429,7 @@ impl LfmModel {
                                             head_dim,
                                             seq_len,
                                             rotation,
-                                            cfg_tq,
+                                            &cfg_tq.values,
                                         );
                                     } else {
                                         for g in 0..group_size {

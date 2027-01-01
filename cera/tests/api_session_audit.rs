@@ -324,7 +324,7 @@ impl Model for CompressedProbe {
             attn_values_turboquant_gqa, compress_and_append_keys, compress_and_append_values,
         };
         let rot = state.tq_rotations[0].as_ref().unwrap();
-        let cfg = state.tq_config.as_ref().unwrap();
+        let cfg = state.tq_configs[0].as_ref().unwrap();
         let scratch = state.tq_encode_scratch.as_mut().unwrap();
         let LayerState::Attention {
             compressed_keys: Some(keys),
@@ -348,14 +348,14 @@ impl Model for CompressedProbe {
                 32,
                 state.seq_len,
                 rot,
-                cfg,
+                &cfg.values,
             );
             self.observed.lock().unwrap().push(out);
         }
         for _ in tokens {
             let v = (0..32).map(|i| i as f32 / 32. + 0.1).collect::<Vec<_>>();
-            compress_and_append_keys(&v, 1, 32, rot, cfg, keys, scratch);
-            compress_and_append_values(&v, 1, 32, rot, cfg, values, scratch);
+            compress_and_append_keys(&v, 1, 32, rot, &cfg.keys, keys, scratch);
+            compress_and_append_values(&v, 1, 32, rot, &cfg.values, values, scratch);
             state.seq_len += 1;
         }
         let mut logits = vec![0.; self.cfg.vocab_size];

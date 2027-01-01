@@ -600,7 +600,7 @@ impl TqGpuCache {
                 out_stride: q_dim as u32,
                 qjl_scale: TqAttnParams::qjl_scale_for(head_dim),
                 sign_off,
-                centroids: self.config.centroids,
+                centroids: self.config.centroids4(),
                 // The whole batch is dispatched at once, so row 0 of the
                 // rotated-query scratch is row 0 of this batch.
                 q_base: 0,

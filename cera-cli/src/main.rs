@@ -587,6 +587,33 @@ enum Command {
         output: PathBuf,
     },
 
+    /// Probe per-(layer, side) KV quantization sensitivity on calibration
+    /// prompts and emit a mixed-precision TurboQuant tier table (JSON).
+    /// Apply it with `--kv-cache-keys tq-mixed:<file>` on the CPU backend.
+    KvProbe {
+        /// Path to the GGUF model file.
+        #[arg(short, long)]
+        model: String,
+
+        /// Target average stored bits per element across both sides.
+        #[arg(long, default_value_t = 2.5)]
+        target_bits: f32,
+
+        /// Max K/V vectors measured per (layer, side).
+        #[arg(long, default_value_t = 256)]
+        max_vectors: usize,
+
+        /// File with one calibration prompt per line (defaults to a small
+        /// built-in set).
+        #[arg(long)]
+        prompts: Option<PathBuf>,
+
+        /// Write the JSON report (probe curves + tier table) here instead
+        /// of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
     /// Print the resolved CPU backend tier + detected SIMD features for this
     /// host (no model required). Same line `inspect` shows under "CPU Backend".
     Cpu,
@@ -3562,17 +3589,164 @@ fn write_wav(path: &str, samples: &[f32], sample_rate: u32) -> Result<()> {
 /// - `tq3` / `turboquant`: TurboQuant on both keys (3-bit) and values (2-bit)
 /// - `tq3-keys`: TurboQuant keys only (values stay f32) — debugging, CPU only
 /// - `tq3-values`: TurboQuant values only (keys stay f32) — debugging, CPU only
+/// - `tq-mixed:<file>`: mixed-precision TurboQuant from a `kv-probe` tier
+///   table (JSON) — CPU only; GPU backends use their uncompressed KV
 ///
 /// The single-sided modes exist to isolate how much drift each side contributes.
 /// The GPU backends implement only the both-sides mode and fall back to their
 /// uncompressed KV for the other two — f32 on wgpu, f16 on native Metal (with a
 /// warning from the backend) — so use `--device cpu` when bisecting drift.
+/// Built-in calibration prompts for `kv-probe`: short, varied text so the
+/// captured K/V cover prose, lists, numbers, and code-like structure.
+const KV_PROBE_DEFAULT_PROMPTS: &[&str] = &[
+    "The history of the steam engine begins in the first century AD, but it was not until the industrial revolution that it transformed manufacturing and transport across Europe and North America.",
+    "To make the sauce, melt butter in a pan, add garlic and cook for one minute, then stir in cream, parmesan, salt, and pepper, and simmer until it thickens slightly.",
+    "Item 1: apples, 4 units at 0.50 each. Item 2: flour, 2 units at 1.25 each. Item 3: eggs, 12 units at 0.20 each. The total comes to 6.90 before tax.",
+    "fn quicksort(mut xs: Vec<i64>) -> Vec<i64> { if xs.len() <= 1 { return xs; } let pivot = xs.remove(0); let lo: Vec<i64> = xs.iter().cloned().filter(|x| *x <= pivot).collect(); xs }",
+    "Question: Which planet has the largest ring system? Answer: Saturn. Question: What is the chemical symbol for gold? Answer: Au. Question: How many sides does a hexagon have? Answer: Six.",
+    "In 1969 the Apollo 11 mission landed on the Moon. In 1971 Apollo 15 carried the first lunar rover. By 1972 the Apollo program had ended, and no human has returned to the lunar surface since then.",
+];
+
+/// `kv-probe` implementation: run the calibration prompts through an
+/// uncompressed state, measure per-(layer, side) TurboQuant distortion,
+/// allocate a tier table to the target average bit budget, and emit JSON.
+fn run_kv_probe(
+    model_path: &str,
+    target_bits: f32,
+    max_vectors: usize,
+    prompts_file: Option<&Path>,
+    out: Option<&Path>,
+) -> Result<()> {
+    // Load the CPU model directly (not via CeraEngine): the probe drives
+    // `forward` itself over an uncompressed state it owns, and the mixed
+    // tiers it emits are a CPU-backend feature.
+    let gguf = cera::gguf::GgufFile::open(Path::new(model_path))?;
+    let tokenizer = BpeTokenizer::from_gguf(&gguf)?;
+    let model = cera::model::load_model(gguf, Some(Path::new(model_path)), 4096)?;
+    let config = model.config().clone();
+
+    let prompt_texts: Vec<String> = match prompts_file {
+        Some(p) => std::fs::read_to_string(p)
+            .with_context(|| format!("reading calibration prompts {}", p.display()))?
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect(),
+        None => KV_PROBE_DEFAULT_PROMPTS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    };
+    if prompt_texts.is_empty() {
+        anyhow::bail!("no calibration prompts");
+    }
+    let mut tokens: Vec<u32> = Vec::new();
+    for text in &prompt_texts {
+        tokens.extend(tokenizer.encode(text));
+    }
+    if tokens.is_empty() {
+        anyhow::bail!("calibration prompts tokenized to nothing");
+    }
+
+    let mut state = cera::kv_cache::InferenceState::from_config(&config)?;
+    // Single-token decode steps: each appends one position to every
+    // layer's KV cache, which is what the probe then measures.
+    for (pos, tok) in tokens.iter().enumerate() {
+        let _ = model.forward(&[*tok], pos, &mut state);
+    }
+
+    let report = cera::kv_probe::probe_state(&state, &config, 42, max_vectors);
+    if report.layers.is_empty() {
+        anyhow::bail!("probe captured no attention-layer KV (unsupported model?)");
+    }
+    let tiers = cera::kv_probe::allocate(&report, target_bits);
+
+    let mut weighted_bits = 0.0f64;
+    let mut weight = 0.0f64;
+    for lp in &report.layers {
+        let t = tiers[lp.layer];
+        let w = lp.n_kv_heads.max(1) as f64;
+        weighted_bits += w * (t.keys.bits_per_elem(true) + t.values.bits_per_elem(false)) as f64;
+        weight += 2.0 * w;
+    }
+    let achieved = if weight > 0.0 {
+        weighted_bits / weight
+    } else {
+        0.0
+    };
+    eprintln!(
+        "kv-probe: {} attention layers, {} calibration tokens, target {target_bits:.2} bits/elem, allocated {achieved:.2} bits/elem",
+        report.layers.len(),
+        tokens.len(),
+    );
+    for lp in &report.layers {
+        let t = tiers[lp.layer];
+        eprintln!(
+            "  layer {}: K {}b{} (relMSE@2bit {:.4})  V {}b (relMSE@2bit {:.4})",
+            lp.layer,
+            t.keys.polar_bits,
+            if t.keys.qjl { "+qjl" } else { "" },
+            lp.keys
+                .points
+                .iter()
+                .find(|p| (p.bits - 3.0).abs() < 0.01)
+                .map_or(f64::NAN, |p| p.rel_mse),
+            t.values.polar_bits,
+            lp.values
+                .points
+                .iter()
+                .find(|p| (p.bits - 2.0).abs() < 0.01)
+                .map_or(f64::NAN, |p| p.rel_mse),
+        );
+    }
+
+    let payload = serde_json::json!({
+        "seed": 42,
+        "target_avg_bits": target_bits,
+        "achieved_avg_bits": achieved,
+        "report": report,
+        "tiers": tiers,
+    });
+    let text = serde_json::to_string_pretty(&payload)?;
+    match out {
+        Some(p) => {
+            std::fs::write(p, &text)
+                .with_context(|| format!("writing probe report {}", p.display()))?;
+            eprintln!("kv-probe: wrote {}", p.display());
+        }
+        None => println!("{text}"),
+    }
+    Ok(())
+}
+
 fn setup_kv_compression(
     model: &dyn cera::model::Model,
     kv_cache_mode: &str,
 ) -> Result<cera::kv_cache::KvCompression> {
     use cera::kv_cache::KvCompression;
     let seed: u64 = 42; // deterministic default seed
+
+    if let Some(table_path) = kv_cache_mode.strip_prefix("tq-mixed:") {
+        if !model.turboquant_supported() {
+            eprintln!(
+                "warning: TurboQuant not supported by this model/backend; \
+                 falling back to uncompressed KV"
+            );
+            return Ok(KvCompression::None);
+        }
+        let text = std::fs::read_to_string(table_path)
+            .with_context(|| format!("reading KV tier table {table_path}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .with_context(|| format!("parsing KV tier table {table_path}"))?;
+        let tiers: Vec<cera::kv_cache::TqLayerTiers> =
+            serde_json::from_value(value["tiers"].clone())
+                .context("KV tier table has no usable `tiers` array")?;
+        eprintln!(
+            "mixed-precision TurboQuant KV enabled ({} layer tiers from {table_path}; CPU backend)",
+            tiers.len()
+        );
+        return Ok(KvCompression::turboquant_mixed(seed, tiers));
+    }
 
     let (keys, values) = match kv_cache_mode {
         "f32" | "none" => return Ok(KvCompression::None),
@@ -3598,7 +3772,7 @@ fn setup_kv_compression(
         "tq3-keys" => (true, false),
         "tq3-values" => (false, true),
         other => anyhow::bail!(
-            "unknown --kv-cache-keys mode: {other} (use auto, f32, f16, tq3, tq3-keys, or tq3-values)"
+            "unknown --kv-cache-keys mode: {other} (use auto, f32, f16, tq3, tq3-keys, tq3-values, or tq-mixed:<file>)"
         ),
     };
 
@@ -3624,7 +3798,12 @@ fn setup_kv_compression(
                  uncompressed KV for this mode"
             );
         }
-        Ok(KvCompression::TurboQuant { seed, keys, values })
+        Ok(KvCompression::TurboQuant {
+            seed,
+            keys,
+            values,
+            tiers: None,
+        })
     } else {
         eprintln!(
             "warning: TurboQuant not supported by this model/backend; \
@@ -4677,6 +4856,21 @@ fn main() -> Result<()> {
                     let _ = writeln!(out, "{json}");
                 }
             }
+        }
+        Command::KvProbe {
+            model,
+            target_bits,
+            max_vectors,
+            prompts,
+            out,
+        } => {
+            run_kv_probe(
+                &model,
+                target_bits,
+                max_vectors,
+                prompts.as_deref(),
+                out.as_deref(),
+            )?;
         }
         Command::Inspect { model } => {
             let gguf = cera::gguf::GgufFile::open(Path::new(&model))?;

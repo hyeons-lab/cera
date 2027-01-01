@@ -49,7 +49,11 @@ impl InferenceState {
             if self.kv_f16 {
                 return Err(invalid("compressed cache cannot mix with f16 precision"));
             }
-            if self.tq_config.is_none()
+            if self
+                .tq_configs
+                .get(layer)
+                .and_then(|c| c.as_ref())
+                .is_none()
                 || self.tq_encode_scratch.is_none()
                 || self.tq_query_scratch.is_none()
                 || self

@@ -820,6 +820,7 @@ fn lfm3_refuses_what_it_cannot_honour() {
         seed: 1,
         keys: true,
         values: true,
+        tiers: None,
     };
     // The request is not an error (the trait contract): it resolves to the plain cache,
     // through the allocator too, so a state built directly cannot be compressed either.

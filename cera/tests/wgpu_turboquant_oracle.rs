@@ -463,7 +463,7 @@ fn check_attention(ctx: &GpuContext, head_dim: usize, seq_len: usize, q_splits: 
             out_stride: q_dim as u32,
             qjl_scale: TqAttnParams::qjl_scale_for(head_dim),
             sign_off: fx.sign_off as u32,
-            centroids: fx.config.centroids,
+            centroids: fx.config.centroids4(),
             q_base: q_base as u32,
             cache_cap: cache_cap as u32,
         };

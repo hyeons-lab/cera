@@ -1726,7 +1726,12 @@ impl From<KvCompression> for cera::kv_cache::KvCompression {
             KvCompression::None => cera::kv_cache::KvCompression::None,
             KvCompression::F16 => cera::kv_cache::KvCompression::F16,
             KvCompression::TurboQuant { seed, keys, values } => {
-                cera::kv_cache::KvCompression::TurboQuant { seed, keys, values }
+                cera::kv_cache::KvCompression::TurboQuant {
+                    seed,
+                    keys,
+                    values,
+                    tiers: None,
+                }
             }
         }
     }
@@ -1737,9 +1742,9 @@ impl From<cera::kv_cache::KvCompression> for KvCompression {
         match c {
             cera::kv_cache::KvCompression::None => KvCompression::None,
             cera::kv_cache::KvCompression::F16 => KvCompression::F16,
-            cera::kv_cache::KvCompression::TurboQuant { seed, keys, values } => {
-                KvCompression::TurboQuant { seed, keys, values }
-            }
+            cera::kv_cache::KvCompression::TurboQuant {
+                seed, keys, values, ..
+            } => KvCompression::TurboQuant { seed, keys, values },
         }
     }
 }
@@ -5312,10 +5317,13 @@ mod tests {
             seed: 42,
             keys: true,
             values: false,
+            tiers: None,
         };
         let core: cera::kv_cache::KvCompression = ffi.into();
         match core {
-            cera::kv_cache::KvCompression::TurboQuant { seed, keys, values } => {
+            cera::kv_cache::KvCompression::TurboQuant {
+                seed, keys, values, ..
+            } => {
                 assert_eq!(seed, 42);
                 assert!(keys);
                 assert!(!values);
