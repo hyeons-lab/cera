@@ -2073,13 +2073,52 @@ impl MelStream {
             }
             self.next_frame += k;
         }
-        // Frames before `next_frame` are done with.
+        self.trim();
+        out
+    }
+
+    /// Drop the next `k` ready frames without computing them: the samples behind them are
+    /// released and the stream goes on from frame `next_frame + k`. For audio nobody will read
+    /// the frames of. `k` is clamped to the frames that are ready.
+    fn skip_ready(&mut self, k: usize) {
+        self.next_frame += k.min(self.ready_frames());
+        self.trim();
+    }
+
+    /// Frames before `next_frame` are done with.
+    fn trim(&mut self) {
         let keep_from = self.next_frame * HOP_LEN;
         if keep_from > self.base {
             self.buf.drain(..keep_from - self.base);
             self.base = keep_from;
         }
-        out
+    }
+}
+
+/// When a gated live session runs the model over a partly filled chunk instead of waiting for
+/// the rest of it. The shipped model steps once per 21 s of audio, so a line spoken just after a
+/// step is labelled up to 21 s later. With this set, the session steps early once the speakers
+/// have been quiet for `tail_frames`, so a label can arrive soon after a pause (one of about 2 s,
+/// once the voice gate's padding and the feed pieces are added to the tail), and no more often
+/// than every `gap_frames`: a line that ends sooner than that after the last early step waits for
+/// the gap and the next pause, and a pause too short for a step leaves the label to the window.
+/// An early step is assumed to cost most of a full one, because the speaker cache is attended in
+/// either; that was not measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlyStep {
+    /// Mel frames (10 ms each) that nobody may have spoken in before an early step runs.
+    pub tail_frames: usize,
+    /// Fewest mel frames between the ends of two early steps.
+    pub gap_frames: usize,
+}
+
+impl Default for EarlyStep {
+    /// 1.2 s of quiet, and at most one early step per 8 s of audio.
+    fn default() -> Self {
+        Self {
+            tail_frames: 120,
+            gap_frames: 800,
+        }
     }
 }
 
@@ -2100,6 +2139,13 @@ pub struct Nemotron3Live {
     /// First mel frame of the next chunk (NeMo's `stt_feat`).
     stt: usize,
     emitted: usize,
+    /// Prediction frames that were given as silence without running the model
+    /// ([`Self::push_audio_gated`]).
+    skipped: usize,
+    /// When to step before a chunk is complete ([`Self::set_early_step`]); `None`: never.
+    early: Option<EarlyStep>,
+    /// Where the last early step ended, in mel frames.
+    last_early: Option<usize>,
     finished: bool,
 }
 
@@ -2114,6 +2160,9 @@ impl Nemotron3Model {
             total_mel: 0,
             stt: 0,
             emitted: 0,
+            skipped: 0,
+            early: None,
+            last_early: None,
             finished: false,
         })
     }
@@ -2121,6 +2170,15 @@ impl Nemotron3Model {
     /// An incremental mel front end on its own.
     pub fn new_mel_stream(&self) -> MelStream {
         MelStream::new(&self.w)
+    }
+
+    /// A model with the unit tests' empty weights: it opens sessions and cannot run a forward
+    /// pass, which is all a test of how sessions are configured needs.
+    #[cfg(test)]
+    pub(crate) fn synthetic() -> Self {
+        Self {
+            w: Arc::new(tests::test_weights()),
+        }
     }
 }
 
@@ -2140,6 +2198,27 @@ impl Nemotron3Live {
     /// Prediction frames returned so far (10 ms each).
     pub fn frames_emitted(&self) -> usize {
         self.emitted
+    }
+
+    /// Of [`Self::frames_emitted`], the frames given as silence without running the model
+    /// ([`Self::push_audio_gated`]).
+    pub fn frames_skipped(&self) -> usize {
+        self.skipped
+    }
+
+    /// Step the model over a partly filled chunk when `early` says so (see [`EarlyStep`]), in
+    /// [`Self::push_audio_gated`]. Only for parameters with no lookahead (`right_context == 0`,
+    /// which the shipped model has): with lookahead a partial chunk would have none, so nothing
+    /// runs early. The stream's state is stepped by a shorter chunk than the model was trained
+    /// on; the predictions for the audio it covers are final, as for any chunk.
+    pub fn set_early_step(&mut self, early: Option<EarlyStep>) {
+        self.early = early;
+    }
+
+    /// The early-step rule this session runs under, for the tests of what configures it.
+    #[cfg(test)]
+    pub(crate) fn early_step_rule(&self) -> Option<EarlyStep> {
+        self.early
     }
 
     /// Mel frames currently held for the next chunks (whatever is waiting for lookahead).
@@ -2184,6 +2263,124 @@ impl Nemotron3Live {
         self.drain(false)
     }
 
+    /// [`Self::push_audio`] for audio only part of which anybody listens to. Each chunk asks
+    /// `voiced(start, end)`, its own span in samples from the first sample this session was
+    /// fed, and a chunk that answers no is not run: its predictions are all zero (nobody is
+    /// speaking), the speaker cache and the FIFO stay as they were, and its mel frames are never
+    /// computed. The output has the same length as [`Self::push_audio`]'s would, so the frame
+    /// clock still counts the audio it was fed.
+    ///
+    /// The lookahead of a chunk is not part of its span: a chunk is judged by the audio it
+    /// labels. A caller that wants the model to see an utterance's whole neighbourhood widens the
+    /// span it answers for. With [`Self::set_early_step`] it also steps over a partly filled chunk
+    /// once the speakers have paused. Do not mix this with [`Self::push_audio`] on one session.
+    pub fn push_audio_gated(
+        &mut self,
+        pcm: &[f32],
+        voiced: &dyn Fn(u64, u64) -> bool,
+    ) -> Result<Vec<f32>> {
+        self.push_gated_with(pcm, voiced, &mut |stream, feats, n_feat, right_offset| {
+            stream.step(feats, n_feat, n_feat, right_offset)
+        })
+    }
+
+    /// [`Self::push_audio_gated`] with the model step handed in, so the bookkeeping around it
+    /// runs in a test without a model.
+    fn push_gated_with<F>(
+        &mut self,
+        pcm: &[f32],
+        voiced: &dyn Fn(u64, u64) -> bool,
+        step: &mut F,
+    ) -> Result<Vec<f32>>
+    where
+        F: FnMut(&mut Nemotron3Stream, &[f32], usize, usize) -> Result<Vec<f32>>,
+    {
+        ensure!(!self.finished, "Nemotron3Live: push_audio after finish");
+        self.mel.push_samples(pcm)?;
+        let (ss, n_spk) = (self.stream.w.config.subsampling, self.stream.w.config.n_spk);
+        let chunk_feat = self.stream.params.chunk_len * ss;
+        let right_feat = self.stream.params.right_context * ss;
+        let mut out = Vec::new();
+        loop {
+            let end = self.stt + chunk_feat;
+            // Wait for the full chunk and its whole lookahead, as `drain` does.
+            if self.mel.frames() + self.mel.ready_frames() < end + right_feat {
+                break;
+            }
+            if voiced((self.stt * HOP_LEN) as u64, (end * HOP_LEN) as u64) {
+                let rows = self.mel.compute_ready();
+                self.accept(&rows);
+                out.extend(self.run_chunk(end, right_feat, step)?);
+            } else {
+                self.skip_chunk(end);
+                out.resize(out.len() + chunk_feat * n_spk, 0.0);
+            }
+        }
+        if let Some(early) = self.early
+            && right_feat == 0
+        {
+            out.extend(self.early_step(early, voiced, step)?);
+        }
+        Ok(out)
+    }
+
+    /// Pass over the chunk `stt..end` as silence: nothing is computed and the stream's state is
+    /// untouched. The mel frames it covers are dropped, or never computed when they were not yet.
+    fn skip_chunk(&mut self, end: usize) {
+        let nm = self.stream.w.config.n_mel_bins;
+        if self.total_mel >= end {
+            // A neighbour's lookahead already computed them.
+            self.rows.drain(..(end - self.rows_start) * nm);
+        } else {
+            self.rows.clear();
+            self.mel.skip_ready(end - self.total_mel);
+            self.total_mel = end;
+        }
+        self.rows_start = end;
+        let frames = end - self.stt;
+        self.stt = end;
+        self.emitted += frames;
+        self.skipped += frames;
+    }
+
+    /// The early step of [`Self::set_early_step`], when its conditions hold: the audio waiting for
+    /// the next chunk holds speech, the last `tail_frames` of it hold none, and the last early step
+    /// ended at least `gap_frames` before this one would. The step covers whole encoder frames (a
+    /// multiple of the subsampling), so the frame clock stays exact; the rest waits.
+    fn early_step<F>(
+        &mut self,
+        early: EarlyStep,
+        voiced: &dyn Fn(u64, u64) -> bool,
+        step: &mut F,
+    ) -> Result<Vec<f32>>
+    where
+        F: FnMut(&mut Nemotron3Stream, &[f32], usize, usize) -> Result<Vec<f32>>,
+    {
+        let ss = self.stream.w.config.subsampling;
+        let have = self.mel.frames() + self.mel.ready_frames();
+        let pending = have.saturating_sub(self.stt);
+        let n = pending - pending % ss;
+        let end = self.stt + n;
+        if n == 0 || n < early.tail_frames {
+            return Ok(Vec::new());
+        }
+        if self
+            .last_early
+            .is_some_and(|last| end < last.saturating_add(early.gap_frames))
+        {
+            return Ok(Vec::new());
+        }
+        let at = |frame: usize| (frame * HOP_LEN) as u64;
+        if !voiced(at(self.stt), at(end)) || voiced(at(end - early.tail_frames), at(end)) {
+            return Ok(Vec::new());
+        }
+        let rows = self.mel.compute_ready();
+        self.accept(&rows);
+        let preds = self.run_chunk(end, 0, step)?;
+        self.last_early = Some(end);
+        Ok(preds)
+    }
+
     /// End of audio: flush the remaining frames with whatever lookahead exists.
     ///
     /// With validated parameters and bounded PCM a model step cannot fail; if one ever does, the
@@ -2205,10 +2402,7 @@ impl Nemotron3Live {
     }
 
     fn drain(&mut self, last: bool) -> Result<Vec<f32>> {
-        let (nm, ss) = (
-            self.stream.w.config.n_mel_bins,
-            self.stream.w.config.subsampling,
-        );
+        let ss = self.stream.w.config.subsampling;
         let chunk_feat = self.stream.params.chunk_len * ss;
         let right_feat = self.stream.params.right_context * ss;
         let mut out = Vec::new();
@@ -2227,25 +2421,39 @@ impl Nemotron3Live {
                 }
                 (self.stt + chunk_feat, right_feat)
             };
-            let n_feat = end + right_offset - self.stt;
-            let lo = (self.stt - self.rows_start) * nm;
-            let preds = self.stream.step(
-                &self.rows[lo..lo + n_feat * nm],
-                n_feat,
-                n_feat,
-                right_offset,
-            )?;
-            self.stt = end;
-            self.emitted += preds.len() / self.stream.w.config.n_spk;
+            let preds =
+                self.run_chunk(end, right_offset, &mut |stream, feats, n_feat, right| {
+                    stream.step(feats, n_feat, n_feat, right)
+                })?;
             out.extend(preds);
-
-            // Mel frames before the next chunk are no longer needed (there is no left context).
-            if self.stt > self.rows_start {
-                self.rows.drain(..(self.stt - self.rows_start) * nm);
-                self.rows_start = self.stt;
-            }
         }
         Ok(out)
+    }
+
+    /// Run the model over the chunk `stt..end` with `right_offset` frames of lookahead after it
+    /// (all of them in `rows`), and move on to `end`.
+    fn run_chunk<F>(&mut self, end: usize, right_offset: usize, step: &mut F) -> Result<Vec<f32>>
+    where
+        F: FnMut(&mut Nemotron3Stream, &[f32], usize, usize) -> Result<Vec<f32>>,
+    {
+        let nm = self.stream.w.config.n_mel_bins;
+        let n_feat = end + right_offset - self.stt;
+        let lo = (self.stt - self.rows_start) * nm;
+        let preds = step(
+            &mut self.stream,
+            &self.rows[lo..lo + n_feat * nm],
+            n_feat,
+            right_offset,
+        )?;
+        self.stt = end;
+        self.emitted += preds.len() / self.stream.w.config.n_spk;
+
+        // Mel frames before the next chunk are no longer needed (there is no left context).
+        if self.stt > self.rows_start {
+            self.rows.drain(..(self.stt - self.rows_start) * nm);
+            self.rows_start = self.stt;
+        }
+        Ok(preds)
     }
 }
 
@@ -2387,6 +2595,9 @@ mod tests {
             total_mel: 0,
             stt: 0,
             emitted: 0,
+            skipped: 0,
+            early: None,
+            last_early: None,
             finished: false,
         };
         assert_eq!(live.latency_frames(), usize::MAX);
@@ -2669,7 +2880,7 @@ mod tests {
     /// Minimal weights for the refusal tests below: real config dims, empty tensors. Every
     /// guard under test fires before the forward pass, so the weights are never read (the
     /// mel tables are full-size only because `MelFrameComputer` asserts their shape).
-    fn test_weights() -> Nemotron3Weights {
+    pub(super) fn test_weights() -> Nemotron3Weights {
         let empty = || MmapWeight::from_owned_f32(Vec::new(), 0, 0);
         Nemotron3Weights {
             config: Nemotron3Config {
@@ -3211,5 +3422,449 @@ mod tests {
                 "{tag}: expected `{want1}` and `{want2}` in `{err}`"
             );
         }
+    }
+
+    // ── Gated live diarization ─────────────────────────────────────────────
+
+    /// Weights whose mel front end does something: a ramp window and a filterbank that tells
+    /// frames apart, so a test can see which frame the model was handed.
+    fn mel_weights() -> Arc<Nemotron3Weights> {
+        let mut w = test_weights();
+        w.window = (0..N_FFT).map(|i| 0.1 + i as f32 / N_FFT as f32).collect();
+        w.mel_fb = (0..w.config.n_mel_bins * N_FFT_BINS)
+            .map(|i| ((i * 7) % 13) as f32 / 13.0 + 0.01)
+            .collect();
+        Arc::new(w)
+    }
+
+    /// Audio whose pitch changes every 100 ms, so that no two mel frames far apart agree.
+    fn tones(n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let hz = 200.0 + 50.0 * (i / 1600) as f32;
+                0.3 * (i as f32 / 16_000.0 * hz * std::f32::consts::TAU).sin()
+            })
+            .collect()
+    }
+
+    fn test_live(w: &Arc<Nemotron3Weights>) -> Nemotron3Live {
+        Nemotron3Live {
+            stream: Nemotron3Stream {
+                w: Arc::clone(w),
+                params: params(264),
+                state: Nemotron3StreamState::new(),
+            },
+            mel: MelStream::new(w),
+            rows: Vec::new(),
+            rows_start: 0,
+            total_mel: 0,
+            stt: 0,
+            emitted: 0,
+            skipped: 0,
+            early: None,
+            last_early: None,
+            finished: false,
+        }
+    }
+
+    /// Every mel frame of `pcm`, computed in one go.
+    fn all_mel(w: &Arc<Nemotron3Weights>, pcm: &[f32]) -> Vec<f32> {
+        MelStream::new(w).push(pcm).unwrap()
+    }
+
+    #[test]
+    fn mel_stream_skips_the_frames_it_is_told_to() {
+        let w = mel_weights();
+        let nm = w.config.n_mel_bins;
+        let pcm = tones(16_000 * 3);
+        let all = all_mel(&w, &pcm);
+
+        // Skipping part of what is ready leaves the rest as if nothing had happened.
+        let mut s = MelStream::new(&w);
+        s.push_samples(&pcm[..32_000]).unwrap();
+        s.skip_ready(50);
+        assert_eq!(s.frames(), 50);
+        s.push_samples(&pcm[32_000..]).unwrap();
+        assert_eq!(s.compute_ready(), all[50 * nm..]);
+
+        // Asking for more than is ready skips what there is and no more.
+        let mut s = MelStream::new(&w);
+        s.push_samples(&pcm).unwrap();
+        s.skip_ready(1_000_000);
+        assert_eq!(s.frames() * nm, all.len());
+        assert!(s.compute_ready().is_empty());
+        assert!(s.buffered_samples() <= N_FFT + HOP_LEN);
+    }
+
+    /// What the fake model step saw: the first mel value of the chunk it was handed (which frame
+    /// that was), and its length and lookahead in mel frames.
+    type StepLog = Vec<(f32, usize, usize)>;
+
+    /// Push `pcm` in pieces of `piece` samples through a gated session whose model is a stub that
+    /// answers 1.0 for every prediction. Returns what came out, what the stub saw, what the gate
+    /// was asked and the session.
+    fn run_gated(
+        w: &Arc<Nemotron3Weights>,
+        pcm: &[f32],
+        piece: usize,
+        voiced: &dyn Fn(u64, u64) -> bool,
+    ) -> (Vec<f32>, StepLog, Vec<(u64, u64)>, Nemotron3Live) {
+        let mut live = test_live(w);
+        let n_spk = w.config.n_spk;
+        let asked = std::cell::RefCell::new(Vec::new());
+        let gate = |a: u64, b: u64| {
+            asked.borrow_mut().push((a, b));
+            voiced(a, b)
+        };
+        let mut seen = StepLog::new();
+        let mut out = Vec::new();
+        let mut step = |_: &mut Nemotron3Stream, feats: &[f32], n_feat: usize, right: usize| {
+            seen.push((feats[0], n_feat, right));
+            Ok(vec![1.0; (n_feat - right) * n_spk])
+        };
+        for part in pcm.chunks(piece) {
+            out.extend(live.push_gated_with(part, &gate, &mut step).unwrap());
+        }
+        (out, seen, asked.into_inner(), live)
+    }
+
+    /// A chunk is 72 mel frames (9 encoder frames of 8) and 11 520 samples; its lookahead is 32.
+    const CHUNK_SAMPLES: u64 = 72 * HOP_LEN as u64;
+
+    #[test]
+    fn gated_session_runs_every_chunk_when_everything_is_voiced() {
+        let w = mel_weights();
+        let nm = w.config.n_mel_bins;
+        let pcm = tones(16_000 * 6);
+        let all = all_mel(&w, &pcm);
+        // 600 mel frames: chunk i is complete once 72 i + 104 frames exist, so seven of them.
+        for piece in [8_000, 96_000, 1_234] {
+            let (out, seen, asked, live) = run_gated(&w, &pcm, piece, &|_, _| true);
+            assert_eq!(seen.len(), 7, "piece {piece}");
+            for (i, &(first, n_feat, right)) in seen.iter().enumerate() {
+                assert_eq!((n_feat, right), (104, 32));
+                assert_eq!(first, all[i * 72 * nm], "chunk {i} got the wrong frames");
+            }
+            assert_eq!(out.len(), 7 * 72 * 2);
+            assert!(out.iter().all(|&p| p == 1.0));
+            assert_eq!(live.frames_skipped(), 0);
+            // Each chunk is asked about once, over its own span and not its lookahead.
+            let want: Vec<(u64, u64)> = (0..7)
+                .map(|i| (i * CHUNK_SAMPLES, (i + 1) * CHUNK_SAMPLES))
+                .collect();
+            assert_eq!(asked, want, "piece {piece}");
+        }
+    }
+
+    #[test]
+    fn gated_session_gives_silence_without_running_the_model() {
+        let w = mel_weights();
+        let nm = w.config.n_mel_bins;
+        let pcm = tones(16_000 * 6);
+        let all = all_mel(&w, &pcm);
+        // Voice only in chunks 1 and 4. The pieces make a chunk's mel frames already computed
+        // (a voiced neighbour's lookahead) in some runs and not in others.
+        let voiced = |a: u64, _: u64| matches!(a / CHUNK_SAMPLES, 1 | 4);
+        for piece in [8_000, 96_000, 1_234, 20_000, 160] {
+            let (out, seen, _, live) = run_gated(&w, &pcm, piece, &voiced);
+            assert_eq!(seen.len(), 2, "piece {piece}: the model ran for silence");
+            assert_eq!(
+                seen[0].0,
+                all[72 * nm],
+                "piece {piece}: chunk 1 got other frames"
+            );
+            assert_eq!(
+                seen[1].0,
+                all[4 * 72 * nm],
+                "piece {piece}: chunk 4 got other frames"
+            );
+            assert!(seen.iter().all(|&(_, n, r)| (n, r) == (104, 32)));
+            // Seven chunks of output whatever was skipped, ones only where the model ran.
+            assert_eq!(out.len(), 7 * 72 * 2, "piece {piece}");
+            for (i, chunk) in out.chunks(72 * 2).enumerate() {
+                let want = if matches!(i, 1 | 4) { 1.0 } else { 0.0 };
+                assert!(chunk.iter().all(|&p| p == want), "piece {piece}, chunk {i}");
+            }
+            assert_eq!(live.frames_skipped(), 5 * 72);
+            assert_eq!(live.frames_emitted(), 7 * 72);
+            // The rows are where the next chunk expects them.
+            assert_eq!(live.rows_start, live.stt, "piece {piece}");
+            assert_eq!(live.total_mel, live.mel.frames(), "piece {piece}");
+            assert_eq!(live.rows.len(), (live.total_mel - live.rows_start) * nm);
+        }
+    }
+
+    #[test]
+    fn gated_session_does_not_touch_the_streaming_state_for_silence() {
+        let w = mel_weights();
+        let pcm = tones(16_000 * 6);
+        let (out, seen, _, live) = run_gated(&w, &pcm, 8_000, &|_, _| false);
+        assert!(seen.is_empty());
+        assert!(out.iter().all(|&p| p == 0.0));
+        assert_eq!(out.len(), 7 * 72 * 2);
+        assert!(live.stream().fifo().is_empty());
+        assert!(live.stream().spkcache().is_empty());
+    }
+
+    #[test]
+    fn gated_session_refuses_audio_after_finish() {
+        let w = mel_weights();
+        let mut live = test_live(&w);
+        live.finished = true;
+        assert!(live.push_audio_gated(&[0.0; 160], &|_, _| true).is_err());
+    }
+
+    // ── Early steps ────────────────────────────────────────────────────────
+
+    /// A session with the shipped step (`chunk_len` encoder frames, no lookahead unless
+    /// `right_context` says so) and the given early-step rule.
+    fn early_live(
+        w: &Arc<Nemotron3Weights>,
+        chunk_len: usize,
+        right_context: usize,
+        early: Option<EarlyStep>,
+    ) -> Nemotron3Live {
+        let mut live = test_live(w);
+        live.stream.params = StreamingParams {
+            chunk_len,
+            right_context,
+            ..params(264)
+        };
+        live.early = early;
+        live
+    }
+
+    /// Push `pcm` in pieces of `piece` samples through `live` with the stub model. Returns the
+    /// predictions that came out and what the stub saw.
+    fn run_live(
+        live: &mut Nemotron3Live,
+        pcm: &[f32],
+        piece: usize,
+        voiced: &dyn Fn(u64, u64) -> bool,
+    ) -> (Vec<f32>, StepLog) {
+        let n_spk = live.stream.w.config.n_spk;
+        let mut seen = StepLog::new();
+        let mut out = Vec::new();
+        let mut step = |_: &mut Nemotron3Stream, feats: &[f32], n_feat: usize, right: usize| {
+            seen.push((feats[0], n_feat, right));
+            Ok(vec![1.0; (n_feat - right) * n_spk])
+        };
+        for part in pcm.chunks(piece) {
+            out.extend(live.push_gated_with(part, voiced, &mut step).unwrap());
+        }
+        (out, seen)
+    }
+
+    /// A gate that says speech wherever `spans` (in seconds) overlaps the asked span.
+    fn spoken_in(spans: &[(u64, u64)]) -> impl Fn(u64, u64) -> bool + '_ {
+        move |a, b| spans.iter().any(|&(s, e)| a < e * 16_000 && s * 16_000 < b)
+    }
+
+    const EARLY: EarlyStep = EarlyStep {
+        tail_frames: 120,
+        gap_frames: 800,
+    };
+
+    #[test]
+    fn an_early_step_runs_once_the_speakers_have_been_quiet() {
+        let w = mel_weights();
+        let (nm, n_spk) = (w.config.n_mel_bins, w.config.n_spk);
+        let pcm = tones(16_000 * 6);
+        let all = all_mel(&w, &pcm);
+        let voiced = spoken_in(&[(0, 2)]);
+        for piece in [8_000, 1_234, 160] {
+            let mut live = early_live(&w, 264, 0, Some(EARLY));
+            let (out, seen) = run_live(&mut live, &pcm, piece, &voiced);
+            assert_eq!(seen.len(), 1, "piece {piece}");
+            let (first, n_feat, right) = seen[0];
+            assert_eq!(first, all[0], "piece {piece}: the step started elsewhere");
+            assert_eq!(right, 0);
+            // Speech ends at frame 200 and the tail is 120: no earlier than frame 320. Whole
+            // encoder frames, so the frame clock stays exact.
+            assert!(n_feat >= 320 && n_feat % 8 == 0, "piece {piece}: {n_feat}");
+            assert_eq!(out.len(), n_feat * n_spk, "piece {piece}");
+            assert_eq!(live.frames_emitted(), n_feat);
+            assert_eq!(live.stt, n_feat);
+            assert_eq!(live.rows_start, live.stt, "piece {piece}");
+            assert_eq!(live.rows.len(), (live.total_mel - live.rows_start) * nm);
+            assert_eq!(live.last_early, Some(n_feat));
+        }
+    }
+
+    #[test]
+    fn no_early_step_while_the_speakers_keep_talking() {
+        let w = mel_weights();
+        let pcm = tones(16_000 * 6);
+        let mut live = early_live(&w, 264, 0, Some(EARLY));
+        let (out, seen) = run_live(&mut live, &pcm, 8_000, &|_, _| true);
+        assert!(seen.is_empty() && out.is_empty());
+        assert_eq!(live.stt, 0);
+    }
+
+    #[test]
+    fn no_early_step_for_audio_nobody_spoke_in() {
+        let w = mel_weights();
+        let pcm = tones(16_000 * 6);
+        let mut live = early_live(&w, 264, 0, Some(EARLY));
+        let (out, seen) = run_live(&mut live, &pcm, 8_000, &|_, _| false);
+        assert!(seen.is_empty() && out.is_empty());
+        assert_eq!(live.stt, 0);
+    }
+
+    #[test]
+    fn no_early_step_unless_it_was_asked_for() {
+        let w = mel_weights();
+        let pcm = tones(16_000 * 6);
+        let mut live = early_live(&w, 264, 0, None);
+        let (out, seen) = run_live(&mut live, &pcm, 8_000, &spoken_in(&[(0, 2)]));
+        assert!(seen.is_empty() && out.is_empty());
+    }
+
+    #[test]
+    fn no_early_step_for_a_model_with_lookahead() {
+        let w = mel_weights();
+        let pcm = tones(16_000 * 6);
+        let mut live = early_live(&w, 264, 4, Some(EARLY));
+        let (out, seen) = run_live(&mut live, &pcm, 8_000, &spoken_in(&[(0, 2)]));
+        assert!(seen.is_empty() && out.is_empty());
+    }
+
+    /// For each line (start and end in whole seconds), the time from its end to the end of the step
+    /// that covers it, through the exact voice gate and with 0.5 s feed pieces. The pipeline's gate
+    /// padding moves these by up to a few tenths.
+    fn label_waits(lines: &[(u64, u64)]) -> Vec<f64> {
+        let w = mel_weights();
+        let total = lines.last().map_or(0, |&(_, e)| e) + 30;
+        let pcm = tones(16_000 * total as usize);
+        let mut live = early_live(&w, 264, 0, Some(EARLY));
+        let (_, seen) = run_live(&mut live, &pcm, 8_000, &spoken_in(lines));
+        let mut at = 0usize;
+        let ends: Vec<f64> = seen
+            .iter()
+            .map(|&(_, n, _)| {
+                at += n;
+                at as f64 / 100.0
+            })
+            .collect();
+        lines
+            .iter()
+            .filter_map(|&(_, e)| {
+                ends.iter()
+                    .find(|&&x| x >= e as f64)
+                    .map(|&x| ((x - e as f64) * 10.0).round() / 10.0)
+            })
+            .collect()
+    }
+
+    /// The waits the docs quote (CLAUDE.md, the README row, this patch's header): one second of
+    /// speech every `period` s, and two cases where the gap, which runs from the end of the last
+    /// early step and not from the previous line, delays the lines after a close pair.
+    #[test]
+    fn the_label_waits_the_docs_quote_hold() {
+        let every = |period: u64| -> Vec<(u64, u64)> {
+            (0..70 / period)
+                .map(|k| (k * period, k * period + 1))
+                .collect()
+        };
+        for period in [9, 12] {
+            let all = label_waits(&every(period));
+            assert!(all.iter().all(|&x| x <= 1.5), "period {period}: {all:?}");
+        }
+        assert_eq!(&label_waits(&every(4))[..4], &[1.5, 5.5, 1.5, 5.5]);
+        assert_eq!(
+            &label_waits(&every(6))[..6],
+            &[1.5, 3.5, 7.5, 1.5, 3.5, 7.5]
+        );
+        // A short line, then a long one: the long line waits for the gap and then for its pause.
+        assert_eq!(label_waits(&[(0, 1), (3, 4), (10, 16)]), [1.5, 13.4, 1.4]);
+        // After a close pair the delay carries over: lines 10 s apart wait 6.5, 4.5, 2.5, then 1.4 s.
+        assert_eq!(
+            label_waits(&[(0, 1), (3, 4), (13, 14), (23, 24), (33, 34), (43, 44)]),
+            [1.5, 6.5, 4.5, 2.5, 1.4, 1.4]
+        );
+    }
+
+    #[test]
+    fn early_steps_are_at_least_a_gap_apart() {
+        let w = mel_weights();
+        let n_spk = w.config.n_spk;
+        let pcm = tones(16_000 * 12);
+        // Three bursts of speech, each followed by more than the tail of quiet.
+        let voiced = spoken_in(&[(0, 1), (4, 5), (8, 9)]);
+        for (gap_frames, steps) in [(300, 3), (800, 2)] {
+            let early = EarlyStep {
+                gap_frames,
+                ..EARLY
+            };
+            let mut live = early_live(&w, 264, 0, Some(early));
+            let (out, seen) = run_live(&mut live, &pcm, 8_000, &voiced);
+            assert_eq!(seen.len(), steps, "gap {gap_frames}");
+            // Every step starts where the last ended, and the steps add up to the output.
+            let mut at = 0;
+            for &(_, n_feat, _) in &seen {
+                assert_eq!(n_feat % 8, 0);
+                at += n_feat;
+            }
+            assert_eq!(live.stt, at);
+            assert_eq!(out.len(), at * n_spk, "gap {gap_frames}");
+        }
+    }
+
+    #[test]
+    fn no_early_step_without_speech_since_the_last_one() {
+        let w = mel_weights();
+        let pcm = tones(16_000 * 12);
+        // One burst of speech, early on, then quiet. The gap is short, so only the rule that a step
+        // needs speech since the last one keeps the session from stepping over the quiet after it.
+        let voiced = spoken_in(&[(0, 1)]);
+        let early = EarlyStep {
+            gap_frames: 100,
+            ..EARLY
+        };
+        let mut live = early_live(&w, 264, 0, Some(early));
+        let (_, seen) = run_live(&mut live, &pcm, 8_000, &voiced);
+        assert_eq!(
+            seen.len(),
+            1,
+            "the step after the speech, none over the quiet"
+        );
+    }
+
+    #[test]
+    fn a_gap_that_never_ends_allows_one_early_step_and_does_not_overflow() {
+        let w = mel_weights();
+        let pcm = tones(16_000 * 12);
+        let voiced = spoken_in(&[(0, 1), (4, 5), (8, 9)]);
+        let early = EarlyStep {
+            gap_frames: usize::MAX,
+            ..EARLY
+        };
+        let mut live = early_live(&w, 264, 0, Some(early));
+        let (_, seen) = run_live(&mut live, &pcm, 8_000, &voiced);
+        assert_eq!(seen.len(), 1, "the first early step only");
+    }
+
+    #[test]
+    fn a_full_chunk_starts_where_the_early_step_ended() {
+        let w = mel_weights();
+        let (nm, n_spk) = (w.config.n_mel_bins, w.config.n_spk);
+        let pcm = tones(16_000 * 12);
+        let all = all_mel(&w, &pcm);
+        // Speech at the start, and again late enough to fall inside the next full chunk.
+        let voiced = spoken_in(&[(0, 1), (9, 11)]);
+        let mut live = early_live(&w, 99, 0, Some(EARLY));
+        let (out, seen) = run_live(&mut live, &pcm, 8_000, &voiced);
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        let e1 = seen[0].1;
+        assert_eq!(seen[1].0, all[e1 * nm], "the full chunk started elsewhere");
+        assert_eq!(seen[1].1, 99 * 8);
+        assert_eq!(out.len(), (e1 + 99 * 8) * n_spk);
+        assert_eq!(live.stt, e1 + 99 * 8);
+    }
+
+    #[test]
+    fn the_early_step_rule_defaults_to_one_point_two_seconds_and_eight() {
+        let d = EarlyStep::default();
+        assert_eq!((d.tail_frames, d.gap_frames), (120, 800));
     }
 }

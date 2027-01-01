@@ -17,7 +17,7 @@
 use anyhow::Result;
 
 use crate::model::nemotron3_diarization::{
-    FRAME_MS as NEMOTRON3_FRAME_MS, Nemotron3Live, Nemotron3Model,
+    EarlyStep, FRAME_MS as NEMOTRON3_FRAME_MS, Nemotron3Live, Nemotron3Model,
     StreamingParams as Nemotron3StreamingParams,
 };
 use crate::model::sortformer::{SortformerLive, SortformerModel, StreamingParams};
@@ -133,6 +133,32 @@ impl Nemotron3LiveDiarizer {
         Ok(frames)
     }
 
+    /// [`Self::push_audio`] that runs the model only for the chunks `voiced` says somebody
+    /// speaks in (see [`Nemotron3Live::push_audio_gated`]): the others are silence, and the
+    /// labeler still gets a frame for every 10 ms of audio.
+    pub fn push_audio_gated(
+        &mut self,
+        pcm: &[f32],
+        voiced: &dyn Fn(u64, u64) -> bool,
+    ) -> Result<Vec<f32>> {
+        let frames = self.live.push_audio_gated(pcm, voiced)?;
+        self.labeler.push_frames(&frames);
+        Ok(frames)
+    }
+
+    /// Step the model early, once the speakers have paused, so a line can be labelled soon after
+    /// the pause and not only when the model's 21 s window closes (see [`EarlyStep`] for when it
+    /// steps, and what it does not shorten). Applies to [`Self::push_audio_gated`] only.
+    pub fn set_early_step(&mut self, on: bool) {
+        self.live.set_early_step(on.then(EarlyStep::default));
+    }
+
+    /// The rule the session steps early under, for the tests of what configures it.
+    #[cfg(test)]
+    pub(crate) fn early_step_rule(&self) -> Option<EarlyStep> {
+        self.live.early_step_rule()
+    }
+
     /// Register an utterance whose text is ready, by its span on the audio clock.
     pub fn add_utterance(&mut self, id: u64, start_ms: f64, end_ms: f64) {
         self.labeler.add_utterance(id, start_ms, end_ms);
@@ -191,6 +217,22 @@ pub trait LiveDiarizerSession: Send {
         Self: Sized;
     /// Feed mono 16 kHz PCM; the frames that became final (already in the labeler).
     fn push_audio(&mut self, pcm: &[f32]) -> Result<Vec<f32>>;
+    /// [`Self::push_audio`] for a session that can leave out the model for audio nobody speaks
+    /// in: `voiced(start, end)` says whether anyone does in a span of samples counted from the
+    /// first one the session was fed. The default runs the model on everything.
+    fn push_audio_gated(
+        &mut self,
+        pcm: &[f32],
+        voiced: &dyn Fn(u64, u64) -> bool,
+    ) -> Result<Vec<f32>> {
+        let _ = voiced;
+        self.push_audio(pcm)
+    }
+    /// Whether a session may step its model before a chunk is full, once the speakers pause. The
+    /// default does nothing: a model with a fixed step has no such thing.
+    fn set_early_step(&mut self, on: bool) {
+        let _ = on;
+    }
     /// Register an utterance by its span on the audio clock.
     fn add_utterance(&mut self, id: u64, start_ms: f64, end_ms: f64);
     /// Utterances covered so far, labeled.
@@ -236,6 +278,18 @@ impl LiveDiarizerSession for Nemotron3LiveDiarizer {
 
     fn push_audio(&mut self, pcm: &[f32]) -> Result<Vec<f32>> {
         Nemotron3LiveDiarizer::push_audio(self, pcm)
+    }
+
+    fn push_audio_gated(
+        &mut self,
+        pcm: &[f32],
+        voiced: &dyn Fn(u64, u64) -> bool,
+    ) -> Result<Vec<f32>> {
+        Nemotron3LiveDiarizer::push_audio_gated(self, pcm, voiced)
+    }
+
+    fn set_early_step(&mut self, on: bool) {
+        Nemotron3LiveDiarizer::set_early_step(self, on);
     }
 
     fn add_utterance(&mut self, id: u64, start_ms: f64, end_ms: f64) {

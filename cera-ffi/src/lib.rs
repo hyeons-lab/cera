@@ -552,6 +552,13 @@ pub struct EngineConfig {
     /// depthformer regardless of this flag.
     #[uniffi(default = false)]
     pub gpu_depthformer: bool,
+    /// Hexagon NPU only: this model's quantized matmuls take the W8A8 int8 HMX kernels
+    /// (`true`) or stay on F16 (`false`), for this engine alone. `None` follows
+    /// `CERA_HEXAGON_MM_SELECT`, which applies to the whole process (default: F16). W8A8
+    /// quantizes the activations to 8 bits, so it changes the numerics; it is faster on long
+    /// prefills. Other backends ignore it.
+    #[uniffi(default = None)]
+    pub hexagon_w8a8: Option<bool>,
 }
 
 impl Default for EngineConfig {
@@ -570,6 +577,7 @@ impl Default for EngineConfig {
             bundle_repo: None,
             draft_model: core.draft_model.map(|p| p.to_string_lossy().to_string()),
             gpu_depthformer: core.gpu_depthformer,
+            hexagon_w8a8: core.hexagon_w8a8,
         }
     }
 }
@@ -605,6 +613,7 @@ impl TryFrom<EngineConfig> for cera::EngineConfig {
             backend: c.backend.into(),
             draft_model: c.draft_model.map(std::path::PathBuf::from),
             gpu_depthformer: c.gpu_depthformer,
+            hexagon_w8a8: c.hexagon_w8a8,
             bundle_repo: c.bundle_repo.map(|r| r.inner.clone()),
         })
     }
@@ -4936,6 +4945,7 @@ mod tests {
             bundle_repo: Some(repo.clone()),
             draft_model: None,
             gpu_depthformer: false,
+            hexagon_w8a8: None,
         };
         let core: cera::EngineConfig = ffi.try_into().unwrap();
         let core_repo = core.bundle_repo.expect("bundle_repo must be Some");
@@ -4992,9 +5002,23 @@ mod tests {
             bundle_repo: None,
             draft_model: None,
             gpu_depthformer: false,
+            hexagon_w8a8: None,
         };
         let core: cera::EngineConfig = ffi.try_into().unwrap();
         assert_eq!(core.context_size, usize::MAX);
+    }
+
+    #[test]
+    fn engine_config_carries_hexagon_w8a8_through_try_from() {
+        for want in [None, Some(true), Some(false)] {
+            let ffi = EngineConfig {
+                hexagon_w8a8: want,
+                ..EngineConfig::default()
+            };
+            let core: cera::EngineConfig = ffi.try_into().unwrap();
+            assert_eq!(core.hexagon_w8a8, want);
+        }
+        assert_eq!(EngineConfig::default().hexagon_w8a8, None);
     }
 
     #[test]
@@ -5011,6 +5035,7 @@ mod tests {
             bundle_repo: None,
             draft_model: None,
             gpu_depthformer: false,
+            hexagon_w8a8: None,
         };
         let result: Result<cera::EngineConfig, FfiError> = ffi.try_into();
         #[cfg(target_pointer_width = "32")]

@@ -8,8 +8,12 @@ use std::sync::{Arc, Mutex};
 use super::LockOrRecover;
 use super::queue::HexagonQueueSession;
 use super::sys::{FastRpcDriver, RemoteArg, RemoteBuf, RemoteHandle64, remote_scalars_make};
-use super::types::{HTP_POWER_MODE_BURST, HtpHwInfo, htp_vtcm_usable_size};
+use super::types::{
+    HTP_POWER_MODE_BURST, HTP_POWER_MODE_HIGH_POWER_SAVER_FIXED,
+    HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED, HtpHwInfo, htp_vtcm_usable_size,
+};
 use crate::session::CeraError;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Target Hexagon architecture generations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -103,6 +107,67 @@ impl VoteCounter {
 
 static POWER_VOTES: VoteCounter = VoteCounter::new();
 
+/// Whether the votes were actually taken on the last 0 to 1 transition, so the 1 to 0 transition
+/// releases exactly what was taken, whatever the environment says by then.
+static VOTES_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// The environment variable that picks the power mode a new session asks the DSP for: one of
+/// `low_power_saver`, `power_saver`, `high_power_saver`, `low_balanced`, `balanced`,
+/// `high_performance`, `sustained_high_performance`, `burst`, `high_power_saver_uncapped` or
+/// `high_power_saver_fixed`, or the enum's number. Unset, empty or unreadable means `burst`, which
+/// is what every session has always asked for.
+///
+/// Burst pins every voltage corner at its maximum and turns DCVS off, which is right for a model a
+/// person is waiting on. A process that keeps a session open all day for small, frequent work, such
+/// as the always-on microphone's models, pays for that with heat and battery all day, so it asks for
+/// less. Every saver mode but `high_power_saver_uncapped` also caps the corners of every other
+/// session on the DSP (a burst model in another process runs at the saver's ceilings), so a process
+/// that shares the DSP with one asks for the uncapped mode: the saver's floors and targets, no
+/// ceilings. `high_power_saver_fixed` is the uncapped mode with DCVS off while the session has work,
+/// so its load does not raise its clock past the corners
+/// ([`HTP_POWER_MODE_HIGH_POWER_SAVER_FIXED`]).
+pub const POWER_MODE_ENV: &str = "CERA_HEXAGON_POWER_MODE";
+
+/// The environment variable that turns off the process-wide FastRPC votes (the CPU latency QoS and
+/// the DSP wakelock) with `off`, `no`, `0` or `false`. Unset or anything else keeps them. The latency
+/// vote keeps the CPU out of its deep idle states for as long as any session lives, which is the
+/// whole day in a process that never closes one.
+pub const POWER_VOTES_ENV: &str = "CERA_HEXAGON_POWER_VOTES";
+
+/// The power mode named by `value` (see [`POWER_MODE_ENV`]); `burst` when it names none.
+pub(crate) fn parse_power_mode(value: Option<&str>) -> u32 {
+    let Some(v) = value.map(|v| v.trim().to_ascii_lowercase()) else {
+        return HTP_POWER_MODE_BURST;
+    };
+    match v.as_str() {
+        "" | "burst" => HTP_POWER_MODE_BURST,
+        "low_power_saver" => 0,
+        "power_saver" => 1,
+        "high_power_saver" => 2,
+        "low_balanced" => 3,
+        "balanced" => 4,
+        "high_performance" => 5,
+        "sustained_high_performance" => 6,
+        "high_power_saver_uncapped" => HTP_POWER_MODE_HIGH_POWER_SAVER_UNCAPPED,
+        "high_power_saver_fixed" => HTP_POWER_MODE_HIGH_POWER_SAVER_FIXED,
+        other => match other.parse::<u32>() {
+            Ok(n) if n <= HTP_POWER_MODE_HIGH_POWER_SAVER_FIXED => n,
+            _ => {
+                super::hexagon_warn!("{POWER_MODE_ENV}={other:?} is not a power mode; using burst");
+                HTP_POWER_MODE_BURST
+            }
+        },
+    }
+}
+
+/// Whether the FastRPC votes are wanted for `value` of [`POWER_VOTES_ENV`].
+pub(crate) fn parse_power_votes(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("off" | "0" | "false" | "no")
+    )
+}
+
 /// The environment variable that sets the DDR bandwidth, in MB/s, a session's DSP votes for while it
 /// has work: it votes when a batch starts and drops the vote once no batch has run for 40 ms, so an
 /// idle session holds none. Unset, empty, `0` or unreadable means no vote, which is what every
@@ -131,8 +196,13 @@ pub(crate) fn parse_ddr_mbps(value: Option<&str>) -> u32 {
 struct PowerVote(Arc<FastRpcDriver>);
 
 impl PowerVote {
-    fn acquire(driver: &Arc<FastRpcDriver>) -> Self {
+    fn acquire(driver: &Arc<FastRpcDriver>, votes_env: Option<&str>) -> Self {
         POWER_VOTES.enter(|| {
+            let wanted = parse_power_votes(votes_env);
+            VOTES_TAKEN.store(wanted, Ordering::SeqCst);
+            if !wanted {
+                return;
+            }
             // Prevent DSP power collapse during active inference. Best
             // effort: a refused vote costs performance, not correctness.
             if let Err(e) = driver.set_latency_qos(100) {
@@ -149,8 +219,10 @@ impl PowerVote {
 impl Drop for PowerVote {
     fn drop(&mut self) {
         POWER_VOTES.leave(|| {
-            let _ = self.0.set_wakelock(false);
-            let _ = self.0.set_latency_qos(0);
+            if VOTES_TAKEN.swap(false, Ordering::SeqCst) {
+                let _ = self.0.set_wakelock(false);
+                let _ = self.0.set_latency_qos(0);
+            }
         });
     }
 }
@@ -250,7 +322,7 @@ impl HexagonDevice {
 
         // Held across every early return below, so a failed arch probe never
         // leaves the process-wide votes on.
-        let power_vote = PowerVote::acquire(&driver);
+        let power_vote = PowerVote::acquire(&driver, get(POWER_VOTES_ENV).as_deref());
 
         // FastRPC URI pointing to the architecture skel library in CDSP Unsigned PD
         let skel_uri = format!(
@@ -341,8 +413,9 @@ impl HexagonDevice {
             vtcm_size: 0,
             max_vmem: 0xc800_0000,
             // BURST pins every voltage corner to its maximum and disables DCVS, which is what the
-            // session always did before the DSP took a power mode.
-            power_mode: HTP_POWER_MODE_BURST,
+            // session always did before the DSP took a power mode, and stays the default. A process
+            // that holds sessions open all day asks for less (see [`POWER_MODE_ENV`]).
+            power_mode: parse_power_mode(get(POWER_MODE_ENV).as_deref()),
             // No vote unless asked for (see [`DDR_MBPS_ENV`]).
             ddr_mbps,
         };
@@ -717,6 +790,58 @@ mod tests {
         assert_eq!(HexagonArch::from_u32(72), None);
         assert_eq!(HexagonArch::from_u32(74), None);
         assert_eq!(HexagonArch::from_u32(100), None);
+    }
+}
+
+#[cfg(test)]
+mod power_mode_tests {
+    use super::*;
+
+    #[test]
+    fn a_session_asks_for_burst_unless_told_otherwise() {
+        assert_eq!(parse_power_mode(None), HTP_POWER_MODE_BURST);
+        assert_eq!(parse_power_mode(Some("")), HTP_POWER_MODE_BURST);
+        assert_eq!(parse_power_mode(Some("  Burst ")), HTP_POWER_MODE_BURST);
+    }
+
+    #[test]
+    fn the_modes_are_read_by_name_in_any_case_and_by_number() {
+        let by_name = [
+            ("low_power_saver", 0),
+            ("power_saver", 1),
+            ("high_power_saver", 2),
+            ("low_balanced", 3),
+            ("Balanced", 4),
+            ("HIGH_PERFORMANCE", 5),
+            ("sustained_high_performance", 6),
+            ("burst", 7),
+            ("High_Power_Saver_Uncapped", 8),
+            ("High_Power_Saver_Fixed", 9),
+        ];
+        for (name, mode) in by_name {
+            assert_eq!(parse_power_mode(Some(name)), mode, "{name}");
+        }
+        for n in 0..=9u32 {
+            assert_eq!(parse_power_mode(Some(&n.to_string())), n);
+        }
+    }
+
+    #[test]
+    fn a_word_or_number_that_is_no_mode_means_burst() {
+        for bad in ["turbo", "10", "-1", "99", "balanced!", "uncapped"] {
+            assert_eq!(parse_power_mode(Some(bad)), HTP_POWER_MODE_BURST, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_votes_are_kept_unless_switched_off() {
+        assert!(parse_power_votes(None));
+        assert!(parse_power_votes(Some("")));
+        assert!(parse_power_votes(Some("on")));
+        assert!(parse_power_votes(Some("anything else")));
+        for off in ["off", "OFF", "0", "false", "No", " off "] {
+            assert!(!parse_power_votes(Some(off)), "{off}");
+        }
     }
 }
 

@@ -876,6 +876,79 @@ impl PrefillScratch {
     }
 }
 
+/// Captures pre-norm target layer inputs for DFlash/DSpark/DFlash2 draft conditioning.
+#[derive(Debug, Clone)]
+pub struct TargetFeatureCapture {
+    pub layer_ids: Vec<usize>,
+    /// Interleaved `[token][extract_idx][hidden_size]`, matching `dflash.fc.weight`.
+    pub features: Vec<f32>,
+    pub n_tokens: usize,
+    pub hidden_size: usize,
+}
+
+impl TargetFeatureCapture {
+    pub fn new(layer_ids: Vec<usize>) -> Self {
+        Self {
+            layer_ids,
+            features: Vec::new(),
+            n_tokens: 0,
+            hidden_size: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.features.clear();
+        self.n_tokens = 0;
+    }
+
+    pub fn begin_batch(&mut self, n: usize, hs: usize) -> usize {
+        let base_token = self.n_tokens;
+        let n_extract = self.layer_ids.len();
+        let new_tokens = base_token + n;
+        let needed = new_tokens * n_extract * hs;
+        if self.features.len() < needed {
+            self.features.resize(needed, 0.0);
+        }
+        self.n_tokens = new_tokens;
+        self.hidden_size = hs;
+        base_token
+    }
+
+    pub fn record_layer_slice(
+        &mut self,
+        base_token: usize,
+        layer_idx: usize,
+        row_major_hidden: &[f32],
+        n: usize,
+        hs: usize,
+    ) {
+        let n_extract = self.layer_ids.len();
+        if n_extract == 0 || hs == 0 || n == 0 {
+            return;
+        }
+        for (k, &lid) in self.layer_ids.iter().enumerate() {
+            if lid != layer_idx {
+                continue;
+            }
+            for j in 0..n {
+                let src_off = j * hs;
+                let dst_off = ((base_token + j) * n_extract + k) * hs;
+                if src_off + hs <= row_major_hidden.len() && dst_off + hs <= self.features.len() {
+                    self.features[dst_off..dst_off + hs]
+                        .copy_from_slice(&row_major_hidden[src_off..src_off + hs]);
+                }
+            }
+        }
+    }
+
+    pub fn take_features(&mut self) -> (Vec<f32>, usize) {
+        let n = self.n_tokens;
+        self.n_tokens = 0;
+        let out = std::mem::take(&mut self.features);
+        (out, n)
+    }
+}
+
 /// Inference state across all layers.
 pub struct InferenceState {
     pub layers: Vec<LayerState>,
@@ -904,6 +977,8 @@ pub struct InferenceState {
     /// f16 append + f16-widening attention kernels over the f32 path. Reliable
     /// even before the first token (when both cache vecs are empty).
     pub kv_f16: bool,
+    /// Optional target layer-input capture for DFlash/DSpark/DFlash2 speculative drafting.
+    pub target_capture: Option<TargetFeatureCapture>,
 }
 
 impl InferenceState {
@@ -958,6 +1033,7 @@ impl InferenceState {
             prefill_scratch: PrefillScratch::default(),
             lora: None,
             kv_f16: false,
+            target_capture: None,
         }
     }
 
@@ -1398,6 +1474,7 @@ impl InferenceState {
             prefill_scratch: PrefillScratch::default(),
             lora: None,
             kv_f16: use_f16,
+            target_capture: None,
         })
     }
 

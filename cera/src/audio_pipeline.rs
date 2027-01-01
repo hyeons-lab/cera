@@ -187,6 +187,9 @@ pub struct AudioPipelineBuilder {
     cancel: Option<Arc<AtomicBool>>,
     vad_on_cpu: bool,
     diarizer: Option<DiarizerKind>,
+    diarize_all_audio: bool,
+    /// Opted out of the diarizer's early step (the default is to step early).
+    diarizer_no_early_step: bool,
     labeler_config: Option<SpeakerLabelerConfig>,
 }
 
@@ -399,6 +402,27 @@ impl AudioPipelineBuilder {
         Ok(self.with_diarizer(model, params))
     }
 
+    /// Run the attached diarizer over all audio instead of only where the voice detector heard
+    /// speech. By default a diarizer that can skip (Nemotron-3) leaves out the model for every
+    /// stretch of audio outside an utterance, which is where nobody is speaking, and the model is
+    /// the costliest thing that runs while the microphone is on. Without a voice detector every
+    /// sample counts as speech and this changes nothing.
+    pub fn with_diarizer_on_all_audio(mut self, all: bool) -> Self {
+        self.diarize_all_audio = all;
+        self
+    }
+
+    /// Let a diarizer that can step early (Nemotron-3) do so once the speakers have paused
+    /// (`true`, the default), or only when its window is full (`false`). The shipped model's
+    /// window is 21 s, so without the early step a line can wait that long for its speaker label.
+    /// An early step is assumed to cost most of a full one (not measured), and happens at most
+    /// once per 8 s of audio, and only where the voice detector heard speech. Has no effect with
+    /// [`Self::with_diarizer_on_all_audio`], which never gates.
+    pub fn with_diarizer_early_step(mut self, on: bool) -> Self {
+        self.diarizer_no_early_step = !on;
+        self
+    }
+
     /// How utterances are matched with the diarizer's speaker activity (see
     /// [`SpeakerLabelerConfig`]). Only used with [`Self::with_diarizer`] or
     /// [`Self::with_diarizer_nemotron3`].
@@ -535,6 +559,7 @@ impl AudioPipelineBuilder {
             .cancel
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let labeler_config = self.labeler_config.unwrap_or_default();
+        let early_step = !self.diarizer_no_early_step;
         let diarizer: Option<Box<dyn PipelineDiarizerDriver>> = self
             .diarizer
             .map(|kind| -> Result<Box<dyn PipelineDiarizerDriver>> {
@@ -544,6 +569,7 @@ impl AudioPipelineBuilder {
                             model,
                             params,
                             labeler_config.clone(),
+                            early_step,
                         )?)
                     }
                     DiarizerKind::Nemotron3(model, params) => {
@@ -551,6 +577,7 @@ impl AudioPipelineBuilder {
                             model,
                             params,
                             labeler_config.clone(),
+                            early_step,
                         )?)
                     }
                 })
@@ -576,6 +603,8 @@ impl AudioPipelineBuilder {
             pending_events: VecDeque::with_capacity(8),
             cancel,
             diarizer,
+            diarize_all_audio: self.diarize_all_audio,
+            voice: VoiceSpans::default(),
         })
     }
 }
@@ -617,6 +646,9 @@ impl<const S: usize> From<LabeledUtterance<S>> for PipelineLabeledUtterance {
 trait PipelineDiarizerDriver: Send {
     /// Feed audio; on failure the diarizer stops and the pipeline continues without labels.
     fn push_audio(&mut self, pcm: &[f32]);
+    /// [`Self::push_audio`], leaving out the model for audio nobody speaks in: `voiced(start, end)`
+    /// says whether someone does in a span of the pipeline's clock, in samples.
+    fn push_audio_gated(&mut self, pcm: &[f32], voiced: &dyn Fn(u64, u64) -> bool);
     /// Register an utterance for labeling. Returns whether a diarizer will label it.
     fn register(&mut self, text: String, start_ms: f32, end_ms: f32) -> bool;
     /// Poll covered utterances into `events`.
@@ -636,6 +668,9 @@ trait PipelineDiarizerDriver: Send {
     /// Test introspection: debug rendering of the streaming parameters.
     #[cfg(all(test, feature = "mmap"))]
     fn debug_params(&self) -> String;
+    /// Test introspection: whether its sessions are told to step early.
+    #[cfg(all(test, feature = "mmap"))]
+    fn debug_early_step(&self) -> bool;
 }
 
 /// The diarizer attached to a pipeline and the bookkeeping that ties its labels back to the
@@ -651,9 +686,14 @@ struct PipelineDiarizer<S: LiveDiarizerSession> {
     model: S::Model,
     params: S::Params,
     cfg: SpeakerLabelerConfig,
+    /// Whether a session steps early once the speakers pause (see
+    /// [`AudioPipelineBuilder::with_diarizer_early_step`]); every session, restarts included.
+    early_step: bool,
     /// `None` after a failure: the pipeline keeps transcribing without labels.
     session: Option<S>,
     origin_ms: f64,
+    /// The same instant as `origin_ms`, in samples: the pipeline's clock at the session's sample 0.
+    origin_sample: u64,
     next_id: u64,
     pending: HashMap<u64, PendingUtterance>,
 }
@@ -701,17 +741,36 @@ impl<S: LiveDiarizerSession> PipelineDiarizer<S>
 where
     S::Labeled: Into<PipelineLabeledUtterance>,
 {
-    fn new(model: S::Model, params: S::Params, cfg: SpeakerLabelerConfig) -> Result<Self> {
-        let session = S::open(&model, params.clone(), cfg.clone())?;
+    fn new(
+        model: S::Model,
+        params: S::Params,
+        cfg: SpeakerLabelerConfig,
+        early_step: bool,
+    ) -> Result<Self> {
+        let session = Self::open_session(&model, &params, &cfg, early_step)?;
         Ok(Self {
             model,
             params,
             cfg,
+            early_step,
             session: Some(session),
             origin_ms: 0.0,
+            origin_sample: 0,
             next_id: 0,
             pending: HashMap::new(),
         })
+    }
+
+    /// A fresh session, set to step early or not.
+    fn open_session(
+        model: &S::Model,
+        params: &S::Params,
+        cfg: &SpeakerLabelerConfig,
+        early_step: bool,
+    ) -> Result<S> {
+        let mut session = S::open(model, params.clone(), cfg.clone())?;
+        session.set_early_step(early_step);
+        Ok(session)
     }
 
     /// Drop the session and everything waiting on it; the diarizer is out for good.
@@ -729,6 +788,16 @@ where
     fn push_audio(&mut self, pcm: &[f32]) {
         if let Some(session) = &mut self.session
             && let Err(e) = session.push_audio(pcm)
+        {
+            self.fail("audio", &e);
+        }
+    }
+
+    fn push_audio_gated(&mut self, pcm: &[f32], voiced: &dyn Fn(u64, u64) -> bool) {
+        let origin = self.origin_sample;
+        if let Some(session) = &mut self.session
+            && let Err(e) =
+                session.push_audio_gated(pcm, &|start, end| voiced(origin + start, origin + end))
         {
             self.fail("audio", &e);
         }
@@ -791,7 +860,8 @@ where
             }
         }
         self.origin_ms = sample_ms(at_sample) as f64;
-        match S::open(&self.model, self.params.clone(), self.cfg.clone()) {
+        self.origin_sample = at_sample;
+        match Self::open_session(&self.model, &self.params, &self.cfg, self.early_step) {
             Ok(fresh) => self.session = Some(fresh),
             Err(e) => self.fail("restart", &e),
         }
@@ -801,7 +871,8 @@ where
     fn reset(&mut self) {
         self.pending.clear();
         self.origin_ms = 0.0;
-        match S::open(&self.model, self.params.clone(), self.cfg.clone()) {
+        self.origin_sample = 0;
+        match Self::open_session(&self.model, &self.params, &self.cfg, self.early_step) {
             Ok(fresh) => self.session = Some(fresh),
             Err(e) => self.fail("reset", &e),
         }
@@ -814,6 +885,10 @@ where
 {
     fn push_audio(&mut self, pcm: &[f32]) {
         PipelineDiarizer::<S>::push_audio(self, pcm);
+    }
+
+    fn push_audio_gated(&mut self, pcm: &[f32], voiced: &dyn Fn(u64, u64) -> bool) {
+        PipelineDiarizer::<S>::push_audio_gated(self, pcm, voiced);
     }
 
     fn register(&mut self, text: String, start_ms: f32, end_ms: f32) -> bool {
@@ -850,10 +925,63 @@ where
     fn debug_params(&self) -> String {
         format!("{:?}", self.params)
     }
+
+    #[cfg(all(test, feature = "mmap"))]
+    fn debug_early_step(&self) -> bool {
+        self.early_step
+    }
 }
 
 /// Maximum queued pending events before oldest events are dropped.
 const MAX_PENDING_EVENTS: usize = 128;
+
+/// How far either side of an utterance the diarizer still runs its model, in samples (160 ms).
+/// The utterance's own span already starts `pre_roll_ms` and the detector's pad before the
+/// speech and ends a pad after it; this covers a chunk that only touches that edge.
+const DIARIZER_VOICE_MARGIN: u64 = 160 * 16;
+
+/// How long a finished utterance stays in [`VoiceSpans`], in samples (60 s). The diarizer is
+/// never more than a chunk and its lookahead behind the audio, so this is far more than needed.
+const VOICE_SPANS_KEEP: u64 = 60 * 16_000;
+
+/// The stretches of the pipeline's clock the voice detector called speech: each finished
+/// utterance, and the one in progress (kept by the pipeline's state, not here). Counted in
+/// samples from the pipeline's first sample.
+#[derive(Debug, Default)]
+struct VoiceSpans {
+    /// Finished utterances, oldest first, merged where they touch.
+    closed: VecDeque<(u64, u64)>,
+}
+
+impl VoiceSpans {
+    /// Record a finished utterance `start..end`, and forget the ones long past.
+    fn push(&mut self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        match self.closed.back_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => self.closed.push_back((start, end)),
+        }
+        while self
+            .closed
+            .front()
+            .is_some_and(|&(_, e)| e + VOICE_SPANS_KEEP < end)
+        {
+            self.closed.pop_front();
+        }
+    }
+
+    /// Whether any speech, finished or `open` (the utterance in progress), overlaps `start..end`.
+    fn overlaps(&self, open: Option<(u64, u64)>, start: u64, end: u64) -> bool {
+        let hit = |&(s, e): &(u64, u64)| s < end && start < e;
+        open.iter().any(hit) || self.closed.iter().any(hit)
+    }
+
+    fn clear(&mut self) {
+        self.closed.clear();
+    }
+}
 
 /// Unified audio facade coordinating VAD, Hotword, and Whisper ASR.
 pub struct AudioPipeline {
@@ -874,6 +1002,11 @@ pub struct AudioPipeline {
     pending_events: VecDeque<AudioPipelineEvent>,
     cancel: Arc<AtomicBool>,
     diarizer: Option<Box<dyn PipelineDiarizerDriver>>,
+    /// Run the diarizer over every sample, not only the utterances (see
+    /// [`AudioPipelineBuilder::with_diarizer_on_all_audio`]).
+    diarize_all_audio: bool,
+    /// Where the voice detector heard speech, for [`Self::diarize`].
+    voice: VoiceSpans,
 }
 
 impl AudioPipeline {
@@ -1008,6 +1141,7 @@ impl AudioPipeline {
         self.last_utterance.clear();
         self.current_utterance_start_sample = 0;
         self.pending_events.clear();
+        self.voice.clear();
         if let Some(d) = &mut self.diarizer {
             d.reset();
         }
@@ -1067,10 +1201,25 @@ impl AudioPipeline {
     /// already in `events`) and append the labels that came due.
     fn diarize(&mut self, chunk: &[f32], events: &mut Vec<AudioPipelineEvent>) {
         self.register_transcribed(events);
+        // Speech in progress counts up to the end of this chunk, which the voice detector has
+        // already heard: it ran before the diarizer, on the same audio.
+        let open = (self.state == AudioPipelineState::SpeechActive)
+            .then_some((self.current_utterance_start_sample, self.current_sample));
         let Some(d) = &mut self.diarizer else {
             return;
         };
-        d.push_audio(chunk);
+        if self.diarize_all_audio {
+            d.push_audio(chunk);
+        } else {
+            let voice = &self.voice;
+            d.push_audio_gated(chunk, &|start, end| {
+                voice.overlaps(
+                    open,
+                    start.saturating_sub(DIARIZER_VOICE_MARGIN),
+                    end + DIARIZER_VOICE_MARGIN,
+                )
+            });
+        }
         d.poll(events);
     }
 
@@ -1257,6 +1406,7 @@ impl AudioPipeline {
         end: u64,
         continue_speech: bool,
     ) -> Result<()> {
+        self.voice.push(self.current_utterance_start_sample, end);
         events.push(AudioPipelineEvent::SpeechEnd {
             start_sample: self.current_utterance_start_sample,
             end_sample: end,

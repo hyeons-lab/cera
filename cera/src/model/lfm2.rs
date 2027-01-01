@@ -5224,7 +5224,11 @@ impl LfmModel {
         let mut t_attn = std::time::Duration::ZERO;
         let mut t_ffn = std::time::Duration::ZERO;
 
+        let capture_base = state.target_capture.as_mut().map(|c| c.begin_batch(1, hs));
         for i in 0..cfg.n_layers {
+            if let (Some(base), Some(cap)) = (capture_base, state.target_capture.as_mut()) {
+                cap.record_layer_slice(base, i, hidden, 1, hs);
+            }
             let t0 = if profile {
                 Some(crate::time::Instant::now())
             } else {
@@ -5524,7 +5528,11 @@ impl LfmModel {
             None
         };
 
+        let capture_base = state.target_capture.as_mut().map(|c| c.begin_batch(n, hs));
         for layer in 0..cfg.n_layers {
+            if let (Some(base), Some(cap)) = (capture_base, state.target_capture.as_mut()) {
+                cap.record_layer_slice(base, layer, hidden, n, hs);
+            }
             let t0 = Instant::now();
             // RMSnorm each token row
             par_rmsnorm_into_rows(
@@ -8316,6 +8324,10 @@ impl Model for LfmModel {
         true
     }
 
+    fn supports_target_feature_capture(&self) -> bool {
+        true
+    }
+
     fn forward_prefill_logits_all(
         &self,
         tokens: &[u32],
@@ -8738,7 +8750,8 @@ impl Model for LfmModel {
         let cache_eligible = start_pos == 0
             && self.config.is_causal
             && self.is_causal_for(state)
-            && state.lora.is_none();
+            && state.lora.is_none()
+            && state.target_capture.is_none();
 
         if cache_eligible {
             let hit = self
@@ -9371,6 +9384,52 @@ mod loader_tests {
                 .contains("lfm2.embedding_length must be > 0"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn target_feature_capture_collects_prefill_and_verify_rows() {
+        use crate::kv_cache::InferenceState;
+        use crate::model::Model as _;
+
+        let model =
+            LfmModel::from_gguf(crate::model::lfm2::release_tests::synthetic_lfm2_gguf(), 64)
+                .unwrap();
+        assert!(model.supports_target_feature_capture());
+        let hs = model.config().hidden_size;
+        let extract = vec![0usize, model.config().n_layers.saturating_sub(1)];
+
+        // 1. forward_prefill captures exact pre-norm layer inputs (layer 0 == token embeddings).
+        let mut state_prefill = InferenceState::from_config(model.config()).unwrap();
+        state_prefill.target_capture =
+            Some(crate::kv_cache::TargetFeatureCapture::new(extract.clone()));
+        let tokens = [1u32, 2, 3];
+        let _ = model.forward_prefill(&tokens, 0, &mut state_prefill);
+        let (feats_prefill, n_prefill) = state_prefill
+            .target_capture
+            .as_mut()
+            .unwrap()
+            .take_features();
+        assert_eq!(n_prefill, tokens.len());
+        assert_eq!(feats_prefill.len(), tokens.len() * extract.len() * hs);
+
+        // 2. forward_prefill_logits_all captures the same rows on a fresh state.
+        let mut state_verify = InferenceState::from_config(model.config()).unwrap();
+        state_verify.target_capture =
+            Some(crate::kv_cache::TargetFeatureCapture::new(extract.clone()));
+        let _ = model.forward_prefill_logits_all(&tokens, 0, &mut state_verify);
+        let (feats_verify, n_verify) = state_verify
+            .target_capture
+            .as_mut()
+            .unwrap()
+            .take_features();
+        assert_eq!(n_verify, tokens.len());
+        assert_eq!(feats_verify.len(), feats_prefill.len());
+        for (i, (a, b)) in feats_prefill.iter().zip(feats_verify.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "mismatch at index {i}: prefill={a} verify={b}"
+            );
+        }
     }
 
     #[cfg(any(

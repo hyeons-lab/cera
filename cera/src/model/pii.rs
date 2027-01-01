@@ -44,7 +44,14 @@ pub fn matmul_nt_f32(
             return;
         }
     }
-    if a.len() < m * k || b.len() < n * k || c.len() < m * n {
+    if m == 0 || n == 0 {
+        return;
+    }
+    let (Some(ak), Some(bk), Some(mn)) = (m.checked_mul(k), n.checked_mul(k), m.checked_mul(n))
+    else {
+        return;
+    };
+    if a.len() < ak || b.len() < bk || c.len() < mn {
         return;
     }
 
@@ -59,32 +66,128 @@ pub fn matmul_nt_f32(
     }
 
     #[cfg(not(has_blas))]
-    {
-        if m >= 64 {
-            cpu::par_rows_n(c, n, 64, |(i, c_row)| {
-                let a_row = &a[i * k..(i + 1) * k];
-                for j in 0..n {
-                    let b_row = &b[j * k..(j + 1) * k];
-                    let mut dot = cpu::dot_f32(a_row, b_row);
-                    if let Some(bias_vec) = bias {
-                        dot += bias_vec[j];
-                    }
-                    c_row[j] = dot;
+    nt_blocked(m, n, k, a, b, bias, c);
+}
+
+/// The rows of `B` one block of [`nt_blocked`] covers: about 32 KiB of them at this `k`, so a
+/// block stays in the L1 cache while every row of `A` passes over it.
+#[cfg(not(has_blas))]
+fn nt_block_rows(k: usize) -> usize {
+    const BLOCK_BYTES: usize = 32 * 1024;
+    (BLOCK_BYTES / k.max(1).saturating_mul(std::mem::size_of::<f32>())).clamp(1, 16)
+}
+
+/// Below this many multiply-adds a product runs on the calling thread: a dispatch costs more
+/// than it saves.
+#[cfg(all(not(has_blas), feature = "parallel", not(target_arch = "wasm32")))]
+const NT_PARALLEL_MACS: usize = 1 << 18;
+
+/// The non-BLAS [`matmul_nt_f32`]. Every output is `dot_f32` of its two rows plus its bias, as
+/// it always was, so the result is the same bit for bit whatever the shape, the blocking or the
+/// thread count. What changed is the order: `B` is split into blocks of
+/// [`nt_block_rows`] rows, each block is shared out to one worker, and every row of `A` passes
+/// over a block while it is in cache. A row-by-row loop read all of `B` once per row of `A`,
+/// which for wide layers (`B` 12 to 16 MiB of f32) went out to memory every time,
+/// and split the rows of `A` 64 at a time, so 100 rows ran on two threads.
+#[cfg(not(has_blas))]
+fn nt_blocked(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    b: &[f32],
+    bias: Option<&[f32]>,
+    c: &mut [f32],
+) {
+    let rows = nt_block_rows(k);
+    let blocks = n.div_ceil(rows);
+    // `c` is written through a pointer because a block's outputs are a column band of `c`,
+    // not a slice of it; the blocks' bands are disjoint, so no two workers write one element
+    let out = NtOut(c.as_mut_ptr());
+    let run = |first: usize, count: usize| {
+        for block in first..first + count {
+            let j0 = block * rows;
+            let j1 = (j0 + rows).min(n);
+            let put = |i: usize, j: usize, dot: f32| {
+                let v = match bias {
+                    Some(bias_vec) => dot + bias_vec[j],
+                    None => dot,
+                };
+                // SAFETY: `i < m` and `j < n`, and the caller checked `c.len() >= m * n`; this
+                // block alone owns column `j`
+                unsafe { out.write(i * n + j, v) };
+            };
+            let a_row = |i: usize| &a[i * k..(i + 1) * k];
+            let b_row = |j: usize| &b[j * k..(j + 1) * k];
+            // two rows of `A` by two of `B` at a time, then what is left one by one; either
+            // way an output is `dot_f32` of its rows
+            let mut i = 0;
+            while i + 2 <= m {
+                let mut j = j0;
+                while j + 2 <= j1 {
+                    let d = cpu::dot2x2_f32(a_row(i), a_row(i + 1), b_row(j), b_row(j + 1));
+                    put(i, j, d[0]);
+                    put(i, j + 1, d[1]);
+                    put(i + 1, j, d[2]);
+                    put(i + 1, j + 1, d[3]);
+                    j += 2;
                 }
-            });
-        } else {
-            for i in 0..m {
-                let a_row = &a[i * k..(i + 1) * k];
-                for j in 0..n {
-                    let b_row = &b[j * k..(j + 1) * k];
-                    let mut dot = cpu::dot_f32(a_row, b_row);
-                    if let Some(bias_vec) = bias {
-                        dot += bias_vec[j];
-                    }
-                    c[i * n + j] = dot;
+                if j < j1 {
+                    put(i, j, cpu::dot_f32(a_row(i), b_row(j)));
+                    put(i + 1, j, cpu::dot_f32(a_row(i + 1), b_row(j)));
+                }
+                i += 2;
+            }
+            if i < m {
+                for j in j0..j1 {
+                    put(i, j, cpu::dot_f32(a_row(i), b_row(j)));
                 }
             }
         }
+    };
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if m.saturating_mul(n).saturating_mul(k) >= NT_PARALLEL_MACS && blocks > 1 {
+        crate::backend::threadpool::RowPool::prefill().dispatch_range(blocks, 1, run);
+        return;
+    }
+    // the browser's threads are rayon's, which hand out slices: keep their split by rows of `A`
+    #[cfg(all(feature = "parallel", target_arch = "wasm32"))]
+    if m >= 64 {
+        cpu::par_rows_n(c, n, 64, |(i, c_row)| {
+            let a_row = &a[i * k..(i + 1) * k];
+            for (j, slot) in c_row.iter_mut().enumerate() {
+                let mut dot = cpu::dot_f32(a_row, &b[j * k..(j + 1) * k]);
+                if let Some(bias_vec) = bias {
+                    dot += bias_vec[j];
+                }
+                *slot = dot;
+            }
+        });
+        return;
+    }
+    run(0, blocks);
+}
+
+/// The output of [`nt_blocked`], shared by its workers. Each writes a disjoint set of elements.
+#[cfg(not(has_blas))]
+#[derive(Clone, Copy)]
+struct NtOut(*mut f32);
+
+// SAFETY: the workers of one `nt_blocked` call write disjoint elements, and the call returns
+// only after every worker is done
+#[cfg(not(has_blas))]
+unsafe impl Send for NtOut {}
+#[cfg(not(has_blas))]
+unsafe impl Sync for NtOut {}
+
+#[cfg(not(has_blas))]
+impl NtOut {
+    /// # Safety
+    /// `idx` is inside the output, and no other thread reads or writes it during the call.
+    #[inline(always)]
+    unsafe fn write(self, idx: usize, v: f32) {
+        // SAFETY: as the caller promises
+        unsafe { *self.0.add(idx) = v };
     }
 }
 
@@ -1317,6 +1420,53 @@ mod tests {
         for row in 0..m {
             assert_eq!(c[row * n], 8.5);
             assert_eq!(c[row * n + 1], 9.5);
+        }
+    }
+
+    /// Every output of the blocked product is `dot_f32` of its rows plus its bias, bit for bit,
+    /// on the calling thread and on the pool, with odd edges, short and long `k` and no bias.
+    #[test]
+    fn test_matmul_nt_f32_is_dot_f32_per_output() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        // (m, n, k): the last three are over the pool's threshold
+        let shapes = [
+            (1, 1, 1),
+            (1, 5, 3),
+            (3, 2, 17),
+            (2, 7, 16),
+            (5, 9, 33),
+            (1, 1024, 1024),
+            (67, 301, 129),
+            (104, 96, 1024),
+        ];
+        for (m, n, k) in shapes {
+            let a: Vec<f32> = (0..m * k).map(|_| next()).collect();
+            let b: Vec<f32> = (0..n * k).map(|_| next()).collect();
+            let bias: Vec<f32> = (0..n).map(|_| next()).collect();
+            for with_bias in [true, false] {
+                let mut c = vec![f32::NAN; m * n];
+                let bias_arg = with_bias.then_some(bias.as_slice());
+                matmul_nt_f32(m, n, k, &a, &b, bias_arg, &mut c);
+                for i in 0..m {
+                    for j in 0..n {
+                        let mut want = cpu::dot_f32(&a[i * k..(i + 1) * k], &b[j * k..(j + 1) * k]);
+                        if with_bias {
+                            want += bias[j];
+                        }
+                        assert_eq!(
+                            c[i * n + j].to_bits(),
+                            want.to_bits(),
+                            "({m}, {n}, {k}) bias {with_bias}: output [{i}, {j}]"
+                        );
+                    }
+                }
+            }
         }
     }
 

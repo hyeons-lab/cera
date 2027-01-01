@@ -22,7 +22,7 @@ use crate::backend::hexagon::{
     flash_attn_kernel_request, flash_attn_op_params, lock_or_discard, mm_hmx_nb1,
     mm_is_hmx_eligible_for,
 };
-use crate::backend::hexagon::{hexagon_error, hexagon_warn};
+use crate::backend::hexagon::{hexagon_error, hexagon_info, hexagon_warn};
 use crate::gguf::GgufFile;
 use crate::kv_cache::{InferenceState, KvCompression};
 use crate::model::gpu_weight_source::GpuWeightSource;
@@ -1502,6 +1502,9 @@ pub struct HexagonLfmModel {
     /// with M >= 5, falling back to HVX when ineligible or when the solver
     /// finds no chunking. Default on; `CERA_HEXAGON_HMX=0` forces HVX.
     use_hmx: bool,
+    /// This model's W8A8 choice ([`Model::set_hexagon_w8a8`], after load and before the first
+    /// pass), read at call time by the HMX builders.
+    w8a8: std::sync::Arc<W8a8Choice>,
     vtcm_budget: usize,
     dump_act: bool,
     /// Decode ops-per-flush cap (`CERA_HEXAGON_DECODE_OPS`, `None` = no ops cap;
@@ -1547,6 +1550,8 @@ pub struct HexagonLfmModel {
     /// The short-conv windows of the last verify forward, which partial rewinds
     /// restore the conv state from (see [`ConvRewind`]).
     conv_rewind: Mutex<ConvRewind>,
+    /// Lazily allocated DMA buffer for target layer-input capture (`DFlash`/`DSpark`/`DFlash2`).
+    target_capture_buf: Mutex<Option<(RpcmemBuffer, usize)>>,
 }
 
 unsafe impl Send for HexagonLfmModel {}
@@ -1650,10 +1655,86 @@ impl Drop for HexagonLfmModel {
         session.release_dsp_references(long.iter().collect::<Vec<_>>());
         let rewind = self.conv_rewind.lock().unwrap_or_else(|e| e.into_inner());
         session.release_dsp_references(rewind.buf.iter());
+        let cap = self
+            .target_capture_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        session.release_dsp_references(cap.iter().map(|(b, _)| b).collect::<Vec<_>>());
+    }
+}
+
+/// A model's W8A8 choice ([`Model::set_hexagon_w8a8`]): whether its tiled quantized matmuls take
+/// the HMX's W8A8 int8 kernels (`Some(true)`), stay on F16 (`Some(false)`), or follow the process
+/// (`None`, `CERA_HEXAGON_MM_SELECT`), and a once-per-model record of what the kernels did with it.
+#[derive(Debug, Default)]
+struct W8a8Choice {
+    /// 0 (unset, the default), [`Self::OFF`] or [`Self::ON`].
+    state: std::sync::atomic::AtomicU8,
+    /// A quantized HMX matmul ran on W8A8 (logged once).
+    engaged: std::sync::atomic::AtomicBool,
+    /// A quantized HMX matmul stayed on F16 although W8A8 was asked for (logged once).
+    missed: std::sync::atomic::AtomicBool,
+}
+
+impl W8a8Choice {
+    const OFF: u8 = 1;
+    const ON: u8 = 2;
+
+    fn set(&self, on: bool) {
+        let state = if on { Self::ON } else { Self::OFF };
+        self.state
+            .store(state, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// What the HMX builders are handed: `None` follows the process.
+    fn get(&self) -> Option<bool> {
+        match self.state.load(std::sync::atomic::Ordering::Relaxed) {
+            Self::ON => Some(true),
+            Self::OFF => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Logs, once per model, the first quantized HMX matmul that ran on the W8A8 kernels and the
+    /// first that stayed on F16 although this model asked for W8A8 (a shape those kernels do not
+    /// take), so a device log says what ran and not only what was asked for. F16 weights and HVX
+    /// params are not W8A8 candidates and are skipped.
+    fn note(
+        &self,
+        what: &str,
+        wtype: HtpDataType,
+        kparams: &[i32; 32],
+        (k, n, rows): (usize, usize, usize),
+    ) {
+        if self.get() != Some(true) || wtype == HtpDataType::F16 {
+            return;
+        }
+        let Some(w8a8) = crate::backend::hexagon::hmx_kernel_takes_w8a8(kparams) else {
+            return;
+        };
+        let flag = if w8a8 { &self.engaged } else { &self.missed };
+        if flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if w8a8 {
+            hexagon_info!(
+                "W8A8 in use: a {what} runs on the int8 kernels ({wtype:?}, k {k}, n {n}, {rows} rows)"
+            );
+        } else {
+            hexagon_info!(
+                "W8A8 asked for, but a {what} stays on F16 ({wtype:?}, k {k}, n {n}, {rows} rows): \
+                 the W8A8 kernels do not take this shape"
+            );
+        }
     }
 }
 
 impl HexagonLfmModel {
+    /// The W8A8 choice this model's HMX builders are handed: `None` follows the process.
+    fn w8a8(&self) -> Option<bool> {
+        self.w8a8.get()
+    }
+
     /// The LM head, or a typed error for a model loaded for bidirectional encoding only (a
     /// decision model or another bidirectional encoder, whose head is never uploaded).
     fn lm_head_weight(&self) -> Result<&HexagonWeight, CeraError> {
@@ -1982,6 +2063,7 @@ impl HexagonLfmModel {
             use_conv_step: knobs.use_conv_step,
             use_mm_add: knobs.use_mm_add,
             use_hmx: knobs.use_hmx,
+            w8a8: Default::default(),
             dump_act: knobs.dump_act,
             decode_ops_cap: knobs.decode_ops,
             batch_tensor_cap: knobs.batch_tensors,
@@ -1997,6 +2079,7 @@ impl HexagonLfmModel {
             encoder_long: Mutex::new(None),
             encoder_resident: Mutex::new(None),
             conv_rewind: Mutex::default(),
+            target_capture_buf: Mutex::new(None),
         }
     }
 
@@ -3272,12 +3355,73 @@ impl HexagonLfmModel {
             self.batch_tensor_cap,
         );
 
+        let mut cap_guard = self.target_capture_buf.lock_or_recover();
+        let cap_info: Option<(Vec<usize>, usize, usize)> = state
+            .target_capture
+            .as_ref()
+            .filter(|c| !c.layer_ids.is_empty())
+            .map(|c| {
+                let n_extract = c.layer_ids.len();
+                let need_bytes = n_extract * m * hs * 4;
+                (c.layer_ids.clone(), n_extract, need_bytes)
+            });
+        let cap_active = if let Some((_, _, need_bytes)) = &cap_info {
+            let need_realloc = cap_guard.as_ref().is_none_or(|(_, cap)| *cap < *need_bytes);
+            if need_realloc {
+                if cap_guard.is_some() && session.outstanding_batches() > 0 {
+                    return Err(CeraError::Backend(
+                        "cannot replace DFlash target capture buffer while a DSP batch is still in flight"
+                            .to_string(),
+                    ));
+                }
+                let driver = self.scratch_buf.driver();
+                let buf =
+                    RpcmemBuffer::alloc(Arc::clone(driver), *need_bytes, true).map_err(|e| {
+                        CeraError::Backend(format!(
+                            "DFlash target capture buffer alloc ({need_bytes} B) failed: {e}"
+                        ))
+                    })?;
+                if let Some((old, _)) = cap_guard.replace((buf, *need_bytes)) {
+                    session.release_dsp_reference(&old);
+                }
+            }
+            true
+        } else {
+            false
+        };
+
         let kept = &*rewind;
         let run_res = (|| -> Result<(), CeraError> {
             let session = &mut *session;
             let mut conv_ordinal = 0;
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let (cur_act, next_act, cur_normed) = self.layer_buffers(layer_idx);
+
+                if cap_active
+                    && let (Some((layer_ids, _, _)), Some((cap_buf, _))) =
+                        (cap_info.as_ref(), cap_guard.as_ref())
+                {
+                    let slot_bytes = m * hs * 4;
+                    for (k, &lid) in layer_ids.iter().enumerate() {
+                        if lid == layer_idx {
+                            let src_view = crate::backend::hexagon::dispatch::View::new(
+                                scratch,
+                                cur_act,
+                                [hs, m, 1],
+                                [4, hs * 4, slot_bytes],
+                            );
+                            let dst_view = crate::backend::hexagon::dispatch::View::new(
+                                cap_buf,
+                                k * slot_bytes,
+                                [hs, m, 1],
+                                [4, hs * 4, slot_bytes],
+                            );
+                            crate::backend::hexagon::dispatch::copy_view(
+                                session, src_view, dst_view,
+                            )?;
+                        }
+                    }
+                }
 
                 match layer {
                     HexagonLayer::Attention(attn) => {
@@ -3405,6 +3549,31 @@ impl HexagonLfmModel {
 
         self.current_seq_len.store(start_pos + m, Ordering::SeqCst);
         state.seq_len = start_pos + m;
+
+        if cap_active
+            && let (Some((layer_ids, n_extract, need_bytes)), Some((cap_buf, _)), Some(cap)) = (
+                cap_info.as_ref(),
+                cap_guard.as_ref(),
+                state.target_capture.as_mut(),
+            )
+        {
+            cap_buf.invalidate_cpu_cache(0, *need_bytes);
+            let base = cap.begin_batch(m, hs);
+            let slot_elems = m * hs;
+            let raw = unsafe {
+                std::slice::from_raw_parts(cap_buf.as_ptr() as *const f32, n_extract * slot_elems)
+            };
+            for (k, &lid) in layer_ids.iter().enumerate() {
+                cap.record_layer_slice(
+                    base,
+                    lid,
+                    &raw[k * slot_elems..(k + 1) * slot_elems],
+                    m,
+                    hs,
+                );
+            }
+        }
+        drop(cap_guard);
 
         let n_out_tokens = if all_logits { m } else { 1 };
         scratch.invalidate_cpu_cache(so.logits, n_out_tokens * vocab_size * 4);
@@ -3623,7 +3792,43 @@ impl HexagonLfmModel {
         session.drop_pending_batch();
         let dispatches_before = session.dispatch_attempts();
 
-        let can_use_template = !self.has_moe
+        let mut cap_guard = self.target_capture_buf.lock_or_recover();
+        let cap_info: Option<(Vec<usize>, usize, usize)> = state
+            .target_capture
+            .as_ref()
+            .filter(|c| !c.layer_ids.is_empty())
+            .map(|c| {
+                let n_extract = c.layer_ids.len();
+                let need_bytes = n_extract * hs * 4;
+                (c.layer_ids.clone(), n_extract, need_bytes)
+            });
+        let cap_active = if let Some((_, _, need_bytes)) = &cap_info {
+            let need_realloc = cap_guard.as_ref().is_none_or(|(_, cap)| *cap < *need_bytes);
+            if need_realloc {
+                if cap_guard.is_some() && session.outstanding_batches() > 0 {
+                    return Err(CeraError::Backend(
+                        "cannot replace DFlash target capture buffer while a DSP batch is still in flight"
+                            .to_string(),
+                    ));
+                }
+                let driver = self.scratch_buf.driver();
+                let buf =
+                    RpcmemBuffer::alloc(Arc::clone(driver), *need_bytes, true).map_err(|e| {
+                        CeraError::Backend(format!(
+                            "DFlash target capture buffer alloc ({need_bytes} B) failed: {e}"
+                        ))
+                    })?;
+                if let Some((old, _)) = cap_guard.replace((buf, *need_bytes)) {
+                    session.release_dsp_reference(&old);
+                }
+            }
+            true
+        } else {
+            false
+        };
+
+        let can_use_template = !cap_active
+            && !self.has_moe
             && !self.has_deltanet
             && !self.cpu_rope
             && !self.dense.needs_host_step()
@@ -3744,6 +3949,32 @@ impl HexagonLfmModel {
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 let (cur_act, next_act, cur_normed) = self.layer_buffers(layer_idx);
 
+                if cap_active
+                    && let (Some((layer_ids, _, _)), Some((cap_buf, _))) =
+                        (cap_info.as_ref(), cap_guard.as_ref())
+                {
+                    let slot_bytes = hs * 4;
+                    for (k, &lid) in layer_ids.iter().enumerate() {
+                        if lid == layer_idx {
+                            let src_view = crate::backend::hexagon::dispatch::View::new(
+                                scratch,
+                                cur_act,
+                                [hs, 1, 1],
+                                [4, slot_bytes, slot_bytes],
+                            );
+                            let dst_view = crate::backend::hexagon::dispatch::View::new(
+                                cap_buf,
+                                k * slot_bytes,
+                                [hs, 1, 1],
+                                [4, slot_bytes, slot_bytes],
+                            );
+                            crate::backend::hexagon::dispatch::copy_view(
+                                session, src_view, dst_view,
+                            )?;
+                        }
+                    }
+                }
+
                 match layer {
                     HexagonLayer::Attention(attn) => {
                         self.emit_attention_block(
@@ -3861,6 +4092,24 @@ impl HexagonLfmModel {
 
         self.current_seq_len.store(pos + 1, Ordering::SeqCst);
         state.seq_len = pos + 1;
+
+        if cap_active
+            && let (Some((layer_ids, n_extract, need_bytes)), Some((cap_buf, _)), Some(cap)) = (
+                cap_info.as_ref(),
+                cap_guard.as_ref(),
+                state.target_capture.as_mut(),
+            )
+        {
+            cap_buf.invalidate_cpu_cache(0, *need_bytes);
+            let base = cap.begin_batch(1, hs);
+            let raw = unsafe {
+                std::slice::from_raw_parts(cap_buf.as_ptr() as *const f32, n_extract * hs)
+            };
+            for (k, &lid) in layer_ids.iter().enumerate() {
+                cap.record_layer_slice(base, lid, &raw[k * hs..(k + 1) * hs], 1, hs);
+            }
+        }
+        drop(cap_guard);
 
         let result = match output {
             DecodeOutput::Greedy => {
@@ -4450,6 +4699,10 @@ impl Model for HexagonLfmModel {
         self.lm_head.is_planned() && !self.has_deltanet_layers()
     }
 
+    fn supports_target_feature_capture(&self) -> bool {
+        true
+    }
+
     fn backend_label(&self) -> &'static str {
         "hexagon"
     }
@@ -4467,6 +4720,15 @@ impl Model for HexagonLfmModel {
 
     fn supports_bidirectional_hidden_states(&self) -> bool {
         self.supports_bidirectional_encode()
+    }
+
+    fn set_hexagon_w8a8(&self, on: bool) -> bool {
+        self.w8a8.set(on);
+        hexagon_info!(
+            "this model's quantized matmuls prefer the {} HMX kernels (EngineConfig::hexagon_w8a8 = {on})",
+            if on { "W8A8 int8" } else { "F16" }
+        );
+        true
     }
 
     fn supports_media_prefix(&self) -> bool {

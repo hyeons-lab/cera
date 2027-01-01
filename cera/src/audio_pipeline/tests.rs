@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
+use crate::model::nemotron3_diarization::EarlyStep;
 
 /// Sortformer model path, or `None` (skip the test) when it is absent. One home per
 /// crate's unit tests; `model/sortformer_hexagon.rs` and the integration suites resolve
@@ -983,5 +984,327 @@ fn finish_utterance_reserves_full_buffer_when_swapped_capacity_is_nonzero_below_
         pipeline.utterance_buffer.capacity() >= 32_000,
         "utterance_buffer capacity {} must be >= 32_000",
         pipeline.utterance_buffer.capacity()
+    );
+}
+
+// ── The diarizer runs where somebody speaks ────────────────────────────────
+
+#[test]
+fn voice_spans_merge_what_touches_and_forget_what_is_long_past() {
+    let mut v = VoiceSpans::default();
+    v.push(100, 100);
+    v.push(200, 100);
+    assert!(v.closed.is_empty(), "an empty span is nothing");
+    v.push(100, 200);
+    v.push(200, 300);
+    v.push(250, 280);
+    assert_eq!(v.closed, [(100, 300)], "touching and nested spans merge");
+    v.push(1_000, 1_100);
+    v.push(500_000, 500_100);
+    assert_eq!(v.closed, [(100, 300), (1_000, 1_100), (500_000, 500_100)]);
+    // A span ending more than the keep window before the newest one goes, the others stay.
+    let late = VOICE_SPANS_KEEP + 5_000;
+    v.push(late, late + 100);
+    assert_eq!(v.closed, [(500_000, 500_100), (late, late + 100)]);
+    v.clear();
+    assert!(v.closed.is_empty());
+}
+
+#[test]
+fn voice_spans_overlap_is_half_open_and_counts_the_open_utterance() {
+    let mut v = VoiceSpans::default();
+    v.push(100, 200);
+    assert!(v.overlaps(None, 150, 160));
+    assert!(v.overlaps(None, 199, 300));
+    assert!(v.overlaps(None, 0, 101));
+    assert!(
+        !v.overlaps(None, 200, 300),
+        "a span that starts where one ends is apart"
+    );
+    assert!(!v.overlaps(None, 0, 100));
+    assert!(!v.overlaps(None, 500, 600));
+    assert!(
+        v.overlaps(Some((500, 700)), 600, 650),
+        "speech in progress counts"
+    );
+    assert!(!v.overlaps(Some((500, 700)), 700, 800));
+}
+
+/// A diarizer that records how the pipeline drove it.
+#[derive(Default)]
+struct DriverLog {
+    plain: usize,
+    gated: usize,
+    /// What the gate answered for each probe span on each gated push.
+    answers: Vec<((u64, u64), bool)>,
+}
+
+struct FakeDriver {
+    log: Arc<std::sync::Mutex<DriverLog>>,
+    probes: Vec<(u64, u64)>,
+}
+
+impl PipelineDiarizerDriver for FakeDriver {
+    fn push_audio(&mut self, _pcm: &[f32]) {
+        self.log.lock().unwrap().plain += 1;
+    }
+    fn push_audio_gated(&mut self, _pcm: &[f32], voiced: &dyn Fn(u64, u64) -> bool) {
+        let mut log = self.log.lock().unwrap();
+        log.gated += 1;
+        for &(a, b) in &self.probes {
+            log.answers.push(((a, b), voiced(a, b)));
+        }
+    }
+    fn register(&mut self, _text: String, _start_ms: f32, _end_ms: f32) -> bool {
+        false
+    }
+    fn poll(&mut self, _events: &mut Vec<AudioPipelineEvent>) {}
+    fn finish_and_restart(&mut self, _events: &mut Vec<AudioPipelineEvent>, _at_sample: u64) {}
+    fn reset(&mut self) {}
+    fn is_live(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "mmap")]
+    fn debug_pending_len(&self) -> usize {
+        0
+    }
+    #[cfg(feature = "mmap")]
+    fn debug_origin_ms(&self) -> f64 {
+        0.0
+    }
+    #[cfg(feature = "mmap")]
+    fn debug_params(&self) -> String {
+        String::new()
+    }
+    #[cfg(feature = "mmap")]
+    fn debug_early_step(&self) -> bool {
+        false
+    }
+}
+
+fn pipeline_with_fake(
+    probes: Vec<(u64, u64)>,
+    all_audio: bool,
+) -> (AudioPipeline, Arc<std::sync::Mutex<DriverLog>>) {
+    let log = Arc::new(std::sync::Mutex::new(DriverLog::default()));
+    let mut pipeline = AudioPipelineBuilder::new()
+        .with_auto_transcribe(false)
+        .with_diarizer_on_all_audio(all_audio)
+        .build()
+        .unwrap();
+    pipeline.diarizer = Some(Box::new(FakeDriver {
+        log: Arc::clone(&log),
+        probes,
+    }));
+    (pipeline, log)
+}
+
+/// With no voice detector the whole stream is one utterance in progress, so nothing is skipped:
+/// the diarizer behaves as it did before it was gated.
+#[test]
+fn diarizer_hears_every_sample_as_speech_without_a_voice_detector() {
+    let (mut pipeline, log) = pipeline_with_fake(vec![(0, 8_000), (4_000, 12_000)], false);
+    pipeline.process_chunk(&[0.0; 8_000]).unwrap();
+    pipeline.process_chunk(&[0.0; 8_000]).unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!((log.plain, log.gated), (0, 2));
+    assert!(
+        log.answers.iter().all(|&(_, voiced)| voiced),
+        "{:?}",
+        log.answers
+    );
+}
+
+#[test]
+fn diarizer_on_all_audio_is_not_gated() {
+    let (mut pipeline, log) = pipeline_with_fake(vec![(0, 8_000)], true);
+    pipeline.process_chunk(&[0.0; 8_000]).unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!((log.plain, log.gated), (1, 0));
+}
+
+/// Between utterances the gate says no, with a margin of `DIARIZER_VOICE_MARGIN` either side.
+#[test]
+fn diarizer_gate_follows_the_utterances_with_a_margin() {
+    let margin = DIARIZER_VOICE_MARGIN;
+    let probes = vec![
+        (0, 1_000),
+        (16_000 - margin - 1_000, 16_000 - margin),
+        (16_000 - margin - 1_000, 16_000 - margin + 1),
+        (20_000, 21_000),
+        (32_000 + margin, 33_000 + margin),
+        (32_000 + margin - 1, 33_000 + margin),
+        (40_000, 41_000),
+        (47_000, 48_000),
+    ];
+    let (mut pipeline, log) = pipeline_with_fake(probes, false);
+    // Not speaking now; one utterance at 16 000..32 000 behind us; one in progress from 46 000.
+    pipeline.state = AudioPipelineState::SpeechActive;
+    pipeline.voice.push(16_000, 32_000);
+    pipeline.current_utterance_start_sample = 46_000;
+    pipeline.current_sample = 48_000;
+    pipeline.diarize(&[0.0; 8_000], &mut Vec::new());
+    let answers: Vec<bool> = log
+        .lock()
+        .unwrap()
+        .answers
+        .iter()
+        .map(|&(_, v)| v)
+        .collect();
+    assert_eq!(
+        answers,
+        [false, false, true, true, false, true, false, true],
+        "{:?}",
+        log.lock().unwrap().answers
+    );
+    // The speech in progress stops counting once it has ended.
+    log.lock().unwrap().answers.clear();
+    pipeline.state = AudioPipelineState::ListeningForSpeech;
+    pipeline.diarize(&[0.0; 8_000], &mut Vec::new());
+    let last = log.lock().unwrap().answers.last().copied().unwrap();
+    assert_eq!(last, ((47_000, 48_000), false));
+}
+
+/// An utterance ending, by the detector or by the length cap, is remembered, and `reset` forgets
+/// it with the clock.
+#[test]
+fn ending_an_utterance_records_its_span() {
+    let mut pipeline = AudioPipelineBuilder::new()
+        .with_auto_transcribe(false)
+        .build()
+        .unwrap();
+    pipeline.process_chunk(&[0.0; 16_000]).unwrap();
+    assert!(pipeline.voice.closed.is_empty(), "still speaking");
+    pipeline.flush().unwrap();
+    assert_eq!(pipeline.voice.closed, [(0, 16_000)]);
+    pipeline.reset();
+    assert!(pipeline.voice.closed.is_empty());
+}
+
+/// A session that only reports the spans it is asked about, to pin the clock the pipeline maps
+/// them to.
+struct ProbeSession {
+    /// What the pipeline last told the session about stepping early; `None`: nothing.
+    early: Option<bool>,
+}
+
+impl LiveDiarizerSession for ProbeSession {
+    type Model = ();
+    type Params = ();
+    type Labeled = crate::speaker_labeler::LabeledUtterance<4>;
+
+    fn open(_: &(), _: (), _: SpeakerLabelerConfig) -> Result<Self> {
+        Ok(ProbeSession { early: None })
+    }
+    fn push_audio(&mut self, _pcm: &[f32]) -> Result<Vec<f32>> {
+        Ok(Vec::new())
+    }
+    fn set_early_step(&mut self, on: bool) {
+        self.early = Some(on);
+    }
+    fn push_audio_gated(
+        &mut self,
+        _pcm: &[f32],
+        voiced: &dyn Fn(u64, u64) -> bool,
+    ) -> Result<Vec<f32>> {
+        voiced(0, 100);
+        Ok(Vec::new())
+    }
+    fn add_utterance(&mut self, _id: u64, _start_ms: f64, _end_ms: f64) {}
+    fn poll(&mut self) -> Vec<Self::Labeled> {
+        Vec::new()
+    }
+    fn finish(&mut self) -> Result<Vec<Self::Labeled>> {
+        Ok(Vec::new())
+    }
+}
+
+/// A session counts samples from where it started, so its spans are shifted by that origin on
+/// the way to the pipeline's clock: zero at first, the flush point after a restart, zero again
+/// after a reset.
+#[test]
+fn gated_spans_are_mapped_to_the_pipeline_clock_by_the_session_origin() {
+    let mut d =
+        PipelineDiarizer::<ProbeSession>::new((), (), SpeakerLabelerConfig::default(), false)
+            .unwrap();
+    let asked = std::cell::RefCell::new(Vec::new());
+    let gate = |a: u64, b: u64| {
+        asked.borrow_mut().push((a, b));
+        true
+    };
+    d.push_audio_gated(&[0.0; 160], &gate);
+    d.finish_and_restart(&mut Vec::new(), 48_000);
+    d.push_audio_gated(&[0.0; 160], &gate);
+    d.reset();
+    d.push_audio_gated(&[0.0; 160], &gate);
+    assert_eq!(asked.into_inner(), [(0, 100), (48_000, 48_100), (0, 100)]);
+}
+
+/// Whether a session steps early is the pipeline's choice, and a session opened after a flush or a
+/// reset is told again.
+#[test]
+fn every_diarizer_session_is_told_whether_to_step_early() {
+    for early in [true, false] {
+        let mut d =
+            PipelineDiarizer::<ProbeSession>::new((), (), SpeakerLabelerConfig::default(), early)
+                .unwrap();
+        let told = |d: &PipelineDiarizer<ProbeSession>| d.session.as_ref().unwrap().early;
+        assert_eq!(told(&d), Some(early));
+        d.finish_and_restart(&mut Vec::new(), 48_000);
+        assert_eq!(told(&d), Some(early), "after a flush");
+        d.reset();
+        assert_eq!(told(&d), Some(early), "after a reset");
+    }
+}
+
+/// The built pipeline hands the builder's choice to its diarizer: on by default, off when asked.
+#[cfg(feature = "mmap")]
+#[test]
+fn the_built_diarizer_steps_early_unless_the_builder_says_not_to() {
+    let build = |early: Option<bool>| {
+        let model = Nemotron3Model::synthetic();
+        let params = model.default_streaming().clone();
+        let mut builder = AudioPipelineBuilder::new()
+            .with_auto_transcribe(false)
+            .with_diarizer_nemotron3(model, params);
+        if let Some(on) = early {
+            builder = builder.with_diarizer_early_step(on);
+        }
+        builder.build().unwrap()
+    };
+    let told = |p: &AudioPipeline| p.diarizer.as_ref().unwrap().debug_early_step();
+    assert!(told(&build(None)), "the default");
+    assert!(told(&build(Some(true))));
+    assert!(!told(&build(Some(false))));
+}
+
+/// A Nemotron-3 session turns the early step on and off through the trait the pipeline speaks.
+#[test]
+fn a_nemotron3_session_takes_the_early_step_from_the_pipeline() {
+    let model = Nemotron3Model::synthetic();
+    let params = model.default_streaming().clone();
+    let mut d =
+        Nemotron3LiveDiarizer::open(&model, params, SpeakerLabelerConfig::default()).unwrap();
+    assert_eq!(d.early_step_rule(), None);
+    LiveDiarizerSession::set_early_step(&mut d, true);
+    assert_eq!(d.early_step_rule(), Some(EarlyStep::default()));
+    LiveDiarizerSession::set_early_step(&mut d, false);
+    assert_eq!(d.early_step_rule(), None);
+}
+
+/// The early step is the default, and the builder can turn it off.
+#[test]
+fn the_diarizer_steps_early_unless_the_builder_says_not_to() {
+    assert!(!AudioPipelineBuilder::new().diarizer_no_early_step);
+    assert!(
+        AudioPipelineBuilder::new()
+            .with_diarizer_early_step(false)
+            .diarizer_no_early_step
+    );
+    assert!(
+        !AudioPipelineBuilder::new()
+            .with_diarizer_early_step(false)
+            .with_diarizer_early_step(true)
+            .diarizer_no_early_step
     );
 }

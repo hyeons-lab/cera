@@ -572,6 +572,21 @@ enum Command {
         model: String,
     },
 
+    /// Convert a native DFlash2 draft checkpoint (safetensors) to a GGUF sidecar.
+    ConvertDflash2 {
+        /// Drafter `model.safetensors` (LiquidAI/LFM3-*-DFlash2).
+        #[arg(short, long)]
+        model: PathBuf,
+
+        /// Checkpoint `config.json`.
+        #[arg(long)]
+        config: PathBuf,
+
+        /// Output GGUF path.
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+
     /// Print the resolved CPU backend tier + detected SIMD features for this
     /// host (no model required). Same line `inspect` shows under "CPU Backend".
     Cpu,
@@ -2055,6 +2070,7 @@ fn load_engine_from_spec(
                     backend,
                     draft_model: draft_buf,
                     gpu_depthformer: false,
+                    hexagon_w8a8: None,
                     bundle_repo: Some(repo),
                 },
             )?
@@ -2084,6 +2100,7 @@ fn load_engine_from_spec(
                     backend,
                     draft_model: draft_buf,
                     gpu_depthformer: false,
+                    hexagon_w8a8: None,
                     bundle_repo: Some(repo),
                 },
             )?;
@@ -2117,6 +2134,7 @@ fn load_engine_from_spec(
                     backend,
                     draft_model: draft_buf,
                     gpu_depthformer: false,
+                    hexagon_w8a8: None,
                     bundle_repo: Some(repo),
                 },
             )?;
@@ -3365,6 +3383,7 @@ fn resolve_asr_model(
                 backend: BackendPreference::Auto,
                 draft_model: None,
                 gpu_depthformer: false,
+                hexagon_w8a8: None,
                 bundle_repo: Some(repo.clone()),
             },
         )?;
@@ -4732,6 +4751,16 @@ fn main() -> Result<()> {
             let engine = cera::d1::D1Engine::open(Path::new(&model), mmproj.as_deref(), backend)?;
             eprintln!("d1 {}: {}", engine.kind(), engine.report());
             println!("{}", engine.decide(&request)?.to_json().dumps());
+        }
+        Command::ConvertDflash2 {
+            model,
+            config,
+            output,
+        } => {
+            let cfg_text = std::fs::read_to_string(&config)?;
+            let cfg = cera::convert::dflash2::Dflash2Config::from_json(&cfg_text)?;
+            let n = cera::convert::dflash2::convert_dflash2_safetensors(&model, &cfg, &output)?;
+            println!("wrote {n} tensors -> {}", output.display());
         }
         Command::Cpu => {
             println!("{}", cera::cpu_features().report());

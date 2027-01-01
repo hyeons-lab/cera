@@ -2100,7 +2100,7 @@ impl Q8Act {
             let dim_pad = dim.next_multiple_of(32);
             if matches!(
                 w.dtype,
-                crate::tensor::DType::Q8_0 | crate::tensor::DType::F16
+                crate::tensor::DType::Q8_0 | crate::tensor::DType::F16 | crate::tensor::DType::Q4_0
             ) && let Some((packed, scales)) = w.smmla_repacked()
                 && crate::backend::cpu::gemm_preq_repacked_q8_0_smmla_rowmajor_dispatch(
                     packed,
@@ -2441,14 +2441,11 @@ fn vit_linear(
 /// drive it with hand-built kernels (no GGUF needed). Produces
 /// `[n_patches × n_embd]` row-major.
 ///
-/// Each patch's output is independent (different output rows of the
-/// per-patch matmul), so under the `parallel` feature the per-patch
-/// pixel-extract + matvec + bias-add are fanned across rayon's
-/// worker pool. For LFM2-VL-450M (256 patches × 768 in × 768 out =
-/// ~150M ops) this brings encode latency from ~30 ms to ~6 ms on an
-/// 8-core M-class CPU. Without the feature, falls through to the
-/// scalar single-thread path so embedded targets that disable
-/// `parallel` still build.
+/// The patches are extracted into one `[n_patches × in_dim]` matrix
+/// (across rayon's pool under the `parallel` feature) and embedded by
+/// one [`crate::model::pii::matmul_nt_f32`] product with the bias,
+/// which blocks the kernel through the cache and, with `parallel`,
+/// splits it across the pool.
 pub(crate) fn patch_embed_compute(
     image: &[f32],
     patch_embed: &PatchEmbedWeights,
@@ -2472,49 +2469,55 @@ pub(crate) fn patch_embed_compute(
     let c_stride = target_h * target_w;
     let n_patches = grid_w * grid_h;
 
-    // Per-patch math: extract the patch_size² × 3 chunk into a
-    // pre-allocated `patch` scratch, run the matmul-as-matvec
-    // against `conv_w` viewed as `[in_dim × out_dim]` row-major,
-    // then add the per-channel bias. The scratch can be reused
-    // across patches — every patch writes the same `in_dim`
-    // entries so no zero-init is needed between calls.
-    //
-    // out_row[oc] = Σ_in patch[in] · conv_w[in × out_dim + oc] + conv_b[oc]
-    //
-    // matmul_f32 *accumulates* (`c[i,j] += …`); pre-filling
-    // out_row with the bias lands the bias-add for free, mirroring
-    // the trick `cpu::conv2d`'s pointwise fast path uses.
-    let conv_w = &patch_embed.conv_w;
-    let conv_b = &patch_embed.conv_b;
-    let compute_patch = |patch: &mut [f32], patch_idx: usize, out_row: &mut [f32]| {
-        extract_patch(image, patch, patch_idx, grid_w, p, h_stride, c_stride);
-        out_row.copy_from_slice(conv_b);
-        crate::backend::cpu::matmul_f32(patch, conv_w, out_row, 1, out_dim, in_dim);
-    };
-
-    let mut out = vec![0f32; n_patches * out_dim];
+    // Every patch is gathered into one `[n_patches x in_dim]` matrix and the embedding runs as
+    // one product against the kernel in output-major order. A matrix-vector product per patch
+    // read the whole kernel once per patch (a 768 px photo: 600 to 800 patches of a 768x768
+    // kernel, 1.4 to 1.8 GB of reads), which took 33 to 48 ms of an LFM2.5-VL caption on a v85
+    // phone's CPU.
+    let mut patches = vec![0f32; n_patches * in_dim];
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::*;
-        // `for_each_init` gives each rayon worker its own
-        // long-lived `patch` buffer, so the parallel path also
-        // amortises the allocation across patches handled by the
-        // same worker (instead of per-patch alloc).
-        out.par_chunks_mut(out_dim).enumerate().for_each_init(
-            || vec![0f32; in_dim],
-            |patch, (patch_idx, out_row)| compute_patch(patch, patch_idx, out_row),
-        );
+        patches
+            .par_chunks_mut(in_dim)
+            .enumerate()
+            .for_each(|(patch_idx, row)| {
+                extract_patch(image, row, patch_idx, grid_w, p, h_stride, c_stride)
+            });
     }
     #[cfg(not(feature = "parallel"))]
-    {
-        // Hoisted out of the loop to avoid `n_patches` small
-        // allocations in the serial path.
-        let mut patch = vec![0f32; in_dim];
-        for (patch_idx, out_row) in out.chunks_mut(out_dim).enumerate() {
-            compute_patch(&mut patch, patch_idx, out_row);
+    for (patch_idx, row) in patches.chunks_mut(in_dim).enumerate() {
+        extract_patch(image, row, patch_idx, grid_w, p, h_stride, c_stride);
+    }
+    let kernel = output_major_kernel(&patch_embed.conv_w, in_dim, out_dim);
+    let mut out = vec![0f32; n_patches * out_dim];
+    crate::model::pii::matmul_nt_f32(
+        n_patches,
+        out_dim,
+        in_dim,
+        &patches,
+        &kernel,
+        Some(&patch_embed.conv_b),
+        &mut out,
+    );
+    out
+}
+
+/// The `[in_dim x out_dim]` patch kernel as `[out_dim x in_dim]`, the layout
+/// [`crate::model::pii::matmul_nt_f32`] reads, transposed in 32x32 tiles.
+fn output_major_kernel(input_major: &[f32], in_dim: usize, out_dim: usize) -> Vec<f32> {
+    const TILE: usize = 32;
+    let mut rows = vec![0f32; input_major.len()];
+    for i0 in (0..in_dim).step_by(TILE) {
+        for o0 in (0..out_dim).step_by(TILE) {
+            for i in i0..(i0 + TILE).min(in_dim) {
+                for o in o0..(o0 + TILE).min(out_dim) {
+                    rows[o * in_dim + i] = input_major[i * out_dim + o];
+                }
+            }
         }
     }
-    out
+    rows
 }
 
 /// Extract one `[3·patch_size²]` patch (channel-major `(c, kh, kw)` layout)
@@ -3665,8 +3668,10 @@ mod tests {
                         }
                     }
                     let got = actual[patch_idx * out_dim + oc];
+                    // the product sums in its own order (SIMD lanes, BLAS), so allow a few
+                    // ulp of the value: these reach about 3,000
                     assert!(
-                        (got - expected).abs() < 1e-5,
+                        (got - expected).abs() <= 1e-6 * expected.abs() + 1e-5,
                         "patch_idx={patch_idx} oc={oc}: got {got}, expected {expected}"
                     );
                 }
@@ -3788,6 +3793,64 @@ mod tests {
                 (got[t * rows + r] - want[t * rows + r]).abs()
                     < 0.05 * want[t * rows + r].abs().max(1.0)
             );
+        }
+    }
+
+    /// A `rows x cols` Q4_0 `MmapWeight` quantized from deterministic random f32, in ggml's layout:
+    /// 16 bytes of nibbles per block, element `j` low and element `j + 16` high, biased by 8.
+    fn q4_weight(rows: usize, cols: usize, seed: u64) -> MmapWeight {
+        let mut bytes = Vec::new();
+        for block in lcg_vec(seed, rows * cols).chunks(32) {
+            let amax = block
+                .iter()
+                .fold(0.0f32, |m, &v| if v.abs() > m.abs() { v } else { m });
+            let d = amax / -8.0;
+            let id = if d == 0.0 { 0.0 } else { 1.0 / d };
+            bytes.extend_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+            let q = |v: f32| ((v * id + 8.5) as i32).clamp(0, 15) as u8;
+            for j in 0..16 {
+                bytes.push(q(block[j]) | (q(block[j + 16]) << 4));
+            }
+        }
+        MmapWeight::from_owned_bytes(bytes, crate::tensor::DType::Q4_0, rows, cols)
+    }
+
+    /// A Q4_0 tower (Omni's projector ships as one) takes the int8 GEMM too, instead of dequantizing
+    /// the weight to f32 on every call, and agrees with that f32 path to within activation-quantization
+    /// error. Runs where the host has i8mm and the weight repacks.
+    #[test]
+    fn int8_linear_takes_q4_0_weights() {
+        if !crate::backend::cpu::int8_gemm_available() {
+            return;
+        }
+        let mut ran = false;
+        for &(rows, cols, n) in &[(72usize, 96usize, 40usize), (64, 64, 37), (96, 128, 16)] {
+            let w = q4_weight(rows, cols, 7);
+            if w.smmla_repacked().is_none() {
+                continue;
+            }
+            ran = true;
+            let x = lcg_vec(11, n * cols);
+            let mut want = vec![0.0f32; n * rows];
+            w.batched_matmul_with_scratch(&x, &mut want, n, None);
+
+            let mut q8 = enabled_q8act();
+            q8.quantize(&x, cols, n);
+            let mut got = vec![0.0f32; n * rows];
+            assert!(
+                q8.matmul(&w, &mut got),
+                "the int8 path declined a Q4_0 weight at {rows}x{cols}x{n}"
+            );
+            let num: f32 = got.iter().zip(&want).map(|(a, b)| (a - b) * (a - b)).sum();
+            let den: f32 = want.iter().map(|b| b * b).sum();
+            let rel = (num / den).sqrt();
+            assert!(
+                rel < 0.01,
+                "int8 vs f32 relative RMS error {rel} for a Q4_0 weight at {rows}x{cols}x{n}"
+            );
+        }
+        if !ran {
+            eprintln!("int8_linear_takes_q4_0_weights: no repack on this host, skipped");
         }
     }
 

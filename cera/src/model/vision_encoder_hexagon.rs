@@ -975,6 +975,7 @@ impl HexagonVisionEncoder {
                     vtcm_budget,
                     false,
                     None,
+                    None,
                 )
                 .map(|kparams| (quant, kparams))
             });

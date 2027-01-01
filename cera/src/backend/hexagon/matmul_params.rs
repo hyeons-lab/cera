@@ -26,7 +26,8 @@
 //! - The kernel preference (`opt_mm_select`) and rotation rule (`opt_mm_fwht`) are session
 //!   fields, [`MmSession::mm_select`] and [`MmSession::mm_fwht`]; cera's sessions default to
 //!   [`CERA_MM_SELECT`] and `1`, overridable once per process via `CERA_HEXAGON_MM_SELECT` and
-//!   `CERA_HEXAGON_MM_FWHT` (see `docs/HEXAGON_NPU.md`).
+//!   `CERA_HEXAGON_MM_FWHT` (see `docs/HEXAGON_NPU.md`), or per model via the HMX builders'
+//!   `w8a8` argument (from `EngineConfig::hexagon_w8a8`).
 
 use super::params::{FastDivValues, init_fastdiv, wire_byte};
 use super::types::{HTP_TENSOR_TILED, HtpDataType, HtpTensor};
@@ -42,9 +43,14 @@ pub const HMX_MM_MIN_NROWS: usize = 8;
 const UPSTREAM_HMX_MIN_NROWS: u64 = 4;
 
 /// The default kernel preference cera's sessions solve with (`opt_mm_select`): 2 = F16 HMX, then
-/// HVX. 3 (upstream's default) tries the W8A8 int8 HMX kernels first; `CERA_HEXAGON_MM_SELECT=3`
-/// opts in for measurement.
+/// HVX. 3 (upstream's default, [`MM_SELECT_W8A8`]) tries the W8A8 int8 HMX kernels first;
+/// `CERA_HEXAGON_MM_SELECT=3` opts in for measurement.
 pub const CERA_MM_SELECT: i32 = 2;
+
+/// The kernel preference that tries the W8A8 int8 HMX kernels first, then F16 HMX, then HVX: what
+/// `CERA_HEXAGON_MM_SELECT=3` asks for the process, and `EngineConfig::hexagon_w8a8 = Some(true)`
+/// for one model.
+pub const MM_SELECT_W8A8: i32 = 3;
 
 // `enum htp_mm_kernel_type`
 pub const MM_KERNEL_UNSUPPORTED: u8 = 0;
@@ -612,11 +618,16 @@ fn mm_options_from_lookup(mut get: impl FnMut(&str) -> Option<String>) -> (i32, 
             }
         }
     };
-    let select = read("CERA_HEXAGON_MM_SELECT", 2..=3, CERA_MM_SELECT);
+    let select = read(
+        "CERA_HEXAGON_MM_SELECT",
+        CERA_MM_SELECT..=MM_SELECT_W8A8,
+        CERA_MM_SELECT,
+    );
     let fwht = read("CERA_HEXAGON_MM_FWHT", 0..=2, 1);
-    if fwht != 1 && select != 3 {
+    if fwht != 1 && select != MM_SELECT_W8A8 {
         super::hexagon_warn!(
-            "CERA_HEXAGON_MM_FWHT={fwht} has no effect unless CERA_HEXAGON_MM_SELECT=3 (W8A8)"
+            "CERA_HEXAGON_MM_FWHT={fwht} applies only to models on W8A8 \
+             (CERA_HEXAGON_MM_SELECT=3, or EngineConfig::hexagon_w8a8 = Some(true))"
         );
     }
     (select, fwht)
@@ -2885,9 +2896,31 @@ fn solve_mmnx_impl(
 // solve them. A builder with HMX off solves a session without HMX units, which is exactly the
 // solver's own HVX fallback.
 
-/// The session a builder solves: `n_hvx` HVX workers, `vtcm_budget` bytes, HMX on or off.
-fn builder_session(n_hvx: u32, vtcm_budget: usize, hmx: bool) -> MmSession {
-    MmSession::new(n_hvx.max(1), vtcm_budget, u32::from(hmx))
+/// The session a builder solves: `n_hvx` HVX workers, `vtcm_budget` bytes, HMX on or off, and the
+/// model's kernel preference `w8a8` (`Some(true)` [`MM_SELECT_W8A8`], `Some(false)`
+/// [`CERA_MM_SELECT`], `None` the process's, see [`MmSession::new`]). The preference only matters
+/// with the HMX on.
+fn builder_session(n_hvx: u32, vtcm_budget: usize, hmx: bool, w8a8: Option<bool>) -> MmSession {
+    with_model_w8a8(
+        MmSession::new(n_hvx.max(1), vtcm_budget, u32::from(hmx)),
+        w8a8,
+    )
+}
+
+/// `sess` with the model's kernel preference over the process's: `Some(true)`
+/// [`MM_SELECT_W8A8`], `Some(false)` [`CERA_MM_SELECT`], `None` leaves it.
+fn with_model_w8a8(mut sess: MmSession, w8a8: Option<bool>) -> MmSession {
+    if let Some(on) = w8a8 {
+        sess.mm_select = if on { MM_SELECT_W8A8 } else { CERA_MM_SELECT };
+    }
+    sess
+}
+
+/// Whether kernel params a builder returned run on the HMX's W8A8 int8 kernels (`Some(true)`), on
+/// its F16 kernels (`Some(false)`), or on the HVX (`None`), for a model that logs what ran.
+pub fn hmx_kernel_takes_w8a8(kparams: &[i32; 32]) -> Option<bool> {
+    let kp = MmKernelParams::from_words(kparams);
+    kp.is_hmx().then(|| is_hmx_w8a8_kernel(kp.kernel_type))
 }
 
 fn words(kp: &MmKernelParams) -> [i32; 32] {
@@ -2910,7 +2943,7 @@ pub fn build_mul_mat_kernel_params(
     if ne10 == 0 || ne11 == 0 || ne12 == 0 || dst_row_size < 4 {
         return None;
     }
-    let sess = builder_session(n_hvx, vtcm_budget, false);
+    let sess = builder_session(n_hvx, vtcm_budget, false, None);
     let n = (dst_row_size / 4) as u64;
     let k_padded = (ne10 as u64).next_multiple_of(32);
     let src0 = MmTensor::tiled_weight(wtype as u32, [k_padded, n.next_multiple_of(32), 1, 1]);
@@ -2943,7 +2976,7 @@ pub fn build_mul_mat_norm_kernel_params(
     {
         return None;
     }
-    let sess = builder_session(n_hvx, vtcm_budget, false);
+    let sess = builder_session(n_hvx, vtcm_budget, false, None);
     let n = (dst_row_size / 4) as u64;
     let k_padded = (ne10 as u64).checked_next_multiple_of(32)?;
     if k_padded > u64::from(u32::MAX) || n.checked_next_multiple_of(32)? > u64::from(u32::MAX) {
@@ -2990,7 +3023,7 @@ pub fn build_mul_mat_add_kernel_params(
     {
         return None;
     }
-    let sess = builder_session(n_hvx, vtcm_budget, false);
+    let sess = builder_session(n_hvx, vtcm_budget, false, None);
     let n = (dst_row_size / 4) as u64;
     let k_padded = (ne10 as u64).checked_next_multiple_of(32)?;
     if k_padded > u64::from(u32::MAX) || n.checked_next_multiple_of(32)? > u64::from(u32::MAX) {
@@ -3024,12 +3057,16 @@ pub fn build_hmx_mm_kernel_params(
         m,
         n_hvx,
         vtcm_budget,
+        None,
     )
 }
 
 /// [`build_hmx_mm_kernel_params`] with the weight's layout stated: `tiled` is the DSP's tiled
 /// layout (every quantized type, and F16 once repacked by [`super::repack_f16`]), otherwise a
-/// plain row-major F16 matrix, which the DSP converts to tiles on every call.
+/// plain row-major F16 matrix, which the DSP converts to tiles on every call. `w8a8` is the model's
+/// kernel preference (`Some(true)` lets a tiled quantized weight take the W8A8 int8 kernels,
+/// `Some(false)` keeps it on F16, `None` follows the process).
+#[allow(clippy::too_many_arguments)]
 pub fn build_hmx_mm_kernel_params_for(
     wtype: HtpDataType,
     tiled: bool,
@@ -3038,8 +3075,27 @@ pub fn build_hmx_mm_kernel_params_for(
     m: usize,
     n_hvx: u32,
     vtcm_budget: usize,
+    w8a8: Option<bool>,
 ) -> Option<[i32; 32]> {
-    let sess = builder_session(n_hvx, vtcm_budget, true);
+    hmx_mm_kernel_params_in(
+        &builder_session(n_hvx, vtcm_budget, true, w8a8),
+        wtype,
+        tiled,
+        k,
+        n,
+        m,
+    )
+}
+
+/// [`build_hmx_mm_kernel_params_for`] solved in a given session.
+fn hmx_mm_kernel_params_in(
+    sess: &MmSession,
+    wtype: HtpDataType,
+    tiled: bool,
+    k: usize,
+    n: usize,
+    m: usize,
+) -> Option<[i32; 32]> {
     let ne = [k as u64, n as u64, 1, 1];
     let src0 = if tiled {
         MmTensor::tiled_weight(wtype as u32, ne)
@@ -3048,7 +3104,7 @@ pub fn build_hmx_mm_kernel_params_for(
     };
     let src1 = MmTensor::f32_rows([k as u64, m as u64, 1, 1], k as u64 * 4);
     let dst = MmTensor::f32_rows([n as u64, m as u64, 1, 1], n as u64 * 4);
-    let kp = solve_mul_mat(&sess, &src0, &src1, &dst)?;
+    let kp = solve_mul_mat(sess, &src0, &src1, &dst)?;
     kp.is_hmx().then(|| words(&kp))
 }
 
@@ -3091,6 +3147,7 @@ pub fn mm_hmx_nb1(wtype: HtpDataType, k: usize) -> usize {
 /// elements, into one F32 result `[n0, rows]` (`glu_op` is the GLU's `HtpOpCode`). HMX only:
 /// `None` without the HMX, under its row floor, or when the layout does not fit. With `norm_eps`
 /// the op applies the RMS norm to the activation itself (its weight after the activation).
+/// `w8a8` as in [`build_hmx_mm_kernel_params_for`].
 #[allow(clippy::too_many_arguments)]
 pub fn build_mul_mat_nx_glu_kernel_params(
     wtype: HtpDataType,
@@ -3102,11 +3159,12 @@ pub fn build_mul_mat_nx_glu_kernel_params(
     n_hvx: u32,
     vtcm_budget: usize,
     norm_eps: Option<f32>,
+    w8a8: Option<bool>,
 ) -> Option<[i32; 32]> {
     if [ne00_padded, ne00, n0, rows].contains(&0) || ne00 != ne00_padded {
         return None;
     }
-    let sess = builder_session(n_hvx, vtcm_budget, true);
+    let sess = builder_session(n_hvx, vtcm_budget, true, w8a8);
     let w = MmTensor::tiled_weight(wtype as u32, [ne00_padded as u64, n0 as u64, 1, 1]);
     let act = MmTensor::f32_rows([ne00 as u64, rows as u64, 1, 1], ne00 as u64 * 4);
     let dst = MmTensor::f32_rows([n0 as u64, rows as u64, 1, 1], n0 as u64 * 4);
@@ -3119,6 +3177,7 @@ pub fn build_mul_mat_nx_glu_kernel_params(
 /// `None` when the solver or the DSP's fused kernels do not take it; the caller then runs the
 /// weights as separate matmuls. With `norm_eps` the activation is the un-normed input and the op
 /// applies the RMS norm itself (HMX only), its weight registered after the activation.
+/// `w8a8` as in [`build_hmx_mm_kernel_params_for`].
 #[allow(clippy::too_many_arguments)]
 pub fn build_mul_mat_nx_kernel_params(
     wtype: HtpDataType,
@@ -3131,11 +3190,12 @@ pub fn build_mul_mat_nx_kernel_params(
     vtcm_budget: usize,
     hmx: bool,
     norm_eps: Option<f32>,
+    w8a8: Option<bool>,
 ) -> Option<[i32; 32]> {
     if [ne00, ne10, n0, n_weights, rows].contains(&0) || ne10 != ne00 {
         return None;
     }
-    let sess = builder_session(n_hvx, vtcm_budget, hmx);
+    let sess = builder_session(n_hvx, vtcm_budget, hmx, w8a8);
     let w = MmTensor::tiled_weight(wtype as u32, [ne00 as u64, n0 as u64, 1, 1]);
     let weights = vec![w; n_weights];
     let act = MmTensor::f32_rows([ne10 as u64, rows as u64, 1, 1], ne10 as u64 * 4);
@@ -3241,7 +3301,7 @@ pub fn build_mul_mat_f32_kernel_params(
     if [ne00, ne01, ne02, ne03, ne11, ne12, ne13].contains(&0) {
         return None;
     }
-    let sess = builder_session(n_hvx, vtcm_budget, false);
+    let sess = builder_session(n_hvx, vtcm_budget, false, None);
     let u = |v: usize| v as u64;
     let src0 = MmTensor::new(
         F32,
@@ -3282,7 +3342,7 @@ pub fn build_mul_mat_id_kernel_params(
     if [src0, src1, ids, dst].iter().any(|t| t.ne.contains(&0)) {
         return None;
     }
-    let sess = builder_session(n_hvx, vtcm_budget, false);
+    let sess = builder_session(n_hvx, vtcm_budget, false, None);
     solve_mul_mat_id(&sess, src0, src1, ids, dst, false)
         .as_ref()
         .map(words)
@@ -3668,12 +3728,31 @@ mod tests {
             6,
             8 << 20,
             None,
+            None,
         )
         .expect("an FFN prefill chunk fuses");
         let kp = MmKernelParams::from_words(&k);
         assert_eq!(
             (kp.kernel_type, kp.n_hmx, kp.n_weights, kp.glu_op),
             (MM_KERNEL_HMX_F16_2D, 1, 2, glu)
+        );
+        // a model that asks for W8A8 gets the int8 kernel for the same chunk
+        let k = build_mul_mat_nx_glu_kernel_params(
+            HtpDataType::Q4_0,
+            2048,
+            2048,
+            8192,
+            256,
+            glu,
+            6,
+            8 << 20,
+            None,
+            Some(true),
+        )
+        .expect("an FFN prefill chunk fuses with W8A8");
+        assert_eq!(
+            MmKernelParams::from_words(&k).kernel_type,
+            MM_KERNEL_HMX_W8A8_2D
         );
         // under the HMX floor there is no fused GLU kernel
         assert!(
@@ -3686,6 +3765,7 @@ mod tests {
                 glu,
                 6,
                 8 << 20,
+                None,
                 None
             )
             .is_none()
@@ -3969,7 +4049,9 @@ mod tests {
             for vt in [256usize << 10, 310_000, 345_000, 1 << 20, 8 << 20] {
                 let max = mm_hvx_fused_nx_max_rows(wtype, k, n0, 6, vt);
                 let at = |rows| {
-                    build_mul_mat_nx_kernel_params(wtype, k, k, n0, 3, rows, 6, vt, false, None)
+                    build_mul_mat_nx_kernel_params(
+                        wtype, k, k, n0, 3, rows, 6, vt, false, None, None,
+                    )
                 };
                 if max > 0 {
                     assert!(
@@ -3982,6 +4064,101 @@ mod tests {
                     "{wtype:?} k={k} n0={n0} vt={vt} max={max}"
                 );
             }
+        }
+    }
+
+    /// A model's `w8a8` decides the kernel of a tiled quantized prefill matmul: `Some(true)` takes
+    /// the W8A8 int8 kernel, `Some(false)` the F16 one, and an F16 weight never takes W8A8.
+    #[test]
+    fn the_model_choice_picks_the_hmx_kernel() {
+        let kernel = |wtype, w8a8| {
+            build_hmx_mm_kernel_params_for(wtype, true, 2048, 8192, 256, 6, 8 << 20, w8a8)
+                .map(|w| MmKernelParams::from_words(&w).kernel_type)
+        };
+        assert_eq!(
+            kernel(HtpDataType::Q4_0, Some(true)),
+            Some(MM_KERNEL_HMX_W8A8_2D)
+        );
+        assert_eq!(
+            kernel(HtpDataType::Q8_0, Some(true)),
+            Some(MM_KERNEL_HMX_W8A8_2D)
+        );
+        assert_eq!(
+            kernel(HtpDataType::Q4_0, Some(false)),
+            Some(MM_KERNEL_HMX_F16_2D)
+        );
+        assert_eq!(kernel(HtpDataType::Q4_0, None), Some(MM_KERNEL_HMX_F16_2D));
+        assert_eq!(
+            kernel(HtpDataType::F16, Some(true)),
+            Some(MM_KERNEL_HMX_F16_2D)
+        );
+    }
+
+    /// The model's choice wins over a process on W8A8 (`CERA_HEXAGON_MM_SELECT=3`, a session at
+    /// [`MM_SELECT_W8A8`]): `Some(false)` keeps the matmul on F16, `None` leaves the process's W8A8.
+    /// Built from a session directly, since tests pin the process default to [`CERA_MM_SELECT`].
+    #[test]
+    fn the_model_choice_wins_over_a_process_on_w8a8() {
+        let process_w8a8 = || {
+            let mut sess = MmSession::new(6, 8 << 20, 1);
+            sess.mm_select = MM_SELECT_W8A8;
+            sess
+        };
+        let kernel = |w8a8| {
+            let sess = with_model_w8a8(process_w8a8(), w8a8);
+            hmx_mm_kernel_params_in(&sess, HtpDataType::Q4_0, true, 2048, 8192, 256)
+                .map(|w| MmKernelParams::from_words(&w).kernel_type)
+        };
+        assert_eq!(kernel(Some(false)), Some(MM_KERNEL_HMX_F16_2D));
+        assert_eq!(kernel(None), Some(MM_KERNEL_HMX_W8A8_2D));
+        assert_eq!(kernel(Some(true)), Some(MM_KERNEL_HMX_W8A8_2D));
+    }
+
+    /// The fused NX matmul (Q, K and V of an attention block) takes the W8A8 kernel when the model
+    /// asks for it, and [`hmx_kernel_takes_w8a8`] reads what each set of params runs.
+    #[test]
+    fn the_fused_nx_matmul_takes_w8a8_when_asked() {
+        let nx = |w8a8| {
+            build_mul_mat_nx_kernel_params(
+                HtpDataType::Q4_0,
+                2048,
+                2048,
+                2048,
+                3,
+                256,
+                6,
+                8 << 20,
+                true,
+                None,
+                w8a8,
+            )
+            .expect("a QKV prefill chunk fuses")
+        };
+        assert_eq!(
+            MmKernelParams::from_words(&nx(Some(true))).kernel_type,
+            MM_KERNEL_HMX_W8A8_2D
+        );
+        assert_eq!(hmx_kernel_takes_w8a8(&nx(Some(true))), Some(true));
+        assert_eq!(hmx_kernel_takes_w8a8(&nx(Some(false))), Some(false));
+        let hvx = build_mul_mat_nx_kernel_params(
+            HtpDataType::Q4_0,
+            2048,
+            2048,
+            2048,
+            3,
+            4,
+            6,
+            8 << 20,
+            true,
+            None,
+            Some(true),
+        );
+        if let Some(w) = hvx {
+            assert_eq!(
+                hmx_kernel_takes_w8a8(&w),
+                None,
+                "under the HMX row floor it is HVX"
+            );
         }
     }
 
@@ -4002,6 +4179,7 @@ mod tests {
                 6,
                 vt,
                 false,
+                None,
                 None
             )
             .is_none()
@@ -4143,7 +4321,7 @@ mod tests {
                 None
             );
         }
-        let sess = builder_session(6, vt, false);
+        let sess = builder_session(6, vt, false, None);
         let src0 = MmTensor::tiled_weight(Q4_0, [128, 32, 1, 1]);
         let src1 = MmTensor::f32_rows([128, 1, 1, 1], 512);
         let dst = MmTensor::f32_rows([32, 1, 1, 1], 128);
@@ -4154,7 +4332,7 @@ mod tests {
         assert!(solve_mul_mat_add(&sess, &src0, &src1, &bias, &dst).is_none());
         #[cfg(target_pointer_width = "64")]
         {
-            let big_sess = builder_session(1, 6usize << 30, false);
+            let big_sess = builder_session(1, 6usize << 30, false, None);
             // Passes solve_mul_mat_add's bias.nb[1] guard (0xFFFF_FF80 <= u32::MAX) and forces
             // solve_hvx_mm's u32::try_from on total_bytes (both tiled Q4_0 and flat F16 paths).
             bias.nb[1] = u64::from(u32::MAX - 127);

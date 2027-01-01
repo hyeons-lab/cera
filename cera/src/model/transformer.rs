@@ -523,10 +523,19 @@ pub fn resolve_weight(gguf: &GgufFile, name: &str) -> Result<WeightRef> {
 
     let size = info.size_bytes;
     let dtype = info.dtype;
+    let effective_shape = {
+        let mut end = info.shape.len();
+        while end > 1 && info.shape[end - 1] == 1 {
+            end -= 1;
+        }
+        &info.shape[..end]
+    };
     ensure!(
-        (1..=2).contains(&info.shape.len()),
-        "tensor {name} has rank {} (resolve_weight supports only 1D or 2D tensors)",
-        info.shape.len()
+        (1..=2).contains(&effective_shape.len()),
+        "tensor {name} has rank {} (effective rank {}, shape {:?}; resolve_weight supports only 1D or 2D tensors)",
+        info.shape.len(),
+        effective_shape.len(),
+        info.shape
     );
     ensure!(
         supports_row_dequant(dtype),
@@ -535,9 +544,9 @@ pub fn resolve_weight(gguf: &GgufFile, name: &str) -> Result<WeightRef> {
         info.ggml_type_id,
         crate::gguf::ggml_type_name(info.ggml_type_id)
     );
-    let k = info.shape[0];
-    let m = if info.shape.len() > 1 {
-        info.shape[1]
+    let k = effective_shape[0];
+    let m = if effective_shape.len() > 1 {
+        effective_shape[1]
     } else {
         1
     };
@@ -1634,6 +1643,77 @@ pub(crate) fn gemm_preq_rowmajor(
     } else {
         false
     }
+}
+
+/// Whether [`gemm_f32_act_rowmajor`] can run a weight of `dtype`: every format
+/// [`dequantize_row_slice`] has an arm for.
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
+pub(crate) fn gemm_f32_act_supports(dtype: DType) -> bool {
+    matches!(
+        dtype,
+        DType::Q4_0
+            | DType::Q4_1
+            | DType::Q8_0
+            | DType::Q4KM
+            | DType::Q5KM
+            | DType::Q6K
+            | DType::F32
+            | DType::F16
+            | DType::BF16
+    )
+}
+
+/// Float-activation GEMM for the no-`blas` build, the twin of
+/// [`try_blas_prefill_gemm_rowmajor`]: `out[n, m] = x[n, k] . weight[m, k]^T` with the
+/// activations left in f32 instead of being quantized to int8 blocks.
+///
+/// Each weight row is dequantized once into a cache-resident buffer and dotted against
+/// all `n` rows of `x` (four at a time, so the weight row is loaded once per four rows),
+/// so no `m * k` float copy of the weight is ever materialized. Returns `false`, having
+/// computed nothing, for a dtype [`gemm_f32_act_supports`] rejects.
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_f32_act_rowmajor(
+    gguf: &GgufFile,
+    wref: &WeightRef,
+    x: &[f32],
+    out: &mut [f32],
+    n: usize,
+    m: usize,
+    k: usize,
+) -> bool {
+    debug_assert_eq!(wref.m, m, "gemm_f32_act_rowmajor: weight m mismatch");
+    debug_assert_eq!(wref.k, k, "gemm_f32_act_rowmajor: weight k mismatch");
+    if !gemm_f32_act_supports(wref.dtype) {
+        return false;
+    }
+    let block = wref.dtype.block_size();
+    if !k.is_multiple_of(block) {
+        return false;
+    }
+    assert!(x.len() >= n * k, "gemm_f32_act_rowmajor: x is too short");
+    let x = &x[..n * k];
+    let data = weight_data(gguf, wref);
+    let row_bytes = k / block * wref.dtype.block_bytes();
+    let dtype = wref.dtype;
+    // Column-major `[m, n]`: parallel over weight rows, each owning its `n` outputs.
+    let mut col_out = vec![0.0f32; m * n];
+    cpu::par_rows_n(&mut col_out, n, 8, |(r, dst)| {
+        let mut w = vec![0.0f32; k];
+        dequantize_row_slice(dtype, &data[r * row_bytes..(r + 1) * row_bytes], &mut w);
+        let mut t = 0;
+        while t + 4 <= n {
+            let xs = |i: usize| &x[(t + i) * k..(t + i + 1) * k];
+            let d = cpu::dot4_f32(&w, xs(0), xs(1), xs(2), xs(3));
+            dst[t..t + 4].copy_from_slice(&d);
+            t += 4;
+        }
+        for (i, d) in dst.iter_mut().enumerate().skip(t) {
+            *d = cpu::dot_f32(&w, &x[i * k..(i + 1) * k]);
+        }
+    });
+    gemm_out_to_rows(&col_out, m, n, m, out);
+    true
 }
 
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
@@ -3950,6 +4030,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn resolve_weight_strips_trailing_singleton_dims() {
+        let g2d = gguf_with_one_quantized_tensor(vec![512, 4, 1, 1], 8 * 144);
+        let w2d = resolve_weight(&g2d, "x.weight").unwrap();
+        assert_eq!((w2d.k, w2d.m), (512, 4));
+
+        let g1d = gguf_with_one_quantized_tensor(vec![512, 1, 1, 1], 2 * 144);
+        let w1d = resolve_weight(&g1d, "x.weight").unwrap();
+        assert_eq!((w1d.k, w1d.m), (512, 1));
+
+        let g_bad = gguf_with_one_quantized_tensor(vec![512, 4, 1, 2], 16 * 144);
+        let err = format!("{:#}", resolve_weight(&g_bad, "x.weight").unwrap_err());
+        assert!(err.contains("x.weight") && err.contains("rank 4"), "{err}");
+    }
+
     use super::*;
 
     /// `gemm_out_to_rows` must invert the GEMM's column-major layout, so output
@@ -5165,6 +5260,43 @@ mod repack_flag_tests {
                 k,
             ));
             assert_eq!(over_out, exact_out);
+        }
+    }
+
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(has_blas)))]
+    #[test]
+    fn gemm_f32_act_rowmajor_matches_naive_reference() {
+        // n = 5 exercises the 4-wide main loop plus its scalar tail.
+        let (m, k, n) = (8usize, 64usize, 5usize);
+        let (gguf, start, size) = synth_q4_0_gguf(m, k);
+        let wref = WeightRef::new(start, size, DType::Q4_0, m, k);
+        let x: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 7 % 17) as f32 - 8.0) * 0.05)
+            .collect();
+        let mut out = vec![0.0f32; n * m];
+        assert!(gemm_f32_act_rowmajor(&gguf, &wref, &x, &mut out, n, m, k));
+
+        let data = weight_data(&gguf, &wref);
+        let row_bytes = k / DType::Q4_0.block_size() * DType::Q4_0.block_bytes();
+        let mut w = vec![0.0f32; k];
+        for r in 0..m {
+            dequantize_row_slice(
+                DType::Q4_0,
+                &data[r * row_bytes..(r + 1) * row_bytes],
+                &mut w,
+            );
+            for t in 0..n {
+                let want: f64 = w
+                    .iter()
+                    .zip(&x[t * k..(t + 1) * k])
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum();
+                let got = f64::from(out[t * m + r]);
+                assert!(
+                    (got - want).abs() <= 1e-4 * want.abs().max(1.0),
+                    "row {r} token {t}: {got} vs {want}"
+                );
+            }
         }
     }
 
