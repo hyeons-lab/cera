@@ -2020,6 +2020,11 @@ fn lfm3_decode_norms_into_one_qkv_and_gate_op() {
     assert_eq!(count(&decode, "UnarySigmoid"), 2, "the gate still applies");
 }
 
+/// Serializes the two tests that observe `CERA_HEXAGON_TQ`: one asserts the
+/// gated-off refusal, the other opts in and asserts op emission. The
+/// variable is process-global, so they must not run concurrently.
+static TQ_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// TurboQuant resolution is backend-agnostic: a causal lfm3 config now
 /// resolves the request as TurboQuant (the CPU backend serves it). The
 /// Hexagon model still refuses a compressed reset while the compressed DSP
@@ -2028,6 +2033,7 @@ fn lfm3_decode_norms_into_one_qkv_and_gate_op() {
 /// `Session::new` downgrades with a warning first.
 #[test]
 fn hexagon_refuses_turboquant_requests_while_gated_off() {
+    let _lock = TQ_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tq = KvCompression::turboquant(1);
     let lfm3 = HexagonLfmModel::from_gguf_on(backend(), lfm3_gguf(), 64).unwrap();
     assert!(matches!(
@@ -2050,6 +2056,55 @@ fn hexagon_refuses_turboquant_requests_while_gated_off() {
     assert!(
         err_f16.to_string().contains("f16 KV cache") || err_f16.to_string().contains("Unsupported"),
         "{err_f16}"
+    );
+}
+
+/// With the opt-in set, a configured model serves the compressed path: one
+/// decode step emits the TurboQuant encode and attention ops per attention
+/// layer and none of the uncompressed KV/attention ops. This pins the host
+/// contract on the fake driver; the DSP numerics need a device.
+#[test]
+fn hexagon_turboquant_emits_compressed_ops_when_opted_in() {
+    let _lock = TQ_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: serialized by TQ_ENV_LOCK; restored before any assertion.
+    unsafe { std::env::set_var("CERA_HEXAGON_TQ", "1") };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let tq = KvCompression::turboquant(1);
+        let model = HexagonLfmModel::from_gguf_on(backend(), lfm2_gguf(false), 64).unwrap();
+        assert!(model.turboquant_supported());
+        let n_attn = model
+            .config
+            .block_types
+            .iter()
+            .filter(|b| **b == BlockType::Attention)
+            .count();
+        model.configure_kv_compression(&tq).unwrap();
+        let mut state = InferenceState::from_config_capped(&model.config, &tq, 64).unwrap();
+        model.try_reset_kv(&mut state, &tq, 64).unwrap();
+        let _ = op_capture::take();
+        model
+            .try_forward_input(DecodeInput::Token(3), DecodeOutput::Logits, 0, &mut state)
+            .unwrap();
+        (op_capture::take(), n_attn)
+    }));
+    // SAFETY: same lock; the gate must be off again for every other test.
+    unsafe { std::env::remove_var("CERA_HEXAGON_TQ") };
+    let (batches, n_attn) = outcome.expect("opted-in TurboQuant forward");
+    let text = batches.join("");
+    assert_eq!(
+        text.matches("TqEncodeKv").count(),
+        n_attn,
+        "one encode per attention layer:\n{text}"
+    );
+    assert_eq!(
+        text.matches("TqFlashAttn").count(),
+        n_attn,
+        "one compressed attention per attention layer:\n{text}"
+    );
+    assert_eq!(
+        text.matches("FlashAttnExt").count(),
+        0,
+        "no uncompressed attention under TurboQuant:\n{text}"
     );
 }
 
