@@ -12954,7 +12954,12 @@ pub unsafe fn attn_scores_turboquant_neon(
                 // residual_norm is stored in unit-normalized key space, so
                 // the correction must be rescaled by the original key norm
                 // to match polar_dot (which was multiplied by norm above).
-                let correction = norm * residual_norm * qjl_scale * signed_sum;
+                // Guard residual_norm == 0.0 so a pre-existing +inf norm cannot produce inf * 0.0 = NaN.
+                let correction = if residual_norm == 0.0 {
+                    0.0
+                } else {
+                    norm * residual_norm * qjl_scale * signed_sum
+                };
 
                 scores_flat[g * seq_len + t] = (polar_dot + correction) * scale;
             }
@@ -13011,7 +13016,12 @@ pub unsafe fn attn_values_turboquant_neon(
 
             // Accumulate weighted centroid vectors across all timesteps.
             for t in 0..seq_len {
-                let w = *head_scores.add(t) * *norms_f32.get_unchecked(t);
+                let s = *head_scores.add(t);
+                let n = *norms_f32.get_unchecked(t);
+                if s == 0.0 || n == 0.0 {
+                    continue;
+                }
+                let w = s * n;
                 let w_vec = vdupq_n_f32(w);
                 let base = t * polar_bytes;
                 for i in 0..polar_bytes {

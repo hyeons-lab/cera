@@ -1068,6 +1068,15 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Enable or disable the Hexagon NPU backend's TurboQuant compressed KV
+    /// cache for this model, overriding `CERA_HEXAGON_TQ`. Called once by the
+    /// engine after load, before any session configures KV compression.
+    /// Returns `true` only on `HexagonLfmModel` when KV compression has not
+    /// been latched yet.
+    fn set_hexagon_turboquant(&self, _on: bool) -> bool {
+        false
+    }
+
     /// Static capability probe: does this backend implement
     /// [`Self::hidden_states_with_prefix`]? Default `false`.
     fn supports_media_prefix(&self) -> bool {
@@ -1237,14 +1246,31 @@ pub trait Model: Send + Sync {
     }
 
     /// Whether this model/backend supports TurboQuant KV cache compression.
-    /// Used by the CLI to decide whether to request compression or fall back to
-    /// the backend's uncompressed KV (f32 on CPU and wgpu, f16 on native
-    /// Metal). On CPU, TurboQuant is fully driven by `KvCompression` on the
-    /// `InferenceState`; the GPU backends additionally need
-    /// [`Self::configure_kv_compression`] to build their GPU-resident
-    /// compressed cache. Implemented by the CPU `LfmModel` and both GPU
-    /// backends.
+    /// Used by the CLI and session setup to decide whether to request
+    /// compression or fall back to the backend's uncompressed KV (f32 on CPU,
+    /// packed-f16 on wgpu, f16 on native Metal). Implemented by CPU `LfmModel`
+    /// and `LlamaModel`, Metal (`MetalLfmModel`), wgpu (`GpuLfmModel`), and
+    /// opt-in Hexagon (`HexagonLfmModel`, gated by
+    /// `EngineConfig::hexagon_turboquant = Some(true)` or `CERA_HEXAGON_TQ=1`). Causal
+    /// `lfm3` is supported because sliding-window layers mask on the
+    /// compressed read; bidirectional models remain excluded.
     fn turboquant_supported(&self) -> bool {
+        false
+    }
+
+    /// Whether this model/backend honors per-layer mixed-precision TurboQuant
+    /// tier tables (`KvCompression::TurboQuant { tiers: Some(_), .. }`).
+    /// Supported on CPU (`LfmModel`, `LlamaModel`), Metal (`MetalLfmModel`),
+    /// wgpu (`GpuLfmModel`), and opt-in Hexagon (`HexagonLfmModel`).
+    fn turboquant_mixed_supported(&self) -> bool {
+        false
+    }
+
+    /// Whether this model/backend honors single-sided TurboQuant compression
+    /// (`keys != values`). Only the CPU models (`LfmModel`, `LlamaModel`)
+    /// support single-sided compression; GPU and Hexagon backends require both
+    /// sides compressed and return `false`.
+    fn turboquant_single_sided_supported(&self) -> bool {
         false
     }
 
@@ -1253,28 +1279,27 @@ pub trait Model: Send + Sync {
     /// caches. Called by `Session::new` / `Session::reset` before any forward pass.
     ///
     /// The CPU backends allocate their KV from `InferenceState` instead, so they
-    /// have nothing to build — but `LfmModel` still implements this to namespace
-    /// its prefix cache by mode (see `KvCompression::cache_tag`), so it is not a
-    /// no-op there either.
+    /// have nothing to build, but `LfmModel` still implements this to namespace
+    /// its prefix cache by mode (see `KvCompression::cache_tag`).
     ///
     /// Allocation has to be deferred this way because a GPU model is loaded
-    /// before the session that configures it exists: allocating the f32 caches
-    /// eagerly and freeing them on the first TurboQuant session would create
-    /// exactly the transient memory peak compression is meant to avoid.
+    /// before the session that configures it exists: allocating uncompressed
+    /// caches eagerly and freeing them on the first TurboQuant session would
+    /// create the transient memory peak compression is meant to avoid.
     ///
     /// **First call wins.** A second call with a *different* mode returns
     /// [`crate::CeraError::KvCompressionConflict`] rather than silently leaving the
-    /// allocated buffers disagreeing with the kernels — two sessions wanting
+    /// allocated buffers disagreeing with the kernels; two sessions wanting
     /// different modes need two model instances. Re-configuring the same mode
     /// (as `Session::reset` does) is a no-op.
     ///
-    /// A request the backend can't serve (a single-sided TurboQuant debug mode,
-    /// or an incompatible `head_dim`, or an architecture it cannot mask on the
-    /// compressed read such as `lfm3`) is NOT an error: the backend stays on its
-    /// uncompressed KV (f32 on wgpu, f16 on native Metal), matching the CPU's
-    /// fallback for a non-power-of-two `head_dim`. `Session::new` logs the
-    /// requests `resolved_for` downgrades (a head width that is not a power of two, `lfm3`;
-    /// see `KvCompression::is_downgraded_for`); the GPU backends also log their own limits.
+    /// Returns `Err` for invalid tier specifications (`KvCompression::validate`),
+    /// mode conflicts (`KvCompressionConflict`), or backend-specific refusals
+    /// (such as Hexagon `try_reset_kv` when gated off or unsupported, or Metal
+    /// profiling mode). Otherwise, requests that `resolved_for` downgrades (for
+    /// example non-causal attention or an incompatible `head_dim`) fall back to
+    /// the backend's uncompressed KV (f32 on CPU, packed-f16 on wgpu, f16 on
+    /// native Metal).
     fn configure_kv_compression(
         &self,
         _compression: &crate::kv_cache::KvCompression,
@@ -1285,9 +1310,10 @@ pub trait Model: Send + Sync {
     /// Whether this model honors an f16 KV cache (`KvCompression::F16`) in its
     /// forward pass. Like `turboquant_supported`, this is driven by
     /// `KvCompression` on the `InferenceState`; the model just needs to read/
-    /// write the `*_f16` slots. Currently the CPU dense transformer
-    /// (`LlamaModel`) and `LfmModel` do; otherwise the CLI falls back to the
-    /// backend's uncompressed KV (f32 on CPU and wgpu, f16 on native Metal).
+    /// write the `*_f16` slots. Implemented by CPU `LfmModel`, `LlamaModel`,
+    /// `HybridModel`, `Qwen35Model`, and `Gemma4Model` (and GPU backends use
+    /// packed-f16/f16 natively when uncompressed); otherwise the CLI falls back
+    /// to f32 KV.
     fn f16_kv_supported(&self) -> bool {
         false
     }

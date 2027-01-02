@@ -8,6 +8,8 @@
 
 use std::f32::consts::PI;
 
+use serde::{Deserialize, Serialize};
+
 use crate::CeraError;
 use crate::kv_cache::{checked_elems, try_alloc, zeroed};
 
@@ -178,42 +180,241 @@ pub fn rht_inverse(x: &mut [f32], signs: &[f32]) {
 
 // ── Lloyd-Max Quantizer for Beta distribution ──────────────────────────────
 
-/// Configuration for TurboQuant quantization.
+/// Upper bound on accepted layer count in an allocated, validated, or cached
+/// mixed-precision TurboQuant tier table.
+pub const MAX_TIER_TABLE_LAYERS: usize = 4096;
+
+/// Returns true when `polar_bits` is one of the packed PolarQuant widths.
+#[inline]
+pub(crate) fn valid_polar_bits(polar_bits: u8) -> bool {
+    matches!(polar_bits, 1 | 2 | 4)
+}
+
+/// Checked packed PolarQuant byte count per vector (`head_dim * polar_bits / 8`).
+/// Returns `None` when `polar_bits` is unsupported, `head_dim` is 0, the product
+/// overflows, or `head_dim * polar_bits` is not a whole number of bytes.
+#[inline]
+pub(crate) fn checked_polar_bytes(head_dim: usize, polar_bits: u8) -> Option<usize> {
+    if !valid_polar_bits(polar_bits) || head_dim == 0 {
+        return None;
+    }
+    let total_bits = head_dim.checked_mul(polar_bits as usize)?;
+    if !total_bits.is_multiple_of(8) {
+        return None;
+    }
+    Some(total_bits / 8)
+}
+
+#[inline]
+pub(crate) fn checked_polar_words(head_dim: usize, polar_bits: u8) -> Option<usize> {
+    if !valid_polar_bits(polar_bits) || head_dim == 0 {
+        return None;
+    }
+    let total_bits = head_dim.checked_mul(polar_bits as usize)?;
+    if !total_bits.is_multiple_of(32) {
+        return None;
+    }
+    Some(total_bits / 32)
+}
+
+/// One side's TurboQuant precision tier: PolarQuant bit-width plus whether
+/// the 1-bit QJL residual stage is applied.
+///
+/// QJL is valid for keys only; value tiers must set `qjl: false` (enforced by
+/// [`TqLayerTiers::validate`] and `TqLayerTiers` deserialization).
+///
+/// Mixed-precision KV allocation assigns one tier per (layer, side). The
+/// legacy uniform mode is keys `{ polar_bits: 2, qjl: true }` (3 bits/elem)
+/// and values `{ polar_bits: 2, qjl: false }` (2 bits/elem).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "TqTierRaw")]
+pub struct TqTier {
+    pub polar_bits: u8,
+    pub qjl: bool,
+}
+
+#[derive(Deserialize)]
+struct TqTierRaw {
+    polar_bits: u8,
+    qjl: bool,
+}
+
+impl TryFrom<TqTierRaw> for TqTier {
+    type Error = String;
+
+    fn try_from(raw: TqTierRaw) -> Result<Self, Self::Error> {
+        if !valid_polar_bits(raw.polar_bits) {
+            return Err(format!(
+                "polar_bits must be 1, 2, or 4, got {}",
+                raw.polar_bits
+            ));
+        }
+        Ok(Self {
+            polar_bits: raw.polar_bits,
+            qjl: raw.qjl,
+        })
+    }
+}
+
+impl TqTier {
+    /// The production key tier: 2-bit PolarQuant + QJL (3 bits/elem).
+    pub const KEYS_DEFAULT: Self = Self {
+        polar_bits: 2,
+        qjl: true,
+    };
+    /// The production value tier: 2-bit PolarQuant only (2 bits/elem).
+    pub const VALUES_DEFAULT: Self = Self {
+        polar_bits: 2,
+        qjl: false,
+    };
+
+    /// Validate that `polar_bits` is 1, 2, or 4.
+    pub fn validate(&self) -> Result<(), CeraError> {
+        if !valid_polar_bits(self.polar_bits) {
+            return Err(CeraError::Backend(format!(
+                "polar_bits must be 1, 2, or 4, got {}",
+                self.polar_bits
+            )));
+        }
+        Ok(())
+    }
+
+    /// Stored bits per element for this tier on the given side.
+    pub fn bits_per_elem(&self, is_key: bool) -> f32 {
+        self.polar_bits as f32 + if is_key && self.qjl { 1.0 } else { 0.0 }
+    }
+}
+
+/// Per-layer mixed-precision assignment: one tier per side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "TqLayerTiersRaw")]
+pub struct TqLayerTiers {
+    pub keys: TqTier,
+    pub values: TqTier,
+}
+
+#[derive(Deserialize)]
+struct TqLayerTiersRaw {
+    keys: TqTier,
+    values: TqTier,
+}
+
+impl TryFrom<TqLayerTiersRaw> for TqLayerTiers {
+    type Error = String;
+
+    fn try_from(raw: TqLayerTiersRaw) -> Result<Self, Self::Error> {
+        let tiers = Self {
+            keys: raw.keys,
+            values: raw.values,
+        };
+        tiers.validate().map_err(|e| e.to_string())?;
+        Ok(tiers)
+    }
+}
+
+impl Default for TqLayerTiers {
+    fn default() -> Self {
+        Self {
+            keys: TqTier::KEYS_DEFAULT,
+            values: TqTier::VALUES_DEFAULT,
+        }
+    }
+}
+
+impl TqLayerTiers {
+    /// Validate both sides' bit-widths and enforce the key-only QJL contract.
+    pub fn validate(&self) -> Result<(), CeraError> {
+        self.keys.validate()?;
+        self.values.validate()?;
+        if self.values.qjl {
+            return Err(CeraError::Backend(
+                "value tier must not enable QJL residual (qjl must be false)".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Resolved per-layer quantizer configs (one per side), built from
+/// [`TqLayerTiers`] at state-construction time.
+pub struct TqLayerConfig {
+    pub keys: TurboQuantConfig,
+    pub values: TurboQuantConfig,
+}
+
+impl TqLayerConfig {
+    pub fn try_for_tiers(head_dim: usize, tiers: TqLayerTiers) -> Result<Self, CeraError> {
+        tiers.validate()?;
+        let keys = TurboQuantConfig::try_for_tier(head_dim, tiers.keys)?;
+        let values = TurboQuantConfig::try_for_tier(head_dim, tiers.values)?;
+        Ok(Self { keys, values })
+    }
+
+    pub fn for_tiers(head_dim: usize, tiers: TqLayerTiers) -> Self {
+        Self::try_for_tiers(head_dim, tiers).expect("valid TurboQuant layer tiers")
+    }
+}
+
+/// Configuration for TurboQuant quantization at one PolarQuant bit-width.
+///
+/// API migration note (mixed-precision update):
+/// - `TurboQuantConfig::centroids` changed from `[f32; 4]` to `Vec<f32>` (use `centroids4()` for 2-bit).
+/// - `TurboQuantConfig::boundaries` changed from `[f32; 3]` to `Vec<f32>`.
+/// - `TurboQuantConfig` gained `qjl: bool`.
+/// - `EncodeScratch` gained `indices: Vec<u8>`.
+/// - `TqLayout` gained `key_polar_words` and `value_polar_words`.
+/// - `quantize_scalar` now takes `&[f32]` decision boundaries instead of `&[f32; 3]`.
+/// - `attn_scores_turboquant_gqa` gained a `first_pos: usize` sliding-window parameter (pass `0` for full range).
+/// - `CompressedKeyCache`, `CompressedValueCache`, and `TurboQuantConfig` gained `polar_bits: u8` (`2` for legacy).
 pub struct TurboQuantConfig {
-    /// 4 Lloyd-Max centroids for 2-bit PolarQuant, sorted ascending.
-    /// These are for the unit-norm distribution (coordinates of a rotated unit vector).
-    pub centroids: [f32; 4],
-    /// Decision boundaries between centroids (3 values).
-    pub boundaries: [f32; 3],
+    /// Lloyd-Max centroids for the unit-norm distribution (coordinates of a
+    /// rotated unit vector), sorted ascending. Length is `2^polar_bits`.
+    pub centroids: Vec<f32>,
+    /// Decision boundaries between centroids (`centroids.len() - 1` values).
+    pub boundaries: Vec<f32>,
     pub head_dim: usize,
+    /// PolarQuant bits per element (1, 2, or 4 in the packed layouts).
+    pub polar_bits: u8,
+    /// Whether the QJL residual stage applies (key side only).
+    pub qjl: bool,
 }
 
 impl TurboQuantConfig {
-    /// Compute optimal 2-bit Lloyd-Max centroids for head_dim.
+    /// The legacy production config: 2-bit PolarQuant with QJL available.
+    pub fn for_head_dim(head_dim: usize) -> Self {
+        Self::for_head_dim_bits(head_dim, 2)
+    }
+
+    /// Fallible variant of [`Self::for_head_dim_bits`].
+    pub fn try_for_head_dim_bits(head_dim: usize, polar_bits: u8) -> Result<Self, CeraError> {
+        if !valid_polar_bits(polar_bits) {
+            return Err(CeraError::Backend(format!(
+                "polar_bits must be 1, 2, or 4, got {polar_bits}"
+            )));
+        }
+        if head_dim < 2 || checked_polar_bytes(head_dim, polar_bits).is_none() {
+            return Err(CeraError::Backend(format!(
+                "invalid TurboQuantConfig geometry: head_dim={head_dim}, polar_bits={polar_bits}"
+            )));
+        }
+        Ok(Self::build_for_head_dim_bits(head_dim, polar_bits, true))
+    }
+
+    /// Compute Lloyd-Max centroids for `polar_bits`-bit PolarQuant.
     ///
     /// After random rotation, each coordinate of a unit vector in R^d follows
     /// Beta((d-1)/2, (d-1)/2) rescaled to [-1, 1], with pdf:
     ///   f(x) = Gamma(d/2) / (sqrt(pi) * Gamma((d-1)/2)) * (1 - x^2)^((d-3)/2)
     ///
     /// For large d this is approximately N(0, 1/d).
-    pub fn for_head_dim(head_dim: usize) -> Self {
+    pub fn for_head_dim_bits(head_dim: usize, polar_bits: u8) -> Self {
+        Self::try_for_head_dim_bits(head_dim, polar_bits).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn build_for_head_dim_bits(head_dim: usize, polar_bits: u8, qjl: bool) -> Self {
+        let levels = 1usize << polar_bits;
         let d = head_dim as f64;
-
-        // For d >= 64, the Beta distribution is well-approximated by N(0, 1/d).
-        // Lloyd-Max for N(0, sigma^2) with 4 levels has known optimal centroids:
-        //   {±0.4528, ±1.5104} * sigma
-        // where sigma = 1/sqrt(d).
-        //
-        // For exactness we run a few iterations of Lloyd-Max on the actual Beta pdf.
         let sigma = 1.0 / d.sqrt();
-
-        // Initial centroids from Gaussian approximation
-        let mut centroids = [
-            -1.5104 * sigma,
-            -0.4528 * sigma,
-            0.4528 * sigma,
-            1.5104 * sigma,
-        ];
 
         // Lloyd-Max iterations on the Beta pdf
         let half_d_minus_3 = (d - 3.0) / 2.0;
@@ -221,52 +422,132 @@ impl TurboQuantConfig {
             if x.abs() >= 1.0 {
                 return 0.0;
             }
-            // Unnormalized pdf — normalization cancels in centroid update
+            // Unnormalized pdf: normalization cancels in centroid update.
             (1.0 - x * x).powf(half_d_minus_3)
+        };
+
+        // Initial centroids: for 4 levels keep the known Gaussian-optimal
+        // seed the production path has always used; other level counts start
+        // from equal-probability slice means of the Beta pdf.
+        let mut centroids: Vec<f64> = if levels == 4 {
+            vec![
+                -1.5104 * sigma,
+                -0.4528 * sigma,
+                0.4528 * sigma,
+                1.5104 * sigma,
+            ]
+        } else {
+            equal_probability_centroids(levels, &beta_pdf)
         };
 
         // Run 50 iterations of Lloyd-Max
         for _ in 0..50 {
-            // Compute boundaries (midpoints between centroids)
-            let bounds = [
-                (centroids[0] + centroids[1]) / 2.0,
-                (centroids[1] + centroids[2]) / 2.0,
-                (centroids[2] + centroids[3]) / 2.0,
-            ];
-
-            // Update each centroid as E[X | X in region] using numerical integration
-            let regions: [(f64, f64); 4] = [
-                (-1.0, bounds[0]),
-                (bounds[0], bounds[1]),
-                (bounds[1], bounds[2]),
-                (bounds[2], 1.0),
-            ];
-
-            for (c, &(lo, hi)) in centroids.iter_mut().zip(regions.iter()) {
-                let (num, den) = integrate_moments(lo, hi, &beta_pdf);
+            let bounds: Vec<f64> = centroids.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
+            let mut edges: Vec<f64> = Vec::with_capacity(levels + 1);
+            edges.push(-1.0);
+            edges.extend_from_slice(&bounds);
+            edges.push(1.0);
+            for (i, c) in centroids.iter_mut().enumerate() {
+                let (num, den) = integrate_moments(edges[i], edges[i + 1], &beta_pdf);
                 if den > 1e-30 {
                     *c = num / den;
                 }
             }
         }
 
-        let boundaries = [
-            ((centroids[0] + centroids[1]) / 2.0) as f32,
-            ((centroids[1] + centroids[2]) / 2.0) as f32,
-            ((centroids[2] + centroids[3]) / 2.0) as f32,
-        ];
-
+        let boundaries: Vec<f32> = centroids
+            .windows(2)
+            .map(|w| ((w[0] + w[1]) / 2.0) as f32)
+            .collect();
         Self {
-            centroids: [
-                centroids[0] as f32,
-                centroids[1] as f32,
-                centroids[2] as f32,
-                centroids[3] as f32,
-            ],
+            centroids: centroids.iter().map(|&c| c as f32).collect(),
             boundaries,
             head_dim,
+            polar_bits,
+            qjl,
         }
     }
+
+    /// Fallible variant of [`Self::for_tier`].
+    pub fn try_for_tier(head_dim: usize, tier: TqTier) -> Result<Self, CeraError> {
+        tier.validate()?;
+        if head_dim < 2 || checked_polar_bytes(head_dim, tier.polar_bits).is_none() {
+            return Err(CeraError::Backend(format!(
+                "invalid TurboQuantConfig geometry: head_dim={head_dim}, polar_bits={}",
+                tier.polar_bits
+            )));
+        }
+        Ok(Self::build_for_head_dim_bits(
+            head_dim,
+            tier.polar_bits,
+            tier.qjl,
+        ))
+    }
+
+    /// Build the config for one side's tier.
+    pub fn for_tier(head_dim: usize, tier: TqTier) -> Self {
+        Self::try_for_tier(head_dim, tier).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Number of quantization levels (`2^polar_bits`).
+    pub fn levels(&self) -> usize {
+        self.centroids.len()
+    }
+
+    /// Packed PolarQuant bytes per vector at this bit-width.
+    pub fn polar_bytes_per_vector(&self) -> usize {
+        checked_polar_bytes(self.head_dim, self.polar_bits).unwrap_or_else(|| {
+            panic!(
+                "invalid PolarQuant geometry: head_dim={}, polar_bits={}",
+                self.head_dim, self.polar_bits
+            )
+        })
+    }
+
+    /// The 4 centroids as an array, for the legacy 2-bit NEON/GPU kernels.
+    /// Only valid when `polar_bits == 2`.
+    pub fn centroids4(&self) -> [f32; 4] {
+        assert_eq!(self.polar_bits, 2, "centroids4 requires polar_bits == 2");
+        [
+            self.centroids[0],
+            self.centroids[1],
+            self.centroids[2],
+            self.centroids[3],
+        ]
+    }
+}
+
+/// Initial Lloyd-Max centroids: conditional means of `levels` equal-probability
+/// slices of `pdf` over [-1, 1], found by numeric integration on a fixed grid.
+pub(crate) fn equal_probability_centroids(levels: usize, pdf: &dyn Fn(f64) -> f64) -> Vec<f64> {
+    const GRID: usize = 4096;
+    let h = 2.0 / GRID as f64;
+    let mut total = 0.0f64;
+    let mut cumulative: Vec<f64> = Vec::with_capacity(GRID + 1);
+    cumulative.push(0.0);
+    for i in 0..GRID {
+        let x = -1.0 + (i as f64 + 0.5) * h;
+        total += pdf(x) * h;
+        cumulative.push(total);
+    }
+    let mut centroids = Vec::with_capacity(levels);
+    for level in 0..levels {
+        let lo_p = total * level as f64 / levels as f64;
+        let hi_p = total * (level + 1) as f64 / levels as f64;
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for i in 0..GRID {
+            let (c_lo, c_hi) = (cumulative[i], cumulative[i + 1]);
+            if c_hi <= lo_p || c_lo >= hi_p {
+                continue;
+            }
+            let x = -1.0 + (i as f64 + 0.5) * h;
+            let w = pdf(x) * h;
+            num += x * w;
+            den += w;
+        }
+        centroids.push(if den > 1e-30 { num / den } else { 0.0 });
+    }
+    centroids
 }
 
 /// Numerical integration for Lloyd-Max: returns (integral of x*f(x), integral of f(x))
@@ -294,17 +575,66 @@ fn integrate_moments(lo: f64, hi: f64, pdf: &dyn Fn(f64) -> f64) -> (f64, f64) {
 
 // ── PolarQuant (2-bit) ─────────────────────────────────────────────────────
 
-/// Quantize a single coordinate to the nearest of 4 centroids.
-/// Returns 2-bit index (0..3).
+/// Quantize a single coordinate to the nearest centroid index.
+/// `boundaries` holds `levels - 1` ascending decision boundaries; the result
+/// is in `0..levels`. Works for any bit-width.
 #[inline]
-pub fn quantize_scalar(val: f32, boundaries: &[f32; 3]) -> u8 {
-    // Binary search through 3 boundaries
-    if val < boundaries[1] {
-        if val < boundaries[0] { 0 } else { 1 }
-    } else if val < boundaries[2] {
-        2
-    } else {
-        3
+pub fn quantize_scalar(val: f32, boundaries: &[f32]) -> u8 {
+    // Use `partial_cmp != Some(Less)` so NaN maps to `boundaries.len()` (3 for 2-bit),
+    // matching pre-PR CPU behavior and both GPU shaders.
+    boundaries
+        .iter()
+        .take_while(|&&b| val.partial_cmp(&b) != Some(std::cmp::Ordering::Less))
+        .count() as u8
+}
+
+/// Pack `bits`-wide indices LSB-first into bytes as one continuous bit
+/// stream: index `i` occupies bits `[i*bits, (i+1)*bits)` of the stream.
+/// For `bits == 2` this is byte-identical to [`pack_2bit`]; for `bits == 1`
+/// it matches [`pack_1bit`] over 0/1 indices. `indices.len() * bits` must be
+/// a multiple of 8 and `out` must hold exactly that many bytes.
+pub fn pack_bits(indices: &[u8], bits: u8, out: &mut [u8]) {
+    assert!(matches!(bits, 1 | 2 | 4), "bits must be 1, 2, or 4");
+    let elems_per_byte = 8 / bits as usize;
+    assert!(
+        indices.len().is_multiple_of(elems_per_byte) && out.len() == indices.len() / elems_per_byte,
+        "out must hold indices.len() * bits / 8 bytes"
+    );
+    out.fill(0);
+    let mut bit_pos = 0usize;
+    for &idx in indices {
+        assert!(
+            (idx as usize) < (1usize << bits),
+            "pack_bits: index {idx} out of range for {bits}-bit packing"
+        );
+        let byte = bit_pos / 8;
+        let shift = bit_pos % 8;
+        out[byte] |= idx << shift;
+        if shift + bits as usize > 8 {
+            out[byte + 1] |= idx >> (8 - shift);
+        }
+        bit_pos += bits as usize;
+    }
+}
+
+/// Inverse of [`pack_bits`]: unpack `out.len()` indices of `bits` width.
+pub fn unpack_bits(packed: &[u8], bits: u8, out: &mut [u8]) {
+    assert!(matches!(bits, 1 | 2 | 4), "bits must be 1, 2, or 4");
+    let elems_per_byte = 8 / bits as usize;
+    assert!(
+        out.len().is_multiple_of(elems_per_byte) && packed.len() == out.len() / elems_per_byte,
+        "packed must hold out.len() * bits / 8 bytes"
+    );
+    let mask = (1u16 << bits) - 1;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let bit_pos = i * bits as usize;
+        let byte = bit_pos / 8;
+        let shift = bit_pos % 8;
+        let mut v = (packed[byte] >> shift) as u16;
+        if shift + bits as usize > 8 {
+            v |= (packed[byte + 1] as u16) << (8 - shift);
+        }
+        *slot = (v & mask) as u8;
     }
 }
 
@@ -396,6 +726,8 @@ pub struct CompressedKeyCache {
     pub residual_norms_f32: Vec<Vec<f32>>,
     pub head_dim: usize,
     pub n_kv_heads: usize,
+    /// PolarQuant bits per element this cache was packed with (2 = legacy).
+    pub polar_bits: u8,
 }
 
 /// Allocate `n` per-head buffers, each an empty `Vec<T>` with `inner_len`
@@ -426,7 +758,24 @@ impl CompressedKeyCache {
     /// `n_kv_heads`) and the `capacity`-scaled inner buffers go through the
     /// fallible path.
     pub fn try_new(n_kv_heads: usize, head_dim: usize, capacity: usize) -> Result<Self, CeraError> {
-        let polar_len = checked_elems::<u8>(capacity, head_dim / 4)?;
+        Self::try_new_with_bits(n_kv_heads, head_dim, capacity, 2)
+    }
+
+    /// Fallible constructor at a non-default PolarQuant bit-width.
+    pub fn try_new_with_bits(
+        n_kv_heads: usize,
+        head_dim: usize,
+        capacity: usize,
+        polar_bits: u8,
+    ) -> Result<Self, CeraError> {
+        let polar_bytes = checked_polar_bytes(head_dim, polar_bits)
+            .filter(|_| head_dim.is_multiple_of(8))
+            .ok_or_else(|| {
+                CeraError::Backend(format!(
+                    "invalid CompressedKeyCache geometry: head_dim={head_dim}, polar_bits={polar_bits}"
+                ))
+            })?;
+        let polar_len = checked_elems::<u8>(capacity, polar_bytes)?;
         let jl_len = checked_elems::<u8>(capacity, head_dim / 8)?;
         Ok(Self {
             polar_data: per_head_bufs::<u8>(n_kv_heads, polar_len)?,
@@ -437,6 +786,7 @@ impl CompressedKeyCache {
             residual_norms_f32: per_head_bufs::<f32>(n_kv_heads, capacity)?,
             head_dim,
             n_kv_heads,
+            polar_bits,
         })
     }
 
@@ -464,7 +814,7 @@ impl CompressedKeyCache {
 
     /// Bytes of packed PolarQuant data per key vector.
     pub fn polar_bytes_per_key(&self) -> usize {
-        self.head_dim / 4
+        self.head_dim * self.polar_bits as usize / 8
     }
 
     /// Bytes of packed QJL sign data per key vector.
@@ -496,6 +846,8 @@ pub struct CompressedValueCache {
     pub norms_f32: Vec<Vec<f32>>,
     pub head_dim: usize,
     pub n_kv_heads: usize,
+    /// PolarQuant bits per element this cache was packed with (2 = legacy).
+    pub polar_bits: u8,
 }
 
 impl CompressedValueCache {
@@ -507,13 +859,31 @@ impl CompressedValueCache {
 
     /// Fallible constructor — see [`CompressedKeyCache::try_new`].
     pub fn try_new(n_kv_heads: usize, head_dim: usize, capacity: usize) -> Result<Self, CeraError> {
-        let polar_len = checked_elems::<u8>(capacity, head_dim / 4)?;
+        Self::try_new_with_bits(n_kv_heads, head_dim, capacity, 2)
+    }
+
+    /// Fallible constructor at a non-default PolarQuant bit-width.
+    pub fn try_new_with_bits(
+        n_kv_heads: usize,
+        head_dim: usize,
+        capacity: usize,
+        polar_bits: u8,
+    ) -> Result<Self, CeraError> {
+        let polar_bytes = checked_polar_bytes(head_dim, polar_bits)
+            .filter(|_| head_dim.is_multiple_of(4))
+            .ok_or_else(|| {
+                CeraError::Backend(format!(
+                    "invalid CompressedValueCache geometry: head_dim={head_dim}, polar_bits={polar_bits}"
+                ))
+            })?;
+        let polar_len = checked_elems::<u8>(capacity, polar_bytes)?;
         Ok(Self {
             polar_data: per_head_bufs::<u8>(n_kv_heads, polar_len)?,
             norms: per_head_bufs::<u16>(n_kv_heads, capacity)?,
             norms_f32: per_head_bufs::<f32>(n_kv_heads, capacity)?,
             head_dim,
             n_kv_heads,
+            polar_bits,
         })
     }
 
@@ -531,7 +901,7 @@ impl CompressedValueCache {
 
     /// Bytes of packed PolarQuant data per value vector.
     pub fn polar_bytes_per_value(&self) -> usize {
-        self.head_dim / 4
+        self.head_dim * self.polar_bits as usize / 8
     }
 }
 
@@ -541,10 +911,14 @@ impl CompressedValueCache {
 pub struct EncodeScratch {
     /// Rotation scratch, length = head_dim.
     pub rot: Vec<f32>,
-    /// Packed PolarQuant output, length = head_dim / 4.
+    /// Packed PolarQuant output, sized for the widest tier (4 bits/elem =
+    /// head_dim / 2 bytes); only the tier's prefix is appended.
     pub polar_packed: Vec<u8>,
     /// Packed QJL sign output, length = head_dim / 8.
     pub jl_packed: Vec<u8>,
+    /// Per-coordinate centroid indices for the generic (non-2-bit) encode
+    /// path, length = head_dim.
+    pub indices: Vec<u8>,
 }
 
 impl EncodeScratch {
@@ -561,11 +935,17 @@ impl EncodeScratch {
     pub fn try_new(head_dim: usize) -> Result<Self, CeraError> {
         Ok(Self {
             rot: zeroed(head_dim, 0.0f32)?,
-            polar_packed: zeroed(head_dim / 4, 0u8)?,
+            polar_packed: zeroed(head_dim / 2, 0u8)?,
             jl_packed: zeroed(head_dim / 8, 0u8)?,
+            indices: zeroed(head_dim, 0u8)?,
         })
     }
 }
+
+/// Largest finite magnitude representable in IEEE-754 binary16 (f16).
+/// Clamping finite norms to this value before `f32_to_f16` prevents `+inf`
+/// from entering compressed caches and causing `inf * 0.0 = NaN` in attention.
+pub(crate) const F16_MAX_NORM: f32 = 65_504.0;
 
 // ── Encode Pipeline ────────────────────────────────────────────────────────
 
@@ -583,8 +963,55 @@ pub fn compress_and_append_keys(
 ) {
     debug_assert_eq!(k.len(), n_kv_heads * head_dim);
 
-    let polar_bytes = head_dim / 4;
+    assert_eq!(
+        cache.head_dim, head_dim,
+        "compress_and_append_keys: head_dim mismatch"
+    );
+    assert_eq!(
+        config.head_dim, head_dim,
+        "compress_and_append_keys: config head_dim mismatch"
+    );
+    assert!(
+        head_dim >= 8 && head_dim.is_power_of_two(),
+        "compress_and_append_keys: head_dim ({head_dim}) must be a power of two >= 8"
+    );
+    assert!(
+        rotation.head_dim == head_dim
+            && rotation.polar_signs.len() == head_dim
+            && rotation.jl_signs.len() == head_dim,
+        "compress_and_append_keys: rotation head_dim/sign length mismatch"
+    );
+    let need_k = n_kv_heads
+        .checked_mul(head_dim)
+        .expect("compress_and_append_keys: k length overflow");
+    assert!(
+        k.len() >= need_k,
+        "compress_and_append_keys: k too small ({} < {need_k})",
+        k.len()
+    );
+    assert!(
+        cache.n_kv_heads >= n_kv_heads,
+        "compress_and_append_keys: cache n_kv_heads too small ({} < {n_kv_heads})",
+        cache.n_kv_heads
+    );
+    let polar_bytes = checked_polar_bytes(head_dim, config.polar_bits).unwrap_or_else(|| {
+        panic!(
+            "compress_and_append_keys: invalid geometry head_dim={head_dim}, polar_bits={}",
+            config.polar_bits
+        )
+    });
     let jl_bytes = head_dim / 8;
+    assert_eq!(
+        cache.polar_bits, config.polar_bits,
+        "compress_and_append_keys: cache/config polar_bits mismatch"
+    );
+    assert!(
+        scratch.rot.len() >= head_dim
+            && scratch.indices.len() >= head_dim
+            && scratch.polar_packed.len() >= polar_bytes
+            && scratch.jl_packed.len() >= jl_bytes,
+        "compress_and_append_keys: scratch buffers too small"
+    );
 
     for h in 0..n_kv_heads {
         let k_head = &k[h * head_dim..(h + 1) * head_dim];
@@ -612,26 +1039,49 @@ pub fn compress_and_append_keys(
         }
         rht_forward(rot, &rotation.polar_signs);
 
-        // 3. Fused quantize + pack + residual computation (Issue 7)
-        // Directly builds packed bytes and computes residual in one pass
+        // 3. Quantize + pack + residual computation. The 2-bit production
+        // tier keeps the fused byte loop; other tiers go through the generic
+        // index buffer and bit-stream packer.
         let mut residual_sq = 0.0f32;
-        for (byte_idx, packed_byte) in scratch.polar_packed[..polar_bytes].iter_mut().enumerate() {
-            let base = byte_idx * 4;
-            let mut byte = 0u8;
-            for j in 0..4 {
-                let idx = quantize_scalar(rot[base + j], &config.boundaries);
-                byte |= idx << (j * 2);
-                let approx = config.centroids[idx as usize];
-                let r = rot[base + j] - approx;
-                rot[base + j] = r; // reuse for residual
+        if config.polar_bits == 2 {
+            for (byte_idx, packed_byte) in
+                scratch.polar_packed[..polar_bytes].iter_mut().enumerate()
+            {
+                let base = byte_idx * 4;
+                let mut byte = 0u8;
+                for j in 0..4 {
+                    let idx = quantize_scalar(rot[base + j], &config.boundaries);
+                    byte |= idx << (j * 2);
+                    let approx = config.centroids[idx as usize];
+                    let r = rot[base + j] - approx;
+                    rot[base + j] = r; // reuse for residual
+                    residual_sq += r * r;
+                }
+                *packed_byte = byte;
+            }
+        } else {
+            let indices = &mut scratch.indices[..head_dim];
+            for i in 0..head_dim {
+                let idx = quantize_scalar(rot[i], &config.boundaries);
+                indices[i] = idx;
+                let r = rot[i] - config.centroids[idx as usize];
+                rot[i] = r; // reuse for residual
                 residual_sq += r * r;
             }
-            *packed_byte = byte;
+            let indices: &[u8] = indices;
+            pack_bits(
+                indices,
+                config.polar_bits,
+                &mut scratch.polar_packed[..polar_bytes],
+            );
         }
         let residual_norm = residual_sq.sqrt();
 
-        // 4. QJL: normalize residual, apply second RHT, pack signs directly
-        if residual_norm.is_finite() && residual_norm > 1e-12 {
+        // 4. QJL: normalize residual, apply second RHT, pack signs directly.
+        // A tier with `qjl == false` or a non-finite/tiny residual stores a
+        // zero residual norm so the read path's correction term vanishes.
+        let use_qjl = config.qjl && residual_norm.is_finite() && residual_norm > 1e-12;
+        if use_qjl {
             let inv_rnorm = 1.0 / residual_norm;
             for v in rot[..head_dim].iter_mut() {
                 *v *= inv_rnorm;
@@ -652,12 +1102,17 @@ pub fn compress_and_append_keys(
             scratch.jl_packed[..jl_bytes].fill(0);
         }
 
+        let stored_residual_norm = if use_qjl {
+            residual_norm.min(F16_MAX_NORM)
+        } else {
+            0.0
+        };
         cache.append(
             h,
             &scratch.polar_packed[..polar_bytes],
             &scratch.jl_packed[..jl_bytes],
-            crate::quant::f32_to_f16(norm),
-            crate::quant::f32_to_f16(residual_norm),
+            crate::quant::f32_to_f16(norm.min(F16_MAX_NORM)),
+            crate::quant::f32_to_f16(stored_residual_norm),
         );
     }
 }
@@ -679,7 +1134,51 @@ pub fn compress_and_append_values(
 ) {
     debug_assert_eq!(v.len(), n_kv_heads * head_dim);
 
-    let polar_bytes = head_dim / 4;
+    assert_eq!(
+        cache.head_dim, head_dim,
+        "compress_and_append_values: head_dim mismatch"
+    );
+    assert_eq!(
+        config.head_dim, head_dim,
+        "compress_and_append_values: config head_dim mismatch"
+    );
+    assert!(
+        head_dim >= 8 && head_dim.is_power_of_two(),
+        "compress_and_append_values: head_dim ({head_dim}) must be a power of two >= 8"
+    );
+    assert!(
+        rotation.head_dim == head_dim && rotation.polar_signs.len() == head_dim,
+        "compress_and_append_values: rotation head_dim/sign length mismatch"
+    );
+    let need_v = n_kv_heads
+        .checked_mul(head_dim)
+        .expect("compress_and_append_values: v length overflow");
+    assert!(
+        v.len() >= need_v,
+        "compress_and_append_values: v too small ({} < {need_v})",
+        v.len()
+    );
+    assert!(
+        cache.n_kv_heads >= n_kv_heads,
+        "compress_and_append_values: cache n_kv_heads too small ({} < {n_kv_heads})",
+        cache.n_kv_heads
+    );
+    let polar_bytes = checked_polar_bytes(head_dim, config.polar_bits).unwrap_or_else(|| {
+        panic!(
+            "compress_and_append_values: invalid geometry head_dim={head_dim}, polar_bits={}",
+            config.polar_bits
+        )
+    });
+    assert_eq!(
+        cache.polar_bits, config.polar_bits,
+        "compress_and_append_values: cache/config polar_bits mismatch"
+    );
+    assert!(
+        scratch.rot.len() >= head_dim
+            && scratch.indices.len() >= head_dim
+            && scratch.polar_packed.len() >= polar_bytes,
+        "compress_and_append_values: scratch buffers too small"
+    );
 
     for h in 0..n_kv_heads {
         let v_head = &v[h * head_dim..(h + 1) * head_dim];
@@ -706,22 +1205,38 @@ pub fn compress_and_append_values(
         }
         rht_forward(rot, &rotation.polar_signs);
 
-        // 3. Fused quantize + pack. No residual pass, no JL step — values
-        // don't need either.
-        for (byte_idx, packed_byte) in scratch.polar_packed[..polar_bytes].iter_mut().enumerate() {
-            let base = byte_idx * 4;
-            let mut byte = 0u8;
-            for j in 0..4 {
-                let idx = quantize_scalar(rot[base + j], &config.boundaries);
-                byte |= idx << (j * 2);
+        // 3. Quantize + pack. No residual pass, no JL step — values don't
+        // need either. The 2-bit tier keeps the fused byte loop; other tiers
+        // use the generic bit-stream packer.
+        if config.polar_bits == 2 {
+            for (byte_idx, packed_byte) in
+                scratch.polar_packed[..polar_bytes].iter_mut().enumerate()
+            {
+                let base = byte_idx * 4;
+                let mut byte = 0u8;
+                for j in 0..4 {
+                    let idx = quantize_scalar(rot[base + j], &config.boundaries);
+                    byte |= idx << (j * 2);
+                }
+                *packed_byte = byte;
             }
-            *packed_byte = byte;
+        } else {
+            let indices = &mut scratch.indices[..head_dim];
+            for i in 0..head_dim {
+                indices[i] = quantize_scalar(rot[i], &config.boundaries);
+            }
+            let indices: &[u8] = indices;
+            pack_bits(
+                indices,
+                config.polar_bits,
+                &mut scratch.polar_packed[..polar_bytes],
+            );
         }
 
         cache.append(
             h,
             &scratch.polar_packed[..polar_bytes],
-            crate::quant::f32_to_f16(norm),
+            crate::quant::f32_to_f16(norm.min(F16_MAX_NORM)),
         );
     }
 }
@@ -752,7 +1267,7 @@ pub fn dequantize_key(
 
     // Reconstruct PolarQuant in rotated space
     let mut indices = vec![0u8; head_dim];
-    unpack_2bit(polar_packed, &mut indices);
+    unpack_bits(polar_packed, config.polar_bits, &mut indices);
     for i in 0..head_dim {
         out[i] = config.centroids[indices[i] as usize];
     }
@@ -856,6 +1371,10 @@ pub fn rotate_queries(
 /// Query heads are `group_start..group_start+group_size` in the pre-rotated scratch buffers.
 /// Output: `scores_flat[g * seq_len + t]` for g in 0..group_size, t in 0..seq_len.
 ///
+/// Positions before `first_pos` (a sliding-window layer's window start)
+/// are written as `-inf`, so the caller's softmax gives them zero weight
+/// and the values weighted-sum can keep its full-range indexing.
+///
 /// No heap allocations — takes a flat scores buffer directly.
 #[allow(clippy::too_many_arguments)]
 pub fn attn_scores_turboquant_gqa(
@@ -867,6 +1386,7 @@ pub fn attn_scores_turboquant_gqa(
     head_dim: usize,
     scale: f32,
     seq_len: usize,
+    first_pos: usize,
     config: &TurboQuantConfig,
     scratch: &mut QueryRotationScratch,
 ) {
@@ -882,14 +1402,31 @@ pub fn attn_scores_turboquant_gqa(
     if seq_len == 0 || group_size == 0 {
         return;
     }
+    assert!(
+        first_pos <= seq_len,
+        "attn_scores_turboquant_gqa: first_pos ({first_pos}) > seq_len ({seq_len})"
+    );
 
     assert_eq!(
         compressed.head_dim, head_dim,
         "attn_scores_turboquant_gqa: head_dim mismatch"
     );
+    assert_eq!(
+        config.head_dim, head_dim,
+        "attn_scores_turboquant_gqa: config head_dim mismatch"
+    );
+    assert_eq!(
+        compressed.polar_bits, config.polar_bits,
+        "attn_scores_turboquant_gqa: cache/config polar_bits mismatch"
+    );
     assert!(
         head_dim > 0 && head_dim.is_multiple_of(8),
         "attn_scores_turboquant_gqa: head_dim ({head_dim}) must be a positive multiple of 8"
+    );
+    assert!(
+        checked_polar_bytes(head_dim, config.polar_bits).is_some(),
+        "attn_scores_turboquant_gqa: invalid geometry head_dim={head_dim}, polar_bits={}",
+        config.polar_bits
     );
     let end_head = group_start
         .checked_add(group_size)
@@ -932,10 +1469,12 @@ pub fn attn_scores_turboquant_gqa(
         "attn_scores_turboquant_gqa: compressed key cache too small"
     );
 
-    // NEON fast path on aarch64 — only for head_dim <= 128 (stack arrays are MAX_VECS=32).
-    // Larger head_dim falls through to the scalar fallback.
+    // NEON fast path on aarch64 — only for head_dim <= 128 (stack arrays are MAX_VECS=32)
+    // and only for the 2-bit tier the kernel was written for. Larger head_dim,
+    // a mixed-precision tier, or a windowed read (first_pos > 0) falls through
+    // to the scalar fallback.
     #[cfg(target_arch = "aarch64")]
-    if head_dim <= 128 {
+    if head_dim <= 128 && config.polar_bits == 2 && first_pos == 0 {
         unsafe {
             crate::backend::cpu::attn_scores_turboquant_neon(
                 &scratch.q_rot,
@@ -949,7 +1488,7 @@ pub fn attn_scores_turboquant_gqa(
                 group_size,
                 scores_flat,
                 head_dim,
-                &config.centroids,
+                &config.centroids4(),
                 scale,
                 qjl_scale,
                 seq_len,
@@ -958,34 +1497,53 @@ pub fn attn_scores_turboquant_gqa(
         return;
     }
 
-    // Scalar fallback (non-aarch64 or head_dim > 128)
+    // Scalar fallback (non-aarch64, head_dim > 128, or non-2-bit tier)
     {
         let polar_bytes = compressed.polar_bytes_per_key();
         let jl_bytes = compressed.jl_bytes_per_key();
-        // Symmetric centroid optimization: c[0]=-c[3], c[1]=-c[2]
-        let c3 = config.centroids[3];
-        let c2 = config.centroids[2];
-        for t in 0..seq_len {
+        // Per-level query buckets: bucket[l] sums q_rot over coordinates
+        // quantized to centroid l, so the polar dot is one dot per level.
+        // The 2-bit case keeps the symmetric-centroid shortcut below.
+        let mut indices = vec![0u8; head_dim];
+        // Windowed read: positions before first_pos get -inf so the
+        // caller's softmax zeroes them.
+        for g in 0..group_size {
+            for t in 0..first_pos {
+                scores_flat[g * seq_len + t] = f32::NEG_INFINITY;
+            }
+        }
+        for t in first_pos..seq_len {
             let polar_slice = &polar_data[t * polar_bytes..(t + 1) * polar_bytes];
             let jl_slice = &jl_data[t * jl_bytes..(t + 1) * jl_bytes];
             let norm = norms_f32[t];
             let residual_norm = residual_norms_f32[t];
+            unpack_bits(polar_slice, config.polar_bits, &mut indices);
 
             for g in 0..group_size {
                 let h = group_start + g;
                 let q_rot = &scratch.q_rot[h * head_dim..(h + 1) * head_dim];
                 let q_jl = &scratch.q_jl[h * head_dim..(h + 1) * head_dim];
 
-                let mut bucket = [0.0f32; 4];
-                for (byte_idx, &byte) in polar_slice.iter().enumerate() {
-                    let base = byte_idx * 4;
-                    bucket[(byte & 0x03) as usize] += q_rot[base];
-                    bucket[((byte >> 2) & 0x03) as usize] += q_rot[base + 1];
-                    bucket[((byte >> 4) & 0x03) as usize] += q_rot[base + 2];
-                    bucket[((byte >> 6) & 0x03) as usize] += q_rot[base + 3];
-                }
-                let polar_dot =
-                    (c3 * (bucket[3] - bucket[0]) + c2 * (bucket[2] - bucket[1])) * norm;
+                let polar_dot = if config.polar_bits == 2 {
+                    // Symmetric centroid optimization: c[0]=-c[3], c[1]=-c[2]
+                    let c3 = config.centroids[3];
+                    let c2 = config.centroids[2];
+                    let mut bucket = [0.0f32; 4];
+                    for (byte_idx, &byte) in polar_slice.iter().enumerate() {
+                        let base = byte_idx * 4;
+                        bucket[(byte & 0x03) as usize] += q_rot[base];
+                        bucket[((byte >> 2) & 0x03) as usize] += q_rot[base + 1];
+                        bucket[((byte >> 4) & 0x03) as usize] += q_rot[base + 2];
+                        bucket[((byte >> 6) & 0x03) as usize] += q_rot[base + 3];
+                    }
+                    (c3 * (bucket[3] - bucket[0]) + c2 * (bucket[2] - bucket[1])) * norm
+                } else {
+                    let mut acc = 0.0f32;
+                    for i in 0..head_dim {
+                        acc += q_rot[i] * config.centroids[indices[i] as usize];
+                    }
+                    acc * norm
+                };
 
                 // total_sum pre-computed in rotate_queries (Comment #12)
                 let total_sum = scratch.q_jl_total_sums[h];
@@ -1006,7 +1564,12 @@ pub fn attn_scores_turboquant_gqa(
                 // correction must be rescaled by the original key norm to match
                 // polar_dot (which has already been multiplied by norm above).
                 // Math: q·k = norm · (polar_dot_unscaled + residual_norm · q_rot·residual_unit)
-                let correction = norm * residual_norm * qjl_scale * signed_sum;
+                // Guard residual_norm == 0.0 so a pre-existing +inf norm cannot produce inf * 0.0 = NaN.
+                let correction = if residual_norm == 0.0 {
+                    0.0
+                } else {
+                    norm * residual_norm * qjl_scale * signed_sum
+                };
 
                 scores_flat[g * seq_len + t] = (polar_dot + correction) * scale;
             }
@@ -1076,9 +1639,31 @@ pub fn attn_values_turboquant_gqa(
         compressed.head_dim, head_dim,
         "attn_values_turboquant_gqa: head_dim mismatch"
     );
+    assert_eq!(
+        config.head_dim, head_dim,
+        "attn_values_turboquant_gqa: config head_dim mismatch"
+    );
     assert!(
-        head_dim > 0 && head_dim.is_multiple_of(4),
-        "attn_values_turboquant_gqa: head_dim ({head_dim}) must be a positive multiple of 4"
+        head_dim >= 8 && head_dim.is_power_of_two(),
+        "attn_values_turboquant_gqa: head_dim ({head_dim}) must be a power of two >= 8"
+    );
+    assert!(
+        rotation.head_dim == head_dim && rotation.polar_signs.len() == head_dim,
+        "attn_values_turboquant_gqa: rotation head_dim/sign length mismatch"
+    );
+    assert!(
+        kv_head_idx < compressed.n_kv_heads,
+        "attn_values_turboquant_gqa: kv_head_idx ({kv_head_idx}) out of bounds ({})",
+        compressed.n_kv_heads
+    );
+    assert_eq!(
+        compressed.polar_bits, config.polar_bits,
+        "attn_values_turboquant_gqa: cache/config polar_bits mismatch"
+    );
+    assert!(
+        checked_polar_bytes(head_dim, config.polar_bits).is_some(),
+        "attn_values_turboquant_gqa: invalid geometry head_dim={head_dim}, polar_bits={}",
+        config.polar_bits
     );
     let polar_data = &compressed.polar_data[kv_head_idx];
     let norms_f32 = &compressed.norms_f32[kv_head_idx];
@@ -1091,7 +1676,7 @@ pub fn attn_values_turboquant_gqa(
     );
 
     #[cfg(target_arch = "aarch64")]
-    if head_dim <= 128 {
+    if head_dim <= 128 && config.polar_bits == 2 {
         unsafe {
             crate::backend::cpu::attn_values_turboquant_neon(
                 polar_data,
@@ -1102,7 +1687,7 @@ pub fn attn_values_turboquant_gqa(
                 group_size,
                 head_dim,
                 seq_len,
-                &config.centroids,
+                &config.centroids4(),
             );
         }
         // Single rht_inverse per head moves the accumulator back to the original basis.
@@ -1144,8 +1729,9 @@ fn attn_values_turboquant_gqa_scalar(
 ) {
     let polar_data = &compressed.polar_data[kv_head_idx];
     let norms_f32 = &compressed.norms_f32[kv_head_idx];
-    let polar_bytes = head_dim / 4;
-    let c = config.centroids;
+    let polar_bytes = compressed.polar_bytes_per_value();
+    let c = &config.centroids;
+    let mut indices = vec![0u8; head_dim];
 
     for g in 0..group_size {
         let h = group_start + g;
@@ -1156,15 +1742,20 @@ fn attn_values_turboquant_gqa_scalar(
         // directly into out_head, using it as the rotated-space accumulator.
         out_head.fill(0.0);
         for t in 0..seq_len {
-            let w = head_scores[t] * norms_f32[t];
+            let s = head_scores[t];
+            let n = norms_f32[t];
+            if s == 0.0 || n == 0.0 {
+                continue;
+            }
+            let w = s * n;
             let base = t * polar_bytes;
-            for byte_idx in 0..polar_bytes {
-                let b = polar_data[base + byte_idx];
-                let d = byte_idx * 4;
-                out_head[d] += w * c[(b & 0b11) as usize];
-                out_head[d + 1] += w * c[((b >> 2) & 0b11) as usize];
-                out_head[d + 2] += w * c[((b >> 4) & 0b11) as usize];
-                out_head[d + 3] += w * c[((b >> 6) & 0b11) as usize];
+            unpack_bits(
+                &polar_data[base..base + polar_bytes],
+                config.polar_bits,
+                &mut indices,
+            );
+            for d in 0..head_dim {
+                out_head[d] += w * c[indices[d] as usize];
             }
         }
 
@@ -1184,6 +1775,47 @@ fn attn_values_turboquant_gqa_scalar(
 
 const TQK1_MAGIC: [u8; 4] = *b"TQK1";
 const TQV1_MAGIC: [u8; 4] = *b"TQV1";
+/// v2 magics: same body layout as v1, with a `u32 LE polar_bits` appended to
+/// the header. Written only for non-2-bit tiers; 2-bit caches keep the v1
+/// bytes so existing prefix-cache snapshots stay valid.
+const TQK2_MAGIC: [u8; 4] = *b"TQK2";
+const TQV2_MAGIC: [u8; 4] = *b"TQV2";
+const TQ2_HEADER_SIZE: usize = Tq1Header::SIZE + 4;
+
+/// Parse either header version. Returns (n_kv_heads, head_dim, seq_len,
+/// polar_bits, header_size); v1 implies 2-bit.
+fn parse_tq_header(
+    buf: &[u8],
+    v1_magic: &[u8; 4],
+    v2_magic: &[u8; 4],
+) -> Option<(usize, usize, usize, u8, usize)> {
+    if buf.len() >= 4 && &buf[0..4] == v2_magic {
+        if buf.len() < TQ2_HEADER_SIZE {
+            return None;
+        }
+        let h = Tq1Header::parse(buf, v2_magic)?;
+        let bits = u32::from_le_bytes(buf[16..20].try_into().unwrap());
+        if !matches!(bits, 1 | 2 | 4) {
+            return None;
+        }
+        Some((
+            h.n_kv_heads as usize,
+            h.head_dim as usize,
+            h.seq_len as usize,
+            bits as u8,
+            TQ2_HEADER_SIZE,
+        ))
+    } else {
+        let h = Tq1Header::parse(buf, v1_magic)?;
+        Some((
+            h.n_kv_heads as usize,
+            h.head_dim as usize,
+            h.seq_len as usize,
+            2,
+            Tq1Header::SIZE,
+        ))
+    }
+}
 
 /// Header for a v1 encoded compressed cache (keys or values).
 ///
@@ -1242,13 +1874,18 @@ pub fn encode_compressed_keys(cache: &CompressedKeyCache) -> Vec<u8> {
     let polar_per = cache.polar_bytes_per_key();
     let jl_per = cache.jl_bytes_per_key();
     let body = cache.n_kv_heads * (seq_len * (polar_per + jl_per) + 4 * seq_len);
-    let mut out = Vec::with_capacity(Tq1Header::SIZE + body);
+    let v2 = cache.polar_bits != 2;
+    let header_size = if v2 { TQ2_HEADER_SIZE } else { Tq1Header::SIZE };
+    let mut out = Vec::with_capacity(header_size + body);
     Tq1Header {
         n_kv_heads: cache.n_kv_heads as u32,
         head_dim: cache.head_dim as u32,
         seq_len: seq_len as u32,
     }
-    .write(&TQK1_MAGIC, &mut out);
+    .write(if v2 { &TQK2_MAGIC } else { &TQK1_MAGIC }, &mut out);
+    if v2 {
+        out.extend_from_slice(&(cache.polar_bits as u32).to_le_bytes());
+    }
     for h in 0..cache.n_kv_heads {
         out.extend_from_slice(&cache.polar_data[h]);
     }
@@ -1273,21 +1910,20 @@ pub fn encode_compressed_keys(cache: &CompressedKeyCache) -> Vec<u8> {
 /// huge `n_kv_heads` from triggering multi-gigabyte `Vec::with_capacity` OOMs.
 pub const MAX_TQ1_KV_HEADS: usize = 4096;
 
-fn validate_tq1_header(
+fn validate_tq1_header_with_bits(
     buf: &[u8],
-    magic: &[u8; 4],
+    v1_magic: &[u8; 4],
+    v2_magic: &[u8; 4],
     head_dim_align: usize,
     jl_div: usize,
     norm_bytes_per_tok: usize,
-) -> Option<(usize, usize, usize)> {
-    let h = Tq1Header::parse(buf, magic)?;
-    let n_kv_heads = h.n_kv_heads as usize;
-    let head_dim = h.head_dim as usize;
-    let seq_len = h.seq_len as usize;
+) -> Option<(usize, usize, usize, u8, usize)> {
+    let (n_kv_heads, head_dim, seq_len, polar_bits, header_size) =
+        parse_tq_header(buf, v1_magic, v2_magic)?;
     // Reject corrupted headers up front: n_kv_heads must be in 1..=MAX_TQ1_KV_HEADS
     // (so seq_len > 0 cannot collapse body_len to 0, and seq_len == 0 cannot reserve
-    // unbounded head vectors), polar packs 4 elements per byte (head_dim/4), keys
-    // also store jl_bytes = head_dim/8, and head_dim must be > 0.
+    // unbounded head vectors), keys also store jl_bytes = head_dim/8, and
+    // head_dim * polar_bits must be a positive whole number of bytes.
     if n_kv_heads == 0
         || n_kv_heads > MAX_TQ1_KV_HEADS
         || head_dim == 0
@@ -1295,33 +1931,46 @@ fn validate_tq1_header(
     {
         return None;
     }
-    let payload_per = head_dim / 4 + head_dim.checked_div(jl_div).unwrap_or(0);
+    let polar_per = checked_polar_bytes(head_dim, polar_bits)?;
+    let jl_per = head_dim.checked_div(jl_div).unwrap_or(0);
+    let payload_per = polar_per.checked_add(jl_per)?;
     let per_head = seq_len
         .checked_mul(payload_per)?
         .checked_add(norm_bytes_per_tok.checked_mul(seq_len)?)?;
     let body_len = n_kv_heads.checked_mul(per_head)?;
-    let expected_len = Tq1Header::SIZE.checked_add(body_len)?;
+    let expected_len = header_size.checked_add(body_len)?;
     if buf.len() != expected_len {
         return None;
     }
-    Some((n_kv_heads, head_dim, seq_len))
+    Some((n_kv_heads, head_dim, seq_len, polar_bits, header_size))
 }
 
-/// Validate a `TQK1` compressed keys buffer without allocating or decoding its body.
+/// Validate a `TQK1`/`TQK2` compressed keys buffer without allocating or decoding its body.
+///
+/// Returns `(n_kv_heads, head_dim, seq_len, polar_bits)` when magic, shape, bit-width,
+/// and byte length match.
+pub fn validate_compressed_keys_header_with_bits(buf: &[u8]) -> Option<(usize, usize, usize, u8)> {
+    let (h, d, s, b, _) = validate_tq1_header_with_bits(buf, &TQK1_MAGIC, &TQK2_MAGIC, 8, 8, 4)?;
+    Some((h, d, s, b))
+}
+
+/// Validate a `TQK1`/`TQK2` compressed keys buffer without allocating or decoding its body.
 ///
 /// Returns `(n_kv_heads, head_dim, seq_len)` when magic, shape, and byte length match.
 pub fn validate_compressed_keys_header(buf: &[u8]) -> Option<(usize, usize, usize)> {
-    validate_tq1_header(buf, &TQK1_MAGIC, 8, 8, 4)
+    let (h, d, s, _) = validate_compressed_keys_header_with_bits(buf)?;
+    Some((h, d, s))
 }
 
 /// Inverse of [`encode_compressed_keys`]. Re-derives the f32 norm caches
 /// from the u16 (f16-bits) values so the hot attention path doesn't pay
 /// per-call f16→f32 conversion.
 pub fn decode_compressed_keys(buf: &[u8]) -> Option<CompressedKeyCache> {
-    let (n_kv_heads, head_dim, seq_len) = validate_compressed_keys_header(buf)?;
-    let polar_per = head_dim / 4;
+    let (n_kv_heads, head_dim, seq_len, polar_bits, header_size) =
+        validate_tq1_header_with_bits(buf, &TQK1_MAGIC, &TQK2_MAGIC, 8, 8, 4)?;
+    let polar_per = checked_polar_bytes(head_dim, polar_bits)?;
     let jl_per = head_dim / 8;
-    let mut o = Tq1Header::SIZE;
+    let mut o = header_size;
 
     let mut polar_data: Vec<Vec<u8>> = Vec::with_capacity(n_kv_heads);
     for _ in 0..n_kv_heads {
@@ -1370,6 +2019,7 @@ pub fn decode_compressed_keys(buf: &[u8]) -> Option<CompressedKeyCache> {
         residual_norms_f32,
         head_dim,
         n_kv_heads,
+        polar_bits,
     })
 }
 
@@ -1389,13 +2039,18 @@ pub fn encode_compressed_values(cache: &CompressedValueCache) -> Vec<u8> {
     let seq_len = cache.seq_len();
     let polar_per = cache.polar_bytes_per_value();
     let body = cache.n_kv_heads * (seq_len * polar_per + 2 * seq_len);
-    let mut out = Vec::with_capacity(Tq1Header::SIZE + body);
+    let v2 = cache.polar_bits != 2;
+    let header_size = if v2 { TQ2_HEADER_SIZE } else { Tq1Header::SIZE };
+    let mut out = Vec::with_capacity(header_size + body);
     Tq1Header {
         n_kv_heads: cache.n_kv_heads as u32,
         head_dim: cache.head_dim as u32,
         seq_len: seq_len as u32,
     }
-    .write(&TQV1_MAGIC, &mut out);
+    .write(if v2 { &TQV2_MAGIC } else { &TQV1_MAGIC }, &mut out);
+    if v2 {
+        out.extend_from_slice(&(cache.polar_bits as u32).to_le_bytes());
+    }
     for h in 0..cache.n_kv_heads {
         out.extend_from_slice(&cache.polar_data[h]);
     }
@@ -1407,18 +2062,31 @@ pub fn encode_compressed_values(cache: &CompressedValueCache) -> Vec<u8> {
     out
 }
 
-/// Validate a `TQV1` compressed values buffer without allocating or decoding its body.
+/// Validate a `TQV1`/`TQV2` compressed values buffer without allocating or decoding its body.
+///
+/// Returns `(n_kv_heads, head_dim, seq_len, polar_bits)` when magic, shape, bit-width,
+/// and byte length match.
+pub fn validate_compressed_values_header_with_bits(
+    buf: &[u8],
+) -> Option<(usize, usize, usize, u8)> {
+    let (h, d, s, b, _) = validate_tq1_header_with_bits(buf, &TQV1_MAGIC, &TQV2_MAGIC, 4, 0, 2)?;
+    Some((h, d, s, b))
+}
+
+/// Validate a `TQV1`/`TQV2` compressed values buffer without allocating or decoding its body.
 ///
 /// Returns `(n_kv_heads, head_dim, seq_len)` when magic, shape, and byte length match.
 pub fn validate_compressed_values_header(buf: &[u8]) -> Option<(usize, usize, usize)> {
-    validate_tq1_header(buf, &TQV1_MAGIC, 4, 0, 2)
+    let (h, d, s, _) = validate_compressed_values_header_with_bits(buf)?;
+    Some((h, d, s))
 }
 
 /// Inverse of [`encode_compressed_values`].
 pub fn decode_compressed_values(buf: &[u8]) -> Option<CompressedValueCache> {
-    let (n_kv_heads, head_dim, seq_len) = validate_compressed_values_header(buf)?;
-    let polar_per = head_dim / 4;
-    let mut o = Tq1Header::SIZE;
+    let (n_kv_heads, head_dim, seq_len, polar_bits, header_size) =
+        validate_tq1_header_with_bits(buf, &TQV1_MAGIC, &TQV2_MAGIC, 4, 0, 2)?;
+    let polar_per = checked_polar_bytes(head_dim, polar_bits)?;
+    let mut o = header_size;
 
     let mut polar_data: Vec<Vec<u8>> = Vec::with_capacity(n_kv_heads);
     for _ in 0..n_kv_heads {
@@ -1445,6 +2113,7 @@ pub fn decode_compressed_values(buf: &[u8]) -> Option<CompressedValueCache> {
         norms_f32,
         head_dim,
         n_kv_heads,
+        polar_bits,
     })
 }
 
@@ -1505,10 +2174,85 @@ impl TqMode {
                 seed,
                 keys: true,
                 values: true,
+                tiers: None,
             } if head_dim_supported(head_dim) => Some(Self { seed: *seed }),
             _ => None,
         }
     }
+}
+
+/// Resolve a `KvCompression` request into a GPU `(TqMode, per_layer_tiers)` pair,
+/// or `None` when the GPU backend cannot serve it (non-TurboQuant mode,
+/// single-sided compression, or unsupported `head_dim`).
+///
+/// Uniform requests (`tiers: None`) expand to `n_layers` copies of
+/// `TqLayerTiers::default()`; mixed requests (`tiers: Some(t)`) pad or clamp to
+/// `n_layers` using `TqLayerTiers::default()`. Callers must validate
+/// `compression` first via `KvCompression::validate()`.
+pub fn resolve_gpu_tq_request(
+    resolved: &crate::kv_cache::KvCompression,
+    config: &crate::model::ModelConfig,
+) -> Option<(TqMode, Vec<TqLayerTiers>)> {
+    if !head_dim_supported(config.head_dim) {
+        return None;
+    }
+    match resolved {
+        crate::kv_cache::KvCompression::TurboQuant {
+            seed,
+            keys: true,
+            values: true,
+            tiers,
+        } => {
+            let n_layers = config.block_types.len();
+            let mut per_layer = vec![TqLayerTiers::default(); n_layers];
+            if let Some(table) = tiers {
+                for (dst, &src) in per_layer.iter_mut().zip(table.iter()) {
+                    if src.validate().is_err() {
+                        return None;
+                    }
+                    *dst = src;
+                }
+            }
+            Some((TqMode { seed: *seed }, per_layer))
+        }
+        _ => None,
+    }
+}
+
+/// Shared snapshot header validator for GPU compressed layers (Metal & wgpu).
+/// Cross-checks `TQK1`/`TQK2` and `TQV1`/`TQV2` magic, head count, `head_dim`,
+/// `seq_len`, and exact per-layer bit-widths against `expected_tiers`.
+#[cfg(any(
+    feature = "gpu",
+    all(feature = "metal", any(target_os = "macos", target_os = "ios"))
+))]
+pub(crate) fn validate_compressed_layer_snapshot(
+    layer_idx: usize,
+    expected_heads: usize,
+    head_dim: usize,
+    expected_seq_len: usize,
+    expected_tiers: TqLayerTiers,
+    keys: &[u8],
+    values: &[u8],
+) -> Result<(), String> {
+    let (k_heads, k_dim, k_seq, k_bits) = validate_compressed_keys_header_with_bits(keys)
+        .ok_or_else(|| format!("layer {layer_idx}: invalid compressed keys"))?;
+    let (v_heads, v_dim, v_seq, v_bits) = validate_compressed_values_header_with_bits(values)
+        .ok_or_else(|| format!("layer {layer_idx}: invalid compressed values"))?;
+    if k_seq != expected_seq_len
+        || v_seq != expected_seq_len
+        || k_dim != head_dim
+        || v_dim != head_dim
+        || k_heads != expected_heads
+        || v_heads != expected_heads
+        || k_bits != expected_tiers.keys.polar_bits
+        || v_bits != expected_tiers.values.polar_bits
+    {
+        return Err(format!(
+            "layer {layer_idx}: compressed KV dimensions or bit-width mismatch"
+        ));
+    }
+    Ok(())
 }
 
 /// Human-readable name for a configured mode, for the
@@ -1520,13 +2264,62 @@ impl TqMode {
     feature = "gpu",
     all(feature = "metal", any(target_os = "macos", target_os = "ios"))
 ))]
-pub(crate) fn describe_kv_mode(mode: &Option<TqMode>) -> String {
+pub(crate) fn describe_kv_mode(mode: &Option<(TqMode, Vec<TqLayerTiers>)>) -> String {
     match mode {
-        Some(m) => format!("turboquant(seed={})", m.seed),
-        // Deliberately not "f32": the uncompressed cache is f32 on wgpu but f16 on
-        // Metal, and this string goes into a user-facing conflict error.
+        Some((m, tiers)) => {
+            let mixed = tiers.iter().any(|t| *t != TqLayerTiers::default());
+            if mixed {
+                format!("turboquant(seed={},mixed,layers={})", m.seed, tiers.len())
+            } else {
+                format!("turboquant(seed={})", m.seed)
+            }
+        }
+        // Deliberately not "f32": the uncompressed cache is packed-f16 on wgpu
+        // and f16 on Metal, and this string goes into a user-facing conflict error.
         None => "uncompressed".to_string(),
     }
+}
+
+/// Floats in one layer of the per-layer TurboQuant config blob the Hexagon
+/// DSP reads (`turboquant-ops.h`): rotation signs, then key/value centroids
+/// and boundaries. The DSP kernels take every table from this blob so the
+/// quantizer it runs is byte-identical to the CPU config the host built.
+pub const TQ_CONFIG_LAYER_FLOATS: usize = 320;
+/// Byte size of one layer of that blob.
+pub const TQ_CONFIG_LAYER_BYTES: usize = TQ_CONFIG_LAYER_FLOATS * 4;
+
+/// Encode one layer of the TurboQuant per-layer config slab (`TQ_CONFIG_LAYER_FLOATS`):
+/// `[0..128)` polar signs, `[128..256)` QJL signs, `[256..272)` key centroids,
+/// `[272..287)` key boundaries, `[288..304)` value centroids, `[304..319)` value
+/// boundaries. Shared by Hexagon, Metal, and wgpu so every backend reads the
+/// exact same quantizer tables.
+pub fn encode_tq_config_layer(
+    head_dim: usize,
+    rotation: &RotationState,
+    layer_tiers: TqLayerTiers,
+) -> Result<[f32; TQ_CONFIG_LAYER_FLOATS], CeraError> {
+    if head_dim == 0 || head_dim > TQ_WG || !head_dim.is_power_of_two() {
+        return Err(unsupported_head_dim(head_dim));
+    }
+    if rotation.head_dim != head_dim
+        || rotation.polar_signs.len() != head_dim
+        || rotation.jl_signs.len() != head_dim
+    {
+        return Err(CeraError::Backend(format!(
+            "encode_tq_config_layer: rotation head_dim/sign length mismatch for head_dim={head_dim}"
+        )));
+    }
+    layer_tiers.validate()?;
+    let key_cfg = TurboQuantConfig::try_for_tier(head_dim, layer_tiers.keys)?;
+    let val_cfg = TurboQuantConfig::try_for_tier(head_dim, layer_tiers.values)?;
+    let mut floats = [0f32; TQ_CONFIG_LAYER_FLOATS];
+    floats[..head_dim].copy_from_slice(&rotation.polar_signs);
+    floats[128..128 + head_dim].copy_from_slice(&rotation.jl_signs);
+    floats[256..256 + key_cfg.centroids.len()].copy_from_slice(&key_cfg.centroids);
+    floats[272..272 + key_cfg.boundaries.len()].copy_from_slice(&key_cfg.boundaries);
+    floats[288..288 + val_cfg.centroids.len()].copy_from_slice(&val_cfg.centroids);
+    floats[304..304 + val_cfg.boundaries.len()].copy_from_slice(&val_cfg.boundaries);
+    Ok(floats)
 }
 
 /// QJL inner-product estimator scale, `sqrt(pi/2) / head_dim` (arXiv:2504.19874
@@ -1542,18 +2335,40 @@ pub fn qjl_scale(head_dim: usize) -> f32 {
 #[derive(Clone, Copy)]
 pub struct TqLayout {
     pub head_dim: usize,
-    /// 2-bit PolarQuant indices, 16 per u32.
+    /// Key-side PolarQuant index words per vector at this layout's key
+    /// bit-width (the legacy uniform layout: 2-bit, 16 per u32).
     pub polar_words: usize,
+    /// Key-side PolarQuant index words per vector (`head_dim * key_bits / 32`).
+    pub key_polar_words: usize,
+    /// Value-side PolarQuant index words per vector (`head_dim * value_bits / 32`).
+    pub value_polar_words: usize,
     /// 1-bit QJL signs, 32 per u32.
     pub jl_words: usize,
 }
 
 impl TqLayout {
     pub fn new(head_dim: usize) -> Self {
-        debug_assert!(head_dim_supported(head_dim));
+        Self::with_bits(head_dim, 2, 2)
+    }
+
+    /// Layout for a mixed-precision layer: key indices at `key_bits`,
+    /// value indices at `value_bits` (each 1, 2, or 4), QJL signs and the
+    /// packed-f16 norm words unchanged. `new` is this at the uniform
+    /// production tiers, so existing callers see identical numbers.
+    pub fn with_bits(head_dim: usize, key_bits: u8, value_bits: u8) -> Self {
+        assert!(
+            head_dim_supported(head_dim),
+            "TqLayout::with_bits: unsupported head_dim {head_dim}"
+        );
+        assert!(
+            valid_polar_bits(key_bits) && valid_polar_bits(value_bits),
+            "TqLayout::with_bits: polar_bits must be 1, 2, or 4 (got key={key_bits}, value={value_bits})"
+        );
         Self {
             head_dim,
-            polar_words: head_dim / 16,
+            polar_words: head_dim * key_bits as usize / 32,
+            key_polar_words: head_dim * key_bits as usize / 32,
+            value_polar_words: head_dim * value_bits as usize / 32,
             jl_words: head_dim / 32,
         }
     }
@@ -1567,19 +2382,19 @@ impl TqLayout {
     /// Fallible so production and the oracle tests share one formula instead of
     /// keeping a guarded copy next to an unguarded one.
     pub fn key_words(&self, vecs: usize) -> Result<usize, CeraError> {
-        checked_elems::<u32>(vecs, self.polar_words + self.jl_words + 1)
+        checked_elems::<u32>(vecs, self.key_polar_words + self.jl_words + 1)
     }
 
     /// u32 words in a layer's value buffer: `[polar | norms]`. Guarded like
     /// [`Self::key_words`].
     pub fn value_words(&self, vecs: usize) -> Result<usize, CeraError> {
-        checked_elems::<u32>(vecs, self.polar_words + 1)
+        checked_elems::<u32>(vecs, self.value_polar_words + 1)
     }
 
     /// `u32`-word offsets of the key regions (`jl`, `norms`), given `vecs`
     /// slots. Callers scale to bytes themselves.
     pub fn key_regions(&self, vecs: usize) -> (usize, usize) {
-        let jl_off = vecs * self.polar_words;
+        let jl_off = vecs * self.key_polar_words;
         (jl_off, jl_off + vecs * self.jl_words)
     }
 
@@ -1592,7 +2407,7 @@ impl TqLayout {
     /// plausible-but-wrong cache rather than a compile error — so it belongs next
     /// to [`Self::key_regions`], which owns the same arithmetic for keys.
     pub fn value_norm_offset(&self, vecs: usize) -> usize {
-        vecs * self.polar_words
+        vecs * self.value_polar_words
     }
 
     /// A `u32`-word count as a byte count.
@@ -1607,8 +2422,9 @@ impl TqLayout {
         words as u64 * 4
     }
 
-    /// Do an un-decoded `(TQK1, TQV1)` header pair match this layout, a layer's
-    /// KV head count, and the cache capacity? `Some(seq_len)` when they do.
+    /// Do an un-decoded `(TQK1/TQK2, TQV1/TQV2)` header pair match this layout,
+    /// its per-side bit-width, a layer's KV head count, and the cache capacity?
+    /// `Some(seq_len)` when they do.
     ///
     /// Shared upfront gate for both GPU backends' `restore_layer`, running before
     /// any compressed payload allocation so mismatched snapshots fail fast as a
@@ -1620,12 +2436,17 @@ impl TqLayout {
         n_kv_heads: usize,
         max_seq_len: usize,
     ) -> Option<usize> {
-        let (k_heads, k_dim, k_seq) = validate_compressed_keys_header(keys_blob)?;
-        let (v_heads, v_dim, v_seq) = validate_compressed_values_header(values_blob)?;
+        let (k_heads, k_dim, k_seq, k_bits) = validate_compressed_keys_header_with_bits(keys_blob)?;
+        let (v_heads, v_dim, v_seq, v_bits) =
+            validate_compressed_values_header_with_bits(values_blob)?;
+        let k_words = checked_polar_words(k_dim, k_bits);
+        let v_words = checked_polar_words(v_dim, v_bits);
         let ok = k_heads == n_kv_heads
             && v_heads == n_kv_heads
             && k_dim == self.head_dim
             && v_dim == self.head_dim
+            && k_words == Some(self.key_polar_words)
+            && v_words == Some(self.value_polar_words)
             && k_seq == v_seq
             && k_seq <= max_seq_len;
         ok.then_some(k_seq)
@@ -1779,6 +2600,210 @@ mod tests {
             rel_err < 1e-5,
             "RHT norm not preserved: {original_norm} -> {rotated_norm} (rel_err={rel_err})"
         );
+    }
+
+    #[test]
+    fn test_pack_bits_matches_legacy_2bit_and_roundtrips_all_tiers() {
+        // Deterministic pseudo-random indices per width.
+        let mut state = 0x1234_5678u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        };
+        for bits in [1u8, 2, 4] {
+            let levels = 1u8 << bits;
+            let indices: Vec<u8> = (0..128).map(|_| next() % levels).collect();
+            let mut packed = vec![0u8; 128 * bits as usize / 8];
+            pack_bits(&indices, bits, &mut packed);
+            let mut back = vec![0u8; 128];
+            unpack_bits(&packed, bits, &mut back);
+            assert_eq!(indices, back, "pack_bits roundtrip failed at {bits} bits");
+            if bits == 2 {
+                let mut legacy = vec![0u8; 32];
+                pack_2bit(&indices, &mut legacy);
+                assert_eq!(packed, legacy, "pack_bits must match pack_2bit bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn test_lloyd_max_centroids_all_tiers() {
+        for bits in [1u8, 2, 4] {
+            let config = TurboQuantConfig::for_head_dim_bits(128, bits);
+            let levels = 1usize << bits;
+            assert_eq!(config.centroids.len(), levels);
+            assert_eq!(config.boundaries.len(), levels - 1);
+            for w in config.centroids.windows(2) {
+                assert!(w[0] < w[1], "centroids not sorted at {bits} bits");
+            }
+            // Symmetric distribution: outer centroids mirror each other
+            // (to the numeric-integration grid's precision).
+            assert!(
+                (config.centroids[0] + config.centroids[levels - 1]).abs() < 1e-4,
+                "centroids not symmetric at {bits} bits: {:?}",
+                config.centroids
+            );
+        }
+    }
+
+    #[test]
+    fn test_tier_distortion_decreases_with_bits() {
+        // Same vectors through each tier: reconstruction MSE must drop as
+        // bits rise. Uses the value path (PolarQuant only) for a clean
+        // per-tier comparison.
+        let head_dim = 128;
+        let rotation = RotationState::from_seed(7, head_dim);
+        let mut state = 0xdead_beefu32;
+        let mut next_f32 = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        };
+        let vectors: Vec<Vec<f32>> = (0..64)
+            .map(|_| (0..head_dim).map(|_| next_f32()).collect())
+            .collect();
+
+        let mut prev_mse = f64::INFINITY;
+        for bits in [1u8, 2, 4] {
+            let config = TurboQuantConfig::for_head_dim_bits(head_dim, bits);
+            let mut cache = CompressedValueCache::try_new_with_bits(1, head_dim, 64, bits).unwrap();
+            let mut scratch = EncodeScratch::new(head_dim);
+            for v in &vectors {
+                compress_and_append_values(
+                    v,
+                    1,
+                    head_dim,
+                    &rotation,
+                    &config,
+                    &mut cache,
+                    &mut scratch,
+                );
+            }
+            // Decode each vector back and accumulate MSE.
+            let mut mse = 0.0f64;
+            let mut indices = vec![0u8; head_dim];
+            for (t, v) in vectors.iter().enumerate() {
+                let per = cache.polar_bytes_per_value();
+                unpack_bits(
+                    &cache.polar_data[0][t * per..(t + 1) * per],
+                    bits,
+                    &mut indices,
+                );
+                let mut rec = vec![0.0f32; head_dim];
+                for i in 0..head_dim {
+                    rec[i] = config.centroids[indices[i] as usize];
+                }
+                rht_inverse(&mut rec, &rotation.polar_signs);
+                let norm = crate::quant::f16_to_f32(cache.norms[0][t]);
+                for i in 0..head_dim {
+                    let d = (rec[i] * norm - v[i]) as f64;
+                    mse += d * d;
+                }
+            }
+            mse /= (vectors.len() * head_dim) as f64;
+            assert!(
+                mse < prev_mse,
+                "MSE must decrease with bits: {bits}-bit MSE {mse} not < previous {prev_mse}"
+            );
+            prev_mse = mse;
+        }
+    }
+
+    #[test]
+    fn test_snapshot_roundtrip_nondefault_tiers() {
+        let head_dim = 64;
+        let n_kv_heads = 2;
+        let seq_len = 3;
+        let rotation = RotationState::from_seed(3, head_dim);
+        let mut scratch = EncodeScratch::new(head_dim);
+        for bits in [1u8, 4] {
+            let kcfg = TurboQuantConfig::for_head_dim_bits(head_dim, bits);
+            let vcfg = TurboQuantConfig::for_head_dim_bits(head_dim, bits);
+            let mut kc =
+                CompressedKeyCache::try_new_with_bits(n_kv_heads, head_dim, seq_len, bits).unwrap();
+            let mut vc =
+                CompressedValueCache::try_new_with_bits(n_kv_heads, head_dim, seq_len, bits)
+                    .unwrap();
+            for t in 0..seq_len {
+                let vec_in: Vec<f32> = (0..n_kv_heads * head_dim)
+                    .map(|i| ((i + t * 17) as f32 * 0.37).sin())
+                    .collect();
+                compress_and_append_keys(
+                    &vec_in,
+                    n_kv_heads,
+                    head_dim,
+                    &rotation,
+                    &kcfg,
+                    &mut kc,
+                    &mut scratch,
+                );
+                compress_and_append_values(
+                    &vec_in,
+                    n_kv_heads,
+                    head_dim,
+                    &rotation,
+                    &vcfg,
+                    &mut vc,
+                    &mut scratch,
+                );
+            }
+            let kblob = encode_compressed_keys(&kc);
+            assert_eq!(&kblob[0..4], b"TQK2", "non-2-bit keys must use v2 magic");
+            assert_eq!(
+                validate_compressed_keys_header(&kblob),
+                Some((n_kv_heads, head_dim, seq_len))
+            );
+            assert_eq!(
+                validate_compressed_keys_header_with_bits(&kblob),
+                Some((n_kv_heads, head_dim, seq_len, bits))
+            );
+            let kc2 = decode_compressed_keys(&kblob).expect("decode keys");
+            assert_eq!(kc2.polar_bits, bits);
+            assert_eq!(kc2.polar_data, kc.polar_data);
+            assert_eq!(kc2.jl_data, kc.jl_data);
+            assert_eq!(kc2.norms, kc.norms);
+            assert_eq!(kc2.residual_norms, kc.residual_norms);
+            assert_eq!(kc2.norms_f32, kc.norms_f32);
+            assert_eq!(kc2.residual_norms_f32, kc.residual_norms_f32);
+
+            let vblob = encode_compressed_values(&vc);
+            assert_eq!(&vblob[0..4], b"TQV2");
+            assert_eq!(
+                validate_compressed_values_header_with_bits(&vblob),
+                Some((n_kv_heads, head_dim, seq_len, bits))
+            );
+            let vc2 = decode_compressed_values(&vblob).expect("decode values");
+            assert_eq!(vc2.polar_bits, bits);
+            assert_eq!(vc2.polar_data, vc.polar_data);
+            assert_eq!(vc2.norms, vc.norms);
+            assert_eq!(vc2.norms_f32, vc.norms_f32);
+        }
+        // The 2-bit production tier keeps the v1 bytes.
+        let cfg = TurboQuantConfig::for_head_dim(head_dim);
+        let mut kc = CompressedKeyCache::try_new(n_kv_heads, head_dim, 2).unwrap();
+        let mut vc = CompressedValueCache::try_new(n_kv_heads, head_dim, 2).unwrap();
+        let vec_in: Vec<f32> = (0..n_kv_heads * head_dim)
+            .map(|i| (i as f32 * 0.19).cos())
+            .collect();
+        compress_and_append_keys(
+            &vec_in,
+            n_kv_heads,
+            head_dim,
+            &rotation,
+            &cfg,
+            &mut kc,
+            &mut scratch,
+        );
+        compress_and_append_values(
+            &vec_in,
+            n_kv_heads,
+            head_dim,
+            &rotation,
+            &cfg,
+            &mut vc,
+            &mut scratch,
+        );
+        assert_eq!(&encode_compressed_keys(&kc)[0..4], b"TQK1");
+        assert_eq!(&encode_compressed_values(&vc)[0..4], b"TQV1");
     }
 
     #[test]
@@ -1961,6 +2986,7 @@ mod tests {
             head_dim,
             1.0, // scale = 1.0 for raw dot product
             n_trials,
+            0,
             &config,
             &mut qr_scratch,
         );
@@ -2480,6 +3506,7 @@ mod tests {
                 head_dim,
                 1.0,
                 2,
+                0,
                 &cfg,
                 &mut scratch,
             );
@@ -2513,6 +3540,7 @@ mod tests {
                 head_dim,
                 1.0,
                 2,
+                0,
                 &cfg,
                 &mut scratch,
             );
@@ -2594,6 +3622,7 @@ mod tests {
             residual_norms_f32: vec![vec![0.0; seq]; n_kv],
             head_dim: hd,
             n_kv_heads: n_kv,
+            polar_bits: 2,
         };
         let vc = CompressedValueCache {
             polar_data: vec![vec![0u8; seq * (hd / 4)]; n_kv],
@@ -2601,6 +3630,7 @@ mod tests {
             norms_f32: vec![vec![0.0; seq]; n_kv],
             head_dim: hd,
             n_kv_heads: n_kv,
+            polar_bits: 2,
         };
         let k_blob = encode_compressed_keys(&kc);
         let v_blob = encode_compressed_values(&vc);
@@ -2629,6 +3659,7 @@ mod tests {
             norms_f32: vec![vec![0.0; 1]; n_kv],
             head_dim: hd,
             n_kv_heads: n_kv,
+            polar_bits: 2,
         };
         let v_short = encode_compressed_values(&vc_mismatch);
         assert_eq!(
@@ -2658,6 +3689,712 @@ mod tests {
         assert_eq!(
             layout.validate_restore_headers(&empty_kc, &empty_vc, n_kv, 0),
             Some(0)
+        );
+
+        // Cross-tier mismatch must be rejected by validate_restore_headers.
+        let kc4 = CompressedKeyCache::try_new_with_bits(n_kv, hd, 0, 4).unwrap();
+        let vc1 = CompressedValueCache::try_new_with_bits(n_kv, hd, 0, 1).unwrap();
+        let k4_blob = encode_compressed_keys(&kc4);
+        let v1_blob = encode_compressed_values(&vc1);
+        assert_eq!(
+            layout.validate_restore_headers(&k4_blob, &empty_vc, n_kv, 4),
+            None
+        );
+        assert_eq!(
+            layout.validate_restore_headers(&empty_kc, &v1_blob, n_kv, 4),
+            None
+        );
+        assert_eq!(
+            TqLayout::with_bits(hd, 4, 1).validate_restore_headers(&k4_blob, &v1_blob, n_kv, 4),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn tq_tier_serde_and_fallible_constructors_reject_invalid_bits() {
+        let err = serde_json::from_str::<TqTier>(r#"{"polar_bits":3,"qjl":true}"#);
+        assert!(err.is_err(), "serde must reject polar_bits=3");
+        let ok = serde_json::from_str::<TqTier>(r#"{"polar_bits":4,"qjl":false}"#).unwrap();
+        assert_eq!(
+            ok,
+            TqTier {
+                polar_bits: 4,
+                qjl: false
+            }
+        );
+        assert!(CompressedKeyCache::try_new_with_bits(1, 32, 4, 3).is_err());
+        assert!(CompressedKeyCache::try_new_with_bits(1, 32, 4, 0).is_err());
+        assert!(CompressedKeyCache::try_new_with_bits(1, 4, 4, 2).is_err());
+        assert!(CompressedValueCache::try_new_with_bits(1, 32, 4, 3).is_err());
+        assert!(CompressedValueCache::try_new_with_bits(1, 4, 4, 1).is_err());
+        assert!(CompressedValueCache::try_new_with_bits(1, 2, 4, 4).is_err());
+        assert!(TurboQuantConfig::try_for_head_dim_bits(32, 3).is_err());
+        assert!(TurboQuantConfig::try_for_head_dim_bits(0, 2).is_err());
+        assert!(TurboQuantConfig::try_for_head_dim_bits(4, 1).is_err());
+        assert!(
+            TurboQuantConfig::try_for_tier(
+                0,
+                TqTier {
+                    polar_bits: 2,
+                    qjl: true
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            TqLayerConfig::try_for_tiers(
+                32,
+                TqLayerTiers {
+                    keys: TqTier {
+                        polar_bits: 1,
+                        qjl: true,
+                    },
+                    values: TqTier {
+                        polar_bits: 4,
+                        qjl: true,
+                    },
+                },
+            )
+            .is_err(),
+            "values.qjl == true must be rejected consistently across boundaries"
+        );
+        let lcfg = TqLayerConfig::try_for_tiers(
+            32,
+            TqLayerTiers {
+                keys: TqTier {
+                    polar_bits: 1,
+                    qjl: true,
+                },
+                values: TqTier {
+                    polar_bits: 4,
+                    qjl: false,
+                },
+            },
+        )
+        .unwrap();
+        assert!(lcfg.keys.qjl);
+        assert!(!lcfg.values.qjl);
+    }
+
+    #[test]
+    fn pack_bits_matches_golden_bytes_and_pack_1bit() {
+        let idx1 = [1u8, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1];
+        let signs: Vec<bool> = idx1.iter().map(|&b| b != 0).collect();
+        let mut out_bits = [0u8; 2];
+        let mut out_1bit = [0u8; 2];
+        pack_bits(&idx1, 1, &mut out_bits);
+        pack_1bit(&signs, &mut out_1bit);
+        assert_eq!(out_bits, [0b0100_1101, 0b1001_1010]);
+        assert_eq!(out_bits, out_1bit);
+
+        let idx4 = [0x0u8, 0xA, 0x5, 0xF, 0x3, 0xC];
+        let mut out4 = [0u8; 3];
+        pack_bits(&idx4, 4, &mut out4);
+        assert_eq!(out4, [0xA0, 0xF5, 0xC3]);
+        let mut round = [0u8; 6];
+        unpack_bits(&out4, 4, &mut round);
+        assert_eq!(round, idx4);
+    }
+
+    #[test]
+    fn v2_header_rejects_truncated_invalid_bits_and_non_byte_aligned_dims() {
+        // 19-byte truncated TQK2 header
+        let mut trunc = [0u8; 19];
+        trunc[..4].copy_from_slice(&TQK2_MAGIC);
+        trunc[4..8].copy_from_slice(&1u32.to_le_bytes());
+        trunc[8..12].copy_from_slice(&32u32.to_le_bytes());
+        assert!(validate_compressed_keys_header_with_bits(&trunc).is_none());
+
+        // Invalid polar_bits = 3 in TQK2
+        let mut bad_bits = [0u8; 20];
+        bad_bits[..4].copy_from_slice(&TQK2_MAGIC);
+        bad_bits[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bad_bits[8..12].copy_from_slice(&32u32.to_le_bytes());
+        bad_bits[16..20].copy_from_slice(&3u32.to_le_bytes());
+        assert!(validate_compressed_keys_header_with_bits(&bad_bits).is_none());
+
+        // TQV2 with head_dim = 4 and polar_bits = 1 (4 bits is not byte-aligned)
+        let mut unaligned = [0u8; 20];
+        unaligned[..4].copy_from_slice(&TQV2_MAGIC);
+        unaligned[4..8].copy_from_slice(&1u32.to_le_bytes());
+        unaligned[8..12].copy_from_slice(&4u32.to_le_bytes());
+        unaligned[16..20].copy_from_slice(&1u32.to_le_bytes());
+        assert!(validate_compressed_values_header_with_bits(&unaligned).is_none());
+    }
+
+    #[test]
+    fn qjl_off_key_encode_zeros_residual_and_jl_bytes() {
+        let head_dim = 32;
+        let rot = RotationState::try_from_seed(11, head_dim).unwrap();
+        let key: Vec<f32> = (0..head_dim).map(|i| (i as f32 + 1.0) * 0.13).collect();
+        for bits in [1u8, 2, 4] {
+            let cfg = TurboQuantConfig::for_tier(
+                head_dim,
+                TqTier {
+                    polar_bits: bits,
+                    qjl: false,
+                },
+            );
+            let mut kc = CompressedKeyCache::try_new_with_bits(1, head_dim, 2, bits).unwrap();
+            let mut scratch = EncodeScratch::new(head_dim);
+            scratch.jl_packed.fill(0xA5);
+            compress_and_append_keys(&key, 1, head_dim, &rot, &cfg, &mut kc, &mut scratch);
+            assert_ne!(
+                kc.norms[0][0], 0,
+                "positive control: key norm must be nonzero"
+            );
+            assert_eq!(kc.residual_norms[0][0], 0);
+            assert_eq!(kc.residual_norms_f32[0][0], 0.0);
+            assert!(kc.jl_data[0].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn sliding_window_first_pos_masks_prefix_and_rejects_oob() {
+        let head_dim = 32;
+        let seq_len = 8;
+        let first_pos = 3;
+        let n_heads = 3;
+        let group_start = 1;
+        let group_size = 2;
+        let rot = RotationState::try_from_seed(5, head_dim).unwrap();
+        let cfg = TurboQuantConfig::for_head_dim(head_dim);
+        let mut kc = CompressedKeyCache::try_new_with_bits(1, head_dim, seq_len, 2).unwrap();
+        let mut enc = EncodeScratch::new(head_dim);
+        for t in 0..seq_len {
+            let k: Vec<f32> = (0..head_dim)
+                .map(|d| ((t * 17 + d) as f32 * 0.1).sin())
+                .collect();
+            compress_and_append_keys(&k, 1, head_dim, &rot, &cfg, &mut kc, &mut enc);
+        }
+        let q: Vec<f32> = (0..n_heads * head_dim)
+            .map(|d| (d as f32 * 0.2).cos())
+            .collect();
+        let mut qscratch = QueryRotationScratch::try_new(n_heads, head_dim).unwrap();
+        rotate_queries(&q, n_heads, head_dim, &rot, &mut qscratch);
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mut full_scores = vec![f32::NAN; group_size * seq_len];
+        attn_scores_turboquant_gqa(
+            &kc,
+            0,
+            group_start,
+            group_size,
+            &mut full_scores,
+            head_dim,
+            scale,
+            seq_len,
+            0,
+            &cfg,
+            &mut qscratch,
+        );
+        let mut scores = vec![f32::NAN; group_size * seq_len];
+        attn_scores_turboquant_gqa(
+            &kc,
+            0,
+            group_start,
+            group_size,
+            &mut scores,
+            head_dim,
+            scale,
+            seq_len,
+            first_pos,
+            &cfg,
+            &mut qscratch,
+        );
+        for g in 0..group_size {
+            let row = &scores[g * seq_len..(g + 1) * seq_len];
+            let full_row = &full_scores[g * seq_len..(g + 1) * seq_len];
+            for &s in &row[..first_pos] {
+                assert_eq!(s, f32::NEG_INFINITY);
+            }
+            for t in first_pos..seq_len {
+                assert!(row[t].is_finite());
+                assert!((row[t] - full_row[t]).abs() < 1e-5);
+            }
+        }
+
+        let mut all_masked = vec![f32::NAN; group_size * seq_len];
+        attn_scores_turboquant_gqa(
+            &kc,
+            0,
+            group_start,
+            group_size,
+            &mut all_masked,
+            head_dim,
+            1.0,
+            seq_len,
+            seq_len,
+            &cfg,
+            &mut qscratch,
+        );
+        assert!(all_masked.iter().all(|&s| s == f32::NEG_INFINITY));
+
+        let oob = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut s = vec![0.0f32; group_size * seq_len];
+            attn_scores_turboquant_gqa(
+                &kc,
+                0,
+                group_start,
+                group_size,
+                &mut s,
+                head_dim,
+                1.0,
+                seq_len,
+                seq_len + 1,
+                &cfg,
+                &mut qscratch,
+            );
+        }));
+        let err = oob.expect_err("first_pos > seq_len must panic");
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(msg.contains("first_pos"), "unexpected panic: {msg}");
+    }
+
+    #[test]
+    fn mixed_tier_gqa_attention_matches_dequantized_reference() {
+        let head_dim = 32;
+        let seq_len = 6;
+        let n_kv_heads = 2;
+        let kv_head_idx = 1;
+        let n_heads = 4;
+        let group_start = 2;
+        let group_size = 2;
+        let rot = RotationState::try_from_seed(19, head_dim).unwrap();
+        let mut enc = EncodeScratch::new(head_dim);
+        let q: Vec<f32> = (0..n_heads * head_dim)
+            .map(|i| (i as f32 * 0.17).sin())
+            .collect();
+        let scale = 1.0 / (head_dim as f32).sqrt();
+
+        for (bits, qjl, first_pos) in [
+            (1u8, false, 0usize),
+            (1u8, true, 0usize),
+            (2u8, false, 0usize),
+            (2u8, false, 2usize),
+            (4u8, false, 0usize),
+            (4u8, true, 2usize),
+        ] {
+            let k_cfg = TurboQuantConfig::for_tier(
+                head_dim,
+                TqTier {
+                    polar_bits: bits,
+                    qjl,
+                },
+            );
+            let v_cfg = TurboQuantConfig::for_tier(
+                head_dim,
+                TqTier {
+                    polar_bits: bits,
+                    qjl: false,
+                },
+            );
+            let mut kc =
+                CompressedKeyCache::try_new_with_bits(n_kv_heads, head_dim, seq_len, bits).unwrap();
+            let mut vc =
+                CompressedValueCache::try_new_with_bits(n_kv_heads, head_dim, seq_len, bits)
+                    .unwrap();
+            for t in 0..seq_len {
+                let kv: Vec<f32> = (0..n_kv_heads * head_dim)
+                    .map(|d| ((t * 13 + d + 1) as f32 * 0.09).cos())
+                    .collect();
+                compress_and_append_keys(
+                    &kv, n_kv_heads, head_dim, &rot, &k_cfg, &mut kc, &mut enc,
+                );
+                compress_and_append_values(
+                    &kv, n_kv_heads, head_dim, &rot, &v_cfg, &mut vc, &mut enc,
+                );
+            }
+            if !qjl {
+                assert!(kc.residual_norms_f32[kv_head_idx].iter().all(|&x| x == 0.0));
+                assert!(kc.jl_data[kv_head_idx].iter().all(|&b| b == 0));
+            }
+            let mut qscratch = QueryRotationScratch::try_new(n_heads, head_dim).unwrap();
+            rotate_queries(&q, n_heads, head_dim, &rot, &mut qscratch);
+            let mut scores = vec![f32::NAN; group_size * seq_len];
+            attn_scores_turboquant_gqa(
+                &kc,
+                kv_head_idx,
+                group_start,
+                group_size,
+                &mut scores,
+                head_dim,
+                scale,
+                seq_len,
+                first_pos,
+                &k_cfg,
+                &mut qscratch,
+            );
+            for g in 0..group_size {
+                for t in 0..first_pos {
+                    assert_eq!(scores[g * seq_len + t], f32::NEG_INFINITY);
+                }
+                for t in first_pos..seq_len {
+                    assert!(scores[g * seq_len + t].is_finite());
+                }
+            }
+
+            // Compare scores against explicit rotated-space dequantized dot product.
+            let qjl_s = qjl_scale(head_dim);
+            let mut idx = vec![0u8; head_dim];
+            let pbytes = k_cfg.polar_bytes_per_vector();
+            for g in 0..group_size {
+                let h = group_start + g;
+                for t in first_pos..seq_len {
+                    unpack_bits(
+                        &kc.polar_data[kv_head_idx][t * pbytes..(t + 1) * pbytes],
+                        bits,
+                        &mut idx,
+                    );
+                    let mut dot = 0.0f32;
+                    for (d, &ix) in idx.iter().enumerate().take(head_dim) {
+                        dot += qscratch.q_rot[h * head_dim + d] * k_cfg.centroids[ix as usize];
+                    }
+                    dot *= kc.norms_f32[kv_head_idx][t];
+                    let qjl_term = if qjl {
+                        let mut jl_dot = 0.0f32;
+                        let jl_bytes = head_dim / 8;
+                        for b in 0..jl_bytes {
+                            let byte = kc.jl_data[kv_head_idx][t * jl_bytes + b];
+                            for j in 0..8 {
+                                let s = if (byte >> j) & 1 == 1 { 1.0 } else { -1.0 };
+                                jl_dot += qscratch.q_jl[h * head_dim + b * 8 + j] * s;
+                            }
+                        }
+                        kc.norms_f32[kv_head_idx][t]
+                            * kc.residual_norms_f32[kv_head_idx][t]
+                            * qjl_s
+                            * jl_dot
+                    } else {
+                        0.0
+                    };
+                    let want = (dot + qjl_term) * scale;
+                    assert!(
+                        (scores[g * seq_len + t] - want).abs() < 1e-4,
+                        "score mismatch for ({bits},{qjl},fp={first_pos}) g={g} t={t}: {} vs {want}",
+                        scores[g * seq_len + t]
+                    );
+                }
+            }
+
+            // Positive control: when QJL is enabled, dropping the QJL residual
+            // must actually change at least one attention score.
+            if qjl {
+                let mut kc_no_qjl =
+                    CompressedKeyCache::try_new_with_bits(n_kv_heads, head_dim, seq_len, bits)
+                        .unwrap();
+                kc_no_qjl.polar_data = kc.polar_data.clone();
+                kc_no_qjl.norms = kc.norms.clone();
+                kc_no_qjl.norms_f32 = kc.norms_f32.clone();
+                kc_no_qjl.jl_data = vec![vec![0u8; seq_len * (head_dim / 8)]; n_kv_heads];
+                kc_no_qjl.residual_norms = vec![vec![0u16; seq_len]; n_kv_heads];
+                kc_no_qjl.residual_norms_f32 = vec![vec![0.0f32; seq_len]; n_kv_heads];
+                let mut no_qjl_scores = vec![f32::NAN; group_size * seq_len];
+                attn_scores_turboquant_gqa(
+                    &kc_no_qjl,
+                    kv_head_idx,
+                    group_start,
+                    group_size,
+                    &mut no_qjl_scores,
+                    head_dim,
+                    scale,
+                    seq_len,
+                    first_pos,
+                    &k_cfg,
+                    &mut qscratch,
+                );
+                let max_delta = (0..group_size)
+                    .flat_map(|g| (first_pos..seq_len).map(move |t| g * seq_len + t))
+                    .map(|idx| (scores[idx] - no_qjl_scores[idx]).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_delta > 1e-4,
+                    "positive control failed for ({bits}, true, fp={first_pos}): QJL did not alter scores (max_delta={max_delta})"
+                );
+            }
+
+            // Softmax-like positive weights and value accumulation parity.
+            let weights: Vec<f32> = (0..group_size * seq_len)
+                .map(|i| 1.0 / (i as f32 + 1.0))
+                .collect();
+            let mut out = vec![0.0f32; n_heads * head_dim];
+            attn_values_turboquant_gqa(
+                &vc,
+                kv_head_idx,
+                group_start,
+                group_size,
+                &weights,
+                &mut out,
+                head_dim,
+                seq_len,
+                &rot,
+                &v_cfg,
+            );
+            assert!(
+                out[group_start * head_dim..(group_start + group_size) * head_dim]
+                    .iter()
+                    .all(|v| v.is_finite())
+            );
+            for g in 0..group_size {
+                let h = group_start + g;
+                let mut ref_rot = vec![0.0f32; head_dim];
+                for t in 0..seq_len {
+                    unpack_bits(
+                        &vc.polar_data[kv_head_idx][t * pbytes..(t + 1) * pbytes],
+                        bits,
+                        &mut idx,
+                    );
+                    let w = weights[g * seq_len + t] * vc.norms_f32[kv_head_idx][t];
+                    for (d, &ix) in idx.iter().enumerate().take(head_dim) {
+                        ref_rot[d] += w * v_cfg.centroids[ix as usize];
+                    }
+                }
+                rht_inverse(&mut ref_rot, &rot.polar_signs);
+                for d in 0..head_dim {
+                    assert!(
+                        (out[h * head_dim + d] - ref_rot[d]).abs() < 1e-4,
+                        "value mismatch for ({bits},{qjl}) g={g} d={d}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn release_mismatch_guards_and_quantize_nan() {
+        fn assert_panics_with<F: FnOnce()>(needle: &str, f: F) {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let err = res.expect_err(&format!("expected panic containing {needle:?}"));
+            let msg = err
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| err.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            assert!(
+                msg.contains(needle),
+                "expected panic containing {needle:?}, got {msg:?}"
+            );
+        }
+
+        assert_eq!(quantize_scalar(f32::NAN, &[-0.5, 0.0, 0.5]), 3);
+        assert_panics_with("out of range", || {
+            let mut out = [0u8; 1];
+            pack_bits(&[4, 0, 0, 0], 2, &mut out);
+        });
+
+        let rot32 = RotationState::try_from_seed(1, 32).unwrap();
+        let cfg32_2 = TurboQuantConfig::for_head_dim_bits(32, 2);
+        let cfg32_4 = TurboQuantConfig::for_head_dim_bits(32, 4);
+        let cfg64_2 = TurboQuantConfig::for_head_dim_bits(64, 2);
+        let k32 = vec![0.1f32; 32];
+
+        assert_panics_with("compress_and_append_keys: head_dim mismatch", || {
+            let mut kc = CompressedKeyCache::try_new_with_bits(1, 64, 2, 2).unwrap();
+            let mut sc = EncodeScratch::new(64);
+            compress_and_append_keys(&k32, 1, 32, &rot32, &cfg32_2, &mut kc, &mut sc);
+        });
+        assert_panics_with("compress_and_append_keys: config head_dim mismatch", || {
+            let mut kc = CompressedKeyCache::try_new_with_bits(1, 32, 2, 2).unwrap();
+            let mut sc = EncodeScratch::new(32);
+            compress_and_append_keys(&k32, 1, 32, &rot32, &cfg64_2, &mut kc, &mut sc);
+        });
+        assert_panics_with(
+            "compress_and_append_keys: cache/config polar_bits mismatch",
+            || {
+                let mut kc = CompressedKeyCache::try_new_with_bits(1, 32, 2, 2).unwrap();
+                let mut sc = EncodeScratch::new(32);
+                compress_and_append_keys(&k32, 1, 32, &rot32, &cfg32_4, &mut kc, &mut sc);
+            },
+        );
+        assert_panics_with("compress_and_append_values: head_dim mismatch", || {
+            let mut vc = CompressedValueCache::try_new_with_bits(1, 64, 2, 2).unwrap();
+            let mut sc = EncodeScratch::new(64);
+            compress_and_append_values(&k32, 1, 32, &rot32, &cfg32_2, &mut vc, &mut sc);
+        });
+        assert_panics_with(
+            "compress_and_append_values: config head_dim mismatch",
+            || {
+                let mut vc = CompressedValueCache::try_new_with_bits(1, 32, 2, 2).unwrap();
+                let mut sc = EncodeScratch::new(32);
+                compress_and_append_values(&k32, 1, 32, &rot32, &cfg64_2, &mut vc, &mut sc);
+            },
+        );
+        assert_panics_with(
+            "compress_and_append_values: cache/config polar_bits mismatch",
+            || {
+                let mut vc = CompressedValueCache::try_new_with_bits(1, 32, 2, 2).unwrap();
+                let mut sc = EncodeScratch::new(32);
+                compress_and_append_values(&k32, 1, 32, &rot32, &cfg32_4, &mut vc, &mut sc);
+            },
+        );
+        assert_panics_with(
+            "attn_scores_turboquant_gqa: cache/config polar_bits mismatch",
+            || {
+                let mut kc = CompressedKeyCache::try_new_with_bits(1, 32, 2, 2).unwrap();
+                let mut sc = EncodeScratch::new(32);
+                compress_and_append_keys(&k32, 1, 32, &rot32, &cfg32_2, &mut kc, &mut sc);
+                let mut qs = QueryRotationScratch::try_new(1, 32).unwrap();
+                let mut out = [0.0f32; 1];
+                attn_scores_turboquant_gqa(
+                    &kc, 0, 0, 1, &mut out, 32, 1.0, 1, 0, &cfg32_4, &mut qs,
+                );
+            },
+        );
+        assert_panics_with(
+            "attn_scores_turboquant_gqa: config head_dim mismatch",
+            || {
+                let mut kc = CompressedKeyCache::try_new_with_bits(1, 32, 2, 2).unwrap();
+                let mut sc = EncodeScratch::new(32);
+                compress_and_append_keys(&k32, 1, 32, &rot32, &cfg32_2, &mut kc, &mut sc);
+                let mut qs = QueryRotationScratch::try_new(1, 32).unwrap();
+                let mut out = [0.0f32; 1];
+                attn_scores_turboquant_gqa(
+                    &kc, 0, 0, 1, &mut out, 32, 1.0, 1, 0, &cfg64_2, &mut qs,
+                );
+            },
+        );
+        assert_panics_with(
+            "attn_values_turboquant_gqa: cache/config polar_bits mismatch",
+            || {
+                let mut vc = CompressedValueCache::try_new_with_bits(1, 32, 2, 2).unwrap();
+                let mut sc = EncodeScratch::new(32);
+                compress_and_append_values(&k32, 1, 32, &rot32, &cfg32_2, &mut vc, &mut sc);
+                let mut out = [0.0f32; 32];
+                attn_values_turboquant_gqa(&vc, 0, 0, 1, &[1.0], &mut out, 32, 1, &rot32, &cfg32_4);
+            },
+        );
+        assert_panics_with(
+            "attn_values_turboquant_gqa: config head_dim mismatch",
+            || {
+                let mut vc = CompressedValueCache::try_new_with_bits(1, 32, 2, 2).unwrap();
+                let mut sc = EncodeScratch::new(32);
+                compress_and_append_values(&k32, 1, 32, &rot32, &cfg32_2, &mut vc, &mut sc);
+                let mut out = [0.0f32; 32];
+                attn_values_turboquant_gqa(&vc, 0, 0, 1, &[1.0], &mut out, 32, 1, &rot32, &cfg64_2);
+            },
+        );
+        assert_panics_with("attn_scores_turboquant_gqa: invalid geometry", || {
+            let mut kc = CompressedKeyCache::try_new_with_bits(1, 32, 2, 2).unwrap();
+            let mut sc = EncodeScratch::new(32);
+            compress_and_append_keys(&k32, 1, 32, &rot32, &cfg32_2, &mut kc, &mut sc);
+            let mut bad_cfg = TurboQuantConfig::for_head_dim(32);
+            bad_cfg.polar_bits = 3;
+            kc.polar_bits = 3;
+            let mut qs = QueryRotationScratch::try_new(1, 32).unwrap();
+            let mut out = [0.0f32; 1];
+            attn_scores_turboquant_gqa(&kc, 0, 0, 1, &mut out, 32, 1.0, 1, 1, &bad_cfg, &mut qs);
+        });
+        assert_panics_with(
+            "compress_and_append_keys: rotation head_dim/sign length mismatch",
+            || {
+                let rot64 = RotationState::try_from_seed(1, 64).unwrap();
+                let mut kc = CompressedKeyCache::try_new_with_bits(1, 32, 2, 2).unwrap();
+                let mut sc = EncodeScratch::new(32);
+                compress_and_append_keys(&k32, 1, 32, &rot64, &cfg32_2, &mut kc, &mut sc);
+            },
+        );
+        assert_panics_with(
+            "compress_and_append_values: rotation head_dim/sign length mismatch",
+            || {
+                let rot64 = RotationState::try_from_seed(1, 64).unwrap();
+                let mut vc = CompressedValueCache::try_new_with_bits(1, 32, 2, 2).unwrap();
+                let mut sc = EncodeScratch::new(32);
+                compress_and_append_values(&k32, 1, 32, &rot64, &cfg32_2, &mut vc, &mut sc);
+            },
+        );
+        assert_panics_with(
+            "attn_values_turboquant_gqa: rotation head_dim/sign length mismatch",
+            || {
+                let rot64 = RotationState::try_from_seed(1, 64).unwrap();
+                let mut vc = CompressedValueCache::try_new_with_bits(1, 32, 2, 2).unwrap();
+                let mut sc = EncodeScratch::new(32);
+                compress_and_append_values(&k32, 1, 32, &rot32, &cfg32_2, &mut vc, &mut sc);
+                let mut out = [0.0f32; 32];
+                attn_values_turboquant_gqa(&vc, 0, 0, 1, &[1.0], &mut out, 32, 1, &rot64, &cfg32_2);
+            },
+        );
+    }
+
+    #[test]
+    fn tq_layer_tiers_serde_rejects_value_qjl() {
+        let bad = r#"{"keys":{"polar_bits":2,"qjl":true},"values":{"polar_bits":2,"qjl":true}}"#;
+        let err = serde_json::from_str::<TqLayerTiers>(bad)
+            .expect_err("values.qjl=true must be rejected by Deserialize");
+        assert!(err.to_string().contains("qjl"), "unexpected error: {err}");
+
+        let ok = r#"{"keys":{"polar_bits":4,"qjl":false},"values":{"polar_bits":2,"qjl":false}}"#;
+        let parsed = serde_json::from_str::<TqLayerTiers>(ok).expect("valid tiers");
+        assert_eq!(parsed.keys.polar_bits, 4);
+        assert!(!parsed.keys.qjl);
+        assert_eq!(parsed.values.polar_bits, 2);
+        assert!(!parsed.values.qjl);
+    }
+
+    #[test]
+    fn high_norm_clamps_to_f16_max_and_guards_inf_zero_product() {
+        let head_dim = 32;
+        let rot = RotationState::try_from_seed(7, head_dim).unwrap();
+        let k_cfg = TurboQuantConfig::for_tier(
+            head_dim,
+            TqTier {
+                polar_bits: 2,
+                qjl: false,
+            },
+        );
+        let v_cfg = TurboQuantConfig::for_tier(
+            head_dim,
+            TqTier {
+                polar_bits: 2,
+                qjl: false,
+            },
+        );
+        let mut kc = CompressedKeyCache::try_new_with_bits(1, head_dim, 2, 2).unwrap();
+        let mut vc = CompressedValueCache::try_new_with_bits(1, head_dim, 2, 2).unwrap();
+        let mut sc = EncodeScratch::new(head_dim);
+        let huge: Vec<f32> = (0..head_dim)
+            .map(|i| if i == 0 { 70_000.0 } else { 1.0 })
+            .collect();
+        compress_and_append_keys(&huge, 1, head_dim, &rot, &k_cfg, &mut kc, &mut sc);
+        compress_and_append_values(&huge, 1, head_dim, &rot, &v_cfg, &mut vc, &mut sc);
+        assert_eq!(kc.norms_f32[0][0], F16_MAX_NORM);
+        assert_eq!(vc.norms_f32[0][0], F16_MAX_NORM);
+        assert!(kc.norms_f32[0][0].is_finite());
+        assert!(vc.norms_f32[0][0].is_finite());
+
+        // Also guard pre-existing +inf norm slots against inf * 0.0 = NaN.
+        kc.norms[0][0] = crate::quant::f32_to_f16(f32::INFINITY);
+        kc.norms_f32[0][0] = f32::INFINITY;
+        vc.norms[0][0] = crate::quant::f32_to_f16(f32::INFINITY);
+        vc.norms_f32[0][0] = f32::INFINITY;
+        let q: Vec<f32> = (0..head_dim).map(|i| (i as f32 + 1.0) * 0.05).collect();
+        let mut qs = QueryRotationScratch::try_new(1, head_dim).unwrap();
+        rotate_queries(&q, 1, head_dim, &rot, &mut qs);
+        let mut scores = [0.0f32; 1];
+        attn_scores_turboquant_gqa(
+            &kc,
+            0,
+            0,
+            1,
+            &mut scores,
+            head_dim,
+            1.0,
+            1,
+            0,
+            &k_cfg,
+            &mut qs,
+        );
+        assert!(
+            !scores[0].is_nan(),
+            "inf key norm with zero residual_norm must not yield NaN"
+        );
+        let mut out = [0.0f32; 32];
+        attn_values_turboquant_gqa(&vc, 0, 0, 1, &[0.0], &mut out, head_dim, 1, &rot, &v_cfg);
+        assert!(
+            out.iter().all(|&x| x == 0.0),
+            "zero attention weight with inf value norm must stay finite zero"
         );
     }
 }

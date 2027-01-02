@@ -33,9 +33,34 @@ vendoring them.
 
 ## Provenance
 
-- Source: llama.cpp at upstream commit `1c67757a4` (2026-12-14) plus the nine patches in
-  `patches/`, applied in filename order with `git apply`. The nine applied to a bare `1c67757a4` give
-  exactly the tree they were exported from. The first five are the `87fc32a54`
+- Source: llama.cpp at upstream commit `1642219b9` (2027-01-01) plus the ten patches in
+  `patches/`, applied in filename order with `git apply`. The ten applied to a bare `1642219b9` give
+  exactly the tree they were exported from. Upstream's four Hexagon commits between `1c67757a4`
+  (2026-12-14) and `1642219b9` are:
+  - `f76d439510` (2026-12-18): `htp/main.c` treats `QURT_ETIMEDOUT` like `AEE_EWOULDBLOCK` /
+    `AEE_EEXPIRED` and retries transient `dspqueue_peek` errors up to 1,000 times in a row (sleeping
+    1 ms between retries), exiting only on fatal errors (`AEE_EBADSTATE`, `AEE_EBADITEM`,
+    `AEE_EBADPARM`) or >1,000 consecutive failures; `0006` is re-cut onto it and calls
+    `ddr_vote_idle(ctx)` in both the timeout branch and the transient-retry branch before
+    `qurt_sleep(1000)` so idle DDR/DCVS votes still release during repeated transient errors;
+  - `a1b437e121` (2026-12-20): adds `ggml/src/ggml-hexagon/toolchain.json` and `toolchain.py` so
+    CMake validates Hexagon SDK `6.7.0.0` (build `6.7.0.1`), Tools `21.0.04`, and Android NDK major
+    `29` (`ghcr.io/snapdragon-toolchain/arm64-android:v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf`);
+    all five targets (`v73` through `v85`) now build with `:v0.8` instead of building `v73` to `v81`
+    on `:v0.7`;
+  - `d3b8b1d7ad` (2026-12-23): `htp/gated-delta-net-ops.c` switches the F16 output path in
+    `gdn_hvx_phase5` to a widening multiply (`Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_Vqf16Vhf(...))`);
+  - `b66ba09334` (2026-12-28): host-only `htp-kparams.cpp` and `htp-fusion.cpp` relax the binary-op
+    solver to accept permuted `src0`/`dst` with contiguous rows (checked in
+    `htp_binary_strides_safe`), fix `dst_contig_dim1` and the `*_contig_dim2` checks
+    (`ne[2] * ne[1] * nb[1]`), and tighten fusion layout checks. Cera mirrors the solver change in
+    `eltwise.rs` (keeping its deliberate refusal of empty binary operands).
+
+  None of those four commits touches `htp_iface.idl`, `htp-msg.h`, `htp-ops.h`, `htp-ctx.h`,
+  `hvx-quant.h`, or `hvx-mm-kernels-tiled.h`, and `0001` to `0005` and `0007` to `0010` all apply
+  unchanged onto `1642219b9`.
+
+  Prior provenance on `1c67757a4` (2026-12-14): the first five are the `87fc32a54`
   series (below) carried over unchanged: each applied to `1c67757a4` without a conflict, and only
   their `index` lines and one hunk offset of `0002` moved. Upstream's four Hexagon commits between
   the two bases (`65c49a2e2` norm, GLU and matmul fusion; `8612d6819` the L2 norm in the staged
@@ -49,7 +74,8 @@ vendoring them.
     `6f5774124` adds to flash attention (`fa_hvx_quant_q_f32_to_q8`, used with a Q8_0 K cache)
     keeps its scale in f32 and multiplies by an f32 reciprocal, so the f16 overflow does not arise
     there, and it is left as upstream wrote it;
-  - `0002`: `htp-ops.h` is unchanged, so the extension op codes stay 89 to 96, and upstream did
+  - `0002`: `htp-ops.h` is unchanged, so its extension op codes stay 89 to 96 (`0010` later adds
+    97 and 98), and upstream did
     not bring back per-tensor cache tracking, so the conv ops keep their data cache maintenance;
   - `0003` and `0004`: `htp/main.c` is unchanged;
   - `0005`: no power mode was added upstream, so `HIGH_POWER_SAVER_UNCAPPED` keeps index 8.
@@ -116,6 +142,31 @@ vendoring them.
     plus 50 us and at most 1 ms, and not at all once a gap reached 1 ms, so a caller with sparse
     batches (a voice detector's frames) never spins. The host time from a decode step's answer to
     its next batch fell from 112 to 79 us (LFM3), about 0.5% of the decode rate.
+  - `0010` adds two TurboQuant ops after `HTP_OP_UNARY_ELU`: `TqEncodeKv` (97) compresses K/V into
+    the CPU backends' packed layouts (keys: `[polar | JL | packed f16 (norm, residual_norm)]`;
+    values: `[polar | f16 norm in low 16 bits, no JL]`), and `TqFlashAttn` (98) computes
+    causal or sliding-window attention directly from those packed caches. They live in the new
+    `turboquant-ops.c`, read the per-layer rotation signs and Lloyd-Max tables from a host-built
+    F32 config blob, and run fully vectorized on HVX + DMA + VTCM (no `<qurt_memory.h>` flush-all
+    cache syncs):
+    - Round 1 replaced scalar code and `tq_dcache_sync()` with HVX RHT butterflies, NaN-safe HVX
+      pack/unpack, integer `0x7c00` f16 Inf/NaN guards before QF32 conversion, 2D/1D DMA double-buffered
+      VTCM tiles, and enabled the static resident decode template for TQ (`tq_op_indices` patching in
+      `hexagon_lfm2.rs` / `blocks.rs`). On SM8975 (`LFM2.5-350M-Q4_0`, `p=512, n=16, tq3`), `TqFlashAttn`
+      dropped from `7,387 ms` (scalar) to `258.6 ms` (28.6x) and `TqEncodeKv` from `21.1 ms` to `5.1 ms`
+      (4.1x).
+    - Round 2A upgraded `op_tq_flash_attn` from 32-lane F32 `vmux` bit-unpacking to
+      `Q6_Vb_vlut32_VbVbI` F16 LUT batch unpacking (1/2/4-bit + QJL, with zero-padded `d == 32` rows),
+      max-abs query/VW normalization before F16 casts, 64-lane `hvx_vec_mpyacc_f32_f16` 2-head x 4-key
+      dot products and V-accumulation, `Bc = 64` double-buffered DMA tiles, and `Q_MAX = 16` query
+      batching. All five vendored `libcera-htp-v{73,75,79,81,85}.so` skels were rebuilt from
+      `1642219b9` with all ten patches on
+      `arm64-android:v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf`
+      with 0 warnings in `turboquant-ops.c` under `-Wall -Werror`.
+    The host gates the mode behind `EngineConfig::hexagon_turboquant = Some(true)` or
+    `CERA_HEXAGON_TQ=1` (default off) for causal models with dual-sided (keys+values)
+    compression, power-of-two head dimensions of 32, 64 or 128, and per-layer 1/2/4-bit
+    key/value tiers (uniform or probe-allocated mixed tables).
 
   The series as it was cut onto `87fc32a54` (2026-12-12):
   - `0001` is the quantizer patch below, re-cut onto upstream's reworked quantizers;
@@ -143,6 +194,12 @@ vendoring them.
   replaced that queue in "ggml-hexagon 2.0" (`e0f884d40`, 2026-11-25), whose workers all take part
   in every job, so none can fall behind into the next one. The skels before `87fc32a54` were built
   from upstream `e95426f16` with eleven patches.
+- Host contract, `1c67757a4` to `1642219b9`: the `htp_iface` IDL, batch protocol, and op codes are
+  unchanged. `solve_binary` in `eltwise.rs` mirrors upstream `b66ba09334` (accepting permuted
+  `src0`/`dst` with contiguous rows and checking `ne[2] * ne[1] * nb[1]` for `*_contig_dim2` and
+  `d.ne[1] * d.nb[1]` for `dst_contig_dim1`). All 24 `testdata/*_golden.txt` files were regenerated
+  from patched `1642219b9`: only `binary_golden.txt` changed in its case lines (705 lines updated);
+  the other 23 changed only in their line 1 header.
 - Host contract, `87fc32a54` to `1c67757a4`: the `htp_iface` IDL, the batch protocol of
   `htp/main.c` and the op codes are unchanged; five things in what the host sends changed, and the
   host follows them (`matmul_params.rs`, `params.rs`):
@@ -233,6 +290,10 @@ vendoring them.
   - an elementwise (binary, unary, GLU) operand whose extent from first to last byte exceeds the
     `u32` size of a registered descriptor is refused; the C holds sizes in 32 bits and would plan
     on wrapped, smaller ones;
+  - empty binary operands (`is_empty()`) are refused by `solve_binary` (pinned by
+    `solvers_handle_zero_threads_empty_rows_and_enormous_rows` and the 4 empty-operand cases in
+    `binary_kernel_params_match_the_llama_cpp_host_code`), whereas upstream `b66ba09334` stopped
+    rejecting them through `ggml_is_permuted`;
   - a unary or GLU operand whose planes or batches sit a gap apart (a slice of a larger buffer) is
     not collapsed: upstream's merge and split steps rewrite the plane strides from the row stride
     and the new extents, so such a view came out addressing other bytes than it went in with. The
@@ -340,52 +401,106 @@ vendoring them.
   cosines against the CPU (four models, including a 1,300-token context), decode replays and
   throughput all match the v0.7 build (cosines identical to six digits, decode replays
   bit-identical, throughput within noise).
-- Build: Hexagon SDK 6.6.0.0 with Hexagon Tools 19.0.07 (hexagon-clang with
-  whole-program LTO), compiling `libggml-htp-v{73,75,79,81}.so` targets with
-  `-DDSP_VERSION`. Upstream's CMake then runs `htp-swiv.py`, which appends a SWIV (software image
-  validation) section: a CRC32 over the contents of every loadable segment. Upstream builds with
-  toolchain image v0.8 (Hexagon SDK 6.7.0.0, Hexagon Tools 21.0.04), which the v85 target needs;
-  the v0.7 image has no v85 mapping, so v85 alone is built with v0.8 (ELF `e_flags` 0x85, as the
-  v81 file's is 0x81) while v73 to v81 stay on v0.7. The data segments of
-  these skels are 4 KB aligned (`p_align = 0x1000`), the DSP loader's own requirement; Android's
-  16 KB page rule applies to the app's `.so` files, not to these embedded blobs. The `1c67757a4`
-  skels were built the same way, in the images' `linux/amd64` form under emulation on an arm64
-  Mac: each target compiled all 44 objects with no compiler warning. With `0006` they were rebuilt
-  the same way, after a build of the first five alone had reproduced the earlier outputs byte for
-  byte, and again with no compiler warning. With `0007` to `0009` they were rebuilt the same way,
-  with no compiler warning, and a second build of v85 reproduced it byte for byte.
-- Device status of the `1c67757a4` skels: checked on host (the goldens above,
-  `finalize.py --check`, ELF `e_flags` 0x73 to 0x85, `p_align` 0x1000, `NEEDED` `libc.so` and
-  `libgcc.so`). Without `0006` to `0009`, v79 (Galaxy S25 Ultra, SM8750) ran against the
-  `87fc32a54` skel (same binaries otherwise): 13 device dispatch tests (`cera-libtest device_
-  --ignored`) pass with identical numbers; logit parity on LFM3-1.7B Q4_0 (25 steps and 1,300-token
-  prompt: min cosine 0.999499 / 0.997411, byte-identical output) and LFM2.5-350M Q8_0 (packed HVX
-  path, short and long: min cosine 0.998479 / 0.999190, byte-identical output); decode replay (64
-  steps x 40, both models: 0 of 38 replays differ); ViT LFM2.5-VL-450M (8 grids from 8x8 to 32x24,
-  identical fingerprints); Whisper base (3 s and 30 s), Silero VAD, LFM2.5-Audio conformer, and
-  Nemotron-3 diarizer (identical outputs). Interleaved `cera bench --device hexagon --prompt-tokens
-  512 --max-tokens 128 --runs 5 --warmup 2 --no-cache` on LFM3-1.7B Q4_0 (8 arms, thermal headroom
-  <= 0.62): tg128 55.2 tok/s vs 48.3 tok/s (+14.3%), pp512 3,370 tok/s vs 3,510 tok/s (-4.0%).
-  The v85 skel with `0007`, pre-amendment `0008`, and `0009` ran on device for the numbers above;
-  the v73 to v81 skels with `0007` to `0009`, and `0006` in these skels (its earlier numbers are
-  from llama.cpp's own skels), have not run on device. Patch `0008` was subsequently amended to
-  track DCVS and DDR vote state independently, back off failed idle releases, and release held votes
-  and destroy `ddr_mutex` on `dspqueue_close` failure in non-callback mode; the shipped `.so`
-  binaries and MD5s below still correspond to the pre-amendment build and require a Docker skel
-  rebuild. All seven on-device checks under Renaming below, against the `87fc32a54` skels, remain
-  unrun for the `0006` to `0009` skels and must pass before these ship.
+- Build: Hexagon SDK 6.7.0.0 (build 6.7.0.1) with Hexagon Tools 21.0.04 (hexagon-clang with
+  whole-program LTO), compiling all five `libggml-htp-v{73,75,79,81,85}.so` targets with
+  `-DDSP_VERSION` inside `ghcr.io/snapdragon-toolchain/arm64-android:v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf`.
+  Upstream's CMake then runs `htp-swiv.py`, which appends a SWIV (software image validation)
+  section: a CRC32 over the contents of every loadable segment. The data segments of these skels
+  are 4 KB aligned (`p_align = 0x1000`), the DSP loader's own requirement; Android's 16 KB page
+  rule applies to the app's `.so` files, not to these embedded blobs. The `1642219b9` skels with
+  patches `0001` through `0010` (including the Round 3 `0010` fixes for `tq_check_tensor_bytes`
+  overflow checks, NaN-safe `tq_quantize`, `use_qjl`-gated `stored_rnorm`, and the corrected
+  `turboquant-ops.c` hunk count) were built in the image's `linux/amd64` form under emulation on
+  an arm64 Mac with 0 compiler warnings on all five targets.
+- Device status of the Round 2A `1642219b9` skels: checked on host (`finalize.py --check`, ELF
+  `e_flags` 0x73 to 0x85, `p_align` 0x1000, `NEEDED` `libc.so` and `libgcc.so`, and all regenerated
+  `1642219b9` host parameter goldens), and validated on both v79 (Galaxy S25 Ultra, SM8750,
+  `R5CXC3C2LNT`, md5 `9d030a213b29217886da39f7f8833135`) and v85 (SM8975, `cf0c1c36`, md5
+  `593f5596c57e248b119af7cd7f20b4a3`):
+  - `device_turboquant_1..5`: 5/5 passed on both devices (`0.84s` v79, `1.30s` v85; `0/3072` index
+    flips, `0/1536` JL flips, `0.00e0` norm relative error, `1.000000` cosine vs CPU TQ across
+    uniform, nonzero layer, `K4+qjl V4`, `K1+qjl V2`, and `K4 V4 no-qjl`);
+  - `backend::hexagon::dispatch::tests::device_*`: 13/13 passed on both devices (`1.02s` each);
+  - `CERA_HEXAGON_PROFILE=1` on SM8975 (`LFM2.5-350M-Q4_0`, `p=512, n=16, tq3`): `TqFlashAttn`
+    `69.1 ms` (`677 us/call`, vs `258.6 ms` Round 1 and `7,387 ms` scalar baseline; 3.74x over
+    Round 1, 107x over scalar), `TqEncodeKv` `5.2 ms` (`50 us/call`), prefill `5,234 tok/s`
+    (`98 ms` TTFT, vs `1,978 tok/s` Round 1 and `72 tok/s` scalar), decode `246.2 tok/s`
+    (vs `168.4` Round 1 and `46.0` scalar);
+  - Warmed `cera bench --warmup 1 --runs 3 --no-cache` (`max-tokens=64`, decode p50 / prefill p50):
+    - v85 `LFM2.5-350M-Q4_0`: `p=128` f32 `281.9 / 11,871`, tq3 `280.7 / 7,843`, tq-mixed
+      `284.4 / 8,261`; `p=512` f32 `278.3 / 17,560`, tq3 `262.3 / 5,411`, tq-mixed `264.5 / 6,055`;
+      `p=2048` f32 `245.2 / 16,596`, tq3 `209.2 / 2,001`, tq-mixed `222.2 / 2,352`; `p=4096`
+      (prefill only) f32 `15,200`, tq3 `1,098`, tq-mixed `1,302`.
+    - v85 `LFM3-1.7B-Q8_0`: `p=128` f32 `40.6 / 3,272`, tq3 `40.3 / 2,555`, tq-mixed
+      `40.3 / 2,573`; `p=512` f32 `40.2 / 4,857`, tq3 `39.7 / 2,228`, tq-mixed `39.8 / 2,447`;
+      `p=2048` f32 `39.6 / 4,294`, tq3 `37.9 / 1,114`, tq-mixed `38.1 / 1,228`.
+    - v79 `LFM2.5-350M-Q4_0`: `p=128` f32 `254.0 / 9,041`, tq3 `243.3 / 5,987`, tq-mixed
+      `244.3 / 6,309`; `p=512` f32 `244.3 / 11,794`, tq3 `219.2 / 3,843`, tq-mixed `223.0 / 4,334`;
+      `p=2048` f32 `211.2 / 10,689`, tq3 `158.4 / 1,382`, tq-mixed `171.6 / 1,635`; `p=4096`
+      (prefill only) f32 `9,705`, tq3 `745`, tq-mixed `892`.
+    - v79 `LFM3-1.7B-Q8_0`: `p=128` f32 `35.5 / 2,548`, tq3 `35.0 / 1,841`, tq-mixed
+      `35.1 / 1,962`; `p=512` f32 `34.7 / 3,057`, tq3 `33.6 / 1,566`, tq-mixed `33.8 / 1,723`;
+      `p=2048` f32 `33.8 / 2,509`, tq3 `31.4 / 768`, tq-mixed `31.4 / 851`.
+    - v79 `Llama-3.2-1B-Q4_0` (thermal headroom `0.89-0.90`): `p=128` f32 `71.8 / 2,354`, tq3
+      `68.1 / 1,406`; `p=512` f32 `68.5 / 2,846`, tq3 `59.7 / 786`; `p=2048` f32 `57.1 / 2,590`,
+      tq3 `40.1 / 259`; `p=4096` (prefill only) f32 `2,361`, tq3 `133`.
+  - SM8975 `qpt` paired-delta (`(R=5 - R=1) / 4`) energy per run (`npu` / `dram` rails; idle
+    `soc=0.38W npu=0.11W dram=0.01W cpu=0.05W`):
+    - `LFM2.5-350M-Q4_0`, `p=512, n=256`: f32 `4.21 J` NPU / `1.13 J` DRAM (`16.46 / 4.40 mJ/tok`),
+      tq3 `4.99 J` NPU / `1.03 J` DRAM (`19.50 / 4.03 mJ/tok`, -8.4% DRAM energy).
+    - `LFM2.5-350M-Q4_0`, `p=2048, n=256`: f32 `5.82 J` NPU / `1.27 J` DRAM (`22.72 / 4.95 mJ/tok`),
+      tq3 `11.34 J` NPU / `1.43 J` DRAM (`44.29 / 5.58 mJ/tok`, +94.9% NPU energy from
+      `1,059 ms` vs `133 ms` HVX prefill, pushing thermal headroom to `0.94-0.99`).
+    - `LFM3-1.7B-Q8_0`, `p=512, n=128`: f32 `11.19 J` NPU / `4.30 J` DRAM (`87.43 / 33.59 mJ/tok`),
+      tq3 `12.58 J` NPU / `4.39 J` DRAM (`98.27 / 34.32 mJ/tok`).
+  - Greedy coherence CLI (`cera run --device hexagon --hexagon-turboquant --temperature 0
+    --max-tokens 24 --no-cache`): `LFM2.5-350M-Q4_0` `tq3` (`252.6` v79, `296.3` v85) and `tq-mixed`
+    (`252.6` v79, `272.7` v85), `LFM3-1.7B-Q8_0` `tq3` (`35.7` v79, `40.8` v85) and `tq-mixed`
+    (`34.5` v79, `40.6` v85), and `Llama-3.2-1B-Q4_0` `tq3` (`69.2` v79) all exited 0 cleanly.
+  Prior Round 3 scalar `1642219b9` baseline numbers (before Round 1/2A): `LFM2.5-350M-Q4_0` greedy
+  `f32` `258.1` v79 / `296.3` v85, `tq3` `176.5` v79 / `222.2` v85, `tq-mixed` `180.5` v79 /
+  `224.3` v85; `LFM3-1.7B-Q8_0` `tq3` `28.4` v79 / `36.4` v85, `tq-mixed` `30.5` v79 / `36.7` v85.
+  The remaining family probes under Renaming (`hexagon_vit_probe`, `hexagon_whisper_probe`,
+  `hexagon_vad_probe`, `hexagon_conformer_probe`, `hexagon_nemotron3_probe`) and
+  `hexagon_logit_parity` / `hexagon_decode_probe` still need re-running before release. Earlier
+  on-device reference numbers from the `1c67757a4` / `87fc32a54` skels remain documented above
+  for baseline context.
 - License of the compiled sources: MIT (llama.cpp). Toolchain output
   is not SDK redistribution.
 
 ## Integrity (md5)
 
-- v73: 06c0df973e9bcdb135241cd95035b92a
-- v75: 7b8b54b33e9acb408ae73ef54eaaff93
-- v79: e895b306b78544bce22e761ca5e715ed
-- v81: dfbfb98e3f541112cc47439e5a4122cd
-- v85: df502df5565f76f8c8519a4ab59762b6
+- v73: 1d4ec6f552263b3c23fb8d0c4f1ea2ec
+- v75: 1576946f8aa1c7bf86cbe8ed0fb5c79b
+- v79: 9d030a213b29217886da39f7f8833135
+- v81: 26f2075c370b7702266fca4ca148b0f1
+- v85: 593f5596c57e248b119af7cd7f20b4a3
 
-These are the md5s of the shipped, renamed files. The unrenamed build outputs were
+These are the md5s of the shipped, renamed files rebuilt from `1642219b9` with
+`0001` through `0010` (Round 2A HVX F16 `vlut32` + `Bc=64` + `Q_MAX=16` `op_tq_flash_attn`)
+on `ghcr.io/snapdragon-toolchain/arm64-android:v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf`
+(0 compiler warnings in `turboquant-ops.c` on all five targets; SWIV CRCs updated by
+`scripts/hexagon-skels/finalize.py`: v73 `0xbbce5a98`, v75 `0x895f7979`,
+v79 `0xcf8b39fb`, v81 `0x5b849521`, v85 `0xf9661808`). Prior Round 3 scalar `1642219b9`
+builds produced v73 `5f3b018c552d6c9bfab6a6f29a901a96` (CRC `0xc2a0b43b`),
+v75 `1e506b84202d14ba7dccdde87fe02aff` (CRC `0x8b6726b2`),
+v79 `2b63a88410fb547c23f80493c3dfcfb9` (CRC `0xad496f94`),
+v81 `ccee20047c4c7b2cb1e27a9dad092dca` (CRC `0x1111de39`), and
+v85 `8a87859170143e32fa4afdf5cd9f137b` (CRC `0x9f63ce7e`). Earlier `1642219b9`
+builds with pre-Round-3 `0010` produced v73 `2c151cadbeb5bfe4ea01096ab77e7300`
+(CRC `0xab260808`), v75 `5de7e3fe53e3a8e5ddd3dcc2afa5df4a` (CRC `0xcdfedf21`),
+v79 `1d7f6a68eb73a7cba4b9702b8ac67011` (CRC `0x3cd525ed`),
+v81 `dbbb73ef6f6f34ab77886e9150dcca29` (CRC `0xcf70dcc0`), and
+v85 `b33730b69780e30e42e2f3b72c054f20` (CRC `0xbb587ce2`). Prior to the
+`1642219b9` bump, the `1c67757a4` rebuild with `0001` through `0010` produced
+v73 `8d9f2571c4527c8c986e7979d24c1954` (CRC `0xcb0b7e63`), v75 `301c8f37a8b123578240cf5df22e797b` (CRC `0x65fc2dd1`),
+v79 `8e7d95d17d02db3f8a98ab2b7b25c7de` (CRC `0x645f38de`),
+v81 `6633d11b2f8c9dac54c98579c3d9efc9` (CRC `0x91b610f5`), and
+v85 `072b1f05c234789bf5bb671f1a78d589` (CRC `0xa1df43e2`). Prior to that rebuild
+the shipped renamed files were v73 `06c0df973e9bcdb135241cd95035b92a`,
+v75 `7b8b54b33e9acb408ae73ef54eaaff93`, v79 `e895b306b78544bce22e761ca5e715ed`,
+v81 `dfbfb98e3f541112cc47439e5a4122cd`, and v85 `df502df5565f76f8c8519a4ab59762b6`.
+The earlier unrenamed build outputs were
 v73 39b2fe6eb19159e9025bd2460d4dd03d, v75 24354aafbb7f6e8b94e83d412db2e25c,
 v79 cfa859788a5c418564bafe571e56c8c2, v81 1f871f7bce7a39849df01283a5b8631b and
 v85 c4400d2f46b78e19b803eb407d67d0f7 (0 compiler warnings on each). Without `0007` to `0009`
@@ -431,25 +546,18 @@ sessions need more than these two patches; those two other changes are not in th
 ## Rebuilding
 
 ```bash
-# in a llama.cpp checkout of upstream 1c67757a4 with the series from patches/ applied
+# in a llama.cpp checkout of upstream 1642219b9 with the series from patches/ applied
 # (CERA is this repository's root):
-git checkout 1c67757a4
+git checkout 1642219b9
 for p in "$CERA"/cera-hexagon-skels/skels/patches/*.patch; do git apply "$p"; done
-# Docker toolchain image
-# ghcr.io/snapdragon-toolchain/arm64-android:v0.7 (Hexagon SDK 6.6.0.0, Tools 19.0.07):
+# Docker toolchain image matching ggml/src/ggml-hexagon/toolchain.json:
+# ghcr.io/snapdragon-toolchain/arm64-android:v0.8 (Hexagon SDK 6.7.0.0 build 6.7.0.1, Tools 21.0.04, NDK r29)
 cp docs/backend/snapdragon/CMakeUserPresets.json .
-docker run --rm --platform linux/amd64 -v "$PWD":/workspace -w /workspace <image> bash -lc \
+docker run --rm --platform linux/amd64 -v "$PWD":/workspace -w /workspace \
+  ghcr.io/snapdragon-toolchain/arm64-android:v0.8 bash -lc \
   'cmake --preset arm64-android-snapdragon-release -B build-snapdragon &&
-   cmake --build build-snapdragon --target htp-v73 htp-v75 htp-v79 htp-v81'
-# outputs: build-snapdragon/ggml/src/ggml-hexagon/htp-vXX-prefix/src/htp-vXX-build/libggml-htp-vXX.so
-# (htp-v79 is also installed one level up; the other targets stop before their install step when
-# one target in the same invocation fails)
-
-# v85 alone, with toolchain image ghcr.io/snapdragon-toolchain/arm64-android:v0.8 (Hexagon SDK
-# 6.7.0.0, Tools 21.0.04), in its own build directory so the v0.7 outputs stay untouched:
-docker run --rm --platform linux/amd64 -v "$PWD":/workspace -w /workspace <image-v0.8> bash -lc \
-  'cmake --preset arm64-android-snapdragon-release -B build-snapdragon-v08 &&
-   cmake --build build-snapdragon-v08 --target htp-v85'
+   cmake --build build-snapdragon -j 2 --target htp-v73 htp-v75 htp-v79 htp-v81 htp-v85'
+# outputs: build-snapdragon/ggml/src/ggml-hexagon/libggml-htp-vXX.so
 ```
 
 ## Renaming (llama.cpp coexistence)

@@ -800,11 +800,11 @@ fn lfm3_synthetic_prefill_matches_decode() {
     }
 }
 
-/// What `lfm3` cannot honour it must not run: a TurboQuant request falls back to the
-/// uncompressed cache (the compressed read would skip the sliding-window mask; the
-/// allocator and `resolved_for` agree, and `kv_cache` has a python-free unit test for
-/// the rule), while LoRA (no validated hooks around the sandwich norms and gate) and
-/// the `n_keep` shift (one RoPE schedule) are refused.
+/// What `lfm3` cannot honour it must not run: LoRA (no validated hooks around
+/// the sandwich norms and gate) and the `n_keep` shift (one RoPE schedule) are
+/// refused, while causal `lfm3` supports TurboQuant (and a fresh model still
+/// accepts uncompressed KV; reconfiguring an already-latched model returns
+/// `KvCompressionConflict`).
 #[test]
 fn lfm3_refuses_what_it_cannot_honour() {
     let Some(model_file) = synthetic_model(false) else {
@@ -814,34 +814,47 @@ fn lfm3_refuses_what_it_cannot_honour() {
 
     assert!(!model.supports_lora());
     assert!(!model.supports_kv_shift());
-    assert!(!model.turboquant_supported());
+    assert!(model.turboquant_supported());
 
     let tq = KvCompression::TurboQuant {
         seed: 1,
         keys: true,
         values: true,
+        tiers: None,
     };
-    // The request is not an error (the trait contract): it resolves to the plain cache,
-    // through the allocator too, so a state built directly cannot be compressed either.
     model
         .configure_kv_compression(&tq)
-        .expect("an unservable TurboQuant request falls back instead of failing");
-    assert_eq!(tq.resolved_for(model.config()).cache_tag(), "");
+        .expect("causal lfm3 supports TurboQuant");
+    assert_eq!(tq.resolved_for(model.config()).cache_tag(), tq.cache_tag());
     let state = InferenceState::from_config_with_compression(model.config(), &tq).unwrap();
-    assert!(
-        state.layers.iter().all(|l| match l {
+    let attn_layers: Vec<(bool, bool)> = state
+        .layers
+        .iter()
+        .filter_map(|l| match l {
             LayerState::Attention {
                 compressed_keys,
                 compressed_values,
                 ..
-            } => compressed_keys.is_none() && compressed_values.is_none(),
-            _ => true,
-        }),
-        "an lfm3 state must not hold a TurboQuant cache"
+            } => Some((compressed_keys.is_some(), compressed_values.is_some())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !attn_layers.is_empty(),
+        "synthetic causal lfm3 must have attention layers"
     );
-    model
+    assert!(
+        attn_layers.iter().all(|&(k, v)| k && v),
+        "all causal lfm3 attention layers (full and sliding-window) must hold a TurboQuant cache"
+    );
+    assert!(matches!(
+        model.configure_kv_compression(&KvCompression::None),
+        Err(cera::CeraError::KvCompressionConflict { .. })
+    ));
+    let (plain_model, _) = load(&model_file.0);
+    plain_model
         .configure_kv_compression(&KvCompression::None)
-        .expect("uncompressed KV is supported");
+        .expect("uncompressed KV is supported on a fresh model");
 }
 
 // ── The comparison gates themselves ─────────────────────────────────────────

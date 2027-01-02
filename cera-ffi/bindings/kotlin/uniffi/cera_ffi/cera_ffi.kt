@@ -3813,6 +3813,28 @@ private class JavaLangRefCleanable(
 /**
  * @suppress
  */
+public object FfiConverterUByte : FfiConverter<UByte, Byte> {
+    override fun lift(value: Byte): UByte = value.toUByte()
+
+    fun lift(value: Int): UByte = value.toUByte()
+
+    override fun read(buf: ByteBuffer): UByte = lift(buf.get())
+
+    override fun lower(value: UByte): Byte = value.toByte()
+
+    override fun allocationSize(value: UByte) = 1UL
+
+    override fun write(
+        value: UByte,
+        buf: ByteBuffer,
+    ) {
+        buf.put(value.toByte())
+    }
+}
+
+/**
+ * @suppress
+ */
 public object FfiConverterUInt : FfiConverter<UInt, Int> {
     override fun lift(value: Int): UInt = value.toUInt()
 
@@ -14047,6 +14069,13 @@ data class EngineConfig(
      * prefills. Other backends ignore it.
      */
     var `hexagonW8a8`: kotlin.Boolean? = null,
+    /**
+     * Hexagon NPU only: enables (`true`) or disables (`false`) the
+     * experimental TurboQuant compressed KV cache for this engine, overriding
+     * `CERA_HEXAGON_TQ`. `None` follows `CERA_HEXAGON_TQ` (default: off).
+     * Other backends ignore it.
+     */
+    var `hexagonTurboquant`: kotlin.Boolean? = null,
 ) : Disposable {
     @Suppress("UNNECESSARY_SAFE_CALL") // codegen is much simpler if we unconditionally emit safe calls here
     override fun destroy() {
@@ -14057,6 +14086,7 @@ data class EngineConfig(
             this.`draftModel`,
             this.`gpuDepthformer`,
             this.`hexagonW8a8`,
+            this.`hexagonTurboquant`,
         )
     }
 
@@ -14075,6 +14105,7 @@ public object FfiConverterTypeEngineConfig : FfiConverterRustBuffer<EngineConfig
             FfiConverterOptionalString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalBoolean.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
         )
 
     override fun allocationSize(value: EngineConfig) =
@@ -14084,7 +14115,8 @@ public object FfiConverterTypeEngineConfig : FfiConverterRustBuffer<EngineConfig
                 FfiConverterOptionalTypeBundleRepo.allocationSize(value.`bundleRepo`) +
                 FfiConverterOptionalString.allocationSize(value.`draftModel`) +
                 FfiConverterBoolean.allocationSize(value.`gpuDepthformer`) +
-                FfiConverterOptionalBoolean.allocationSize(value.`hexagonW8a8`)
+                FfiConverterOptionalBoolean.allocationSize(value.`hexagonW8a8`) +
+                FfiConverterOptionalBoolean.allocationSize(value.`hexagonTurboquant`)
         )
 
     override fun write(
@@ -14097,6 +14129,7 @@ public object FfiConverterTypeEngineConfig : FfiConverterRustBuffer<EngineConfig
         FfiConverterOptionalString.write(value.`draftModel`, buf)
         FfiConverterBoolean.write(value.`gpuDepthformer`, buf)
         FfiConverterOptionalBoolean.write(value.`hexagonW8a8`, buf)
+        FfiConverterOptionalBoolean.write(value.`hexagonTurboquant`, buf)
     }
 }
 
@@ -15695,6 +15728,80 @@ public object FfiConverterTypeToolDef : FfiConverterRustBuffer<ToolDef> {
 }
 
 /**
+ * Per-layer mixed-precision TurboQuant assignment. Mirrors
+ * [`cera::kv_cache::TqLayerTiers`].
+ */
+data class TqLayerTiers(
+    var `keys`: TqTier,
+    var `values`: TqTier,
+) {
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeTqLayerTiers : FfiConverterRustBuffer<TqLayerTiers> {
+    override fun read(buf: ByteBuffer): TqLayerTiers =
+        TqLayerTiers(
+            FfiConverterTypeTqTier.read(buf),
+            FfiConverterTypeTqTier.read(buf),
+        )
+
+    override fun allocationSize(value: TqLayerTiers) =
+        (
+            FfiConverterTypeTqTier.allocationSize(value.`keys`) +
+                FfiConverterTypeTqTier.allocationSize(value.`values`)
+        )
+
+    override fun write(
+        value: TqLayerTiers,
+        buf: ByteBuffer,
+    ) {
+        FfiConverterTypeTqTier.write(value.`keys`, buf)
+        FfiConverterTypeTqTier.write(value.`values`, buf)
+    }
+}
+
+/**
+ * One side's TurboQuant precision tier. Mirrors [`cera::turboquant::TqTier`].
+ * `polar_bits` must be `1`, `2`, or `4`. `qjl` applies only on keys; value
+ * tiers must keep `qjl = false` (requests with `values.qjl = true` are
+ * rejected before mutating model state).
+ */
+data class TqTier(
+    var `polarBits`: kotlin.UByte,
+    var `qjl`: kotlin.Boolean,
+) {
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeTqTier : FfiConverterRustBuffer<TqTier> {
+    override fun read(buf: ByteBuffer): TqTier =
+        TqTier(
+            FfiConverterUByte.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+
+    override fun allocationSize(value: TqTier) =
+        (
+            FfiConverterUByte.allocationSize(value.`polarBits`) +
+                FfiConverterBoolean.allocationSize(value.`qjl`)
+        )
+
+    override fun write(
+        value: TqTier,
+        buf: ByteBuffer,
+    ) {
+        FfiConverterUByte.write(value.`polarBits`, buf)
+        FfiConverterBoolean.write(value.`qjl`, buf)
+    }
+}
+
+/**
  * One speaker an audio model understands. Mirrors [`cera::TtsVoice`].
  *
  * `prompt` is the phrase that selects the voice and doubles as its stable
@@ -17249,21 +17356,26 @@ public object FfiConverterTypeGenerationDefaults : FfiConverterRustBuffer<Genera
 
 /**
  * KV-cache compression mode. Mirrors [`cera::kv_cache::KvCompression`].
- * `TurboQuant` is honored by the CPU backend and by both GPU backends (wgpu
- * and native Metal). The GPU paths implement the both-sides mode only: a
- * single-sided (debug) request, or a `head_dim` their kernels can't handle,
- * warns and falls back to that backend's uncompressed KV (f32 on wgpu, f16 on
- * Metal). `F16` is honored by the CPU backend only.
+ * `TurboQuant` is honored by the CPU backend, by both GPU backends (wgpu and
+ * native Metal), and by the Hexagon NPU backend when opted in
+ * (`EngineConfig::hexagon_turboquant = Some(true)` or `CERA_HEXAGON_TQ=1`).
+ * The GPU and Hexagon paths support both uniform 2-bit and per-layer
+ * mixed-precision `tiers` tables on both sides: a single-sided (debug)
+ * request or a `head_dim` their kernels cannot handle warns and falls back to
+ * that backend's uncompressed KV (packed-f16 on wgpu, f16 on Metal).
+ * Each tier's `polar_bits` must be `1`, `2`, or `4`, and `values.qjl` must be
+ * `false`.
+ * `F16` is honored by the CPU backend only.
  */
 sealed class KvCompression {
     /**
-     * No compression — the backend's uncompressed KV: f32 on CPU and wgpu,
-     * f16 on native Metal, whose cache has always been half precision.
+     * No compression: the backend's uncompressed KV (f32 on CPU, packed-f16
+     * on wgpu, f16 on native Metal).
      */
     object None : KvCompression()
 
     /**
-     * f16 KV cache — half-precision keys + values (2 bytes/elem), ~2× less KV
+     * f16 KV cache: half-precision keys + values (2 bytes/elem), ~2x less KV
      * bandwidth at decode-at-depth. Near-lossless. CPU LFM2 and
      * dense-transformer paths.
      */
@@ -17274,11 +17386,14 @@ sealed class KvCompression {
      * production configuration; toggling them individually is
      * primarily for debugging the drift contribution of each side.
      * `seed` drives the per-layer randomized Hadamard rotations.
+     * `tiers` optionally supplies per-layer mixed-precision overrides
+     * (defaults to `None` for uniform 2-bit TurboQuant).
      */
     data class TurboQuant(
         val `seed`: kotlin.ULong,
         val `keys`: kotlin.Boolean,
         val `values`: kotlin.Boolean,
+        val `tiers`: List<uniffi.cera_ffi.TqLayerTiers>? = null,
     ) : KvCompression() {
         companion object
     }
@@ -17305,6 +17420,7 @@ public object FfiConverterTypeKvCompression : FfiConverterRustBuffer<KvCompressi
                     FfiConverterULong.read(buf),
                     FfiConverterBoolean.read(buf),
                     FfiConverterBoolean.read(buf),
+                    FfiConverterOptionalSequenceTypeTqLayerTiers.read(buf),
                 )
             }
 
@@ -17335,7 +17451,8 @@ public object FfiConverterTypeKvCompression : FfiConverterRustBuffer<KvCompressi
                     4UL +
                         FfiConverterULong.allocationSize(value.`seed`) +
                         FfiConverterBoolean.allocationSize(value.`keys`) +
-                        FfiConverterBoolean.allocationSize(value.`values`)
+                        FfiConverterBoolean.allocationSize(value.`values`) +
+                        FfiConverterOptionalSequenceTypeTqLayerTiers.allocationSize(value.`tiers`)
                 )
             }
         }
@@ -17360,6 +17477,7 @@ public object FfiConverterTypeKvCompression : FfiConverterRustBuffer<KvCompressi
                 FfiConverterULong.write(value.`seed`, buf)
                 FfiConverterBoolean.write(value.`keys`, buf)
                 FfiConverterBoolean.write(value.`values`, buf)
+                FfiConverterOptionalSequenceTypeTqLayerTiers.write(value.`tiers`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -19421,6 +19539,38 @@ public object FfiConverterOptionalSequenceFloat : FfiConverterRustBuffer<List<ko
 /**
  * @suppress
  */
+public object FfiConverterOptionalSequenceTypeTqLayerTiers : FfiConverterRustBuffer<List<TqLayerTiers>?> {
+    override fun read(buf: ByteBuffer): List<TqLayerTiers>? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterSequenceTypeTqLayerTiers.read(buf)
+    }
+
+    override fun allocationSize(value: List<TqLayerTiers>?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterSequenceTypeTqLayerTiers.allocationSize(value)
+        }
+    }
+
+    override fun write(
+        value: List<TqLayerTiers>?,
+        buf: ByteBuffer,
+    ) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterSequenceTypeTqLayerTiers.write(value, buf)
+        }
+    }
+}
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceUInt : FfiConverterRustBuffer<List<kotlin.UInt>> {
     override fun read(buf: ByteBuffer): List<kotlin.UInt> {
         val len = buf.getInt()
@@ -19750,6 +19900,34 @@ public object FfiConverterSequenceTypeToolDef : FfiConverterRustBuffer<List<Tool
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeToolDef.write(it, buf)
+        }
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeTqLayerTiers : FfiConverterRustBuffer<List<TqLayerTiers>> {
+    override fun read(buf: ByteBuffer): List<TqLayerTiers> {
+        val len = buf.getInt()
+        return List<TqLayerTiers>(len) {
+            FfiConverterTypeTqLayerTiers.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<TqLayerTiers>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeTqLayerTiers.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(
+        value: List<TqLayerTiers>,
+        buf: ByteBuffer,
+    ) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeTqLayerTiers.write(it, buf)
         }
     }
 }

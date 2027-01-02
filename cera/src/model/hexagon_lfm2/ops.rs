@@ -2615,6 +2615,360 @@ impl HexagonLfmModel {
         Ok(())
     }
 
+    fn validate_tq_span(
+        label: &str,
+        buf: &RpcmemBuffer,
+        offset: usize,
+        size: usize,
+    ) -> Result<(), CeraError> {
+        if size == 0 {
+            return Err(CeraError::Backend(format!(
+                "{label}: zero-sized buffer span"
+            )));
+        }
+        if !offset.is_multiple_of(4) || !size.is_multiple_of(4) {
+            return Err(CeraError::Backend(format!(
+                "{label}: unaligned buffer span offset={offset} size={size}"
+            )));
+        }
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| CeraError::Backend(format!("{label}: buffer span overflow")))?;
+        if end > buf.size() {
+            return Err(CeraError::Backend(format!(
+                "{label}: buffer span {offset}..{end} exceeds buffer size {}",
+                buf.size()
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_tq_params_and_geometry(
+        label: &str,
+        params: [i32; 16],
+        expected_rows: usize,
+        expected_layer: usize,
+        row_dim: usize,
+        is_encode: bool,
+        k_cache_bytes: usize,
+        v_cache_bytes: usize,
+    ) -> Result<(), CeraError> {
+        let scale = f32::from_bits(params[0] as u32);
+        let logit_softcap = f32::from_bits(params[1] as u32);
+        let start_pos = params[2] as u32 as usize;
+        let param_rows = params[3] as u32 as usize;
+        let head_dim = params[4] as u32 as usize;
+        let n_heads = params[5] as u32 as usize;
+        let n_kv_heads = params[6] as u32 as usize;
+        let max_seq_len = params[7] as u32 as usize;
+        let param_layer = params[9] as u32 as usize;
+        let key_bits = params[12] as u32;
+        let value_bits = params[13] as u32;
+        let qjl = params[14] as u32;
+
+        if !scale.is_finite() || !logit_softcap.is_finite() || logit_softcap < 0.0 {
+            return Err(CeraError::Backend(format!(
+                "{label}: invalid float params scale={scale} logit_softcap={logit_softcap}"
+            )));
+        }
+
+        if param_rows != expected_rows || param_layer != expected_layer {
+            return Err(CeraError::Backend(format!(
+                "{label}: params mismatch (param_rows={param_rows} expected_rows={expected_rows}, \
+                 param_layer={param_layer} expected_layer={expected_layer})"
+            )));
+        }
+        if expected_rows == 0 || row_dim == 0 {
+            return Err(CeraError::Backend(format!(
+                "{label}: zero rows ({expected_rows}) or row_dim ({row_dim})"
+            )));
+        }
+        if !matches!(key_bits, 1 | 2 | 4) || !matches!(value_bits, 1 | 2 | 4) || qjl > 1 {
+            return Err(CeraError::Backend(format!(
+                "{label}: invalid tier params key_bits={key_bits} value_bits={value_bits} qjl={qjl}"
+            )));
+        }
+        if !crate::turboquant::head_dim_supported(head_dim)
+            || n_heads == 0
+            || n_kv_heads == 0
+            || !n_heads.is_multiple_of(n_kv_heads)
+            || max_seq_len == 0
+        {
+            return Err(CeraError::Backend(format!(
+                "{label}: invalid geometry head_dim={head_dim} n_heads={n_heads} n_kv_heads={n_kv_heads} max_seq_len={max_seq_len}"
+            )));
+        }
+        let end_pos = start_pos
+            .checked_add(expected_rows)
+            .ok_or_else(|| CeraError::Backend(format!("{label}: start_pos + rows overflow")))?;
+        if end_pos > max_seq_len {
+            return Err(CeraError::Backend(format!(
+                "{label}: start_pos + rows ({end_pos}) exceeds max_seq_len ({max_seq_len})"
+            )));
+        }
+        let expected_row_dim = if is_encode {
+            n_kv_heads.checked_mul(head_dim)
+        } else {
+            n_heads.checked_mul(head_dim)
+        }
+        .ok_or_else(|| CeraError::Backend(format!("{label}: row_dim overflow")))?;
+        if row_dim != expected_row_dim {
+            return Err(CeraError::Backend(format!(
+                "{label}: row_dim ({row_dim}) != expected ({expected_row_dim})"
+            )));
+        }
+        let layout =
+            crate::turboquant::TqLayout::with_bits(head_dim, key_bits as u8, value_bits as u8);
+        let vecs = n_kv_heads
+            .checked_mul(max_seq_len)
+            .ok_or_else(|| CeraError::Backend(format!("{label}: cache vecs overflow")))?;
+        let min_k = layout
+            .key_words(vecs)?
+            .checked_mul(4)
+            .ok_or_else(|| CeraError::Backend(format!("{label}: key cache bytes overflow")))?;
+        let min_v = layout
+            .value_words(vecs)?
+            .checked_mul(4)
+            .ok_or_else(|| CeraError::Backend(format!("{label}: value cache bytes overflow")))?;
+        if k_cache_bytes < min_k || v_cache_bytes < min_v {
+            return Err(CeraError::Backend(format!(
+                "{label}: cache bytes too small (k={k_cache_bytes} < {min_k}, v={v_cache_bytes} < {min_v})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_tq_f32_rows(
+        label: &str,
+        buf: &RpcmemBuffer,
+        offset: usize,
+        row_dim: usize,
+        rows: usize,
+    ) -> Result<(usize, u32, u32, u32, u32), CeraError> {
+        if row_dim == 0 || rows == 0 {
+            return Err(CeraError::Backend(format!(
+                "{label}: zero row_dim ({row_dim}) or rows ({rows})"
+            )));
+        }
+        let row_bytes = row_dim
+            .checked_mul(4)
+            .ok_or_else(|| CeraError::Backend(format!("{label}: row stride overflow")))?;
+        let total_bytes = row_bytes
+            .checked_mul(rows)
+            .ok_or_else(|| CeraError::Backend(format!("{label}: tensor size overflow")))?;
+        Self::validate_tq_span(label, buf, offset, total_bytes)?;
+        let row_dim_u32 = u32::try_from(row_dim)
+            .map_err(|_| CeraError::Backend(format!("{label}: row_dim exceeds u32")))?;
+        let rows_u32 = u32::try_from(rows)
+            .map_err(|_| CeraError::Backend(format!("{label}: rows exceeds u32")))?;
+        let row_bytes_u32 = u32::try_from(row_bytes)
+            .map_err(|_| CeraError::Backend(format!("{label}: row_bytes exceeds u32")))?;
+        let total_u32 = u32::try_from(total_bytes)
+            .map_err(|_| CeraError::Backend(format!("{label}: total_bytes exceeds u32")))?;
+        Ok((total_bytes, row_dim_u32, rows_u32, row_bytes_u32, total_u32))
+    }
+
+    fn check_tq_i32_slab(
+        label: &str,
+        buf: &RpcmemBuffer,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<(u32, u32), CeraError> {
+        Self::validate_tq_span(label, buf, offset, bytes)?;
+        let words = u32::try_from(bytes / 4)
+            .map_err(|_| CeraError::Backend(format!("{label}: slab words exceeds u32")))?;
+        let bytes_u32 = u32::try_from(bytes)
+            .map_err(|_| CeraError::Backend(format!("{label}: slab bytes exceeds u32")))?;
+        Ok((words, bytes_u32))
+    }
+
+    fn add_tq_f32_rows(
+        session: &mut HexagonQueueSession,
+        buf: &RpcmemBuffer,
+        offset: usize,
+        checked: (usize, u32, u32, u32, u32),
+    ) -> Result<u16, CeraError> {
+        let (total_bytes, row_dim_u32, rows_u32, row_bytes_u32, total_u32) = checked;
+        session.add_tensor(
+            buf,
+            offset,
+            total_bytes,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [row_dim_u32, rows_u32, 1, 1],
+            [4, row_bytes_u32, total_u32, total_u32],
+        )
+    }
+
+    fn add_tq_i32_slab(
+        session: &mut HexagonQueueSession,
+        buf: &RpcmemBuffer,
+        offset: usize,
+        bytes: usize,
+        checked: (u32, u32),
+    ) -> Result<u16, CeraError> {
+        let (words, bytes_u32) = checked;
+        session.add_tensor(
+            buf,
+            offset,
+            bytes,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::I32 as u32,
+            [words, 1, 1, 1],
+            [4, bytes_u32, bytes_u32, bytes_u32],
+        )
+    }
+
+    /// TurboQuant KV encode (`turboquant-ops.c`): compress `rows` K/V rows
+    /// starting at `start_pos` into the packed cache layout inside the
+    /// layer's existing KV slabs. The cache tensors are opaque word blobs;
+    /// all geometry rides in `params` (see `turboquant_op_params`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_tq_encode_kv(
+        session: &mut HexagonQueueSession,
+        k_src: &RpcmemBuffer,
+        k_src_offset: usize,
+        v_src: &RpcmemBuffer,
+        v_src_offset: usize,
+        cfg: &RpcmemBuffer,
+        layer: usize,
+        k_cache: &RpcmemBuffer,
+        k_cache_offset: usize,
+        v_cache: &RpcmemBuffer,
+        v_cache_offset: usize,
+        kv_dim: usize,
+        rows: usize,
+        k_cache_bytes: usize,
+        v_cache_bytes: usize,
+        params: [i32; 16],
+    ) -> Result<(), CeraError> {
+        let label = "dispatch_tq_encode_kv";
+        // Validate every span and geometry invariant BEFORE the first
+        // `session.add_tensor` so a rejected call never leaves partial tensors
+        // in the pending batch.
+        let cfg_off = layer
+            .checked_mul(crate::turboquant::TQ_CONFIG_LAYER_BYTES)
+            .ok_or_else(|| CeraError::Backend(format!("{label}: cfg offset overflow")))?;
+        Self::validate_tq_span(
+            label,
+            cfg,
+            cfg_off,
+            crate::turboquant::TQ_CONFIG_LAYER_BYTES,
+        )?;
+        Self::validate_tq_params_and_geometry(
+            label,
+            params,
+            rows,
+            layer,
+            kv_dim,
+            true,
+            k_cache_bytes,
+            v_cache_bytes,
+        )?;
+        let k_chk = Self::check_tq_f32_rows(label, k_src, k_src_offset, kv_dim, rows)?;
+        let v_chk = Self::check_tq_f32_rows(label, v_src, v_src_offset, kv_dim, rows)?;
+        let k_out_chk = Self::check_tq_i32_slab(label, k_cache, k_cache_offset, k_cache_bytes)?;
+        let v_out_chk = Self::check_tq_i32_slab(label, v_cache, v_cache_offset, v_cache_bytes)?;
+        let cfg_bytes_u32 = crate::turboquant::TQ_CONFIG_LAYER_BYTES as u32;
+        let k_ti = Self::add_tq_f32_rows(session, k_src, k_src_offset, k_chk)?;
+        let v_ti = Self::add_tq_f32_rows(session, v_src, v_src_offset, v_chk)?;
+        let cfg_ti = session.add_tensor(
+            cfg,
+            cfg_off,
+            crate::turboquant::TQ_CONFIG_LAYER_BYTES,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [crate::turboquant::TQ_CONFIG_LAYER_FLOATS as u32, 1, 1, 1],
+            [4, cfg_bytes_u32, cfg_bytes_u32, cfg_bytes_u32],
+        )?;
+        let k_out_ti =
+            Self::add_tq_i32_slab(session, k_cache, k_cache_offset, k_cache_bytes, k_out_chk)?;
+        let v_out_ti =
+            Self::add_tq_i32_slab(session, v_cache, v_cache_offset, v_cache_bytes, v_out_chk)?;
+        Self::enqueue_labeled(
+            session,
+            label,
+            HtpOpCode::TqEncodeKv as u32,
+            &[k_ti, v_ti, cfg_ti],
+            &[k_out_ti, v_out_ti],
+            params,
+            [0i32; 32],
+        )
+    }
+
+    /// TurboQuant compressed attention (`turboquant-ops.c`): `rows` query
+    /// rows attend the packed caches directly (no mask tensor; causality
+    /// and the sliding window are derived from the positions in `params`).
+    /// Output is row-major `[rows][n_heads][head_dim]` in `dst`, the layout
+    /// the block code already consumes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_tq_flash_attn(
+        session: &mut HexagonQueueSession,
+        q: &RpcmemBuffer,
+        q_offset: usize,
+        k_cache: &RpcmemBuffer,
+        k_cache_offset: usize,
+        v_cache: &RpcmemBuffer,
+        v_cache_offset: usize,
+        cfg: &RpcmemBuffer,
+        layer: usize,
+        dst: &RpcmemBuffer,
+        dst_offset: usize,
+        q_dim: usize,
+        rows: usize,
+        k_cache_bytes: usize,
+        v_cache_bytes: usize,
+        params: [i32; 16],
+    ) -> Result<(), CeraError> {
+        let label = "dispatch_tq_flash_attn";
+        let cfg_off = layer
+            .checked_mul(crate::turboquant::TQ_CONFIG_LAYER_BYTES)
+            .ok_or_else(|| CeraError::Backend(format!("{label}: cfg offset overflow")))?;
+        Self::validate_tq_span(
+            label,
+            cfg,
+            cfg_off,
+            crate::turboquant::TQ_CONFIG_LAYER_BYTES,
+        )?;
+        Self::validate_tq_params_and_geometry(
+            label,
+            params,
+            rows,
+            layer,
+            q_dim,
+            false,
+            k_cache_bytes,
+            v_cache_bytes,
+        )?;
+        let q_chk = Self::check_tq_f32_rows(label, q, q_offset, q_dim, rows)?;
+        let k_chk = Self::check_tq_i32_slab(label, k_cache, k_cache_offset, k_cache_bytes)?;
+        let v_chk = Self::check_tq_i32_slab(label, v_cache, v_cache_offset, v_cache_bytes)?;
+        let dst_chk = Self::check_tq_f32_rows(label, dst, dst_offset, q_dim, rows)?;
+        let cfg_bytes_u32 = crate::turboquant::TQ_CONFIG_LAYER_BYTES as u32;
+        let q_ti = Self::add_tq_f32_rows(session, q, q_offset, q_chk)?;
+        let k_ti = Self::add_tq_i32_slab(session, k_cache, k_cache_offset, k_cache_bytes, k_chk)?;
+        let v_ti = Self::add_tq_i32_slab(session, v_cache, v_cache_offset, v_cache_bytes, v_chk)?;
+        let cfg_ti = session.add_tensor(
+            cfg,
+            cfg_off,
+            crate::turboquant::TQ_CONFIG_LAYER_BYTES,
+            HTP_TENSOR_COMPUTE,
+            HtpDataType::F32 as u32,
+            [crate::turboquant::TQ_CONFIG_LAYER_FLOATS as u32, 1, 1, 1],
+            [4, cfg_bytes_u32, cfg_bytes_u32, cfg_bytes_u32],
+        )?;
+        let dst_ti = Self::add_tq_f32_rows(session, dst, dst_offset, dst_chk)?;
+        Self::enqueue_labeled(
+            session,
+            label,
+            HtpOpCode::TqFlashAttn as u32,
+            &[q_ti, k_ti, v_ti, cfg_ti],
+            &[dst_ti],
+            params,
+            [0i32; 32],
+        )
+    }
+
     pub(super) fn dispatch_cpy(
         session: &mut HexagonQueueSession,
         src: &RpcmemBuffer,
@@ -2832,4 +3186,1355 @@ pub(super) fn dispatch_f16_matmul(
         [0i32; 16],
         kparams,
     )
+}
+
+// ---- on a phone: the TurboQuant DSP ops against the CPU implementation ----
+//
+// Five steps, each its own test so a fault names the step, following the
+// `device_gelu_*` pattern in `backend/hexagon/dispatch.rs`: a first dispatch
+// of a new op once took a test phone down to a crash dump, so step 1 runs
+// only `TqEncodeKv` and compares the packed slabs against the CPU encoder,
+// step 2 adds `TqFlashAttn` (decode, a causal chunk, and a sliding window)
+// against the CPU compressed-attention path and exact f32 attention, step 3
+// sweeps encode geometries (head_dim 64, big slab offsets, a shared source
+// buffer), step 4 repeats encode + attention at a nonzero config layer, and
+// step 5 repeats them at mixed-precision tiers (1/2/4-bit, QJL on and off).
+// Every step appends a line to the trace file and syncs it, so the last line
+// names how far a crash got.
+//
+// Run: `cargo ndk -t arm64-v8a test -p cera --features hexagon --lib --no-run
+// --release`, push the test binary, then `<bin> device_turboquant_1
+// --ignored --nocapture` (and likewise for `device_turboquant_2` through
+// `device_turboquant_5`).
+
+#[cfg(test)]
+mod device_turboquant_tests {
+    use crate::backend::hexagon::{FastRpcDriver, RpcmemBuffer, install_skels, probe_device};
+    use crate::turboquant::{
+        CompressedKeyCache, CompressedValueCache, EncodeScratch, QueryRotationScratch,
+        RotationState, TqLayerTiers, TqLayout, TqTier, TurboQuantConfig,
+        attn_scores_turboquant_gqa, attn_values_turboquant_gqa, compress_and_append_keys,
+        compress_and_append_values, rotate_queries,
+    };
+
+    static DEVICE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const HEAD_DIM: usize = 128;
+    const N_HEADS: usize = 4;
+    const N_KV_HEADS: usize = 2;
+    const MAX_SEQ_LEN: usize = 64;
+    const SEQ_ROWS: usize = 6;
+    const SEED: u64 = 0x5eed_1234;
+
+    fn tq_trace(line: &str) {
+        use std::io::Write as _;
+        eprintln!("{line}");
+        let path = std::env::var("CERA_TQ_TRACE")
+            .unwrap_or_else(|_| "/data/local/tmp/tq-trace.log".into());
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        if let Ok(mut f) = opts.open(path) {
+            let safe = f.metadata().is_ok_and(|m| {
+                if !m.is_file() {
+                    return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if m.uid() != unsafe { libc::geteuid() } || m.nlink() != 1 {
+                        return false;
+                    }
+                }
+                true
+            });
+            if safe {
+                let _ = writeln!(f, "{line}");
+                let _ = f.sync_all();
+            }
+        }
+    }
+
+    struct TqRig {
+        // the device closes its session on drop, so it must drop before the
+        // driver it uses: fields drop in declaration order
+        device: crate::backend::hexagon::HexagonDevice,
+        driver: std::sync::Arc<FastRpcDriver>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl TqRig {
+        fn open() -> Self {
+            let _lock = crate::backend::hexagon::LockOrRecover::lock_or_recover(&DEVICE_TEST_LOCK);
+            let skels = std::env::var("CERA_SKEL_DIR")
+                .unwrap_or_else(|_| "/data/local/tmp/cera-tq-skels".into());
+            tq_trace("staging the skels");
+            install_skels(std::path::Path::new(&skels)).expect("stage the skels");
+            tq_trace("loading the FastRPC driver");
+            let driver = FastRpcDriver::load().expect("FastRPC driver");
+            tq_trace("opening a DSP session");
+            let device = probe_device(&driver, None).expect("open a DSP session");
+            tq_trace("session open");
+            Self {
+                device,
+                driver,
+                _lock,
+            }
+        }
+
+        /// Every buffer a batch names must be mapped into the CDSP
+        /// (`map_to_dsp = true`): the queue passes the DSP a file descriptor
+        /// and never maps for the caller, and a batch over an unmapped buffer
+        /// faults the DSP (a hard crash of the test phone).
+        fn alloc(&self, bytes: usize) -> RpcmemBuffer {
+            RpcmemBuffer::alloc(self.driver.clone(), bytes, true).unwrap()
+        }
+    }
+
+    /// RAII helper ensuring DSP buffer references are released even on unwind.
+    struct TqBufGuard<'a> {
+        rig: &'a mut TqRig,
+        bufs: Vec<RpcmemBuffer>,
+    }
+
+    impl<'a> TqBufGuard<'a> {
+        fn new(rig: &'a mut TqRig, bufs: Vec<RpcmemBuffer>) -> Self {
+            Self { rig, bufs }
+        }
+    }
+
+    impl Drop for TqBufGuard<'_> {
+        fn drop(&mut self) {
+            self.rig
+                .device
+                .queue_session_mut()
+                .release_dsp_references(self.bufs.iter());
+        }
+    }
+
+    /// Relative L2 error against `want`, NaN-safe (returns `+inf` on non-finite
+    /// values or zero-ref mismatch).
+    fn rel_l2_error(got: &[f32], want: &[f32]) -> f64 {
+        let mut diff_sq = 0.0f64;
+        let mut want_sq = 0.0f64;
+        for (&g, &w) in got.iter().zip(want.iter()) {
+            if !g.is_finite() || !w.is_finite() {
+                return f64::INFINITY;
+            }
+            let d = f64::from(g) - f64::from(w);
+            diff_sq += d * d;
+            want_sq += f64::from(w) * f64::from(w);
+        }
+        if want_sq == 0.0 {
+            if diff_sq == 0.0 { 0.0 } else { f64::INFINITY }
+        } else {
+            (diff_sq / want_sq).sqrt()
+        }
+    }
+
+    fn tq_upload(buf: &RpcmemBuffer, bytes: &[u8]) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr(), bytes.len());
+        }
+        buf.flush_cpu_cache(0, bytes.len());
+    }
+
+    fn tq_upload_f32(buf: &RpcmemBuffer, values: &[f32]) {
+        tq_upload(buf, bytemuck_cast(values));
+    }
+
+    fn tq_download_words(buf: &RpcmemBuffer, words: usize) -> Vec<u32> {
+        buf.invalidate_cpu_cache(0, words * 4);
+        let mut out = vec![0u32; words];
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.as_mut_ptr(), out.as_mut_ptr().cast(), words * 4);
+        }
+        out
+    }
+
+    fn tq_download_f32(buf: &RpcmemBuffer, n: usize) -> Vec<f32> {
+        buf.invalidate_cpu_cache(0, n * 4);
+        let mut out = vec![0f32; n];
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.as_mut_ptr(), out.as_mut_ptr().cast(), n * 4);
+        }
+        out
+    }
+
+    fn bytemuck_cast(values: &[f32]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4) }
+    }
+
+    /// Deterministic xorshift64* stream so the test needs no rand crate and
+    /// every run (and every backend) sees the same vectors.
+    struct TqLcg(u64);
+
+    impl TqLcg {
+        fn next_unit(&mut self) -> f32 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            let out = x.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            (out >> 40) as f32 / (1u32 << 24) as f32
+        }
+
+        fn vector(&mut self, n: usize) -> Vec<f32> {
+            let scale = 0.3 + 2.2 * self.next_unit();
+            (0..n)
+                .map(|_| (self.next_unit() * 2.0 - 1.0) * scale)
+                .collect()
+        }
+    }
+
+    /// Raw test data: one `[n_kv_heads * head_dim]` K row and V row per
+    /// position, plus four query rows of `[n_heads * head_dim]`.
+    struct TqData {
+        k_rows: Vec<Vec<f32>>,
+        v_rows: Vec<Vec<f32>>,
+        q_rows: Vec<Vec<f32>>,
+    }
+
+    fn test_data() -> TqData {
+        let mut lcg = TqLcg(0x9e37_79b9_7f4a_7c15);
+        let k_rows = (0..SEQ_ROWS)
+            .map(|_| lcg.vector(N_KV_HEADS * HEAD_DIM))
+            .collect();
+        let v_rows = (0..SEQ_ROWS)
+            .map(|_| lcg.vector(N_KV_HEADS * HEAD_DIM))
+            .collect();
+        let q_rows = (0..4).map(|_| lcg.vector(N_HEADS * HEAD_DIM)).collect();
+        TqData {
+            k_rows,
+            v_rows,
+            q_rows,
+        }
+    }
+
+    /// The one-layer config blob in the DSP contract layout (delegates to
+    /// `encode_tq_config_layer`, the single source shared with production).
+    fn config_blob(rotation: &RotationState, tiers: TqLayerTiers) -> Vec<u8> {
+        let floats = super::super::encode_tq_config_layer(HEAD_DIM, rotation, tiers).unwrap();
+        bytemuck_cast(&floats).to_vec()
+    }
+
+    /// CPU-encode every row and lay the caches out in the flat `TqLayout`
+    /// slab the DSP writes: `[polar | jl | norms]` for keys (norms packed as
+    /// f16 pairs), `[polar | norms]` for values, slot `kvh * max_seq_len + t`.
+    fn cpu_slabs(
+        data: &TqData,
+        rotation: &RotationState,
+        tiers: TqLayerTiers,
+    ) -> (CompressedKeyCache, CompressedValueCache, Vec<u32>, Vec<u32>) {
+        let key_cfg = TurboQuantConfig::for_tier(HEAD_DIM, tiers.keys);
+        let val_cfg = TurboQuantConfig::for_tier(HEAD_DIM, tiers.values);
+        let mut keys = CompressedKeyCache::try_new_with_bits(
+            N_KV_HEADS,
+            HEAD_DIM,
+            MAX_SEQ_LEN,
+            tiers.keys.polar_bits,
+        )
+        .unwrap();
+        let mut values = CompressedValueCache::try_new_with_bits(
+            N_KV_HEADS,
+            HEAD_DIM,
+            MAX_SEQ_LEN,
+            tiers.values.polar_bits,
+        )
+        .unwrap();
+        let mut scratch = EncodeScratch::new(HEAD_DIM);
+        for t in 0..SEQ_ROWS {
+            compress_and_append_keys(
+                &data.k_rows[t],
+                N_KV_HEADS,
+                HEAD_DIM,
+                rotation,
+                &key_cfg,
+                &mut keys,
+                &mut scratch,
+            );
+            compress_and_append_values(
+                &data.v_rows[t],
+                N_KV_HEADS,
+                HEAD_DIM,
+                rotation,
+                &val_cfg,
+                &mut values,
+                &mut scratch,
+            );
+        }
+
+        let layout = TqLayout::with_bits(HEAD_DIM, tiers.keys.polar_bits, tiers.values.polar_bits);
+        let vecs = N_KV_HEADS * MAX_SEQ_LEN;
+        let (jl_off, norm_off) = layout.key_regions(vecs);
+        let polar_per = keys.polar_bytes_per_key();
+        let jl_per = keys.jl_bytes_per_key();
+        let mut k_words = vec![0u32; layout.key_words(vecs).unwrap()];
+        for h in 0..N_KV_HEADS {
+            for t in 0..SEQ_ROWS {
+                let slot = h * MAX_SEQ_LEN + t;
+                for (i, b) in keys.polar_data[h][t * polar_per..(t + 1) * polar_per]
+                    .iter()
+                    .enumerate()
+                {
+                    k_words[slot * layout.key_polar_words + i / 4] |= (*b as u32) << ((i % 4) * 8);
+                }
+                for (i, b) in keys.jl_data[h][t * jl_per..(t + 1) * jl_per]
+                    .iter()
+                    .enumerate()
+                {
+                    k_words[jl_off + slot * layout.jl_words + i / 4] |=
+                        (*b as u32) << ((i % 4) * 8);
+                }
+                k_words[norm_off + slot] =
+                    keys.norms[h][t] as u32 | ((keys.residual_norms[h][t] as u32) << 16);
+            }
+        }
+        let v_norm_off = layout.value_norm_offset(vecs);
+        let v_polar_per = values.polar_bytes_per_value();
+        let mut v_words = vec![0u32; layout.value_words(vecs).unwrap()];
+        for h in 0..N_KV_HEADS {
+            for t in 0..SEQ_ROWS {
+                let slot = h * MAX_SEQ_LEN + t;
+                for (i, b) in values.polar_data[h][t * v_polar_per..(t + 1) * v_polar_per]
+                    .iter()
+                    .enumerate()
+                {
+                    v_words[slot * layout.value_polar_words + i / 4] |=
+                        (*b as u32) << ((i % 4) * 8);
+                }
+                v_words[v_norm_off + slot] = values.norms[h][t] as u32;
+            }
+        }
+        (keys, values, k_words, v_words)
+    }
+
+    fn tq_params(start_pos: usize, rows: usize, sliding_window: usize, layer: usize) -> [i32; 16] {
+        tq_params_tiered(
+            start_pos,
+            rows,
+            sliding_window,
+            layer,
+            TqTier::KEYS_DEFAULT,
+            TqTier::VALUES_DEFAULT,
+        )
+    }
+
+    fn tq_params_tiered(
+        start_pos: usize,
+        rows: usize,
+        sliding_window: usize,
+        layer: usize,
+        keys: TqTier,
+        values: TqTier,
+    ) -> [i32; 16] {
+        crate::backend::hexagon::turboquant_op_params(
+            (HEAD_DIM as f32).sqrt().recip(),
+            0.0,
+            start_pos,
+            rows,
+            HEAD_DIM,
+            N_HEADS,
+            N_KV_HEADS,
+            MAX_SEQ_LEN,
+            sliding_window,
+            layer,
+            SEED,
+            keys.polar_bits,
+            values.polar_bits,
+            keys.qjl,
+        )
+        .unwrap()
+    }
+
+    struct EncodedRig<'a> {
+        guard: TqBufGuard<'a>,
+        k_bytes: usize,
+        v_bytes: usize,
+    }
+
+    /// Stage the config and caches, run the two encode chunks (4 rows then
+    /// 2), and flush. Returns an RAII `EncodedRig` holding `[cfg, k_cache, v_cache]`
+    /// so any unwind or early exit releases DSP references automatically.
+    fn encode_on_device<'a>(
+        rig: &'a mut TqRig,
+        data: &TqData,
+        rotation: &RotationState,
+        layer: usize,
+        tiers: TqLayerTiers,
+    ) -> EncodedRig<'a> {
+        let layout = TqLayout::with_bits(HEAD_DIM, tiers.keys.polar_bits, tiers.values.polar_bits);
+        let vecs = N_KV_HEADS * MAX_SEQ_LEN;
+        let k_bytes = layout.key_words(vecs).unwrap() * 4;
+        let v_bytes = layout.value_words(vecs).unwrap() * 4;
+        let kv_dim = N_KV_HEADS * HEAD_DIM;
+
+        let layer_bytes = crate::turboquant::TQ_CONFIG_LAYER_BYTES;
+        let mut blob = vec![0u8; (layer + 1) * layer_bytes];
+        blob[layer * layer_bytes..(layer + 1) * layer_bytes]
+            .copy_from_slice(&config_blob(rotation, tiers));
+        let cfg_buf = rig.alloc(blob.len());
+        tq_upload(&cfg_buf, &blob);
+        let k_cache_buf = rig.alloc(k_bytes);
+        let v_cache_buf = rig.alloc(v_bytes);
+        // Sentinel-fill so skipped writes and qjl==false clearing are caught.
+        tq_upload(&k_cache_buf, &vec![0xA5u8; k_bytes]);
+        tq_upload(&v_cache_buf, &vec![0xA5u8; v_bytes]);
+        // Guard all mapped buffers in one RAII bundle (re-exported on success)
+        // so any dispatch/flush error or assertion unwind releases DSP refs.
+        let mut guard = TqBufGuard::new(
+            rig,
+            vec![
+                cfg_buf,
+                k_cache_buf,
+                v_cache_buf,
+                rig.alloc(4 * kv_dim * 4),
+                rig.alloc(4 * kv_dim * 4),
+            ],
+        );
+        for (start_pos, rows) in [(0usize, 4usize), (4usize, 2usize)] {
+            let k_chunk: Vec<f32> = data.k_rows[start_pos..start_pos + rows]
+                .iter()
+                .flatten()
+                .copied()
+                .collect();
+            let v_chunk: Vec<f32> = data.v_rows[start_pos..start_pos + rows]
+                .iter()
+                .flatten()
+                .copied()
+                .collect();
+            tq_upload_f32(&guard.bufs[3], &k_chunk);
+            tq_upload_f32(&guard.bufs[4], &v_chunk);
+            tq_trace(&format!(
+                "enqueue encode rows {start_pos}..{}",
+                start_pos + rows
+            ));
+            let session = guard.rig.device.queue_session_mut();
+            super::super::HexagonLfmModel::dispatch_tq_encode_kv(
+                session,
+                &guard.bufs[3],
+                0,
+                &guard.bufs[4],
+                0,
+                &guard.bufs[0],
+                layer,
+                &guard.bufs[1],
+                0,
+                &guard.bufs[2],
+                0,
+                kv_dim,
+                rows,
+                k_bytes,
+                v_bytes,
+                tq_params_tiered(start_pos, rows, 0, layer, tiers.keys, tiers.values),
+            )
+            .unwrap();
+            session.flush().unwrap();
+            tq_trace("encode flushed");
+        }
+        // Release source scratch buffers; keep cache/cfg under RAII guard.
+        let v_src = guard.bufs.pop().unwrap();
+        let k_src = guard.bufs.pop().unwrap();
+        guard
+            .rig
+            .device
+            .queue_session_mut()
+            .release_dsp_references([&k_src, &v_src]);
+        EncodedRig {
+            guard,
+            k_bytes,
+            v_bytes,
+        }
+    }
+
+    /// Compare DSP slabs against the CPU-built ones: `(index flips, index
+    /// total, jl flips, jl total, worst norm relative error)`.
+    fn slab_mismatches(
+        got_k: &[u32],
+        want_k: &[u32],
+        got_v: &[u32],
+        want_v: &[u32],
+        tiers: TqLayerTiers,
+    ) -> (usize, usize, usize, usize, f64) {
+        let layout = TqLayout::with_bits(HEAD_DIM, tiers.keys.polar_bits, tiers.values.polar_bits);
+        let vecs = N_KV_HEADS * MAX_SEQ_LEN;
+        let (jl_off, norm_off) = layout.key_regions(vecs);
+        let v_norm_off = layout.value_norm_offset(vecs);
+        let unpack = |words: &[u32], base: usize, i: usize, bits: u8| -> u32 {
+            let bit = i * bits as usize;
+            (words[base + bit / 32] >> (bit % 32)) & ((1u32 << bits) - 1)
+        };
+        let (mut idx_bad, mut idx_total) = (0usize, 0usize);
+        let (mut jl_bad, mut jl_total) = (0usize, 0usize);
+        let mut worst_norm_rel = 0f64;
+        for h in 0..N_KV_HEADS {
+            for t in 0..SEQ_ROWS {
+                let slot = h * MAX_SEQ_LEN + t;
+                for i in 0..HEAD_DIM {
+                    idx_total += 1;
+                    if unpack(
+                        got_k,
+                        slot * layout.key_polar_words,
+                        i,
+                        tiers.keys.polar_bits,
+                    ) != unpack(
+                        want_k,
+                        slot * layout.key_polar_words,
+                        i,
+                        tiers.keys.polar_bits,
+                    ) {
+                        idx_bad += 1;
+                    }
+                    idx_total += 1;
+                    if unpack(
+                        got_v,
+                        slot * layout.value_polar_words,
+                        i,
+                        tiers.values.polar_bits,
+                    ) != unpack(
+                        want_v,
+                        slot * layout.value_polar_words,
+                        i,
+                        tiers.values.polar_bits,
+                    ) {
+                        idx_bad += 1;
+                    }
+                    jl_total += 1;
+                    let bit = |words: &[u32], i: usize| {
+                        (words[jl_off + slot * layout.jl_words + i / 32] >> (i % 32)) & 1
+                    };
+                    if bit(got_k, i) != bit(want_k, i) {
+                        jl_bad += 1;
+                    }
+                }
+                for (got, want) in [
+                    (
+                        got_k[norm_off + slot] & 0xffff,
+                        want_k[norm_off + slot] & 0xffff,
+                    ),
+                    (got_k[norm_off + slot] >> 16, want_k[norm_off + slot] >> 16),
+                    (
+                        got_v[v_norm_off + slot] & 0xffff,
+                        want_v[v_norm_off + slot] & 0xffff,
+                    ),
+                ] {
+                    let (g, w) = (
+                        f64::from(crate::quant::f16_to_f32(got as u16)),
+                        f64::from(crate::quant::f16_to_f32(want as u16)),
+                    );
+                    assert!(
+                        g.is_finite() && w.is_finite(),
+                        "non-finite norm g={g} w={w}"
+                    );
+                    let rel = if w == 0.0 {
+                        if g == 0.0 { 0.0 } else { f64::INFINITY }
+                    } else {
+                        (g - w).abs() / w.abs()
+                    };
+                    if rel > worst_norm_rel {
+                        worst_norm_rel = rel;
+                    }
+                }
+                assert_eq!(
+                    got_v[v_norm_off + slot] >> 16,
+                    0,
+                    "upper 16 bits of value norm word must be zeroed (h={h} t={t})"
+                );
+            }
+            for t in SEQ_ROWS..MAX_SEQ_LEN {
+                let slot = h * MAX_SEQ_LEN + t;
+                for w in 0..layout.key_polar_words {
+                    assert_eq!(got_k[slot * layout.key_polar_words + w], 0xA5A5_A5A5);
+                }
+                for w in 0..layout.jl_words {
+                    assert_eq!(got_k[jl_off + slot * layout.jl_words + w], 0xA5A5_A5A5);
+                }
+                assert_eq!(got_k[norm_off + slot], 0xA5A5_A5A5);
+                for w in 0..layout.value_polar_words {
+                    assert_eq!(got_v[slot * layout.value_polar_words + w], 0xA5A5_A5A5);
+                }
+                assert_eq!(got_v[v_norm_off + slot], 0xA5A5_A5A5);
+            }
+        }
+        (idx_bad, idx_total, jl_bad, jl_total, worst_norm_rel)
+    }
+
+    fn assert_slabs_match(
+        got_k: &[u32],
+        want_k: &[u32],
+        got_v: &[u32],
+        want_v: &[u32],
+        tiers: TqLayerTiers,
+        label: &str,
+    ) {
+        let (idx_bad, idx_total, jl_bad, jl_total, worst_norm_rel) =
+            slab_mismatches(got_k, want_k, got_v, want_v, tiers);
+        tq_trace(&format!(
+            "{label}: index flips {idx_bad}/{idx_total}, jl flips {jl_bad}/{jl_total}, worst norm rel {worst_norm_rel:.2e}"
+        ));
+        assert!(
+            worst_norm_rel <= 0.001,
+            "norms diverge past f16 rounding: {worst_norm_rel:.2e}"
+        );
+        assert!(
+            idx_bad * 200 <= idx_total,
+            "polar indices disagree: {idx_bad}/{idx_total} flipped"
+        );
+        assert!(
+            jl_bad * 100 <= jl_total,
+            "QJL signs disagree: {jl_bad}/{jl_total} flipped"
+        );
+    }
+
+    fn cosine(a: &[f32], b: &[f32]) -> f64 {
+        let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
+        for (x, y) in a.iter().zip(b) {
+            dot += f64::from(*x) * f64::from(*y);
+            na += f64::from(*x) * f64::from(*x);
+            nb += f64::from(*y) * f64::from(*y);
+        }
+        dot / (na.sqrt() * nb.sqrt())
+    }
+
+    /// Step 1: `TqEncodeKv` alone. The packed slabs must match the CPU
+    /// encoder: norms to f16 rounding (exact unless a norm lands within an
+    /// ulp of a rounding boundary), and only a stray coordinate may flip a
+    /// Lloyd-Max index or a QJL sign where a rotated value sits on a
+    /// boundary. A layout or indexing bug disagrees wholesale instead.
+    #[test]
+    #[ignore = "needs a Hexagon NPU"]
+    fn device_turboquant_1_encode_matches_the_cpu() {
+        tq_trace("== tq step 1: encode");
+        let data = test_data();
+        let rotation = RotationState::try_from_seed(SEED, HEAD_DIM).unwrap();
+        let (_, _, want_k, want_v) = cpu_slabs(&data, &rotation, TqLayerTiers::default());
+
+        let mut rig = TqRig::open();
+        let enc = encode_on_device(&mut rig, &data, &rotation, 0, TqLayerTiers::default());
+        let got_k = tq_download_words(&enc.guard.bufs[1], enc.k_bytes / 4);
+        let got_v = tq_download_words(&enc.guard.bufs[2], enc.v_bytes / 4);
+        drop(enc);
+
+        assert_slabs_match(
+            &got_k,
+            &want_k,
+            &got_v,
+            &want_v,
+            TqLayerTiers::default(),
+            "encode done",
+        );
+    }
+
+    /// Step 4: encode and attention at a nonzero layer. The host registers
+    /// the config tensor at the layer's slice of the blob; a kernel that
+    /// applies the layer offset a second time reads the wrong slice (wrong
+    /// rotations, silently bad KV) or, past the blob's midpoint, faults.
+    /// Layer 3 of a 4-layer blob whose other slices are zero catches both:
+    /// only the correct slice reproduces the CPU's slabs and attention.
+    #[test]
+    #[ignore = "needs a Hexagon NPU"]
+    fn device_turboquant_4_nonzero_layer_matches_the_cpu() {
+        tq_trace("== tq step 4: nonzero layer");
+        const LAYER: usize = 3;
+        let data = test_data();
+        let rotation = RotationState::try_from_seed(SEED ^ LAYER as u64, HEAD_DIM).unwrap();
+        let (keys, values, want_k, want_v) = cpu_slabs(&data, &rotation, TqLayerTiers::default());
+
+        let mut rig = TqRig::open();
+        let mut enc = encode_on_device(&mut rig, &data, &rotation, LAYER, TqLayerTiers::default());
+        let q_dim = N_HEADS * HEAD_DIM;
+        let q_buf = enc.guard.rig.alloc(q_dim * 4);
+        enc.guard.bufs.push(q_buf);
+        let dst_buf = enc.guard.rig.alloc(q_dim * 4);
+        enc.guard.bufs.push(dst_buf);
+        let guard = enc.guard;
+        let got_k = tq_download_words(&guard.bufs[1], enc.k_bytes / 4);
+        let got_v = tq_download_words(&guard.bufs[2], enc.v_bytes / 4);
+        assert_slabs_match(
+            &got_k,
+            &want_k,
+            &got_v,
+            &want_v,
+            TqLayerTiers::default(),
+            "layer encode done",
+        );
+
+        tq_upload_f32(&guard.bufs[3], &data.q_rows[0]);
+        let session = guard.rig.device.queue_session_mut();
+        tq_trace("enqueue attn at layer 3");
+        super::super::HexagonLfmModel::dispatch_tq_flash_attn(
+            session,
+            &guard.bufs[3],
+            0,
+            &guard.bufs[1],
+            0,
+            &guard.bufs[2],
+            0,
+            &guard.bufs[0],
+            LAYER,
+            &guard.bufs[4],
+            0,
+            q_dim,
+            1,
+            enc.k_bytes,
+            enc.v_bytes,
+            tq_params(5, 1, 0, LAYER),
+        )
+        .unwrap();
+        session.flush().unwrap();
+        tq_trace("attn flushed");
+        let got = tq_download_f32(&guard.bufs[4], q_dim);
+        drop(guard);
+
+        let (want_tq, _) = cpu_attention_rows(
+            &data,
+            &keys,
+            &values,
+            &rotation,
+            &data.q_rows[0],
+            5,
+            0,
+            TqLayerTiers::default(),
+        );
+        let mut worst = 1.0f64;
+        for h in 0..N_HEADS {
+            let sl = h * HEAD_DIM..(h + 1) * HEAD_DIM;
+            let c = cosine(&got[sl.clone()], &want_tq[sl.clone()]);
+            let rel = rel_l2_error(&got[sl.clone()], &want_tq[sl]);
+            assert!(c.is_finite(), "head {h} produced non-finite cosine");
+            assert!(
+                rel <= 0.05,
+                "layer-3 head {h} relative L2 error too high: {rel:.6}"
+            );
+            if c < worst {
+                worst = c;
+            }
+        }
+        tq_trace(&format!(
+            "layer attn done: worst cosine vs CPU TQ {worst:.6}"
+        ));
+        assert!(worst > 0.999, "layer-3 attention vs CPU TQ: {worst:.6}");
+    }
+
+    /// Step 5: mixed-precision tiers. The DSP kernels take the layer's
+    /// key/value bit-widths (and the key QJL flag) from the op params and
+    /// the per-tier Lloyd-Max tables from the config blob; each tier case
+    /// must reproduce the CPU's packed slabs and attention at that tier.
+    /// Cases cover the widths the probe allocator emits: 4-bit with and
+    /// without QJL, 1-bit keys, and the mixed 1/2 pairing.
+    #[test]
+    #[ignore = "needs a Hexagon NPU"]
+    fn device_turboquant_5_tiered_encode_attention_matches_the_cpu() {
+        tq_trace("== tq step 5: tiered encode + attention");
+        let tier = |polar_bits: u8, qjl: bool| TqTier { polar_bits, qjl };
+        let cases: [(&str, TqLayerTiers); 3] = [
+            (
+                "K4+qjl V4",
+                TqLayerTiers {
+                    keys: tier(4, true),
+                    values: tier(4, false),
+                },
+            ),
+            (
+                "K1+qjl V2",
+                TqLayerTiers {
+                    keys: tier(1, true),
+                    values: tier(2, false),
+                },
+            ),
+            (
+                "K4 V4 no-qjl",
+                TqLayerTiers {
+                    keys: tier(4, false),
+                    values: tier(4, false),
+                },
+            ),
+        ];
+        let data = test_data();
+        let rotation = RotationState::try_from_seed(SEED, HEAD_DIM).unwrap();
+        let mut rig = TqRig::open();
+        for (label, tiers) in cases {
+            tq_trace(&format!("tier case start: {label}"));
+            let (keys, values, want_k, want_v) = cpu_slabs(&data, &rotation, tiers);
+            let mut enc = encode_on_device(&mut rig, &data, &rotation, 0, tiers);
+            let q_dim = N_HEADS * HEAD_DIM;
+            let q_buf = enc.guard.rig.alloc(q_dim * 4);
+            enc.guard.bufs.push(q_buf);
+            let dst_buf = enc.guard.rig.alloc(q_dim * 4);
+            enc.guard.bufs.push(dst_buf);
+            let guard = enc.guard;
+            let got_k = tq_download_words(&guard.bufs[1], enc.k_bytes / 4);
+            let got_v = tq_download_words(&guard.bufs[2], enc.v_bytes / 4);
+            assert_slabs_match(&got_k, &want_k, &got_v, &want_v, tiers, label);
+
+            tq_upload_f32(&guard.bufs[3], &data.q_rows[0]);
+            let session = guard.rig.device.queue_session_mut();
+            super::super::HexagonLfmModel::dispatch_tq_flash_attn(
+                session,
+                &guard.bufs[3],
+                0,
+                &guard.bufs[1],
+                0,
+                &guard.bufs[2],
+                0,
+                &guard.bufs[0],
+                0,
+                &guard.bufs[4],
+                0,
+                q_dim,
+                1,
+                enc.k_bytes,
+                enc.v_bytes,
+                tq_params_tiered(5, 1, 0, 0, tiers.keys, tiers.values),
+            )
+            .unwrap();
+            session.flush().unwrap();
+            let got = tq_download_f32(&guard.bufs[4], q_dim);
+            drop(guard);
+
+            let (want_tq, _) = cpu_attention_rows(
+                &data,
+                &keys,
+                &values,
+                &rotation,
+                &data.q_rows[0],
+                5,
+                0,
+                tiers,
+            );
+            let mut worst = 1.0f64;
+            for h in 0..N_HEADS {
+                let sl = h * HEAD_DIM..(h + 1) * HEAD_DIM;
+                let c = cosine(&got[sl.clone()], &want_tq[sl.clone()]);
+                let rel = rel_l2_error(&got[sl.clone()], &want_tq[sl]);
+                assert!(c.is_finite(), "{label} head {h} non-finite cosine");
+                assert!(
+                    rel <= 0.05,
+                    "{label} head {h} relative L2 error too high: {rel:.6}"
+                );
+                if c < worst {
+                    worst = c;
+                }
+            }
+            tq_trace(&format!("{label}: worst cosine vs CPU TQ {worst:.6}"));
+            assert!(worst > 0.999, "{label} attention vs CPU TQ: {worst:.6}");
+        }
+        tq_trace("step 5 done: all tier cases match");
+    }
+
+    /// CPU compressed attention for one query row at absolute position `pos`
+    /// (mirrors the production decode composition), and exact f32 attention
+    /// over the raw rows as the sanity band.
+    fn cpu_attention_rows(
+        data: &TqData,
+        keys: &CompressedKeyCache,
+        values: &CompressedValueCache,
+        rotation: &RotationState,
+        q_row: &[f32],
+        pos: usize,
+        sliding_window: usize,
+        tiers: TqLayerTiers,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let key_cfg = TurboQuantConfig::for_tier(HEAD_DIM, tiers.keys);
+        let val_cfg = TurboQuantConfig::for_tier(HEAD_DIM, tiers.values);
+        let scale = (HEAD_DIM as f32).sqrt().recip();
+        let seq_len = pos + 1;
+        let first_pos = if sliding_window > 0 {
+            seq_len.saturating_sub(sliding_window)
+        } else {
+            0
+        };
+        let group_size = N_HEADS / N_KV_HEADS;
+
+        let mut scratch = QueryRotationScratch::new(N_HEADS, HEAD_DIM);
+        rotate_queries(q_row, N_HEADS, HEAD_DIM, rotation, &mut scratch);
+        let mut tq_out = vec![0f32; N_HEADS * HEAD_DIM];
+        let mut scores = vec![0f32; group_size * seq_len];
+        for kv_h in 0..N_KV_HEADS {
+            attn_scores_turboquant_gqa(
+                keys,
+                kv_h,
+                kv_h * group_size,
+                group_size,
+                &mut scores,
+                HEAD_DIM,
+                scale,
+                seq_len,
+                first_pos,
+                &key_cfg,
+                &mut scratch,
+            );
+            for g in 0..group_size {
+                crate::backend::cpu::softmax_inplace(&mut scores[g * seq_len..(g + 1) * seq_len]);
+            }
+            attn_values_turboquant_gqa(
+                values,
+                kv_h,
+                kv_h * group_size,
+                group_size,
+                &scores,
+                &mut tq_out,
+                HEAD_DIM,
+                seq_len,
+                rotation,
+                &val_cfg,
+            );
+        }
+
+        let mut exact_out = vec![0f32; N_HEADS * HEAD_DIM];
+        for h in 0..N_HEADS {
+            let kvh = h / group_size;
+            let q = &q_row[h * HEAD_DIM..(h + 1) * HEAD_DIM];
+            let mut raw = vec![0f32; seq_len];
+            for (t, s) in raw.iter_mut().enumerate() {
+                let k = &data.k_rows[t][kvh * HEAD_DIM..(kvh + 1) * HEAD_DIM];
+                *s = scale * q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>();
+            }
+            raw[..first_pos].fill(f32::NEG_INFINITY);
+            crate::backend::cpu::softmax_inplace(&mut raw);
+            let out = &mut exact_out[h * HEAD_DIM..(h + 1) * HEAD_DIM];
+            for (t, w) in raw.iter().enumerate() {
+                let v = &data.v_rows[t][kvh * HEAD_DIM..(kvh + 1) * HEAD_DIM];
+                for (i, o) in out.iter_mut().enumerate() {
+                    *o += w * v[i];
+                }
+            }
+        }
+        (tq_out, exact_out)
+    }
+
+    /// One encode dispatch at an arbitrary geometry, for the step-3 bisect.
+    /// Returns the flush result; the caller traces before and after so a DSP
+    /// fault names the case it died in.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_case(
+        rig: &mut TqRig,
+        head_dim: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        max_seq_len: usize,
+        rows: usize,
+        cache_offset: usize,
+        cfg_layer: usize,
+        shared_src: bool,
+    ) -> Result<(), String> {
+        let layout = TqLayout::new(head_dim);
+        let vecs = n_kv_heads * max_seq_len;
+        let k_bytes = layout.key_words(vecs).map_err(|e| e.to_string())? * 4;
+        let v_bytes = layout.value_words(vecs).map_err(|e| e.to_string())? * 4;
+        let kv_dim = n_kv_heads * head_dim;
+
+        // A 16-layer config blob, per-layer rotations via shared helper.
+        let mut blob = Vec::new();
+        for layer in 0..16 {
+            let rotation = RotationState::try_from_seed(SEED ^ layer as u64, head_dim)
+                .map_err(|e| e.to_string())?;
+            let floats =
+                super::super::encode_tq_config_layer(head_dim, &rotation, TqLayerTiers::default())
+                    .map_err(|e| e.to_string())?;
+            blob.extend_from_slice(bytemuck_cast(&floats));
+        }
+        let cfg_buf = rig.alloc(blob.len());
+        tq_upload(&cfg_buf, &blob);
+
+        let k_cache_buf = rig.alloc(cache_offset + k_bytes);
+        let v_cache_buf = rig.alloc(cache_offset + v_bytes);
+        tq_upload(&k_cache_buf, &vec![0xA5u8; cache_offset + k_bytes]);
+        tq_upload(&v_cache_buf, &vec![0xA5u8; cache_offset + v_bytes]);
+
+        let mut lcg = TqLcg(0xabcd_ef01_2345_6789);
+        let k_data = lcg.vector(rows * kv_dim);
+        let v_data = lcg.vector(rows * kv_dim);
+        let (k_src, v_src, v_off) = if shared_src {
+            // K at element 0, V at element offset 16384, one buffer.
+            let mut whole = vec![0f32; 16384 + rows * kv_dim];
+            whole[..rows * kv_dim].copy_from_slice(&k_data);
+            whole[16384..].copy_from_slice(&v_data);
+            let buf = rig.alloc(whole.len() * 4);
+            tq_upload_f32(&buf, &whole);
+            (buf, None, 16384 * 4)
+        } else {
+            let k = rig.alloc(rows * kv_dim * 4);
+            let v = rig.alloc(rows * kv_dim * 4);
+            tq_upload_f32(&k, &k_data);
+            tq_upload_f32(&v, &v_data);
+            (k, Some(v), 0)
+        };
+        let mut bufs = vec![cfg_buf, k_cache_buf, v_cache_buf, k_src];
+        let v_idx = if let Some(v) = v_src {
+            bufs.push(v);
+            4
+        } else {
+            3
+        };
+        let guard = TqBufGuard::new(rig, bufs);
+
+        let params = crate::backend::hexagon::turboquant_op_params(
+            (head_dim as f32).sqrt().recip(),
+            0.0,
+            0,
+            rows,
+            head_dim,
+            n_heads,
+            n_kv_heads,
+            max_seq_len,
+            0,
+            cfg_layer,
+            SEED,
+            2,
+            2,
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+        let session = guard.rig.device.queue_session_mut();
+        let out = super::super::HexagonLfmModel::dispatch_tq_encode_kv(
+            session,
+            &guard.bufs[3],
+            0,
+            &guard.bufs[v_idx],
+            v_off,
+            &guard.bufs[0],
+            cfg_layer,
+            &guard.bufs[1],
+            cache_offset,
+            &guard.bufs[2],
+            cache_offset,
+            kv_dim,
+            rows,
+            k_bytes,
+            v_bytes,
+            params,
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|()| session.flush().map_err(|e| e.to_string()))
+        .and_then(|()| {
+            let k_all = tq_download_words(&guard.bufs[1], (cache_offset + k_bytes) / 4);
+            let v_all = tq_download_words(&guard.bufs[2], (cache_offset + v_bytes) / 4);
+            let prefix_words = cache_offset / 4;
+            if k_all[..prefix_words].iter().any(|&w| w != 0xA5A5_A5A5)
+                || v_all[..prefix_words].iter().any(|&w| w != 0xA5A5_A5A5)
+            {
+                return Err("encode overwrote cache prefix sentinel".to_string());
+            }
+            let k_body = &k_all[prefix_words..];
+            let v_body = &v_all[prefix_words..];
+            let (jl_off, norm_off) = layout.key_regions(vecs);
+            let v_norm_off = layout.value_norm_offset(vecs);
+            for h in 0..n_kv_heads {
+                for t in rows..max_seq_len {
+                    let slot = h * max_seq_len + t;
+                    for w in 0..layout.key_polar_words {
+                        if k_body[slot * layout.key_polar_words + w] != 0xA5A5_A5A5 {
+                            return Err(format!(
+                                "encode overwrote unwritten key polar h={h} t={t}"
+                            ));
+                        }
+                    }
+                    for w in 0..layout.jl_words {
+                        if k_body[jl_off + slot * layout.jl_words + w] != 0xA5A5_A5A5 {
+                            return Err(format!("encode overwrote unwritten key jl h={h} t={t}"));
+                        }
+                    }
+                    if k_body[norm_off + slot] != 0xA5A5_A5A5 {
+                        return Err(format!("encode overwrote unwritten key norm h={h} t={t}"));
+                    }
+                    for w in 0..layout.value_polar_words {
+                        if v_body[slot * layout.value_polar_words + w] != 0xA5A5_A5A5 {
+                            return Err(format!(
+                                "encode overwrote unwritten val polar h={h} t={t}"
+                            ));
+                        }
+                    }
+                    if v_body[v_norm_off + slot] != 0xA5A5_A5A5 {
+                        return Err(format!("encode overwrote unwritten val norm h={h} t={t}"));
+                    }
+                }
+            }
+            // Verify written slots match CPU encoding for this geometry/layer.
+            let rot = RotationState::try_from_seed(SEED ^ cfg_layer as u64, head_dim)
+                .map_err(|e| e.to_string())?;
+            let kcfg = TurboQuantConfig::for_tier(head_dim, TqTier::KEYS_DEFAULT);
+            let vcfg = TurboQuantConfig::for_tier(head_dim, TqTier::VALUES_DEFAULT);
+            let mut kc = CompressedKeyCache::try_new_with_bits(n_kv_heads, head_dim, rows, 2)
+                .map_err(|e| e.to_string())?;
+            let mut vc = CompressedValueCache::try_new_with_bits(n_kv_heads, head_dim, rows, 2)
+                .map_err(|e| e.to_string())?;
+            let mut enc_sc = EncodeScratch::new(head_dim);
+            for t in 0..rows {
+                compress_and_append_keys(
+                    &k_data[t * kv_dim..(t + 1) * kv_dim],
+                    n_kv_heads,
+                    head_dim,
+                    &rot,
+                    &kcfg,
+                    &mut kc,
+                    &mut enc_sc,
+                );
+                compress_and_append_values(
+                    &v_data[t * kv_dim..(t + 1) * kv_dim],
+                    n_kv_heads,
+                    head_dim,
+                    &rot,
+                    &vcfg,
+                    &mut vc,
+                    &mut enc_sc,
+                );
+            }
+            let mut idx_bad = 0usize;
+            let mut idx_total = 0usize;
+            let mut jl_bad = 0usize;
+            let mut jl_total = 0usize;
+            let mut worst_norm_rel = 0.0f64;
+            let unpack = |words: &[u32], base: usize, i: usize, bits: u8| -> u32 {
+                let bit = i * bits as usize;
+                (words[base + bit / 32] >> (bit % 32)) & ((1u32 << bits) - 1)
+            };
+            for h in 0..N_KV_HEADS {
+                for t in 0..rows {
+                    let slot = h * max_seq_len + t;
+                    let kp_bytes = layout.key_polar_words * 4;
+                    let vp_bytes = layout.value_polar_words * 4;
+                    let jl_bytes = layout.jl_words * 4;
+                    let want_kp_words: Vec<u32> = kc.polar_data[h][t * kp_bytes..(t + 1) * kp_bytes]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|w| u32::from_le_bytes(*w))
+                        .collect();
+                    let want_jl_words: Vec<u32> = kc.jl_data[h][t * jl_bytes..(t + 1) * jl_bytes]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|w| u32::from_le_bytes(*w))
+                        .collect();
+                    let want_vp_words: Vec<u32> = vc.polar_data[h][t * vp_bytes..(t + 1) * vp_bytes]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|w| u32::from_le_bytes(*w))
+                        .collect();
+                    let got_kp =
+                        &k_body[slot * layout.key_polar_words..(slot + 1) * layout.key_polar_words];
+                    let got_jl = &k_body
+                        [jl_off + slot * layout.jl_words..jl_off + (slot + 1) * layout.jl_words];
+                    let got_vp =
+                        &v_body[slot * layout.value_polar_words..(slot + 1) * layout.value_polar_words];
+                    for i in 0..head_dim {
+                        idx_total += 2;
+                        if unpack(got_kp, 0, i, 2) != unpack(&want_kp_words, 0, i, 2) {
+                            idx_bad += 1;
+                        }
+                        if unpack(got_vp, 0, i, 2) != unpack(&want_vp_words, 0, i, 2) {
+                            idx_bad += 1;
+                        }
+                        jl_total += 1;
+                        let bit = |words: &[u32]| (words[i / 32] >> (i % 32)) & 1;
+                        if bit(got_jl) != bit(&want_jl_words) {
+                            jl_bad += 1;
+                        }
+                    }
+                    let got_k_norm_word = k_body[norm_off + slot];
+                    let got_v_norm_word = v_body[v_norm_off + slot];
+                    if (got_v_norm_word >> 16) != 0 {
+                        return Err(format!(
+                            "value norm upper 16 bits nonzero h={h} t={t}: {got_v_norm_word:#x}"
+                        ));
+                    }
+                    for (label, got_bits, want_bits) in [
+                        ("key norm", got_k_norm_word & 0xffff, u32::from(kc.norms[h][t])),
+                        (
+                            "key rnorm",
+                            got_k_norm_word >> 16,
+                            u32::from(kc.residual_norms[h][t]),
+                        ),
+                        ("val norm", got_v_norm_word & 0xffff, u32::from(vc.norms[h][t])),
+                    ] {
+                        let g = f64::from(crate::quant::f16_to_f32(got_bits as u16));
+                        let w = f64::from(crate::quant::f16_to_f32(want_bits as u16));
+                        if !g.is_finite() || !w.is_finite() {
+                            return Err(format!("non-finite {label} h={h} t={t}: g={g} w={w}"));
+                        }
+                        let rel = if w == 0.0 {
+                            if g == 0.0 { 0.0 } else { f64::INFINITY }
+                        } else {
+                            (g - w).abs() / w.abs()
+                        };
+                        if rel > worst_norm_rel {
+                            worst_norm_rel = rel;
+                        }
+                    }
+                }
+            }
+            if idx_bad * 100 > idx_total || jl_bad * 100 > jl_total || worst_norm_rel > 1e-2 {
+                return Err(format!(
+                    "encode slab mismatch: idx={idx_bad}/{idx_total} jl={jl_bad}/{jl_total} worst_norm_rel={worst_norm_rel:.6}"
+                ));
+            }
+            Ok(())
+        });
+        drop(guard);
+        out
+    }
+
+    /// Step 3: encode across the geometry matrix the real models use:
+    /// head_dim 64 with 16/8 heads, a 4096-deep slab, planner-style cache
+    /// offsets, a higher config layer, and K/V sharing one source buffer.
+    /// (Written to bisect a real-model encode failure that turned out to be
+    /// the kernel's double layer offset, now step 4's regression.) Each case
+    /// varies one axis; the trace names the last case that flushed.
+    #[test]
+    #[ignore = "needs a Hexagon NPU"]
+    #[allow(clippy::type_complexity)]
+    fn device_turboquant_3_encode_geometry_matrix() {
+        tq_trace("== tq step 3: encode geometry bisect");
+        let mut rig = TqRig::open();
+        // (label, head_dim, n_heads, n_kv_heads, max_seq_len, rows, cache_offset, cfg_layer, shared_src)
+        let cases: [(&str, usize, usize, usize, usize, usize, usize, usize, bool); 6] = [
+            ("d64 small seq", 64, 16, 8, 64, 11, 0, 0, false),
+            ("d64 seq 4096", 64, 16, 8, 4096, 11, 0, 0, false),
+            ("d128 seq 4096", 128, 4, 2, 4096, 4, 0, 0, false),
+            ("d64 cache offset", 64, 16, 8, 4096, 11, 8192, 0, false),
+            ("d64 cfg layer 5", 64, 16, 8, 4096, 11, 0, 5, false),
+            ("d64 shared src", 64, 16, 8, 4096, 11, 0, 0, true),
+        ];
+        for (label, d, h, kv, seq, rows, off, layer, shared) in cases {
+            tq_trace(&format!("case start: {label}"));
+            match encode_case(&mut rig, d, h, kv, seq, rows, off, layer, shared) {
+                Ok(()) => tq_trace(&format!("case ok: {label}")),
+                Err(e) => {
+                    tq_trace(&format!("case FAILED: {label}: {e}"));
+                    panic!("encode case {label} failed: {e}");
+                }
+            }
+        }
+        tq_trace("step 3 done: all encode cases flushed");
+    }
+
+    /// Step 2: `TqFlashAttn` over the DSP-encoded caches. A decode row, a
+    /// three-row causal chunk, and a windowed decode must each track the CPU
+    /// compressed path head-for-head, and stay in the TurboQuant band
+    /// against exact attention over the uncompressed rows.
+    #[test]
+    #[ignore = "needs a Hexagon NPU"]
+    fn device_turboquant_2_attention_matches_the_cpu() {
+        tq_trace("== tq step 2: attention");
+        let data = test_data();
+        let rotation = RotationState::try_from_seed(SEED, HEAD_DIM).unwrap();
+        let (keys, values, _, _) = cpu_slabs(&data, &rotation, TqLayerTiers::default());
+
+        let mut rig = TqRig::open();
+        let mut enc = encode_on_device(&mut rig, &data, &rotation, 0, TqLayerTiers::default());
+
+        let q_dim = N_HEADS * HEAD_DIM;
+        let q_buf = enc.guard.rig.alloc(3 * q_dim * 4);
+        enc.guard.bufs.push(q_buf);
+        let dst_buf = enc.guard.rig.alloc(3 * q_dim * 4);
+        enc.guard.bufs.push(dst_buf);
+        let guard = enc.guard;
+
+        // (start_pos, rows, q row indices into data.q_rows, sliding window)
+        let cases: [(usize, usize, &[usize], usize); 3] =
+            [(5, 1, &[0], 0), (3, 3, &[1, 2, 3], 0), (5, 1, &[0], 4)];
+        let mut worst_tq = 1.0f64;
+        let mut worst_exact = 1.0f64;
+        let mut worst_cpu_exact = 1.0f64;
+        for (start_pos, rows, q_idx, window) in cases {
+            let q_chunk: Vec<f32> = q_idx
+                .iter()
+                .flat_map(|&i| data.q_rows[i].iter().copied())
+                .collect();
+            tq_upload_f32(&guard.bufs[3], &q_chunk);
+            tq_trace(&format!(
+                "enqueue attn start_pos={start_pos} rows={rows} window={window}"
+            ));
+            let session = guard.rig.device.queue_session_mut();
+            super::super::HexagonLfmModel::dispatch_tq_flash_attn(
+                session,
+                &guard.bufs[3],
+                0,
+                &guard.bufs[1],
+                0,
+                &guard.bufs[2],
+                0,
+                &guard.bufs[0],
+                0,
+                &guard.bufs[4],
+                0,
+                q_dim,
+                rows,
+                enc.k_bytes,
+                enc.v_bytes,
+                tq_params(start_pos, rows, window, 0),
+            )
+            .unwrap();
+            session.flush().unwrap();
+            tq_trace("attn flushed");
+            let got = tq_download_f32(&guard.bufs[4], rows * q_dim);
+            assert!(got.iter().all(|v| v.is_finite()), "non-finite DSP output");
+
+            for (r, &qi) in q_idx.iter().enumerate() {
+                let pos = start_pos + r;
+                let (want_tq, want_exact) = cpu_attention_rows(
+                    &data,
+                    &keys,
+                    &values,
+                    &rotation,
+                    &data.q_rows[qi],
+                    pos,
+                    window,
+                    TqLayerTiers::default(),
+                );
+                let got_row = &got[r * q_dim..(r + 1) * q_dim];
+                for h in 0..N_HEADS {
+                    let sl = h * HEAD_DIM..(h + 1) * HEAD_DIM;
+                    let c_tq = cosine(&got_row[sl.clone()], &want_tq[sl.clone()]);
+                    let rel_tq = rel_l2_error(&got_row[sl.clone()], &want_tq[sl.clone()]);
+                    let c_ex = cosine(&got_row[sl.clone()], &want_exact[sl.clone()]);
+                    let c_cpu_ex = cosine(&want_tq[sl.clone()], &want_exact[sl]);
+                    assert!(
+                        c_tq.is_finite() && c_ex.is_finite() && c_cpu_ex.is_finite(),
+                        "head {h} produced non-finite cosine"
+                    );
+                    assert!(
+                        rel_tq <= 0.05,
+                        "head {h} relative L2 error vs CPU TQ too high: {rel_tq:.6}"
+                    );
+                    if c_tq < worst_tq {
+                        worst_tq = c_tq;
+                    }
+                    if c_ex < worst_exact {
+                        worst_exact = c_ex;
+                    }
+                    if c_cpu_ex < worst_cpu_exact {
+                        worst_cpu_exact = c_cpu_ex;
+                    }
+                }
+            }
+            tq_trace(&format!(
+                "case done: start_pos={start_pos} rows={rows} window={window}"
+            ));
+        }
+        drop(guard);
+        tq_trace(&format!(
+            "attn done: worst cosine vs CPU TQ {worst_tq:.6}, vs exact {worst_exact:.6} (CPU TQ vs exact {worst_cpu_exact:.6})"
+        ));
+        assert!(worst_tq > 0.999, "DSP attention vs CPU TQ: {worst_tq:.6}");
+        // The exact-attention band is the algorithm's own quality on random
+        // vectors, not a DSP property: the DSP must land where the CPU
+        // implementation lands, and neither may be broken-bad.
+        assert!(
+            worst_exact >= worst_cpu_exact - 0.01,
+            "DSP attention vs exact {worst_exact:.6} trails the CPU's {worst_cpu_exact:.6}"
+        );
+        assert!(
+            worst_exact > 0.80,
+            "DSP attention vs exact: {worst_exact:.6}"
+        );
+    }
 }

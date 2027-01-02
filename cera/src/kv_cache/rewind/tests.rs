@@ -630,4 +630,56 @@ fn check_rewind_for_config_validates_layout_gemma4_shared_and_device_kv() {
         q35_tq.check_forward_state_for_config_lenient_ssm(&q35_cfg, Some(0), false),
         Err(KvRewindError::Compressed)
     );
+
+    // 7. Missing/truncated tq_configs and polar_bits mismatch must be rejected.
+    let mut bad_tq =
+        InferenceState::from_config_with_compression(&tq_cfg, &KvCompression::turboquant(5))
+            .unwrap();
+    bad_tq.tq_configs[0] = None;
+    assert!(matches!(
+        bad_tq.check_forward_state_for_config_with_head_dims(&tq_cfg, 8, 8, Some(0), true),
+        Err(KvRewindError::InvalidCacheLayout { layer: 0, .. })
+    ));
+    let mut truncated_tq =
+        InferenceState::from_config_with_compression(&tq_cfg, &KvCompression::turboquant(5))
+            .unwrap();
+    truncated_tq.tq_configs.clear();
+    assert!(matches!(
+        truncated_tq.check_forward_state_for_config_with_head_dims(&tq_cfg, 8, 8, Some(0), true),
+        Err(KvRewindError::InvalidCacheLayout { layer: 0, .. })
+    ));
+    let mut mismatched_bits =
+        InferenceState::from_config_with_compression(&tq_cfg, &KvCompression::turboquant(5))
+            .unwrap();
+    if let LayerState::Attention {
+        compressed_keys: Some(ck),
+        ..
+    } = &mut mismatched_bits.layers[0]
+    {
+        ck.polar_bits = 4;
+    }
+    assert!(matches!(
+        mismatched_bits.check_forward_state_for_config_with_head_dims(&tq_cfg, 8, 8, Some(0), true),
+        Err(KvRewindError::InvalidCacheLayout { layer: 0, .. })
+    ));
+    let mut mismatched_val_bits =
+        InferenceState::from_config_with_compression(&tq_cfg, &KvCompression::turboquant(5))
+            .unwrap();
+    if let LayerState::Attention {
+        compressed_values: Some(cv),
+        ..
+    } = &mut mismatched_val_bits.layers[0]
+    {
+        cv.polar_bits = 4;
+    }
+    assert!(matches!(
+        mismatched_val_bits.check_forward_state_for_config_with_head_dims(
+            &tq_cfg,
+            8,
+            8,
+            Some(0),
+            true
+        ),
+        Err(KvRewindError::InvalidCacheLayout { layer: 0, .. })
+    ));
 }

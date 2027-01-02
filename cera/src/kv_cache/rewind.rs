@@ -49,8 +49,12 @@ impl InferenceState {
             if self.kv_f16 {
                 return Err(invalid("compressed cache cannot mix with f16 precision"));
             }
-            if self.tq_config.is_none()
-                || self.tq_encode_scratch.is_none()
+            let Some(tq_cfg) = self.tq_configs.get(layer).and_then(|c| c.as_ref()) else {
+                return Err(invalid(
+                    "compressed cache missing TurboQuant configuration or scratch",
+                ));
+            };
+            if self.tq_encode_scratch.is_none()
                 || self.tq_query_scratch.is_none()
                 || self
                     .tq_rotations
@@ -78,6 +82,11 @@ impl InferenceState {
             if let Some(ck) = compressed_keys {
                 if !key_cache.is_empty() || !key_cache_f16.is_empty() {
                     return Err(invalid("inactive precision contains live rows"));
+                }
+                if ck.polar_bits != tq_cfg.keys.polar_bits {
+                    return Err(invalid(
+                        "compressed key cache polar_bits does not match config",
+                    ));
                 }
                 let polar_row = ck.polar_bytes_per_key();
                 let jl_row = ck.jl_bytes_per_key();
@@ -131,6 +140,11 @@ impl InferenceState {
             if let Some(cv) = compressed_values {
                 if !value_cache.is_empty() || !value_cache_f16.is_empty() {
                     return Err(invalid("inactive precision contains live rows"));
+                }
+                if cv.polar_bits != tq_cfg.values.polar_bits {
+                    return Err(invalid(
+                        "compressed value cache polar_bits does not match config",
+                    ));
                 }
                 let polar_row = cv.polar_bytes_per_value();
                 let Some(exp_polar) = self.seq_len.checked_mul(polar_row) else {

@@ -511,7 +511,16 @@ impl LlamaModel {
     }
 
     fn validate_state(&self, state: &InferenceState, expected_pos: Option<usize>) {
-        super::assert_valid_forward_state("LlamaModel", state, &self.config, expected_pos, false);
+        // Compressed states are valid on the RMSNorm path, whose attention
+        // block reads them; the LayerNorm path (`ext`) cannot, so it keeps
+        // rejecting them (matching `turboquant_supported`).
+        super::assert_valid_forward_state(
+            "LlamaModel",
+            state,
+            &self.config,
+            expected_pos,
+            !self.ext,
+        );
     }
 
     /// Construct without a model identifier.
@@ -2649,7 +2658,9 @@ impl LlamaModel {
         // longer prompts; below the threshold its two-pass online-softmax overhead
         // loses. Mirrors LFM2's measured crossover (~pp256 on Apple Silicon).
         const FLASH_ATTN_THRESHOLD: usize = 256;
-        let use_flash = n >= FLASH_ATTN_THRESHOLD && self.attn_logit_softcapping.is_none();
+        let use_flash = n >= FLASH_ATTN_THRESHOLD
+            && self.attn_logit_softcapping.is_none()
+            && !state.is_compressed();
         // Per-query-head attention output, [n_heads][n * head_dim], scattered
         // back into out_proj_input after the flash pass. (Byte-identical to the
         // old per-KV-head [n_kv_heads][group_size * n * head_dim] layout, since
@@ -2666,6 +2677,10 @@ impl LlamaModel {
         // Stay empty (no alloc) on the f32 path.
         let mut kv_widen_k: Vec<f32> = Vec::new();
         let mut kv_widen_v: Vec<f32> = Vec::new();
+        // TurboQuant mode only: post-RoPE K/V staging buffers populated in
+        // parallel during Pass A, then sequentially compressed and appended.
+        let mut tq_k_post: Vec<f32> = Vec::new();
+        let mut tq_v_post: Vec<f32> = Vec::new();
 
         let mut prof = PrefillProf::new();
         for layer in 0..cfg.n_layers {
@@ -2853,17 +2868,52 @@ impl LlamaModel {
             // f16 KV: the write converts to half; Pass B widens back to an f32
             // scratch (below) so the existing flash/naive kernels are unchanged.
             let use_f16 = state.kv_f16;
-            let (key_cache, value_cache, key_cache_f16, value_cache_f16) =
-                match &mut state.layers[layer] {
-                    LayerState::Attention {
-                        key_cache,
-                        value_cache,
-                        key_cache_f16,
-                        value_cache_f16,
-                        ..
-                    } => (key_cache, value_cache, key_cache_f16, value_cache_f16),
-                    _ => unreachable!("dense transformer layer is always Attention"),
-                };
+            let (
+                key_cache,
+                value_cache,
+                key_cache_f16,
+                value_cache_f16,
+                compressed_keys,
+                compressed_values,
+            ) = match &mut state.layers[layer] {
+                LayerState::Attention {
+                    key_cache,
+                    value_cache,
+                    key_cache_f16,
+                    value_cache_f16,
+                    compressed_keys,
+                    compressed_values,
+                    ..
+                } => (
+                    key_cache,
+                    value_cache,
+                    key_cache_f16,
+                    value_cache_f16,
+                    compressed_keys,
+                    compressed_values,
+                ),
+                _ => unreachable!("dense transformer layer is always Attention"),
+            };
+            let has_ck = compressed_keys.is_some();
+            let has_cv = compressed_values.is_some();
+            let use_f16_k = use_f16 && !has_ck;
+            let use_f16_v = use_f16 && !has_cv;
+            if has_ck || has_cv {
+                assert!(
+                    state
+                        .tq_rotations
+                        .get(layer)
+                        .and_then(|r| r.as_ref())
+                        .is_some()
+                        && state
+                            .tq_configs
+                            .get(layer)
+                            .and_then(|c| c.as_ref())
+                            .is_some()
+                        && state.tq_encode_scratch.is_some(),
+                    "layer {layer}: compressed cache present without TurboQuant rotation/config/encode scratch"
+                );
+            }
             // Tokens are independent here (the cache rows are disjoint and Pass B has
             // not started), so Pass A fans out over the prefill pool in tiles of 16
             // tokens: a tile gathers its columns of q/k/v (one 64-byte run per row,
@@ -2963,29 +3013,52 @@ impl LlamaModel {
             // Up to 16 tokens per tile, fewer for short prompts so they still fan out over the pool.
             const MAX_TILE: usize = 16;
             let tile_w = n.div_ceil(8).clamp(1, MAX_TILE);
-            let kv_base = if use_f16 {
-                key_cache_f16.len()
-            } else {
-                key_cache.len()
-            };
-            // `resize` keeps the old `extend` contract (rows land at the end of the
-            // cache) while giving each worker a disjoint, already-initialized span.
-            let new_kv_len = n
+            let kv_elems = n
                 .checked_mul(kv_dim)
-                .and_then(|tot| kv_base.checked_add(tot))
                 .expect("dense prefill: kv cache length overflow");
-            if use_f16 {
-                key_cache_f16.resize(new_kv_len, 0);
-                value_cache_f16.resize(new_kv_len, 0);
+            let k_base = if has_ck {
+                tq_k_post.resize(kv_elems, 0.0);
+                0
+            } else if use_f16_k {
+                let base = key_cache_f16.len();
+                let new_len = base
+                    .checked_add(kv_elems)
+                    .expect("dense prefill: key cache length overflow");
+                key_cache_f16.resize(new_len, 0);
+                base
             } else {
-                key_cache.resize(new_kv_len, 0.0);
-                value_cache.resize(new_kv_len, 0.0);
-            }
+                let base = key_cache.len();
+                let new_len = base
+                    .checked_add(kv_elems)
+                    .expect("dense prefill: key cache length overflow");
+                key_cache.resize(new_len, 0.0);
+                base
+            };
+            let v_base = if has_cv {
+                tq_v_post.resize(kv_elems, 0.0);
+                0
+            } else if use_f16_v {
+                let base = value_cache_f16.len();
+                let new_len = base
+                    .checked_add(kv_elems)
+                    .expect("dense prefill: value cache length overflow");
+                value_cache_f16.resize(new_len, 0);
+                base
+            } else {
+                let base = value_cache.len();
+                let new_len = base
+                    .checked_add(kv_elems)
+                    .expect("dense prefill: value cache length overflow");
+                value_cache.resize(new_len, 0.0);
+                base
+            };
             let q_mat_ptr = q_mat.as_mut_ptr() as usize;
             let kc32 = key_cache.as_mut_ptr() as usize;
             let vc32 = value_cache.as_mut_ptr() as usize;
             let kc16 = key_cache_f16.as_mut_ptr() as usize;
             let vc16 = value_cache_f16.as_mut_ptr() as usize;
+            let tq_k_ptr = tq_k_post.as_mut_ptr() as usize;
+            let tq_v_ptr = tq_v_post.as_mut_ptr() as usize;
             let (k_src, v_src) = (&k_mat[..], &v_mat[..]);
             cpu::par_range_prefill(n.div_ceil(tile_w), 1, |tile0, n_tiles| {
                 let q_mat = q_mat_ptr as *mut f32;
@@ -3027,26 +3100,43 @@ impl LlamaModel {
                             let k = &mut kb[c * kv_dim..(c + 1) * kv_dim];
                             let v = &mut vb[c * kv_dim..(c + 1) * kv_dim];
                             process(start_pos + j, q, k, v);
-                            let row = kv_base + j * kv_dim;
-                            // SAFETY: row `kv_base + j * kv_dim` was sized by the `resize` above and
-                            // is written only by the tile that owns token `j`.
+                            let k_row = k_base + j * kv_dim;
+                            let v_row = v_base + j * kv_dim;
+                            // SAFETY: rows were sized above and are written only by the tile that owns token `j`.
                             unsafe {
-                                if use_f16 {
-                                    let (dk, dv) =
-                                        ((kc16 as *mut u16).add(row), (vc16 as *mut u16).add(row));
-                                    for i in 0..kv_dim {
-                                        *dk.add(i) = crate::quant::f32_to_f16(k[i]);
-                                        *dv.add(i) = crate::quant::f32_to_f16(v[i]);
+                                if has_ck {
+                                    core::ptr::copy_nonoverlapping(
+                                        k.as_ptr(),
+                                        (tq_k_ptr as *mut f32).add(k_row),
+                                        kv_dim,
+                                    );
+                                } else if use_f16_k {
+                                    let dk = (kc16 as *mut u16).add(k_row);
+                                    for (i, &ki) in k.iter().enumerate().take(kv_dim) {
+                                        *dk.add(i) = crate::quant::f32_to_f16(ki);
                                     }
                                 } else {
                                     core::ptr::copy_nonoverlapping(
                                         k.as_ptr(),
-                                        (kc32 as *mut f32).add(row),
+                                        (kc32 as *mut f32).add(k_row),
                                         kv_dim,
                                     );
+                                }
+                                if has_cv {
                                     core::ptr::copy_nonoverlapping(
                                         v.as_ptr(),
-                                        (vc32 as *mut f32).add(row),
+                                        (tq_v_ptr as *mut f32).add(v_row),
+                                        kv_dim,
+                                    );
+                                } else if use_f16_v {
+                                    let dv = (vc16 as *mut u16).add(v_row);
+                                    for (i, &vi) in v.iter().enumerate().take(kv_dim) {
+                                        *dv.add(i) = crate::quant::f32_to_f16(vi);
+                                    }
+                                } else {
+                                    core::ptr::copy_nonoverlapping(
+                                        v.as_ptr(),
+                                        (vc32 as *mut f32).add(v_row),
                                         kv_dim,
                                     );
                                 }
@@ -3062,6 +3152,54 @@ impl LlamaModel {
                 });
             });
 
+            if has_ck || has_cv {
+                let rotation = state.tq_rotations[layer].as_ref().unwrap();
+                let cfg_tq = state.tq_configs[layer].as_ref().unwrap();
+                let enc_scratch = state.tq_encode_scratch.as_mut().unwrap();
+                if let Some(ck) = compressed_keys.as_mut() {
+                    let polar_bytes = ck.polar_bytes_per_key();
+                    let jl_bytes = ck.jl_bytes_per_key();
+                    for h in 0..n_kv_heads {
+                        ck.polar_data[h].reserve(n * polar_bytes);
+                        ck.jl_data[h].reserve(n * jl_bytes);
+                        ck.norms[h].reserve(n);
+                        ck.residual_norms[h].reserve(n);
+                        ck.norms_f32[h].reserve(n);
+                        ck.residual_norms_f32[h].reserve(n);
+                    }
+                    for j in 0..n {
+                        crate::turboquant::compress_and_append_keys(
+                            &tq_k_post[j * kv_dim..(j + 1) * kv_dim],
+                            n_kv_heads,
+                            head_dim,
+                            rotation,
+                            &cfg_tq.keys,
+                            ck,
+                            enc_scratch,
+                        );
+                    }
+                }
+                if let Some(cv) = compressed_values.as_mut() {
+                    let polar_bytes = cv.polar_bytes_per_value();
+                    for h in 0..n_kv_heads {
+                        cv.polar_data[h].reserve(n * polar_bytes);
+                        cv.norms[h].reserve(n);
+                        cv.norms_f32[h].reserve(n);
+                    }
+                    for j in 0..n {
+                        crate::turboquant::compress_and_append_values(
+                            &tq_v_post[j * kv_dim..(j + 1) * kv_dim],
+                            n_kv_heads,
+                            head_dim,
+                            rotation,
+                            &cfg_tq.values,
+                            cv,
+                            enc_scratch,
+                        );
+                    }
+                }
+            }
+
             prof.lap(2);
             // Pass B: GQA attention over the now-complete KV cache → out_proj_input.
             // In f16 mode, widen the half cache into the reused f32 scratch once
@@ -3069,32 +3207,162 @@ impl LlamaModel {
             // isn't the decode-at-depth hot path; native f16 flash is a
             // follow-up).
             let layer_swa = self.layer_sliding_window(layer);
-            if !use_flash || layer_swa.is_some() {
+            if !use_flash || layer_swa.is_some() || has_ck || has_cv {
                 state.ensure_hidden_decode_scratch(cfg);
             }
-            let (k_cache, v_cache) = match &state.layers[layer] {
+            let (k_cache, v_cache, ck_opt, cv_opt) = match &state.layers[layer] {
                 LayerState::Attention {
                     key_cache,
                     value_cache,
                     key_cache_f16,
                     value_cache_f16,
+                    compressed_keys,
+                    compressed_values,
                     ..
                 } => {
-                    if use_f16 {
+                    let k_slice = if has_ck {
+                        &[][..]
+                    } else if use_f16_k {
                         kv_widen_k.clear();
                         kv_widen_k
                             .extend(key_cache_f16.iter().map(|&b| crate::quant::f16_to_f32(b)));
+                        kv_widen_k.as_slice()
+                    } else {
+                        key_cache.as_slice()
+                    };
+                    let v_slice = if has_cv {
+                        &[][..]
+                    } else if use_f16_v {
                         kv_widen_v.clear();
                         kv_widen_v
                             .extend(value_cache_f16.iter().map(|&b| crate::quant::f16_to_f32(b)));
-                        (kv_widen_k.as_slice(), kv_widen_v.as_slice())
+                        kv_widen_v.as_slice()
                     } else {
-                        (key_cache.as_slice(), value_cache.as_slice())
-                    }
+                        value_cache.as_slice()
+                    };
+                    (
+                        k_slice,
+                        v_slice,
+                        compressed_keys.as_ref(),
+                        compressed_values.as_ref(),
+                    )
                 }
                 _ => unreachable!("dense transformer layer is always Attention"),
             };
-            if use_flash && layer_swa.is_none() {
+            if has_ck || has_cv {
+                let rotation = state
+                    .tq_rotations
+                    .get(layer)
+                    .and_then(|r| r.as_ref())
+                    .expect("TurboQuant rotation missing in batched prefill");
+                let cfg_tq = state
+                    .tq_configs
+                    .get(layer)
+                    .and_then(|c| c.as_ref())
+                    .expect("TurboQuant config missing in batched prefill");
+                let qr_scratch = state
+                    .tq_query_scratch
+                    .as_mut()
+                    .expect("TurboQuant query scratch missing in batched prefill");
+                let attn_out = &mut state.scratch.attn_out[..q_dim];
+                let q = &mut state.scratch.q[..q_dim];
+                let scores = &mut state.scratch.scores;
+                let total_seq_len = start_pos + n;
+                for j in 0..n {
+                    let seq_len = if is_causal || layer_swa.is_some() {
+                        (start_pos + j + 1).min(total_seq_len)
+                    } else {
+                        total_seq_len
+                    };
+                    let first_pos = layer_swa
+                        .filter(|&w| w > 0)
+                        .map_or(0, |w| seq_len.saturating_sub(w));
+                    for i in 0..q_dim {
+                        q[i] = q_mat[i * n + j];
+                    }
+                    if has_ck {
+                        crate::turboquant::rotate_queries(
+                            q, n_heads, head_dim, rotation, qr_scratch,
+                        );
+                    }
+                    scores.resize(group_size * seq_len, 0.0);
+                    for kv_h in 0..n_kv_heads {
+                        let group_start = kv_h * group_size;
+                        let kv_h_offset = kv_h * head_dim;
+                        if let Some(ck) = ck_opt {
+                            crate::turboquant::attn_scores_turboquant_gqa(
+                                ck,
+                                kv_h,
+                                group_start,
+                                group_size,
+                                scores,
+                                head_dim,
+                                scale,
+                                seq_len,
+                                first_pos,
+                                &cfg_tq.keys,
+                                qr_scratch,
+                            );
+                        } else {
+                            for g in 0..group_size {
+                                let h = group_start + g;
+                                let q_head = &q[h * head_dim..(h + 1) * head_dim];
+                                let head_scores = &mut scores[g * seq_len..(g + 1) * seq_len];
+                                cpu::attn_scores(
+                                    q_head,
+                                    k_cache,
+                                    head_scores,
+                                    kv_dim,
+                                    kv_h_offset,
+                                    head_dim,
+                                    scale,
+                                    seq_len,
+                                );
+                                head_scores[..first_pos].fill(f32::NEG_INFINITY);
+                            }
+                        }
+                        for g in 0..group_size {
+                            let head_scores = &mut scores[g * seq_len..(g + 1) * seq_len];
+                            transformer::apply_tq_softcap_and_softmax(
+                                head_scores,
+                                first_pos,
+                                self.attn_logit_softcapping,
+                            );
+                        }
+                        if let Some(cv) = cv_opt {
+                            crate::turboquant::attn_values_turboquant_gqa(
+                                cv,
+                                kv_h,
+                                group_start,
+                                group_size,
+                                scores,
+                                attn_out,
+                                head_dim,
+                                seq_len,
+                                rotation,
+                                &cfg_tq.values,
+                            );
+                        } else {
+                            for g in 0..group_size {
+                                let h = group_start + g;
+                                let head_scores = &scores[g * seq_len..(g + 1) * seq_len];
+                                cpu::attn_values(
+                                    head_scores,
+                                    v_cache,
+                                    &mut attn_out[h * head_dim..(h + 1) * head_dim],
+                                    kv_dim,
+                                    kv_h_offset,
+                                    head_dim,
+                                    seq_len,
+                                );
+                            }
+                        }
+                    }
+                    for i in 0..q_dim {
+                        out_proj_input[i * n + j] = attn_out[i];
+                    }
+                }
+            } else if use_flash && layer_swa.is_none() {
                 // Flash attention (tiled + rayon), parallel across *query heads*,
                 // not KV heads. Splitting per-KV-head caps parallelism at
                 // n_kv_heads (8 for Llama-3.2-1B) — half-idle on a 16-core host,
@@ -3696,6 +3964,23 @@ impl Model for LlamaModel {
         true
     }
 
+    /// TurboQuant runs through the compressed branches of
+    /// `transformer::forward_attn_block`. The LayerNorm path
+    /// (`run_layers_ext`) has no compressed read, so `ext` archs stay
+    /// unsupported; the capability check covers the rest (causal,
+    /// power-of-two `head_dim`).
+    fn turboquant_supported(&self) -> bool {
+        !self.ext && crate::kv_cache::turboquant_capable(&self.config)
+    }
+
+    fn turboquant_mixed_supported(&self) -> bool {
+        self.turboquant_supported()
+    }
+
+    fn turboquant_single_sided_supported(&self) -> bool {
+        self.turboquant_supported()
+    }
+
     fn hidden_states(&self, tokens: &[u32], state: &mut InferenceState) -> Vec<f32> {
         assert!(
             !tokens.is_empty(),
@@ -3882,6 +4167,8 @@ impl Model for LlamaModel {
         // An active LoRA is applied in-batch (`apply_prefill` after each projection
         // GEMM), so it no longer forces the per-token path; non-gemmable dtypes
         // still fall back to the per-token decode hooks, which apply it too.
+        // Compressed (TurboQuant) states also run through the batched path (Pass A
+        // stages and compresses post-RoPE K/V; Pass B reads through the TQ kernels).
         if tokens.len() > 1
             && !self.ext
             && (!self.is_causal_for(state)
@@ -5721,7 +6008,7 @@ mod tests {
     }
 
     #[test]
-    fn llama_validate_state_rejects_corrupt_and_compressed_states() {
+    fn llama_validate_state_rejects_corrupt_states() {
         let mut m = build_tiny(Kind::Cohere);
         m.arch = Some("llama");
         for l in 0..NLAYER {
@@ -5749,19 +6036,11 @@ mod tests {
                     };
                     st
                 }
-                "compressed" => crate::kv_cache::InferenceState::from_config_with_compression(
-                    cfg,
-                    &crate::kv_cache::KvCompression::turboquant(5),
-                )
-                .unwrap(),
                 _ => unreachable!(),
             }
         };
 
-        let mut tags = vec!["k_len>v_len", "wrong_layers", "wrong_variant"];
-        if HS / NH > 0 && (HS / NH).is_power_of_two() {
-            tags.push("compressed");
-        }
+        let tags = vec!["k_len>v_len", "wrong_layers", "wrong_variant"];
 
         for tag in tags {
             let mut st = make_bad_state(tag);
@@ -5852,6 +6131,74 @@ mod tests {
                 &format!("diverged op={op}"),
             );
             assert_eq!(diverged.seq_len, 0, "diverged op={op} mutated seq_len");
+        }
+
+        // A compressed (TurboQuant) state is valid for this model when head_dim >= 8:
+        // the dense attention block compresses on append and reads compressed.
+        if HS / NH >= 8 && (HS / NH).is_power_of_two() {
+            let mut st = crate::kv_cache::InferenceState::from_config_with_compression(
+                cfg,
+                &crate::kv_cache::KvCompression::turboquant(5),
+            )
+            .unwrap();
+            assert!(st.is_compressed());
+            let mut seq_all = Vec::new();
+            let l0 = model.forward(&[0], 0, &mut st);
+            let l1 = model.forward(&[1], 1, &mut st);
+            assert_eq!(l0.len(), cfg.vocab_size);
+            assert!(l0.iter().all(|v| v.is_finite()));
+            assert_eq!(st.seq_len, 2);
+            seq_all.extend_from_slice(&l0);
+            seq_all.extend_from_slice(&l1);
+
+            let mut pf = crate::kv_cache::InferenceState::from_config_with_compression(
+                cfg,
+                &crate::kv_cache::KvCompression::turboquant(5),
+            )
+            .unwrap();
+            let pf_logits = model.forward_prefill(&[0, 1], 0, &mut pf);
+            assert_eq!(pf_logits.len(), cfg.vocab_size);
+            assert_eq!(pf.seq_len, 2);
+            let max_pf_diff = pf_logits
+                .iter()
+                .zip(l1.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_pf_diff < 1e-4, "pf diff={max_pf_diff}");
+
+            let mut pfa = crate::kv_cache::InferenceState::from_config_with_compression(
+                cfg,
+                &crate::kv_cache::KvCompression::turboquant(5),
+            )
+            .unwrap();
+            let pfa_logits = model.forward_prefill_logits_all(&[0, 1], 0, &mut pfa);
+            assert_eq!(pfa_logits.len(), 2 * cfg.vocab_size);
+            assert_eq!(pfa.seq_len, 2);
+            let max_pfa_diff = pfa_logits
+                .iter()
+                .zip(seq_all.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_pfa_diff < 1e-4, "pfa diff={max_pfa_diff}");
+
+            let mut hs_st = crate::kv_cache::InferenceState::from_config_with_compression(
+                cfg,
+                &crate::kv_cache::KvCompression::turboquant(5),
+            )
+            .unwrap();
+            let hs_out = model.hidden_states(&[0, 1], &mut hs_st);
+            assert_eq!(hs_out.len(), 2 * cfg.hidden_size);
+            assert!(hs_out.iter().all(|v| v.is_finite()));
+            assert_eq!(hs_st.seq_len, 2);
+
+            let mut gr_st = crate::kv_cache::InferenceState::from_config_with_compression(
+                cfg,
+                &crate::kv_cache::KvCompression::turboquant(5),
+            )
+            .unwrap();
+            let greedy = model.forward_greedy(&[0, 1], 0, &mut gr_st);
+            assert_eq!(greedy, crate::sampler::argmax(&l1));
+            assert_eq!(gr_st.seq_len, 2);
         }
     }
 
@@ -6350,5 +6697,276 @@ mod tests {
                 "step={step}: PostNorm decode vs prefill mismatch={max_abs_diff} cos={cos:.6}"
             );
         }
+    }
+
+    #[test]
+    fn llama_batched_gemm_turboquant_parity_and_classifier_lora() {
+        use crate::kv_cache::{InferenceState, KvCompression};
+        use crate::turboquant::{TqLayerTiers, TqTier};
+
+        let make_llama_q4 = |sliding_window: Option<u32>, softcap: Option<f32>| {
+            let hs = 32usize;
+            let nh = 2usize;
+            let nkv = 1usize;
+            let hd = 16usize;
+            let kv_dim = nkv * hd;
+            let inter = 32usize;
+            let vocab = 12usize;
+            let layers = 2usize;
+            let embd: Vec<f32> = (0..hs * vocab)
+                .map(|i| (((i * 13 + 7) % 29) as f32) * 0.04 - 0.56)
+                .collect();
+            let norm_vec = |len: usize, seed: usize| -> Vec<f32> {
+                (0..len)
+                    .map(|i| 0.85 + ((i + seed * 3) % 7) as f32 * 0.04)
+                    .collect()
+            };
+            let add_q4 = |b: crate::gguf::GgufBuilder,
+                          name: &str,
+                          dims: &[usize],
+                          seed: usize|
+             -> crate::gguf::GgufBuilder {
+                let n: usize = dims.iter().product();
+                let raw: Vec<f32> = (0..n)
+                    .map(|i| (((i * 17 + seed * 11 + 3) % 31) as f32) * 0.025 - 0.375)
+                    .collect();
+                let mut q4 =
+                    vec![0u8; crate::convert::TargetQuant::compute_tensor_bytes(2, raw.len())];
+                crate::convert::quantize_tensor_data(&raw, 2, &mut q4).unwrap();
+                b.tensor(name, dims, 2, q4)
+            };
+            let mut b = crate::gguf::GgufBuilder::new()
+                .kv_str("general.architecture", "llama")
+                .kv_u32("llama.block_count", layers as u32)
+                .kv_u32("llama.embedding_length", hs as u32)
+                .kv_u32("llama.feed_forward_length", inter as u32)
+                .kv_u32("llama.attention.head_count", nh as u32)
+                .kv_u32("llama.attention.head_count_kv", nkv as u32)
+                .kv_u32("llama.attention.key_length", hd as u32)
+                .kv_u32("llama.attention.value_length", hd as u32)
+                .kv_u32("llama.context_length", 32)
+                .kv_u32("llama.vocab_size", vocab as u32)
+                .kv_f32("llama.attention.layer_norm_rms_epsilon", 1e-5)
+                .kv_f32("llama.rope.freq_base", 10_000.0);
+            if let Some(w) = sliding_window {
+                b = b.kv_u32("llama.attention.sliding_window", w);
+            }
+            if let Some(c) = softcap {
+                b = b.kv_f32("llama.attn_logit_softcapping", c);
+            }
+            b = b
+                .tensor_f32("token_embd.weight", &[hs, vocab], &embd)
+                .tensor_f32("output_norm.weight", &[hs], &norm_vec(hs, 99));
+            for l in 0..layers {
+                let s = l * 20;
+                b = b.tensor_f32(
+                    format!("blk.{l}.attn_norm.weight"),
+                    &[hs],
+                    &norm_vec(hs, s + 1),
+                );
+                b = add_q4(b, &format!("blk.{l}.attn_q.weight"), &[hs, nh * hd], s + 2);
+                b = add_q4(b, &format!("blk.{l}.attn_k.weight"), &[hs, kv_dim], s + 3);
+                b = add_q4(b, &format!("blk.{l}.attn_v.weight"), &[hs, kv_dim], s + 4);
+                b = add_q4(
+                    b,
+                    &format!("blk.{l}.attn_output.weight"),
+                    &[nh * hd, hs],
+                    s + 5,
+                );
+                b = b.tensor_f32(
+                    format!("blk.{l}.ffn_norm.weight"),
+                    &[hs],
+                    &norm_vec(hs, s + 6),
+                );
+                b = add_q4(b, &format!("blk.{l}.ffn_gate.weight"), &[hs, inter], s + 7);
+                b = add_q4(b, &format!("blk.{l}.ffn_up.weight"), &[hs, inter], s + 8);
+                b = add_q4(b, &format!("blk.{l}.ffn_down.weight"), &[inter, hs], s + 9);
+            }
+            b.build()
+        };
+
+        let model =
+            LlamaModel::from_gguf_with_id(make_llama_q4(None, None), 32, "tq-q4".into()).unwrap();
+        assert!(model.turboquant_supported());
+        assert!(model.turboquant_mixed_supported());
+        assert!(model.turboquant_single_sided_supported());
+        let l0 = &model.layer_refs[0];
+        assert!(
+            super::transformer::batched_gemm_supports(l0.attn_q.dtype, l0.attn_q.k)
+                && super::transformer::batched_gemm_supports(l0.attn_k.dtype, l0.attn_k.k)
+                && super::transformer::batched_gemm_supports(l0.attn_v.dtype, l0.attn_v.k)
+                && super::transformer::batched_gemm_supports(
+                    l0.attn_output.dtype,
+                    l0.attn_output.k
+                )
+                && super::transformer::batched_gemm_supports(l0.ffn_gate.dtype, l0.ffn_gate.k)
+                && super::transformer::batched_gemm_supports(l0.ffn_up.dtype, l0.ffn_up.k)
+                && super::transformer::batched_gemm_supports(l0.ffn_down.dtype, l0.ffn_down.k),
+            "fixture must actually exercise batched GEMM prefill"
+        );
+
+        let mixed = KvCompression::turboquant_mixed(
+            13,
+            vec![
+                TqLayerTiers {
+                    keys: TqTier {
+                        polar_bits: 4,
+                        qjl: false,
+                    },
+                    values: TqTier {
+                        polar_bits: 2,
+                        qjl: false,
+                    },
+                },
+                TqLayerTiers {
+                    keys: TqTier {
+                        polar_bits: 2,
+                        qjl: true,
+                    },
+                    values: TqTier {
+                        polar_bits: 1,
+                        qjl: false,
+                    },
+                },
+            ],
+        );
+        let keys_only = KvCompression::TurboQuant {
+            seed: 13,
+            keys: true,
+            values: false,
+            tiers: None,
+        };
+        let values_only = KvCompression::TurboQuant {
+            seed: 13,
+            keys: false,
+            values: true,
+            tiers: None,
+        };
+        let tokens = [1u32, 3, 2, 5, 4];
+        let vocab = model.config().vocab_size;
+        let max_err = if cfg!(has_blas) { 0.1_f32 } else { 1e-2_f32 };
+
+        for (label, comp) in [
+            ("uniform", KvCompression::turboquant(13)),
+            ("mixed", mixed),
+            ("keys_only", keys_only),
+            ("values_only", values_only),
+        ] {
+            let mut seq_st =
+                InferenceState::from_config_with_compression(model.config(), &comp).unwrap();
+            let mut seq_all = Vec::with_capacity(tokens.len() * vocab);
+            for (pos, &tok) in tokens.iter().enumerate() {
+                seq_all.extend_from_slice(&model.forward(&[tok], pos, &mut seq_st));
+            }
+            let seq_last = &seq_all[(tokens.len() - 1) * vocab..];
+
+            let mut pf_st =
+                InferenceState::from_config_with_compression(model.config(), &comp).unwrap();
+            let pf_last = model.forward_prefill(&tokens, 0, &mut pf_st);
+            assert_eq!(pf_st.seq_len, tokens.len());
+            let d_pf = pf_last
+                .iter()
+                .zip(seq_last.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(d_pf < max_err, "{label}: batched prefill diff={d_pf}");
+
+            let mut pfa_st =
+                InferenceState::from_config_with_compression(model.config(), &comp).unwrap();
+            let pfa = model.forward_prefill_logits_all(&tokens, 0, &mut pfa_st);
+            let d_pfa = pfa
+                .iter()
+                .zip(seq_all.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(d_pfa < max_err, "{label}: logits_all diff={d_pfa}");
+
+            // Multi-chunk prefill with start_pos > 0.
+            let mut ch_st =
+                InferenceState::from_config_with_compression(model.config(), &comp).unwrap();
+            let _ = model.forward_prefill(&tokens[..2], 0, &mut ch_st);
+            let ch_last = model.forward_prefill(&tokens[2..], 2, &mut ch_st);
+            assert_eq!(ch_st.seq_len, tokens.len());
+            let d_ch = ch_last
+                .iter()
+                .zip(seq_last.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(d_ch < max_err, "{label}: multi-chunk diff={d_ch}");
+        }
+
+        // Sliding-window + logit softcapping batched TQ parity.
+        let swa_model =
+            LlamaModel::from_gguf_with_id(make_llama_q4(Some(2), Some(5.0)), 32, "tq-swa".into())
+                .unwrap();
+        let mut swa_seq_st = InferenceState::from_config_with_compression(
+            swa_model.config(),
+            &KvCompression::turboquant(19),
+        )
+        .unwrap();
+        let mut swa_seq_last = Vec::new();
+        for (pos, &tok) in tokens.iter().enumerate() {
+            swa_seq_last = swa_model.forward(&[tok], pos, &mut swa_seq_st);
+        }
+        let mut swa_pf_st = InferenceState::from_config_with_compression(
+            swa_model.config(),
+            &KvCompression::turboquant(19),
+        )
+        .unwrap();
+        let swa_pf_last = swa_model.forward_prefill(&tokens, 0, &mut swa_pf_st);
+        let d_swa = swa_pf_last
+            .iter()
+            .zip(swa_seq_last.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(d_swa < max_err, "swa+softcap batched TQ diff={d_swa}");
+
+        // Classifier LoRA bidirectional attention on compressed LlamaModel (#18).
+        let cls_lora = crate::lora::LoraAdapterWeights::new_classifier_for_testing(
+            vec![0.1; 2 * model.config().hidden_size],
+            Some(vec![0.0; 2]),
+            vec!["a".into(), "b".into()],
+        );
+        let mut c_st = InferenceState::from_config_with_compression(
+            model.config(),
+            &KvCompression::turboquant(29),
+        )
+        .unwrap();
+        let causal_h = model.hidden_states(&[1, 3, 2, 5], &mut c_st);
+        let mut b_st = InferenceState::from_config_with_compression(
+            model.config(),
+            &KvCompression::turboquant(29),
+        )
+        .unwrap();
+        b_st.lora = Some(cls_lora.clone());
+        assert!(!model.is_causal_for(&b_st));
+        let bidir_h = model.hidden_states(&[1, 3, 2, 5], &mut b_st);
+        let hs = model.config().hidden_size;
+        let pos0_diff = bidir_h[..hs]
+            .iter()
+            .zip(causal_h[..hs].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            pos0_diff > 1e-4,
+            "compressed classifier LoRA must run bidirectional attention (pos0_diff={pos0_diff})"
+        );
+        // Changing future token must affect position 0 hidden state.
+        let mut b_st2 = InferenceState::from_config_with_compression(
+            model.config(),
+            &KvCompression::turboquant(29),
+        )
+        .unwrap();
+        b_st2.lora = Some(cls_lora);
+        let bidir_h2 = model.hidden_states(&[1, 3, 2, 9], &mut b_st2);
+        let fut_diff = bidir_h[..hs]
+            .iter()
+            .zip(bidir_h2[..hs].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            fut_diff > 1e-4,
+            "compressed classifier LoRA pos0 must attend to future tokens (fut_diff={fut_diff})"
+        );
     }
 }

@@ -1158,6 +1158,81 @@ pub fn flash_attn_op_params(scale: f32, logit_softcap: f32) -> [i32; 16] {
     p
 }
 
+/// `op_params` shared by `TqEncodeKv` and `TqFlashAttn` (`turboquant-ops.c`).
+///
+/// The two ops interpret the row fields against their own pass: encode reads
+/// `start_pos` and a token count; attention reads a first query position and a
+/// query-row count. Everything else is the per-layer TurboQuant geometry the
+/// DSP cannot derive from the opaque compressed cache tensors.
+#[allow(clippy::too_many_arguments)]
+pub fn turboquant_op_params(
+    scale: f32,
+    logit_softcap: f32,
+    start_pos: usize,
+    rows: usize,
+    head_dim: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    max_seq_len: usize,
+    sliding_window: usize,
+    layer: usize,
+    seed: u64,
+    key_bits: u8,
+    value_bits: u8,
+    qjl: bool,
+) -> Result<[i32; 16], crate::CeraError> {
+    let to_u32_i32 = |name: &str, v: usize| -> Result<i32, crate::CeraError> {
+        u32::try_from(v).map(|u| u as i32).map_err(|_| {
+            crate::CeraError::Backend(format!("turboquant_op_params: {name}={v} exceeds u32"))
+        })
+    };
+    if !scale.is_finite() {
+        return Err(crate::CeraError::Backend(format!(
+            "turboquant_op_params: scale={scale} must be finite"
+        )));
+    }
+    if !logit_softcap.is_finite() || logit_softcap < 0.0 {
+        return Err(crate::CeraError::Backend(format!(
+            "turboquant_op_params: logit_softcap={logit_softcap} must be finite and >= 0"
+        )));
+    }
+    if !crate::turboquant::head_dim_supported(head_dim) {
+        return Err(crate::turboquant::unsupported_head_dim(head_dim));
+    }
+    if !matches!(key_bits, 1 | 2 | 4) || !matches!(value_bits, 1 | 2 | 4) {
+        return Err(crate::CeraError::Backend(format!(
+            "turboquant_op_params: invalid polar bit-widths key_bits={key_bits} value_bits={value_bits}"
+        )));
+    }
+    if n_kv_heads == 0 || n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+        return Err(crate::CeraError::Backend(format!(
+            "turboquant_op_params: invalid head counts n_heads={n_heads} n_kv_heads={n_kv_heads}"
+        )));
+    }
+    if max_seq_len == 0 {
+        return Err(crate::CeraError::Backend(
+            "turboquant_op_params: max_seq_len must be > 0".to_string(),
+        ));
+    }
+    let mut p = [0i32; 16];
+    p[0] = scale.to_bits() as i32;
+    p[1] = logit_softcap.to_bits() as i32;
+    p[2] = to_u32_i32("start_pos", start_pos)?;
+    p[3] = to_u32_i32("rows", rows)?;
+    p[4] = to_u32_i32("head_dim", head_dim)?;
+    p[5] = to_u32_i32("n_heads", n_heads)?;
+    p[6] = to_u32_i32("n_kv_heads", n_kv_heads)?;
+    p[7] = to_u32_i32("max_seq_len", max_seq_len)?;
+    p[8] = to_u32_i32("sliding_window", sliding_window)?;
+    p[9] = to_u32_i32("layer", layer)?;
+    p[10] = seed as u32 as i32;
+    p[11] = (seed >> 32) as u32 as i32;
+    p[12] = i32::from(key_bits);
+    p[13] = i32::from(value_bits);
+    p[14] = i32::from(qjl);
+    Ok(p)
+}
+
 /// Whether a flash-attention op with `n_tokens` query rows may take the HMX kernel: the rule the
 /// builders used before the upstream refresh (`head_dim` a multiple of 8, and from 5 rows up for
 /// heads of at most 128). The upstream solver also picks HMX for a single row once the KV is long
@@ -3935,6 +4010,50 @@ mod tests {
         assert!(
             cases > 5000 && unsupported > 1000,
             "golden file looks truncated: {cases} cases, {unsupported} unsupported"
+        );
+    }
+
+    #[test]
+    fn turboquant_op_params_pack_the_dsp_contract() {
+        let got = turboquant_op_params(
+            0.125,
+            30.0,
+            600,
+            7,
+            128,
+            16,
+            2,
+            4096,
+            256,
+            3,
+            0x0123_4567_89ab_cdef,
+            4,
+            1,
+            true,
+        )
+        .unwrap();
+        assert_eq!(got[1], 30.0f32.to_bits() as i32);
+        assert_eq!(got[14], 1);
+        assert_eq!(
+            got,
+            [
+                0.125f32.to_bits() as i32,
+                30.0f32.to_bits() as i32,
+                600,
+                7,
+                128,
+                16,
+                2,
+                4096,
+                256,
+                3,
+                0x89ab_cdef_u32 as i32,
+                0x0123_4567,
+                4,
+                1,
+                1,
+                0,
+            ]
         );
     }
 

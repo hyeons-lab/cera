@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cera <cera@local>
+Date: Thu, 1 Jan 2027 21:45:00 -0800
+Subject: [PATCH] fix(dart): honor enum variant defaults and compare List/Map fields by value
+
+Emit optional named parameters when an enum variant field has a default
+(such as #[uniffi(default = None)]), and compare/hash List and Map fields
+structurally in record and sealed enum variant == / hashCode methods.
+---
+ src/dart/render_data_models.rs | 116 +++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 100 insertions(+), 16 deletions(-)
+
+--- a/src/dart/render_data_models.rs
++++ b/src/dart/render_data_models.rs
+@@ -11,6 +11,18 @@
+         .any(|f| matches!(f.type_, Type::Optional { .. }))
+ }
+ 
++fn type_needs_deep_equality(ty: &Type) -> bool {
++    match ty {
++        Type::Sequence { .. } | Type::Map { .. } => true,
++        Type::Optional { inner_type } => type_needs_deep_equality(inner_type),
++        _ => false,
++    }
++}
++
++fn fields_need_deep_equality(fields: &[UdlArg]) -> bool {
++    fields.iter().any(|f| type_needs_deep_equality(&f.type_))
++}
++
+ /// Where a record's or enum's methods should dispatch to.
+ ///
+ /// Records and enums are otherwise pure Dart, which is why the web stub can
+@@ -42,6 +54,53 @@
+         .any(|r| !r.fields.is_empty() && has_nullable_field(&r.fields));
+     if needs_sentinel {
+         out.push_str("const _sentinel = Object();\n\n");
++    }
++
++    let needs_deep_eq = records.iter().any(|r| fields_need_deep_equality(&r.fields))
++        || enums.iter().any(|e| {
++            !e.is_error
++                && e.variants
++                    .iter()
++                    .any(|v| fields_need_deep_equality(&v.fields))
++        });
++    if needs_deep_eq {
++        out.push_str(
++            r#"bool _uniffiDeepEquals(Object? a, Object? b) {
++  if (identical(a, b)) return true;
++  if (a is List && b is List) {
++    if (a.length != b.length) return false;
++    for (var i = 0; i < a.length; i++) {
++      if (!_uniffiDeepEquals(a[i], b[i])) return false;
++    }
++    return true;
++  }
++  if (a is Map && b is Map) {
++    if (a.length != b.length) return false;
++    for (final entry in a.entries) {
++      if (!b.containsKey(entry.key)) return false;
++      if (!_uniffiDeepEquals(entry.value, b[entry.key])) return false;
++    }
++    return true;
++  }
++  return a == b;
++}
++
++int _uniffiDeepHash(Object? value) {
++  if (value is List) {
++    return Object.hashAll(value.map(_uniffiDeepHash));
++  }
++  if (value is Map) {
++    return Object.hashAllUnordered(
++      value.entries.map(
++        (e) => Object.hash(_uniffiDeepHash(e.key), _uniffiDeepHash(e.value)),
++      ),
++    );
++  }
++  return value.hashCode;
++}
++
++"#,
++        );
+     }
+ 
+     for record in records {
+@@ -362,7 +421,13 @@
+                 for field in &variant.fields {
+                     out.push_str(&render_doc_comment(field.docstring.as_deref(), "    "));
+                     let field_name = safe_dart_identifier(&to_lower_camel(&field.name));
+-                    out.push_str(&format!("    required this.{field_name},\n"));
++                    if let Some(default_expr) = field.default.as_ref().and_then(|d| {
++                        render_default_value_expr(d, &field.type_, enums, custom_types)
++                    }) {
++                        out.push_str(&format!("    this.{field_name} = {default_expr},\n"));
++                    } else {
++                        out.push_str(&format!("    required this.{field_name},\n"));
++                    }
+                 }
+                 out.push_str("  });\n");
+             }
+@@ -418,7 +483,13 @@
+                 for field in &variant.fields {
+                     out.push_str(&render_doc_comment(field.docstring.as_deref(), "    "));
+                     let field_name = safe_dart_identifier(&to_lower_camel(&field.name));
+-                    out.push_str(&format!("    required this.{field_name},\n"));
++                    if let Some(default_expr) = field.default.as_ref().and_then(|d| {
++                        render_default_value_expr(d, &field.type_, enums, custom_types)
++                    }) {
++                        out.push_str(&format!("    this.{field_name} = {default_expr},\n"));
++                    } else {
++                        out.push_str(&format!("    required this.{field_name},\n"));
++                    }
+                 }
+                 out.push_str("  });\n");
+                 for field in &variant.fields {
+@@ -729,7 +800,11 @@
+         .iter()
+         .map(|f| {
+             let name = safe_dart_identifier(&to_lower_camel(&f.name));
+-            format!("{name} == other.{name}")
++            if type_needs_deep_equality(&f.type_) {
++                format!("_uniffiDeepEquals({name}, other.{name})")
++            } else {
++                format!("{name} == other.{name}")
++            }
+         })
+         .collect();
+     if field_comparisons.is_empty() {
+@@ -744,26 +819,35 @@
+     // hashCode
+     out.push('\n');
+     out.push_str("  @override\n");
+-    let field_names: Vec<String> = fields
++    let field_hashes: Vec<String> = fields
+         .iter()
+-        .map(|f| safe_dart_identifier(&to_lower_camel(&f.name)))
+-        .collect();
+-    if field_names.is_empty() {
++        .map(|f| {
++            let name = safe_dart_identifier(&to_lower_camel(&f.name));
++            if type_needs_deep_equality(&f.type_) {
++                format!("_uniffiDeepHash({name})")
++            } else {
++                name
++            }
++        })
++        .collect();
++    if field_hashes.is_empty() {
+         out.push_str("  int get hashCode => runtimeType.hashCode;\n");
+-    } else if field_names.len() == 1 {
++    } else if field_hashes.len() == 1 {
++        let single = &field_hashes[0];
++        if type_needs_deep_equality(&fields[0].type_) {
++            out.push_str(&format!("  int get hashCode => {single};\n"));
++        } else {
++            out.push_str(&format!("  int get hashCode => {single}.hashCode;\n"));
++        }
++    } else if field_hashes.len() <= 20 {
+         out.push_str(&format!(
+-            "  int get hashCode => {}.hashCode;\n",
+-            field_names[0]
+-        ));
+-    } else if field_names.len() <= 20 {
+-        out.push_str(&format!(
+             "  int get hashCode => Object.hash({});\n",
+-            field_names.join(", ")
++            field_hashes.join(", ")
+         ));
+     } else {
+         out.push_str(&format!(
+             "  int get hashCode => Object.hashAll([{}]);\n",
+-            field_names.join(", ")
++            field_hashes.join(", ")
+         ));
+     }
+ 

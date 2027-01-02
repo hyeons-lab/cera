@@ -19,9 +19,9 @@ use crate::backend::wgpu::GpuContext;
 use crate::kv_cache::checked_elems;
 use crate::model::{BlockType, ModelConfig};
 use crate::turboquant::{
-    CompressedKeyCache, CompressedValueCache, RotationState, TurboQuantConfig,
-    decode_compressed_keys, decode_compressed_values, encode_compressed_keys,
-    encode_compressed_values,
+    CompressedKeyCache, CompressedValueCache, RotationState, TQ_CONFIG_LAYER_FLOATS, TqLayerTiers,
+    TurboQuantConfig, decode_compressed_keys, decode_compressed_values, encode_compressed_keys,
+    encode_compressed_values, encode_tq_config_layer,
 };
 // The packed-layout and mode types are backend-agnostic and live with the
 // algorithm; re-exported so `model::gpu_turboquant::{TqLayout, TqMode}` stays a
@@ -38,86 +38,60 @@ const SLOT_ENCODE_VALUES: usize = 1;
 const SLOT_ROTATE_Q: usize = 2;
 const SLOT_ATTENTION: usize = 3;
 
-/// Bytes actually consumed by either params struct. The slab pads each slot out
-/// to the device's storage-binding offset alignment; this is the size the bind
-/// group binds, so it must equal the struct the shader reads. Asserted against
-/// `TqParams` below (the `TqAttnParams` `[u32; 16]` encoding is the same width),
-/// mirroring the `size_of` guards in `backend/metal/params.rs`.
+/// Bytes a slab slot must hold: the larger of the two params encodings
+/// (`TqParams` at 16 words, `TqAttnParams` at 17 since the `window` field).
+/// The slab pads each slot out to the device's storage-binding offset
+/// alignment; this is the size the bind group binds, so it must cover the
+/// struct the shader reads. `TqParams` is asserted below and the attention
+/// encoding asserts its own width at its definition, mirroring the
+/// `size_of` guards in `backend/metal/params.rs`.
 const PARAMS_BYTES: usize = 64;
 
-/// Encode / rotate params. Mirrors the `TqParams` struct in `turboquant.wgsl` —
-/// all 16 fields are 4-byte scalars, so the WGSL and Rust layouts agree without
-/// padding surprises. This struct is the single source of truth for that layout;
-/// the shader-oracle test drives the kernels through it so a field reorder can't
-/// pass the test while breaking production.
+/// Encode / rotate params. Mirrors `TqParams` in `turboquant.wgsl`.
+/// Centroids and boundaries live in the shared per-layer 320-float config slab
+/// (`signs`), indexed by `cfg_off = layer * 320`.
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct TqParams {
-    /// Rows in this batch (1 for decode).
     pub n_tokens: u32,
-    /// KV heads for the encode kernels, query heads for `tq_rotate_q`.
     pub n_heads: u32,
     pub head_dim: u32,
-    /// Elements per row in the source buffer.
     pub src_stride: u32,
-    /// Cache timestep the first row lands at. Unused by `tq_rotate_q`.
     pub dst_pos: u32,
-    /// Cache capacity in timesteps — the per-head stride of every region.
     pub max_seq_len: u32,
-    /// Offset of this layer's polar signs; the JL signs follow `head_dim` later.
-    pub sign_off: u32,
-    /// Row capacity of the rotated-query scratch. `tq_rotate_q` only.
+    pub cfg_off: u32,
     pub q_cap: u32,
-    /// Lloyd-Max centroids, ascending. Unused by `tq_rotate_q`.
-    pub c0: f32,
-    pub c1: f32,
-    pub c2: f32,
-    pub c3: f32,
-    /// The 3 decision boundaries between centroids. Unused by `tq_rotate_q`.
-    pub b0: f32,
-    pub b1: f32,
-    pub b2: f32,
-    pub _pad: u32,
+    pub polar_bits: u32,
+    pub qjl: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
 }
 
-const _: () = assert!(size_of::<TqParams>() == PARAMS_BYTES);
+const _: () = assert!(size_of::<TqParams>() == 48);
+const _: () = assert!(size_of::<TqParams>() <= PARAMS_BYTES);
 
-impl TqParams {
-    /// Fill the centroid + boundary fields from a [`TurboQuantConfig`].
-    pub fn with_quant_config(mut self, config: &TurboQuantConfig) -> Self {
-        let c = &config.centroids;
-        let b = &config.boundaries;
-        (self.c0, self.c1, self.c2, self.c3) = (c[0], c[1], c[2], c[3]);
-        (self.b0, self.b1, self.b2) = (b[0], b[1], b[2]);
-        self
-    }
-}
-
-/// Params for `flash_attention_tq`. Mirrors the `params: array<u32, 16>` the
-/// kernel reads; [`Self::to_u32_array`] is the single place that ordering lives.
+/// Params for `flash_attention_tq`. Mirrors `params: array<u32, 16>`.
 #[derive(Clone, Copy)]
 pub struct TqAttnParams {
     pub n_heads: u32,
     pub n_kv_heads: u32,
     pub head_dim: u32,
-    /// Causal clamp: `start_pos + n_queries`. NOT the cache stride.
     pub max_seq: u32,
-    /// Absolute position of query row 0.
     pub start_pos: u32,
     pub scale: f32,
-    /// Row capacity of the rotated-query scratch.
     pub q_cap: u32,
-    /// Elements per row in the output buffer.
     pub out_stride: u32,
-    /// QJL inner-product estimator scale, `sqrt(pi/2) / head_dim`.
     pub qjl_scale: f32,
-    pub sign_off: u32,
-    pub centroids: [f32; 4],
-    /// Index of the first query row of this dispatch within the batch.
+    pub cfg_off: u32,
     pub q_base: u32,
-    /// Cache capacity in timesteps — the per-head stride of every region.
     pub cache_cap: u32,
+    pub window: u32,
+    pub key_bits: u32,
+    pub value_bits: u32,
+    pub qjl: u32,
 }
+
+const _: () = assert!(16 * 4 == PARAMS_BYTES);
 
 impl TqAttnParams {
     pub fn to_u32_array(self) -> [u32; 16] {
@@ -131,18 +105,16 @@ impl TqAttnParams {
             self.q_cap,
             self.out_stride,
             self.qjl_scale.to_bits(),
-            self.sign_off,
-            self.centroids[0].to_bits(),
-            self.centroids[1].to_bits(),
-            self.centroids[2].to_bits(),
-            self.centroids[3].to_bits(),
+            self.cfg_off,
             self.q_base,
             self.cache_cap,
+            self.window,
+            self.key_bits,
+            self.value_bits,
+            self.qjl,
         ]
     }
 
-    /// The QJL estimator scale for a given `head_dim`. Delegates to
-    /// [`crate::turboquant::qjl_scale`] so there is one definition.
     pub fn qjl_scale_for(head_dim: usize) -> f32 {
         crate::turboquant::qjl_scale(head_dim)
     }
@@ -158,34 +130,28 @@ struct TqPipelines {
 
 /// One attention layer's packed caches.
 pub struct TqLayerCache {
-    /// `[polar | jl | norms]`, `n_kv_heads * max_seq_len` slots per region.
     pub keys: wgpu::Buffer,
-    /// `[polar | norms]`.
     pub values: wgpu::Buffer,
     pub n_kv_heads: usize,
+    pub tiers: TqLayerTiers,
+    pub layout: TqLayout,
 }
 
 /// GPU-resident compressed KV cache plus the machinery to drive it.
 pub struct TqGpuCache {
     pub mode: TqMode,
+    pub tiers: Vec<TqLayerTiers>,
     pub layout: TqLayout,
-    /// Per model layer; `None` for conv (non-attention) layers.
     pub layers: Vec<Option<TqLayerCache>>,
-    /// All layers' RHT sign flips, `[polar | jl]` per layer (`2 * head_dim`
-    /// f32 each). One buffer keeps the kernels at a single sign binding; the
-    /// per-layer offset rides in the params.
     signs: wgpu::Buffer,
-    /// Rotated queries: `[q_rot | q_jl | sums]`, `q_cap` rows per region.
     qrot: wgpu::Buffer,
-    /// Query rows the `qrot` scratch can hold — the prefill chunk size.
     q_cap: usize,
-    /// Params for every (layer, slot), padded to the device's binding alignment.
     params: wgpu::Buffer,
     slot_stride: usize,
-    /// Lloyd-Max centroids + boundaries for this `head_dim`.
     pub config: TurboQuantConfig,
     pipelines: TqPipelines,
     max_seq_len: usize,
+    windows: Vec<u32>,
 }
 
 /// Orchestration seam behind [`TqGpuCache::new`] so host tests can verify pipeline
@@ -202,10 +168,12 @@ fn init_tq_cache_with<P, B>(
     Ok(cache)
 }
 
+type GpuLayerSpec = (usize, u64, u64, TqLayerTiers, TqLayout);
+
 struct TqCachePlan {
     layout: TqLayout,
     sign_elems: usize,
-    layer_specs: Vec<Option<(usize, u64, u64)>>,
+    layer_specs: Vec<Option<GpuLayerSpec>>,
     qrot_bytes: u64,
     slot_stride: usize,
     params_bytes: u64,
@@ -255,6 +223,7 @@ fn prevalidate_tq_cache_specs(
     min_storage_align: u64,
     max_buffer_size: u64,
     max_storage_binding_size: u64,
+    tiers: &[TqLayerTiers],
 ) -> Result<TqCachePlan, CeraError> {
     let head_dim = config.head_dim;
     // The in-crate caller gates on `TqMode::from_compression`, but this type is
@@ -292,15 +261,12 @@ fn prevalidate_tq_cache_specs(
     u32::try_from(q_dim)
         .map_err(|_| CeraError::Backend(format!("turboquant q_dim {q_dim} exceeds u32")))?;
 
-    let signs_per_layer = head_dim
-        .checked_mul(2)
-        .ok_or_else(|| CeraError::Backend("turboquant signs_per_layer overflow".into()))?;
     let sign_elems = n_layers
-        .checked_mul(signs_per_layer)
-        .ok_or_else(|| CeraError::Backend("turboquant sign element count overflow".into()))?;
+        .checked_mul(TQ_CONFIG_LAYER_FLOATS)
+        .ok_or_else(|| CeraError::Backend("turboquant config element count overflow".into()))?;
     u32::try_from(sign_elems).map_err(|_| {
         CeraError::Backend(format!(
-            "turboquant sign element count {sign_elems} exceeds u32"
+            "turboquant config element count {sign_elems} exceeds u32"
         ))
     })?;
     let signs_bytes = checked_words_to_bytes(sign_elems, "signs")?;
@@ -314,6 +280,8 @@ fn prevalidate_tq_cache_specs(
     let layout = TqLayout::new(head_dim);
     let mut layer_specs = Vec::with_capacity(n_layers);
     for (i, bt) in config.block_types.iter().enumerate() {
+        let layer_tier = tiers.get(i).copied().unwrap_or_default();
+        layer_tier.validate()?;
         match bt {
             BlockType::Attention | BlockType::ParallelAttentionMamba2 => {
                 let n_kv_heads = *config.kv_heads_per_layer.get(i).ok_or_else(|| {
@@ -343,15 +311,17 @@ fn prevalidate_tq_cache_specs(
                         "turboquant layer {i} kv_stride {kv_stride} exceeds u32"
                     ))
                 })?;
-                // `TqLayout` owns the region formula and guards its own
-                // multiplies, so production and the oracle tests can't drift
-                // apart on the sizing.
+                let layer_layout = TqLayout::with_bits(
+                    head_dim,
+                    layer_tier.keys.polar_bits,
+                    layer_tier.values.polar_bits,
+                );
                 let vecs =
                     tq_checked_elems::<u32>(n_kv_heads, max_seq_len, &format!("layer {i} vecs"))?;
-                let k_words = layout.key_words(vecs).map_err(|_| {
+                let k_words = layer_layout.key_words(vecs).map_err(|_| {
                     CeraError::Backend(format!("turboquant layer {i} key word count overflow"))
                 })?;
-                let v_words = layout.value_words(vecs).map_err(|_| {
+                let v_words = layer_layout.value_words(vecs).map_err(|_| {
                     CeraError::Backend(format!("turboquant layer {i} value word count overflow"))
                 })?;
                 let k_bytes = checked_words_to_bytes(k_words, &format!("layer {i} keys"))?;
@@ -368,7 +338,13 @@ fn prevalidate_tq_cache_specs(
                     max_buffer_size,
                     max_storage_binding_size,
                 )?;
-                layer_specs.push(Some((n_kv_heads, k_bytes, v_bytes)));
+                layer_specs.push(Some((
+                    n_kv_heads,
+                    k_bytes,
+                    v_bytes,
+                    layer_tier,
+                    layer_layout,
+                )));
             }
             BlockType::GatedConv | BlockType::Mamba2 | BlockType::DeltaNet => {
                 layer_specs.push(None);
@@ -437,9 +413,19 @@ impl TqGpuCache {
         q_cap: usize,
         mode: TqMode,
     ) -> Result<Self, CeraError> {
+        let tiers = vec![TqLayerTiers::default(); config.block_types.len()];
+        Self::new_with_tiers(ctx, config, max_seq_len, q_cap, mode, &tiers)
+    }
+
+    pub fn new_with_tiers(
+        ctx: &GpuContext,
+        config: &ModelConfig,
+        max_seq_len: usize,
+        q_cap: usize,
+        mode: TqMode,
+        tiers: &[TqLayerTiers],
+    ) -> Result<Self, CeraError> {
         let head_dim = config.head_dim;
-        // Pre-validate all geometry, overflows, and GPU buffer limits before compiling
-        // pipelines or generating sign tables.
         let plan = prevalidate_tq_cache_specs(
             config,
             max_seq_len,
@@ -447,15 +433,19 @@ impl TqGpuCache {
             ctx.min_storage_buffer_offset_alignment,
             ctx.max_buffer_size,
             ctx.max_storage_buffer_binding_size,
+            tiers,
         )?;
         let n_layers = plan.layer_specs.len();
 
-        // Per-layer sign flips, laid out [polar | jl] so one binding serves both.
+        let mut normalized_tiers = vec![TqLayerTiers::default(); n_layers];
+        for (dst, &src) in normalized_tiers.iter_mut().zip(tiers.iter()) {
+            *dst = src;
+        }
         let mut signs = Vec::with_capacity(plan.sign_elems);
-        for layer_idx in 0..n_layers {
+        for (layer_idx, &layer_tier) in normalized_tiers.iter().enumerate() {
             let rot = RotationState::try_from_seed(mode.seed ^ layer_idx as u64, head_dim)?;
-            signs.extend_from_slice(&rot.polar_signs);
-            signs.extend_from_slice(&rot.jl_signs);
+            let block = encode_tq_config_layer(head_dim, &rot, layer_tier)?;
+            signs.extend_from_slice(&block);
         }
 
         let TqCachePlan {
@@ -495,22 +485,23 @@ impl TqGpuCache {
             |pipelines| {
                 let mut layers = Vec::with_capacity(n_layers);
                 for (i, spec) in layer_specs.into_iter().enumerate() {
-                    layers.push(spec.map(|(n_kv_heads, k_bytes, v_bytes)| TqLayerCache {
-                        keys: ctx.create_storage_rw(k_bytes, &format!("l{i}.tq_keys")),
-                        values: ctx.create_storage_rw(v_bytes, &format!("l{i}.tq_values")),
-                        n_kv_heads,
-                    }));
+                    layers.push(spec.map(
+                        |(n_kv_heads, k_bytes, v_bytes, layer_tier, layer_layout)| TqLayerCache {
+                            keys: ctx.create_storage_rw(k_bytes, &format!("l{i}.tq_keys")),
+                            values: ctx.create_storage_rw(v_bytes, &format!("l{i}.tq_values")),
+                            n_kv_heads,
+                            tiers: layer_tier,
+                            layout: layer_layout,
+                        },
+                    ));
                 }
 
-                // Rotated-query scratch: two head-wide regions plus one sum per (row, head).
                 let qrot = ctx.create_storage_rw(qrot_bytes, "tq_qrot");
-
-                // One params slot per (layer, purpose), each padded out to the device's
-                // storage-binding offset alignment so a bind group can address it.
                 let params = ctx.create_storage_rw(params_bytes, "tq_params");
 
                 Ok(Self {
                     mode,
+                    tiers: normalized_tiers,
                     layout,
                     layers,
                     signs: ctx.upload_f32(&signs, "tq_signs"),
@@ -521,6 +512,7 @@ impl TqGpuCache {
                     config: TurboQuantConfig::for_head_dim(head_dim),
                     pipelines,
                     max_seq_len,
+                    windows: vec![0; n_layers],
                 })
             },
             |stage| ctx.ensure_alive(stage),
@@ -532,6 +524,22 @@ impl TqGpuCache {
     /// This layer's cache, or `None` for a conv layer.
     pub fn layer(&self, layer: usize) -> Option<&TqLayerCache> {
         self.layers[layer].as_ref()
+    }
+
+    /// Record per-layer sliding-window sizes (`None`/`0` = no window), from
+    /// the model's layer weights. Used by the attention params on the next
+    /// `write_params`.
+    pub fn set_layer_windows(&mut self, windows: &[Option<usize>]) {
+        assert_eq!(
+            windows.len(),
+            self.windows.len(),
+            "set_layer_windows: expected {} entries, got {}",
+            self.windows.len(),
+            windows.len()
+        );
+        for (dst, src) in self.windows.iter_mut().zip(windows.iter()) {
+            *dst = src.map_or(0, |w| w.min(u32::MAX as usize) as u32);
+        }
     }
 
     /// Stage the params for every layer of one forward pass, in a single
@@ -567,26 +575,44 @@ impl TqGpuCache {
 
         for (i, layer) in self.layers.iter().enumerate() {
             let Some(l) = layer else { continue };
-            let sign_off = (i * 2 * head_dim) as u32;
-            let base = TqParams {
+            let cfg_off = (i * TQ_CONFIG_LAYER_FLOATS) as u32;
+            let k_params = TqParams {
                 n_tokens: n_tokens as u32,
                 n_heads: l.n_kv_heads as u32,
                 head_dim: head_dim as u32,
                 src_stride: (l.n_kv_heads * head_dim) as u32,
                 dst_pos: start_pos as u32,
                 max_seq_len: self.max_seq_len as u32,
-                sign_off,
+                cfg_off,
                 q_cap: self.q_cap as u32,
-                ..Default::default()
-            }
-            .with_quant_config(&self.config);
-            self.put(&mut slab, i, SLOT_ENCODE_KEYS, bytemuck::bytes_of(&base));
-            self.put(&mut slab, i, SLOT_ENCODE_VALUES, bytemuck::bytes_of(&base));
-            // Rotation runs over QUERY heads and reads the Q buffer.
+                polar_bits: u32::from(l.tiers.keys.polar_bits),
+                qjl: u32::from(l.tiers.keys.qjl),
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let v_params = TqParams {
+                polar_bits: u32::from(l.tiers.values.polar_bits),
+                qjl: 0,
+                ..k_params
+            };
+            self.put(
+                &mut slab,
+                i,
+                SLOT_ENCODE_KEYS,
+                bytemuck::bytes_of(&k_params),
+            );
+            self.put(
+                &mut slab,
+                i,
+                SLOT_ENCODE_VALUES,
+                bytemuck::bytes_of(&v_params),
+            );
             let rot = TqParams {
                 n_heads: config.n_heads as u32,
                 src_stride: q_dim as u32,
-                ..base
+                polar_bits: 2,
+                qjl: 0,
+                ..k_params
             };
             self.put(&mut slab, i, SLOT_ROTATE_Q, bytemuck::bytes_of(&rot));
             let attn = TqAttnParams {
@@ -599,12 +625,13 @@ impl TqGpuCache {
                 q_cap: self.q_cap as u32,
                 out_stride: q_dim as u32,
                 qjl_scale: TqAttnParams::qjl_scale_for(head_dim),
-                sign_off,
-                centroids: self.config.centroids,
-                // The whole batch is dispatched at once, so row 0 of the
-                // rotated-query scratch is row 0 of this batch.
+                cfg_off,
                 q_base: 0,
                 cache_cap: self.max_seq_len as u32,
+                window: self.windows.get(i).copied().unwrap_or(0),
+                key_bits: u32::from(l.tiers.keys.polar_bits),
+                value_bits: u32::from(l.tiers.values.polar_bits),
+                qjl: u32::from(l.tiers.keys.qjl),
             };
             self.put(
                 &mut slab,
@@ -841,30 +868,33 @@ impl TqGpuCache {
             "snapshot_layer: seq_len {seq_len} exceeds the cache capacity {}",
             self.max_seq_len
         );
-        let head_dim = self.layout.head_dim;
+        let head_dim = l.layout.head_dim;
         let n = l.n_kv_heads;
 
-        // An empty cache still needs a well-formed (header-only) blob.
         if seq_len == 0 {
-            let keys = CompressedKeyCache::new(n, head_dim, 0);
-            let values = CompressedValueCache::new(n, head_dim, 0);
+            let keys =
+                CompressedKeyCache::try_new_with_bits(n, head_dim, 0, l.tiers.keys.polar_bits)
+                    .expect("CompressedKeyCache allocation");
+            let values =
+                CompressedValueCache::try_new_with_bits(n, head_dim, 0, l.tiers.values.polar_bits)
+                    .expect("CompressedValueCache allocation");
             return (
                 encode_compressed_keys(&keys),
                 encode_compressed_values(&values),
             );
         }
 
-        let pw = self.layout.polar_words;
-        let jw = self.layout.jl_words;
+        let kpw = l.layout.key_polar_words;
+        let vpw = l.layout.value_polar_words;
+        let jw = l.layout.jl_words;
         let cap = self.max_seq_len;
-        let (jl_off, norm_off) = self.layout.key_regions(n * cap);
-        let v_norm_off = self.layout.value_norm_offset(n * cap);
+        let (jl_off, norm_off) = l.layout.key_regions(n * cap);
+        let v_norm_off = l.layout.value_norm_offset(n * cap);
 
-        // Scratch layout mirrors the read order below: key polar, key jl, key
-        // norms, value polar, value norms — every head's live slice back to back.
-        let k_polar = seq_len * pw;
+        let k_polar = seq_len * kpw;
+        let v_polar = seq_len * vpw;
         let k_jl = seq_len * jw;
-        let total = n * (k_polar + k_jl + seq_len) + n * (k_polar + seq_len);
+        let total = n * (k_polar + k_jl + seq_len) + n * (v_polar + seq_len);
         let scratch = ctx.create_storage_rw(TqLayout::words_to_bytes(total), "tq_snapshot_gather");
 
         let mut enc = ctx
@@ -884,7 +914,7 @@ impl TqGpuCache {
             *dst += words;
         };
         for h in 0..n {
-            gather(&l.keys, h * cap * pw, k_polar, &mut dst);
+            gather(&l.keys, h * cap * kpw, k_polar, &mut dst);
         }
         for h in 0..n {
             gather(&l.keys, jl_off + h * cap * jw, k_jl, &mut dst);
@@ -893,7 +923,7 @@ impl TqGpuCache {
             gather(&l.keys, norm_off + h * cap, seq_len, &mut dst);
         }
         for h in 0..n {
-            gather(&l.values, h * cap * pw, k_polar, &mut dst);
+            gather(&l.values, h * cap * vpw, v_polar, &mut dst);
         }
         for h in 0..n {
             gather(&l.values, v_norm_off + h * cap, seq_len, &mut dst);
@@ -903,21 +933,25 @@ impl TqGpuCache {
 
         let words = ctx.download_u32(&scratch, total);
 
-        // Reassemble into the CPU cache types via their append API, so the blob
-        // encoders stay the single source of truth for the on-disk format.
-        let mut keys = CompressedKeyCache::new(n, head_dim, seq_len);
-        let mut values = CompressedValueCache::new(n, head_dim, seq_len);
+        let mut keys =
+            CompressedKeyCache::try_new_with_bits(n, head_dim, seq_len, l.tiers.keys.polar_bits)
+                .expect("CompressedKeyCache allocation");
+        let mut values = CompressedValueCache::try_new_with_bits(
+            n,
+            head_dim,
+            seq_len,
+            l.tiers.values.polar_bits,
+        )
+        .expect("CompressedValueCache allocation");
         let kp = 0;
         let kj = kp + n * k_polar;
         let kn = kj + n * k_jl;
         let vp = kn + n * seq_len;
-        let vn = vp + n * k_polar;
+        let vn = vp + n * v_polar;
         for h in 0..n {
             for t in 0..seq_len {
-                let polar = &words[kp + h * k_polar + t * pw..][..pw];
+                let polar = &words[kp + h * k_polar + t * kpw..][..kpw];
                 let jl = &words[kj + h * k_jl + t * jw..][..jw];
-                // Both norms ride in one word: `pack2x16float(vec2(norm,
-                // residual_norm))` puts `norm` in the low half.
                 let nw = words[kn + h * seq_len + t];
                 keys.append(
                     h,
@@ -926,10 +960,10 @@ impl TqGpuCache {
                     (nw & 0xFFFF) as u16,
                     (nw >> 16) as u16,
                 );
-                let v_polar = &words[vp + h * k_polar + t * pw..][..pw];
+                let val_polar = &words[vp + h * v_polar + t * vpw..][..vpw];
                 values.append(
                     h,
-                    bytemuck::cast_slice(v_polar),
+                    bytemuck::cast_slice(val_polar),
                     (words[vn + h * seq_len + t] & 0xFFFF) as u16,
                 );
             }
@@ -940,14 +974,6 @@ impl TqGpuCache {
         )
     }
 
-    /// Upload a `(TQK1, TQV1)` blob pair into one layer's cache. Inverse of
-    /// [`Self::snapshot_layer`].
-    ///
-    /// Returns `None` — without touching the cache — when the blobs don't decode
-    /// or don't match this layer's shape, so the caller can treat it as a
-    /// prefix-cache miss instead of restoring a cache the kernels will misread.
-    /// On success returns the restored sequence length, which the caller should
-    /// cross-check against the snapshot's own `seq_len`.
     pub fn restore_layer(
         &self,
         ctx: &GpuContext,
@@ -956,8 +982,7 @@ impl TqGpuCache {
         values_blob: &[u8],
     ) -> Option<usize> {
         let l = self.layer(layer)?;
-        // Shape gate lives on `TqLayout` so both GPU backends validate headers before decoding.
-        let seq_len = self.layout.validate_restore_headers(
+        let seq_len = l.layout.validate_restore_headers(
             keys_blob,
             values_blob,
             l.n_kv_heads,
@@ -969,21 +994,19 @@ impl TqGpuCache {
         let keys = decode_compressed_keys(keys_blob)?;
         let values = decode_compressed_values(values_blob)?;
 
-        let pw = self.layout.polar_words;
-        let jw = self.layout.jl_words;
+        let kpw = l.layout.key_polar_words;
+        let vpw = l.layout.value_polar_words;
+        let jw = l.layout.jl_words;
         let cap = self.max_seq_len;
         let n = l.n_kv_heads;
-        let (jl_off, norm_off) = self.layout.key_regions(n * cap);
-        let v_norm_off = self.layout.value_norm_offset(n * cap);
+        let (jl_off, norm_off) = l.layout.key_regions(n * cap);
+        let v_norm_off = l.layout.value_norm_offset(n * cap);
 
-        // Each region is contiguous across timesteps within a head, so one write
-        // per (head, region) covers it. Bytes past `seq_len` are left as-is; the
-        // kernels only read up to the restored seq_len.
         let mut norm_words = Vec::with_capacity(seq_len);
         for h in 0..n {
             ctx.queue.write_buffer(
                 &l.keys,
-                TqLayout::words_to_bytes(h * cap * pw),
+                TqLayout::words_to_bytes(h * cap * kpw),
                 &keys.polar_data[h],
             );
             ctx.queue.write_buffer(
@@ -1005,7 +1028,7 @@ impl TqGpuCache {
 
             ctx.queue.write_buffer(
                 &l.values,
-                TqLayout::words_to_bytes(h * cap * pw),
+                TqLayout::words_to_bytes(h * cap * vpw),
                 &values.polar_data[h],
             );
             norm_words.clear();
@@ -1155,26 +1178,26 @@ mod tests {
 
         const LIMIT: u64 = 1024 * 1024;
         // Valid baseline passes cleanly.
-        assert!(prevalidate_tq_cache_specs(&base_cfg(), 16, 4, 256, LIMIT, LIMIT).is_ok());
+        assert!(prevalidate_tq_cache_specs(&base_cfg(), 16, 4, 256, LIMIT, LIMIT, &[]).is_ok());
 
         // n_layers == 0
         let mut cfg = base_cfg();
         cfg.block_types.clear();
         cfg.kv_heads_per_layer.clear();
         assert!(matches!(
-            prevalidate_tq_cache_specs(&cfg, 16, 4, 256, LIMIT, LIMIT),
+            prevalidate_tq_cache_specs(&cfg, 16, 4, 256, LIMIT, LIMIT, &[]),
             Err(CeraError::Backend(msg)) if msg.contains("n_layers > 0")
         ));
 
         // max_seq_len == 0
         assert!(matches!(
-            prevalidate_tq_cache_specs(&base_cfg(), 0, 4, 256, LIMIT, LIMIT),
+            prevalidate_tq_cache_specs(&base_cfg(), 0, 4, 256, LIMIT, LIMIT, &[]),
             Err(CeraError::Backend(msg)) if msg.contains("max_seq_len > 0")
         ));
 
         // q_cap == 0
         assert!(matches!(
-            prevalidate_tq_cache_specs(&base_cfg(), 16, 0, 256, LIMIT, LIMIT),
+            prevalidate_tq_cache_specs(&base_cfg(), 16, 0, 256, LIMIT, LIMIT, &[]),
             Err(CeraError::Backend(msg)) if msg.contains("q_cap > 0")
         ));
 
@@ -1182,7 +1205,7 @@ mod tests {
         let mut cfg = base_cfg();
         cfg.n_heads = 0;
         assert!(matches!(
-            prevalidate_tq_cache_specs(&cfg, 16, 4, 256, LIMIT, LIMIT),
+            prevalidate_tq_cache_specs(&cfg, 16, 4, 256, LIMIT, LIMIT, &[]),
             Err(CeraError::Backend(msg)) if msg.contains("n_heads > 0")
         ));
 
@@ -1190,7 +1213,7 @@ mod tests {
         let mut cfg = base_cfg();
         cfg.kv_heads_per_layer.clear();
         assert!(matches!(
-            prevalidate_tq_cache_specs(&cfg, 16, 4, 256, LIMIT, LIMIT),
+            prevalidate_tq_cache_specs(&cfg, 16, 4, 256, LIMIT, LIMIT, &[]),
             Err(CeraError::Backend(msg)) if msg.contains("kv_heads_per_layer")
         ));
 
@@ -1198,35 +1221,32 @@ mod tests {
         let mut cfg = base_cfg();
         cfg.kv_heads_per_layer = vec![0];
         assert!(matches!(
-            prevalidate_tq_cache_specs(&cfg, 16, 4, 256, LIMIT, LIMIT),
+            prevalidate_tq_cache_specs(&cfg, 16, 4, 256, LIMIT, LIMIT, &[]),
             Err(CeraError::Backend(msg)) if msg.contains("n_kv_heads must be > 0")
         ));
 
-        // n_kv_heads > n_heads (shader divides n_heads / n_kv_heads -> 0) and non-divisible
-        // GQA head counts must return CeraError::Backend upfront.
+        // n_kv_heads > n_heads and non-divisible GQA head counts
         let mut cfg = base_cfg();
         cfg.n_heads = 2;
         cfg.kv_heads_per_layer = vec![4];
         assert!(matches!(
-            prevalidate_tq_cache_specs(&cfg, 16, 4, 256, LIMIT, LIMIT),
+            prevalidate_tq_cache_specs(&cfg, 16, 4, 256, LIMIT, LIMIT, &[]),
             Err(CeraError::Backend(msg)) if msg.contains("multiple of n_kv_heads")
         ));
         let mut cfg = base_cfg();
         cfg.n_heads = 10;
         cfg.kv_heads_per_layer = vec![4];
         assert!(matches!(
-            prevalidate_tq_cache_specs(&cfg, 16, 4, 256, LIMIT, LIMIT),
+            prevalidate_tq_cache_specs(&cfg, 16, 4, 256, LIMIT, LIMIT, &[]),
             Err(CeraError::Backend(msg)) if msg.contains("multiple of n_kv_heads")
         ));
 
-        // Integer overflow in signs / qrot / params / vecs (both 32-bit and 64-bit targets return
-        // CeraError::Backend, never OutOfMemory or wrapped u64 byte counts).
         assert!(matches!(
-            prevalidate_tq_cache_specs(&base_cfg(), usize::MAX, 4, 256, LIMIT, LIMIT),
+            prevalidate_tq_cache_specs(&base_cfg(), usize::MAX, 4, 256, LIMIT, LIMIT, &[]),
             Err(CeraError::Backend(_))
         ));
         assert!(matches!(
-            prevalidate_tq_cache_specs(&base_cfg(), 16, usize::MAX, 256, LIMIT, LIMIT),
+            prevalidate_tq_cache_specs(&base_cfg(), 16, usize::MAX, 256, LIMIT, LIMIT, &[]),
             Err(CeraError::Backend(_))
         ));
         let mut portable_u32_overflow = base_cfg();
@@ -1240,26 +1260,32 @@ mod tests {
                 u32::MAX as usize,
                 256,
                 u64::MAX,
-                u64::MAX
+                u64::MAX,
+                &[],
             ),
             Err(CeraError::Backend(_))
         ));
-        // Exact u64 byte-scaling overflow on 64-bit (`qrot_floats = 4.61e18 <= usize::MAX` while
-        // `qrot_floats * 4 > u64::MAX`, wrapping mod 2^64 to ~256 MiB < LIMIT if unguarded).
         #[cfg(target_pointer_width = "64")]
         assert!(matches!(
-            prevalidate_tq_cache_specs(&portable_u32_overflow, 1, 1_057_222_593, 256, LIMIT, LIMIT),
+            prevalidate_tq_cache_specs(&portable_u32_overflow, 1, 1_057_222_593, 256, LIMIT, LIMIT, &[]),
             Err(CeraError::Backend(msg)) if msg.contains("byte count overflow")
         ));
         #[cfg(not(target_pointer_width = "64"))]
         assert!(matches!(
-            prevalidate_tq_cache_specs(&portable_u32_overflow, 1, 1_057_222_593, 256, LIMIT, LIMIT),
+            prevalidate_tq_cache_specs(
+                &portable_u32_overflow,
+                1,
+                1_057_222_593,
+                256,
+                LIMIT,
+                LIMIT,
+                &[]
+            ),
             Err(CeraError::Backend(_))
         ));
         let mut huge_layers_cfg = base_cfg();
         huge_layers_cfg.block_types = vec![BlockType::GatedConv; 128];
         huge_layers_cfg.kv_heads_per_layer = vec![0; 128];
-        // Tiny storage alignment or huge alignment overflowing params
         assert!(matches!(
             prevalidate_tq_cache_specs(
                 &huge_layers_cfg,
@@ -1267,47 +1293,37 @@ mod tests {
                 4,
                 usize::MAX as u64 / 2,
                 LIMIT,
-                LIMIT
+                LIMIT,
+                &[],
             ),
             Err(CeraError::Backend(_))
         ));
 
-        // Each of the 5 buffers exceeding max_buffer_size or max_storage_buffer_binding_size
-        // returns CeraError::Backend naming the offending buffer.
-        // Baseline buffer sizes for head_dim=32, n_layers=1, kv_heads=2, max_seq_len=16, q_cap=4,
-        // n_heads=2, align=256:
-        // tq_signs = 256 B, tq_params = 1024 B, l0.tq_keys = 512 B, l0.tq_values = 384 B,
-        // tq_qrot = 2080 B.
-        let plan = prevalidate_tq_cache_specs(&base_cfg(), 16, 4, 256, LIMIT, LIMIT).unwrap();
-        let (n_kv, k_bytes, v_bytes) = plan.layer_specs[0].unwrap();
+        let plan = prevalidate_tq_cache_specs(&base_cfg(), 16, 4, 256, LIMIT, LIMIT, &[]).unwrap();
+        let (n_kv, k_bytes, v_bytes, _, _) = plan.layer_specs[0].unwrap();
         assert_eq!(n_kv, 2);
 
-        // Fail specifically on tq_signs via tiny limit < 256 B
         assert!(matches!(
-            prevalidate_tq_cache_specs(&base_cfg(), 16, 4, 256, 128, LIMIT),
+            prevalidate_tq_cache_specs(&base_cfg(), 16, 4, 256, 128, LIMIT, &[]),
             Err(CeraError::Backend(msg)) if msg.contains("tq_signs")
         ));
-        // Fail on max_storage_buffer_binding_size for k_bytes/v_bytes using large max_seq_len
         assert!(matches!(
-            prevalidate_tq_cache_specs(&base_cfg(), 1_000_000, 1, 256, u64::MAX, 1024 * 1024),
+            prevalidate_tq_cache_specs(&base_cfg(), 1_000_000, 1, 256, u64::MAX, 1024 * 1024, &[]),
             Err(CeraError::Backend(msg)) if msg.contains("tq_keys") || msg.contains("tq_values")
         ));
-        // Fail specifically on tq_qrot via q_cap making qrot > limit while k/v stay <= limit
         assert!(matches!(
-            prevalidate_tq_cache_specs(&base_cfg(), 1, 1024, 256, 1024 * 1024, 16 * 1024),
+            prevalidate_tq_cache_specs(&base_cfg(), 1, 1024, 256, 1024 * 1024, 16 * 1024, &[]),
             Err(CeraError::Backend(msg)) if msg.contains("tq_qrot")
         ));
-        // Fail specifically on tq_params when params_bytes > limit and all other buffers fit
         let many_conv_cfg = ModelConfig {
             block_types: vec![BlockType::GatedConv; 8],
             kv_heads_per_layer: vec![0; 8],
             ..base_cfg()
         };
         assert!(matches!(
-            prevalidate_tq_cache_specs(&many_conv_cfg, 1, 1, 256, 4096, 4096),
+            prevalidate_tq_cache_specs(&many_conv_cfg, 1, 1, 256, 4096, 4096, &[]),
             Err(CeraError::Backend(msg)) if msg.contains("tq_params")
         ));
-        // Sanity check our baseline v_bytes < k_bytes
         assert!(v_bytes < k_bytes);
     }
 }

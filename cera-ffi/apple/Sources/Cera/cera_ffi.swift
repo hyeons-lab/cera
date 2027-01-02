@@ -471,6 +471,22 @@ private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt8: FfiConverterPrimitive {
+    typealias FfiType = UInt8
+    typealias SwiftType = UInt8
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt8 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: UInt8, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
     typealias FfiType = UInt32
     typealias SwiftType = UInt32
@@ -7760,6 +7776,13 @@ public struct EngineConfig {
      * prefills. Other backends ignore it.
      */
     public var hexagonW8a8: Bool?
+    /**
+     * Hexagon NPU only: enables (`true`) or disables (`false`) the
+     * experimental TurboQuant compressed KV cache for this engine, overriding
+     * `CERA_HEXAGON_TQ`. `None` follows `CERA_HEXAGON_TQ` (default: off).
+     * Other backends ignore it.
+     */
+    public var hexagonTurboquant: Bool?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7792,13 +7815,20 @@ public struct EngineConfig {
          * `CERA_HEXAGON_MM_SELECT`, which applies to the whole process (default: F16). W8A8
          * quantizes the activations to 8 bits, so it changes the numerics; it is faster on long
          * prefills. Other backends ignore it.
-         */hexagonW8a8: Bool? = nil) {
+         */hexagonW8a8: Bool? = nil, 
+        /**
+         * Hexagon NPU only: enables (`true`) or disables (`false`) the
+         * experimental TurboQuant compressed KV cache for this engine, overriding
+         * `CERA_HEXAGON_TQ`. `None` follows `CERA_HEXAGON_TQ` (default: off).
+         * Other backends ignore it.
+         */hexagonTurboquant: Bool? = nil) {
         self.contextSize = contextSize
         self.backend = backend
         self.bundleRepo = bundleRepo
         self.draftModel = draftModel
         self.gpuDepthformer = gpuDepthformer
         self.hexagonW8a8 = hexagonW8a8
+        self.hexagonTurboquant = hexagonTurboquant
     }
 
     
@@ -7822,7 +7852,8 @@ public struct FfiConverterTypeEngineConfig: FfiConverterRustBuffer {
                 bundleRepo: FfiConverterOptionTypeBundleRepo.read(from: &buf), 
                 draftModel: FfiConverterOptionString.read(from: &buf), 
                 gpuDepthformer: FfiConverterBool.read(from: &buf), 
-                hexagonW8a8: FfiConverterOptionBool.read(from: &buf)
+                hexagonW8a8: FfiConverterOptionBool.read(from: &buf), 
+                hexagonTurboquant: FfiConverterOptionBool.read(from: &buf)
         )
     }
 
@@ -7833,6 +7864,7 @@ public struct FfiConverterTypeEngineConfig: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.draftModel, into: &buf)
         FfiConverterBool.write(value.gpuDepthformer, into: &buf)
         FfiConverterOptionBool.write(value.hexagonW8a8, into: &buf)
+        FfiConverterOptionBool.write(value.hexagonTurboquant, into: &buf)
     }
 }
 
@@ -10298,6 +10330,124 @@ public func FfiConverterTypeToolDef_lower(_ value: ToolDef) -> RustBuffer {
 
 
 /**
+ * Per-layer mixed-precision TurboQuant assignment. Mirrors
+ * [`cera::kv_cache::TqLayerTiers`].
+ */
+public struct TqLayerTiers: Equatable, Hashable {
+    public var keys: TqTier
+    public var values: TqTier
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(keys: TqTier, values: TqTier) {
+        self.keys = keys
+        self.values = values
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension TqLayerTiers: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTqLayerTiers: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TqLayerTiers {
+        return
+            try TqLayerTiers(
+                keys: FfiConverterTypeTqTier.read(from: &buf), 
+                values: FfiConverterTypeTqTier.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TqLayerTiers, into buf: inout [UInt8]) {
+        FfiConverterTypeTqTier.write(value.keys, into: &buf)
+        FfiConverterTypeTqTier.write(value.values, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTqLayerTiers_lift(_ buf: RustBuffer) throws -> TqLayerTiers {
+    return try FfiConverterTypeTqLayerTiers.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTqLayerTiers_lower(_ value: TqLayerTiers) -> RustBuffer {
+    return FfiConverterTypeTqLayerTiers.lower(value)
+}
+
+
+/**
+ * One side's TurboQuant precision tier. Mirrors [`cera::turboquant::TqTier`].
+ * `polar_bits` must be `1`, `2`, or `4`. `qjl` applies only on keys; value
+ * tiers must keep `qjl = false` (requests with `values.qjl = true` are
+ * rejected before mutating model state).
+ */
+public struct TqTier: Equatable, Hashable {
+    public var polarBits: UInt8
+    public var qjl: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(polarBits: UInt8, qjl: Bool) {
+        self.polarBits = polarBits
+        self.qjl = qjl
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension TqTier: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTqTier: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TqTier {
+        return
+            try TqTier(
+                polarBits: FfiConverterUInt8.read(from: &buf), 
+                qjl: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TqTier, into buf: inout [UInt8]) {
+        FfiConverterUInt8.write(value.polarBits, into: &buf)
+        FfiConverterBool.write(value.qjl, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTqTier_lift(_ buf: RustBuffer) throws -> TqTier {
+    return try FfiConverterTypeTqTier.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTqTier_lower(_ value: TqTier) -> RustBuffer {
+    return FfiConverterTypeTqTier.lower(value)
+}
+
+
+/**
  * One speaker an audio model understands. Mirrors [`cera::TtsVoice`].
  *
  * `prompt` is the phrase that selects the voice and doubles as its stable
@@ -11722,22 +11872,27 @@ public func FfiConverterTypeGenerationDefaults_lower(_ value: GenerationDefaults
 
 /**
  * KV-cache compression mode. Mirrors [`cera::kv_cache::KvCompression`].
- * `TurboQuant` is honored by the CPU backend and by both GPU backends (wgpu
- * and native Metal). The GPU paths implement the both-sides mode only: a
- * single-sided (debug) request, or a `head_dim` their kernels can't handle,
- * warns and falls back to that backend's uncompressed KV (f32 on wgpu, f16 on
- * Metal). `F16` is honored by the CPU backend only.
+ * `TurboQuant` is honored by the CPU backend, by both GPU backends (wgpu and
+ * native Metal), and by the Hexagon NPU backend when opted in
+ * (`EngineConfig::hexagon_turboquant = Some(true)` or `CERA_HEXAGON_TQ=1`).
+ * The GPU and Hexagon paths support both uniform 2-bit and per-layer
+ * mixed-precision `tiers` tables on both sides: a single-sided (debug)
+ * request or a `head_dim` their kernels cannot handle warns and falls back to
+ * that backend's uncompressed KV (packed-f16 on wgpu, f16 on Metal).
+ * Each tier's `polar_bits` must be `1`, `2`, or `4`, and `values.qjl` must be
+ * `false`.
+ * `F16` is honored by the CPU backend only.
  */
 
 public enum KvCompression: Equatable, Hashable {
     
     /**
-     * No compression — the backend's uncompressed KV: f32 on CPU and wgpu,
-     * f16 on native Metal, whose cache has always been half precision.
+     * No compression: the backend's uncompressed KV (f32 on CPU, packed-f16
+     * on wgpu, f16 on native Metal).
      */
     case none
     /**
-     * f16 KV cache — half-precision keys + values (2 bytes/elem), ~2× less KV
+     * f16 KV cache: half-precision keys + values (2 bytes/elem), ~2x less KV
      * bandwidth at decode-at-depth. Near-lossless. CPU LFM2 and
      * dense-transformer paths.
      */
@@ -11747,8 +11902,10 @@ public enum KvCompression: Equatable, Hashable {
      * production configuration; toggling them individually is
      * primarily for debugging the drift contribution of each side.
      * `seed` drives the per-layer randomized Hadamard rotations.
+     * `tiers` optionally supplies per-layer mixed-precision overrides
+     * (defaults to `None` for uniform 2-bit TurboQuant).
      */
-    case turboQuant(seed: UInt64, keys: Bool, values: Bool
+    case turboQuant(seed: UInt64, keys: Bool, values: Bool, tiers: [TqLayerTiers]? = nil
     )
 
 
@@ -11775,7 +11932,7 @@ public struct FfiConverterTypeKvCompression: FfiConverterRustBuffer {
         
         case 2: return .f16
         
-        case 3: return .turboQuant(seed: try FfiConverterUInt64.read(from: &buf), keys: try FfiConverterBool.read(from: &buf), values: try FfiConverterBool.read(from: &buf)
+        case 3: return .turboQuant(seed: try FfiConverterUInt64.read(from: &buf), keys: try FfiConverterBool.read(from: &buf), values: try FfiConverterBool.read(from: &buf), tiers: try FfiConverterOptionSequenceTypeTqLayerTiers.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -11794,11 +11951,12 @@ public struct FfiConverterTypeKvCompression: FfiConverterRustBuffer {
             writeInt(&buf, Int32(2))
         
         
-        case let .turboQuant(seed,keys,values):
+        case let .turboQuant(seed,keys,values,tiers):
             writeInt(&buf, Int32(3))
             FfiConverterUInt64.write(seed, into: &buf)
             FfiConverterBool.write(keys, into: &buf)
             FfiConverterBool.write(values, into: &buf)
+            FfiConverterOptionSequenceTypeTqLayerTiers.write(tiers, into: &buf)
             
         }
     }
@@ -13502,6 +13660,30 @@ fileprivate struct FfiConverterOptionSequenceFloat: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionSequenceTypeTqLayerTiers: FfiConverterRustBuffer {
+    typealias SwiftType = [TqLayerTiers]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterSequenceTypeTqLayerTiers.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterSequenceTypeTqLayerTiers.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceUInt32: FfiConverterRustBuffer {
     typealias SwiftType = [UInt32]
 
@@ -13794,6 +13976,31 @@ fileprivate struct FfiConverterSequenceTypeToolDef: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeToolDef.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeTqLayerTiers: FfiConverterRustBuffer {
+    typealias SwiftType = [TqLayerTiers]
+
+    public static func write(_ value: [TqLayerTiers], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeTqLayerTiers.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TqLayerTiers] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [TqLayerTiers]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeTqLayerTiers.read(from: &buf))
         }
         return seq
     }

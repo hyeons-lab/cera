@@ -579,7 +579,7 @@ jobs:
       # way on that image. Serial tests are a mitigation; the crash itself is not
       # root-caused.
       - name: Run wgpu kernel + host-logic tests
-        run: cargo test -p cera --features gpu --lib --test wgpu_kv_shift_oracle --test wgpu_mul_mat_parity --test audio_encoder_wgpu_parity -- --test-threads=1
+        run: cargo test -p cera --features gpu --lib --test wgpu_kv_shift_oracle --test wgpu_mul_mat_parity --test wgpu_turboquant_oracle --test audio_encoder_wgpu_parity -- --test-threads=1
       # Model-backed GPU tests need a fixture, and until now no job had both a
       # GPU and a GGUF: this one has the adapter but fetched nothing, while
       # `parity` fetches fixtures and builds without `--features gpu`. So the

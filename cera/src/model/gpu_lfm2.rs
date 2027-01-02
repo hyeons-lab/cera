@@ -64,6 +64,7 @@ use crate::model::weights::MmapWeight;
 use crate::model::{BlockType, Model, ModelConfig, ScalarMultipliers};
 use crate::par::*;
 use crate::tensor::DType;
+use crate::turboquant::{TqLayerTiers, resolve_gpu_tq_request};
 
 /// Key splits per head in the split-K decode attention. Must match `SPLITS` in
 /// `flash_attention_split.wgsl` and `flash_attention_merge.wgsl`.
@@ -3360,7 +3361,7 @@ pub struct GpuLfmModel {
     /// so a failed (OOM) allocation leaves the model still reconfigurable; the
     /// whole of `configure_kv_compression` holds `infer_lock`, so the ordering is
     /// unobservable to other threads.
-    kv_mode: OnceLock<Option<TqMode>>,
+    kv_mode: OnceLock<Option<(TqMode, Vec<TqLayerTiers>)>>,
     /// Prefix-cache namespace tag for the mode this model resolved to
     /// (`KvCompression::cache_tag`). Empty until configured, which is the correct
     /// tag for the f32 default.
@@ -8204,7 +8205,10 @@ impl GpuLfmModel {
                     .write_buffer(rp, 0, bytemuck::cast_slice(&layer_rope));
             }
             if let Some(ref ap) = lw.attn_params {
-                let min_pos = lw.sliding_window.map_or(0, |w| cur_seq.saturating_sub(w)) as u32;
+                let min_pos = lw
+                    .sliding_window
+                    .filter(|&w| w > 0)
+                    .map_or(0, |w| cur_seq.saturating_sub(w)) as u32;
                 let layer_attn: [u32; 8] = [
                     n_heads,
                     layer_kv_heads,
@@ -11992,6 +11996,21 @@ impl GpuLfmModel {
                     // chunk's own positions plus the history earlier chunks wrote
                     // — the reason prefill can't stay on the f32 path once the
                     // cache is compressed.
+                    //
+                    // The TQ dispatches record straight into `enc`, while the
+                    // Q/K/V GEMMs and QK-norm/RoPE above only exist as
+                    // `PrefillCmd`s so far. Flush them first, or the encode
+                    // reads the projection buffers before the GEMMs write
+                    // them (the f32 branch is immune: its `kv_append` stays
+                    // inside `cmds`). The layer-end emit then only carries
+                    // Phase E onward, still ordered after the attention
+                    // output below.
+                    self.emit_prefill_cmds(
+                        &mut enc,
+                        &mut cmds,
+                        &format!("prefill_l{layer}_tq_pre"),
+                        n_u,
+                    );
                     tq.encode_kv(
                         &self.ctx,
                         &mut enc,
@@ -12000,6 +12019,25 @@ impl GpuLfmModel {
                         &self.prefill_up_buf,
                         n,
                     );
+                    if let Some(ref w_gate) = lw.attn_gate {
+                        self.encode_mul_mat_reg_tile(
+                            &mut cmds,
+                            w_gate,
+                            &self.prefill_normed_buf,
+                            &self.prefill_up_buf,
+                            n_u,
+                            hs_u,
+                            hs_u,
+                            n_heads,
+                            all_logits,
+                        );
+                        self.emit_prefill_cmds(
+                            &mut enc,
+                            &mut cmds,
+                            &format!("prefill_l{layer}_tq_gate"),
+                            n_u,
+                        );
+                    }
                     tq.rotate_queries(
                         &self.ctx,
                         &mut enc,
@@ -12016,6 +12054,15 @@ impl GpuLfmModel {
                         n,
                         n_heads as usize,
                     );
+                    if lw.attn_gate.is_some() {
+                        self.encode_sigmoid_head_gate_batch(
+                            &mut cmds,
+                            &self.prefill_normed_buf,
+                            &self.prefill_up_buf,
+                            n_u * q_dim,
+                            head_dim,
+                        );
+                    }
                 } else {
                     // The KV cache is `max_seq_len × kv_dim` packed f16
                     // halves; pack `n × kv_dim` f32 floats starting at row
@@ -13147,7 +13194,24 @@ impl GpuLfmModel {
                         ));
                     }
                 }
-                (BlockType::Attention, LayerSnapshot::AttentionCompressed { .. }) if has_tq => {}
+                (BlockType::Attention, LayerSnapshot::AttentionCompressed { keys, values })
+                    if has_tq =>
+                {
+                    let expected_tiers = self
+                        .tq_cache()
+                        .and_then(|tq| tq.tiers.get(i))
+                        .copied()
+                        .unwrap_or_default();
+                    Self::validate_wgpu_compressed_layer(
+                        i,
+                        self.config.kv_heads_per_layer[i],
+                        self.config.head_dim,
+                        snapshot.seq_len,
+                        expected_tiers,
+                        keys,
+                        values,
+                    )?;
+                }
                 (BlockType::GatedConv, LayerSnapshot::Conv { buffer }) => {
                     if buffer.len() != expected_conv_bytes {
                         return Err(format!("layer {i}: wgpu conv buffer byte length mismatch"));
@@ -13157,6 +13221,26 @@ impl GpuLfmModel {
             }
         }
         Ok(())
+    }
+
+    fn validate_wgpu_compressed_layer(
+        layer_idx: usize,
+        expected_heads: usize,
+        head_dim: usize,
+        expected_seq_len: usize,
+        expected_tiers: TqLayerTiers,
+        keys: &[u8],
+        values: &[u8],
+    ) -> Result<(), String> {
+        crate::turboquant::validate_compressed_layer_snapshot(
+            layer_idx,
+            expected_heads,
+            head_dim,
+            expected_seq_len,
+            expected_tiers,
+            keys,
+            values,
+        )
     }
 
     /// Lock-free body of `Model::restore_state`. See
@@ -15169,91 +15253,74 @@ impl Model for GpuLfmModel {
     }
 
     fn turboquant_supported(&self) -> bool {
-        // Gated on `turboquant_capable` (excludes LFM3, whose SWA and
-        // bidirectional layers are not masked in the compressed attention
-        // kernels) plus `head_dim`: the compressed kernels need a power-of-two
-        // `head_dim` that is <= 128 and a multiple of 32. Reporting the real
-        // capability here lets the CLI warn and fall back to f32 up front rather
-        // than have `configure_kv_compression` silently ignore the request.
         crate::kv_cache::turboquant_capable(&self.config)
             && crate::model::gpu_turboquant::head_dim_supported(self.config.head_dim)
     }
 
+    fn turboquant_mixed_supported(&self) -> bool {
+        self.turboquant_supported()
+    }
+
     fn configure_kv_compression(&self, compression: &KvCompression) -> Result<(), CeraError> {
+        compression.validate()?;
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let resolved = compression.resolved_for(&self.config);
-        let want = TqMode::from_compression(&resolved, self.config.head_dim);
+        let want = resolve_gpu_tq_request(&resolved, &self.config);
 
-        // Requests the compressed path can't serve fall back to f32 rather than
-        // erroring, matching the CPU's silent fallback for a non-power-of-two
-        // head_dim. Warn so a silently-downgraded request is visible.
-        if want.is_none() && matches!(resolved, KvCompression::TurboQuant { .. }) {
-            tracing::warn!(
-                target: "cera::gpu",
-                head_dim = self.config.head_dim,
-                "TurboQuant requested but not supported for this configuration on \
-                 the wgpu backend (needs keys+values compression and a \
-                 power-of-two head_dim <= 128 that is a multiple of 32); \
-                 falling back to packed-f16 KV"
-            );
-        }
-
-        // First call wins. The compressed and packed-f16 caches have different layouts
-        // and only the configured one is ever allocated, so a mode change after
-        // the fact can't be honored — reject it instead of handing the kernels a
-        // cache they don't match.
-        if let Some(&configured) = self.kv_mode.get() {
-            if configured != want {
+        // First call wins. Check conflict/idempotency BEFORE emitting any
+        // downgrade warning so repeat `Session::new` / `Session::reset` calls
+        // and conflict errors never print misleading fallback diagnostics.
+        if let Some(configured) = self.kv_mode.get() {
+            if configured != &want {
                 return Err(CeraError::KvCompressionConflict {
-                    configured: describe_kv_mode(&configured),
+                    configured: describe_kv_mode(configured),
                     requested: describe_kv_mode(&want),
                 });
             }
-            // Same mode → no-op (this is the `Session::reset` path). The two
-            // records must agree: `kv_mode` is what we promised, `tq.mode` is what
-            // was actually built.
             debug_assert_eq!(
-                self.tq.get().map(|t| t.mode),
-                configured,
+                self.tq.get().map(|t| (t.mode, t.tiers.clone())),
+                *configured,
                 "kv_mode and the built TurboQuant cache disagree"
             );
             return Ok(());
         }
 
-        if let Some(mode) = want {
+        if want.is_none() && matches!(resolved, KvCompression::TurboQuant { .. }) {
+            let msg = "TurboQuant requested but not supported for this configuration on \
+                       the wgpu backend (needs keys+values compression and a \
+                       power-of-two head_dim <= 128 that is a multiple of 32); \
+                       falling back to packed-f16 KV";
+            tracing::warn!(
+                target: "cera::gpu",
+                head_dim = self.config.head_dim,
+                "{msg}"
+            );
+            eprintln!("cera: warning: {msg}");
+        }
+
+        if let Some((mode, ref tiers)) = want {
             let q_cap = self.gpu_state.max_seq_len.min(MAX_PREFILL_TOKENS);
-            let cache = TqGpuCache::new(
+            let mut cache = TqGpuCache::new_with_tiers(
                 &self.ctx,
                 &self.config,
                 self.gpu_state.max_seq_len,
                 q_cap,
                 mode,
+                tiers,
             )?;
-            // `set` can only fail if another thread won the race, which
-            // `infer_lock` rules out.
+            let windows: Vec<Option<usize>> =
+                self.layers.iter().map(|lw| lw.sliding_window).collect();
+            cache.set_layer_windows(&windows);
             assert!(self.tq.set(cache).is_ok(), "tq cache set race");
         }
+        let has_tq = want.is_some();
         let _ = self.kv_mode.set(want);
-        // Tag with the mode the cache will actually hold, not the one requested, so
-        // a downgraded request shares the f32 namespace it is now writing into.
-        // Every downgrade — an unsupported `head_dim` as well as the GPU-only
-        // restrictions (single-sided TurboQuant) — leaves `want` as `None` and lands
-        // in the f32 arm below; `resolved_for` is then a no-op, since
-        // `want.is_some()` already implies the `head_dim` it re-checks.
-        let _ = self.kv_cache_tag.set(if want.is_some() {
-            compression.resolved_for(&self.config).cache_tag()
+        let _ = self.kv_cache_tag.set(if has_tq {
+            resolved.cache_tag()
         } else {
             KvCompression::None.cache_tag()
         });
 
-        // Re-namespace the prefix cache now that the mode is known. The engine
-        // calls `configure_cache` at load time, before any session exists, so the
-        // cache it built is tagged for the default (f32) mode; leaving it that way
-        // would let a compressed snapshot land in the f32 disk namespace and
-        // shadow it. Only needed when the tag actually changes — the f32 case is
-        // already correctly namespaced, and rebuilding would discard its warm tier
-        // for nothing. The warm tier is empty here regardless (no forward has run
-        // on this instance yet).
         let tag_changed = self.kv_cache_tag.get().is_some_and(|t| !t.is_empty());
         if tag_changed {
             let id = self.cache_namespace();
@@ -21547,5 +21614,148 @@ mod tests {
             crate::session::ensure_adapter_runs(&bidir, &cls_adapter),
             Err(crate::session::CeraError::LoraUnsupportedByBackend(_))
         ));
+    }
+
+    #[test]
+    fn validate_wgpu_compressed_layer_rejects_bad_magic_dims_and_non_2bit() {
+        let head_dim = 32usize;
+        let n_kv_heads = 2usize;
+        let seq_len = 2usize;
+        let rot = crate::turboquant::RotationState::try_from_seed(3, head_dim).unwrap();
+        let mut sc = crate::turboquant::EncodeScratch::new(head_dim);
+        let row = vec![0.25f32; n_kv_heads * head_dim];
+
+        let mut make_pair = |k_bits: u8, v_bits: u8| {
+            let kcfg = crate::turboquant::TurboQuantConfig::for_head_dim_bits(head_dim, k_bits);
+            let vcfg = crate::turboquant::TurboQuantConfig::for_head_dim_bits(head_dim, v_bits);
+            let mut kc = crate::turboquant::CompressedKeyCache::try_new_with_bits(
+                n_kv_heads, head_dim, seq_len, k_bits,
+            )
+            .unwrap();
+            let mut vc = crate::turboquant::CompressedValueCache::try_new_with_bits(
+                n_kv_heads, head_dim, seq_len, v_bits,
+            )
+            .unwrap();
+            for _ in 0..seq_len {
+                crate::turboquant::compress_and_append_keys(
+                    &row, n_kv_heads, head_dim, &rot, &kcfg, &mut kc, &mut sc,
+                );
+                crate::turboquant::compress_and_append_values(
+                    &row, n_kv_heads, head_dim, &rot, &vcfg, &mut vc, &mut sc,
+                );
+            }
+            (
+                crate::turboquant::encode_compressed_keys(&kc),
+                crate::turboquant::encode_compressed_values(&vc),
+            )
+        };
+
+        let default_tier = crate::turboquant::TqLayerTiers::default();
+        let tier_44 = crate::turboquant::TqLayerTiers {
+            keys: crate::turboquant::TqTier {
+                polar_bits: 4,
+                qjl: false,
+            },
+            values: crate::turboquant::TqTier {
+                polar_bits: 4,
+                qjl: false,
+            },
+        };
+        let (k2, v2) = make_pair(2, 2);
+        assert!(
+            super::GpuLfmModel::validate_wgpu_compressed_layer(
+                0,
+                n_kv_heads,
+                head_dim,
+                seq_len,
+                default_tier,
+                &k2,
+                &v2
+            )
+            .is_ok()
+        );
+
+        let (k4, v4) = make_pair(4, 4);
+        assert!(
+            super::GpuLfmModel::validate_wgpu_compressed_layer(
+                0, n_kv_heads, head_dim, seq_len, tier_44, &k4, &v4
+            )
+            .is_ok()
+        );
+        assert!(
+            super::GpuLfmModel::validate_wgpu_compressed_layer(
+                0,
+                n_kv_heads,
+                head_dim,
+                seq_len,
+                default_tier,
+                &k4,
+                &v2
+            )
+            .is_err()
+        );
+        assert!(
+            super::GpuLfmModel::validate_wgpu_compressed_layer(
+                0,
+                n_kv_heads,
+                head_dim,
+                seq_len,
+                default_tier,
+                &k2,
+                &v4
+            )
+            .is_err()
+        );
+
+        let mut bad_magic = k2.clone();
+        bad_magic[0..4].copy_from_slice(b"BAD1");
+        assert!(
+            super::GpuLfmModel::validate_wgpu_compressed_layer(
+                0,
+                n_kv_heads,
+                head_dim,
+                seq_len,
+                default_tier,
+                &bad_magic,
+                &v2
+            )
+            .is_err()
+        );
+        assert!(
+            super::GpuLfmModel::validate_wgpu_compressed_layer(
+                0,
+                n_kv_heads,
+                head_dim,
+                seq_len + 1,
+                default_tier,
+                &k2,
+                &v2
+            )
+            .is_err()
+        );
+        assert!(
+            super::GpuLfmModel::validate_wgpu_compressed_layer(
+                0,
+                n_kv_heads + 1,
+                head_dim,
+                seq_len,
+                default_tier,
+                &k2,
+                &v2
+            )
+            .is_err()
+        );
+        assert!(
+            super::GpuLfmModel::validate_wgpu_compressed_layer(
+                0,
+                n_kv_heads,
+                head_dim * 2,
+                seq_len,
+                default_tier,
+                &k2,
+                &v2
+            )
+            .is_err()
+        );
     }
 }

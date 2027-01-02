@@ -1044,34 +1044,57 @@ impl Session {
                  n_keep to enable shifting."
             );
         }
-        // Backends whose KV lives on the model (the GPU paths) allocate their
-        // caches from this call. The CPU backends allocate from `state` instead but
-        // still use this to namespace their prefix cache by mode. It runs BEFORE
-        // the capability warnings below
-        // because a backend's `supports_kv_shift()` can depend on the configured
-        // mode (wgpu and Metal both report `false` once TurboQuant is active),
-        // and it must precede the first forward pass either way.
-        model.configure_kv_compression(&config.kv_compression)?;
+        // Validate tier bit-widths and key-only QJL constraints before allocating
+        // state or latching the model's prefix-cache namespace tag.
+        config.kv_compression.validate()?;
 
-        // A request the model cannot serve (non-causal, lfm3, incompatible `head_dim`, or a
-        // backend that opts out of TurboQuant) runs on the uncompressed cache; say so, since a
-        // phone that asked for compression to fit memory would otherwise run an f32 cache silently.
-        if config.kv_compression.flags() != (false, false)
-            && (!model.turboquant_supported() || config.kv_compression.is_downgraded_for(model_cfg))
+        // A request the model cannot serve (non-causal, incompatible `head_dim`,
+        // unsupported tier table, single-sided on GPU/Hexagon, or a backend that
+        // opts out of TurboQuant) runs on the uncompressed cache; check and warn
+        // before allocating `InferenceState` or calling `configure_kv_compression`
+        // so both sides agree on the resolved mode.
+        let (k_on, v_on) = config.kv_compression.flags();
+        let single_sided = k_on != v_on;
+        if (k_on || v_on)
+            && (!model.turboquant_supported()
+                || config.kv_compression.is_downgraded_for(model_cfg)
+                || (config.kv_compression.has_tiers() && !model.turboquant_mixed_supported())
+                || (single_sided && !model.turboquant_single_sided_supported()))
         {
+            let msg = "TurboQuant KV compression is not supported by this model's attention \
+                       layout, tier table, or head width; using the uncompressed cache";
             tracing::warn!(
                 target: "cera::session",
                 architecture = model_cfg.architecture.as_str(),
-                "TurboQuant KV compression is not supported by this model's attention layout \
-                 or head width; using the uncompressed cache"
+                mixed_tiers = config.kv_compression.has_tiers(),
+                single_sided,
+                "{msg}"
             );
+            eprintln!("cera: warning: {msg}");
             config.kv_compression = KvCompression::None;
         }
+
+        // Cap the KV allocation to the session's requested context, not the
+        // model's full `max_seq_len`. Allocate BEFORE calling
+        // `configure_kv_compression` so a failure here (OOM or geometry error)
+        // never permanently latches the model's `kv_cache_tag` / `kv_mode` /
+        // `tq_state`.
+        let state =
+            InferenceState::from_config_capped(model_cfg, &config.kv_compression, max_seq_len)?;
+
+        // Backends whose KV lives on the model (the GPU paths) allocate their
+        // caches from this call. The CPU backends allocate from `state` instead but
+        // still use this to namespace their prefix cache by mode. It runs BEFORE
+        // the `supports_kv_shift()` warnings below because a backend's shift
+        // capability can depend on the configured mode (wgpu and Metal both report
+        // `false` once TurboQuant is active), and it must precede the first
+        // forward pass either way.
+        model.configure_kv_compression(&config.kv_compression)?;
 
         // Likewise, `n_keep > 0` + a TurboQuant-compressed KV cache is a
         // no-op because the overflow arm gates the shift out
         // (`can_shift`'s `cache_unshiftable`). f16 KV *is* shiftable now
-        // (widen→rotate→narrow), so it no longer warns. Warn once for
+        // (widen->rotate->narrow), so it no longer warns. Warn once for
         // TurboQuant so the user knows their n_keep is silently ignored on
         // overflow. Keyed on the mode the cache will really use, not the one
         // requested: a downgraded request is not compressed.
@@ -1089,7 +1112,7 @@ impl Session {
         // Backend must opt in to shift. CPU, wgpu and Metal all do for RoPE
         // architectures, so in practice this fires on a GPU backend whose
         // TurboQuant cache makes `supports_kv_shift()` report `false`. If the
-        // user set `n_keep > 0` there, overflow still returns ContextOverflow —
+        // user set `n_keep > 0` there, overflow still returns ContextOverflow;
         // tell them why instead of letting them discover it the hard way.
         if config.n_keep > 0 && !model.supports_kv_shift() {
             tracing::warn!(
@@ -1103,14 +1126,6 @@ impl Session {
                  RoPE schedule (lfm3)."
             );
         }
-
-        // Cap the KV allocation to the session's requested context, not the
-        // model's full `max_seq_len`. The session enforces `ContextOverflow` at
-        // `max_seq_len`, so the cache never needs to grow past it — allocating
-        // the full model context would waste (and risk OOMing on) memory a
-        // small-context session will never use.
-        let state =
-            InferenceState::from_config_capped(model_cfg, &config.kv_compression, max_seq_len)?;
 
         let sampler_cfg = SamplerConfig {
             seed: config.seed,
@@ -5293,7 +5308,16 @@ mod tests {
         cfg.architecture = "lfm2".into();
         assert!(!tq.is_downgraded_for(&cfg));
         cfg.architecture = "lfm3".into();
-        assert!(tq.is_downgraded_for(&cfg));
+        assert!(
+            !tq.is_downgraded_for(&cfg),
+            "a causal lfm3 is served on the CPU path now"
+        );
+        cfg.is_causal = false;
+        assert!(
+            tq.is_downgraded_for(&cfg),
+            "a bidirectional lfm3 still downgrades"
+        );
+        cfg.is_causal = true;
         cfg.architecture = "lfm2".into();
         cfg.head_dim = 24; // not a power of two
         assert!(tq.is_downgraded_for(&cfg));
@@ -5325,32 +5349,34 @@ mod tests {
         }
     }
 
-    /// `Session::new` is where a downgraded TurboQuant request is reported (the model's
-    /// `configure_kv_compression` no longer errors for lfm3): one warning per session for
-    /// lfm3, none for a request the model serves or for no compression, and none from a
-    /// reset, which re-configures the same mode.
+    /// `Session::new` is where a downgraded TurboQuant request is reported:
+    /// one warning per session for bidirectional `lfm3` or when mixed tiers
+    /// are requested on a uniform-only backend, none for a servable request or
+    /// for no compression, and none from a reset.
     #[test]
     fn session_new_warns_once_when_turboquant_is_downgraded() {
         use crate::audio_profile::tests::warnings_of;
-        let new_session = |arch: &str, head_dim: usize, kv: KvCompression, n_keep: u32| {
-            let mut config = mock_config();
-            config.architecture = arch.into();
-            config.head_dim = head_dim;
-            let model = Arc::new(MockTestModel::new(config));
-            let tokenizer = Arc::new(BpeTokenizer::empty_for_test());
-            let session_config = SessionConfig {
-                kv_compression: kv,
-                n_keep,
-                ..SessionConfig::default()
+        let new_session =
+            |arch: &str, head_dim: usize, is_causal: bool, kv: KvCompression, n_keep: u32| {
+                let mut config = mock_config();
+                config.architecture = arch.into();
+                config.head_dim = head_dim;
+                config.is_causal = is_causal;
+                let model = Arc::new(MockTestModel::new(config));
+                let tokenizer = Arc::new(BpeTokenizer::empty_for_test());
+                let session_config = SessionConfig {
+                    kv_compression: kv,
+                    n_keep,
+                    ..SessionConfig::default()
+                };
+                Session::new(
+                    model,
+                    tokenizer,
+                    ModalityCapabilities::text_only(),
+                    session_config,
+                )
+                .unwrap()
             };
-            Session::new(
-                model,
-                tokenizer,
-                ModalityCapabilities::text_only(),
-                session_config,
-            )
-            .unwrap()
-        };
         let downgrades = |warnings: &[String]| {
             warnings
                 .iter()
@@ -5359,23 +5385,44 @@ mod tests {
         };
         let tq = KvCompression::turboquant(1);
 
-        let mut lfm3 = None;
-        let warned = warnings_of(|| lfm3 = Some(new_session("lfm3", 64, tq.clone(), 0)));
+        let mut bidir_lfm3 = None;
+        let warned =
+            warnings_of(|| bidir_lfm3 = Some(new_session("lfm3", 64, false, tq.clone(), 0)));
         assert_eq!(downgrades(&warned), 1, "{warned:?}");
         assert!(
             warned.iter().any(|w| w.contains("lfm3")),
             "the warning names the architecture: {warned:?}"
         );
-        let warned = warnings_of(|| lfm3.as_mut().unwrap().reset().unwrap());
+        let warned = warnings_of(|| bidir_lfm3.as_mut().unwrap().reset().unwrap());
         assert_eq!(
             downgrades(&warned),
             0,
             "a reset must not warn again: {warned:?}"
         );
 
-        let warned = warnings_of(|| drop(new_session("lfm2", 64, tq.clone(), 0)));
+        let warned = warnings_of(|| drop(new_session("lfm3", 64, true, tq.clone(), 0)));
+        assert_eq!(
+            downgrades(&warned),
+            0,
+            "causal lfm3 is servable: {warned:?}"
+        );
+
+        let mixed = KvCompression::TurboQuant {
+            seed: 1,
+            keys: true,
+            values: true,
+            tiers: Some(vec![crate::turboquant::TqLayerTiers::default()]),
+        };
+        let warned = warnings_of(|| drop(new_session("lfm2", 64, true, mixed, 0)));
+        assert_eq!(
+            downgrades(&warned),
+            1,
+            "mixed tiers on uniform-only mock must warn and downgrade: {warned:?}"
+        );
+
+        let warned = warnings_of(|| drop(new_session("lfm2", 64, true, tq.clone(), 0)));
         assert_eq!(downgrades(&warned), 0, "a servable request: {warned:?}");
-        let warned = warnings_of(|| drop(new_session("lfm3", 64, KvCompression::None, 0)));
+        let warned = warnings_of(|| drop(new_session("lfm3", 64, false, KvCompression::None, 0)));
         assert_eq!(
             downgrades(&warned),
             0,
@@ -5383,21 +5430,21 @@ mod tests {
         );
 
         // The n_keep warning keys on the mode the cache really uses: a downgraded request is
-        // not compressed, so an lfm3 session gets no "shifting compressed caches" warning, and a
-        // servable request still gets exactly one.
+        // not compressed, so bidirectional lfm3 gets no "shifting compressed caches" warning,
+        // and a servable request still gets exactly one.
         let n_keep_warnings = |warnings: &[String]| {
             warnings
                 .iter()
                 .filter(|w| w.contains("n_keep configured alongside TurboQuant"))
                 .count()
         };
-        let warned = warnings_of(|| drop(new_session("lfm3", 64, tq.clone(), 4)));
+        let warned = warnings_of(|| drop(new_session("lfm3", 64, false, tq.clone(), 4)));
         assert_eq!(
             n_keep_warnings(&warned),
             0,
             "a downgraded request: {warned:?}"
         );
-        let warned = warnings_of(|| drop(new_session("lfm2", 64, tq.clone(), 4)));
+        let warned = warnings_of(|| drop(new_session("lfm2", 64, true, tq.clone(), 4)));
         assert_eq!(
             n_keep_warnings(&warned),
             1,

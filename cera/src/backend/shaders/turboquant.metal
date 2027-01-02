@@ -41,6 +41,16 @@ constant constexpr uint TQ_WG = 128;
 constant constexpr uint MAX_HEAD_DIM = 128;
 // Below this a vector is treated as zero (matches the CPU's 1e-12 guard).
 constant constexpr float TQ_EPS = 1e-12f;
+constant constexpr float TQ_F16_MAX = 65504.0f;
+// Per-layer config slab offsets (TQ_CONFIG_LAYER_FLOATS = 320):
+//   [0..128) polar_signs, [128..256) jl_signs,
+//   [256..272) key centroids, [272..287) key boundaries,
+//   [288..304) val centroids, [304..319) val boundaries.
+constant constexpr uint TQ_CFG_JL_OFF = 128u;
+constant constexpr uint TQ_CFG_K_CENT_OFF = 256u;
+constant constexpr uint TQ_CFG_K_BOUND_OFF = 272u;
+constant constexpr uint TQ_CFG_V_CENT_OFF = 288u;
+constant constexpr uint TQ_CFG_V_BOUND_OFF = 304u;
 
 // Mirror of `TqParams` in `backend/metal/params.rs`. Keep field-identical.
 struct TqParams {
@@ -50,30 +60,27 @@ struct TqParams {
     uint  src_stride;
     uint  dst_pos;
     uint  max_seq_len;
-    uint  sign_off;
+    uint  cfg_off;
     uint  q_cap;
-    float c0;
-    float c1;
-    float c2;
-    float c3;
-    float b0;
-    float b1;
-    float b2;
-    uint  _pad;
+    uint  polar_bits;
+    uint  qjl;
+    uint  _pad0;
+    uint  _pad1;
 };
 
-// Nearest of the 4 Lloyd-Max centroids as a 2-bit index. Mirrors
-// `turboquant::quantize_scalar`'s boundary comparisons exactly.
-static inline uint tq_quantize(float v, constant TqParams& p) {
-    if (v < p.b1) {
-        return v < p.b0 ? 0u : 1u;
+// NaN-safe Lloyd-Max quantizer matching `turboquant::quantize_scalar` and DSP:
+// counts boundaries where `!(v < b)`.
+static inline uint tq_quantize(
+    float v,
+    device const float* signs,
+    uint bound_off,
+    uint n_bounds
+) {
+    uint idx = 0u;
+    for (uint i = 0u; i < n_bounds; ++i) {
+        if (!(v < signs[bound_off + i])) { idx += 1u; }
     }
-    return v < p.b2 ? 2u : 3u;
-}
-
-static inline float tq_centroid(uint idx, constant TqParams& p) {
-    float c[4] = {p.c0, p.c1, p.c2, p.c3};
-    return c[idx];
+    return idx;
 }
 
 /// Sum `red[0..TQ_WG]` into `red[0]`. Every lane must have written its slot and
@@ -105,19 +112,21 @@ static inline void tq_wht(threadgroup float* x, uint head_dim, uint tid) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-/// Pack 16 two-bit indices per output word; one thread per word.
+/// Pack `polar_bits`-wide (1, 2, or 4) LSB-first indices; one thread per word.
 static inline void tq_pack_polar(
     threadgroup const uint* idxs,
     device uint* out,
     uint base_word,
     uint polar_words,
+    uint polar_bits,
     uint tid,
     bool force_zero
 ) {
     if (tid < polar_words) {
+        const uint elems_per_word = 32u / polar_bits;
         uint w = 0u;
-        for (uint k = 0u; k < 16u; ++k) {
-            w |= idxs[tid * 16u + k] << (2u * k);
+        for (uint k = 0u; k < elems_per_word; ++k) {
+            w |= idxs[tid * elems_per_word + k] << (polar_bits * k);
         }
         out[base_word + tid] = select(w, 0u, force_zero);
     }
@@ -137,12 +146,14 @@ kernel void tq_encode_keys(
 
     const uint head_dim = params.head_dim;
     const uint n_kv_heads = params.n_heads;
+    const uint polar_bits = params.polar_bits;
     if (gid >= params.n_tokens * n_kv_heads) { return; }
     const uint j = gid / n_kv_heads;
     const uint h = gid % n_kv_heads;
     const uint t = params.dst_pos + j;
 
-    const uint polar_words = head_dim / 16u;
+    const uint polar_words = (head_dim * polar_bits) / 32u;
+    const uint n_bounds = (1u << polar_bits) - 1u;
     const uint jl_words = head_dim / 32u;
     const uint vecs = n_kv_heads * params.max_seq_len;
     const uint jl_off = vecs * polar_words;
@@ -150,20 +161,18 @@ kernel void tq_encode_keys(
     const uint slot = h * params.max_seq_len + t;
     const uint src_base = j * params.src_stride + h * head_dim;
     const float inv_sqrt_d = 1.0f / sqrt(float(head_dim));
+    const uint cfg_off = params.cfg_off;
 
     // 1. norm = ||k_head||. Every lane writes its `red` slot.
     float x = tid < head_dim ? src[src_base + tid] : 0.0f;
     red[tid] = x * x;
     const float norm = sqrt(tq_reduce_sum(red, tid));
-    const bool is_zero = norm < TQ_EPS;
-    // Reciprocal-multiply, not divide: the CPU reference computes
-    // `k_head[i] * (1.0 / norm)`, and matching it removes a per-element 1-ulp
-    // divergence from the packed indices.
+    const bool is_zero = !isfinite(norm) || norm < TQ_EPS;
     const float inv_norm = 1.0f / select(norm, 1.0f, is_zero);
 
     // 2. normalize + PolarQuant RHT.
     if (tid < head_dim) {
-        rot[tid] = x * inv_norm * signs[params.sign_off + tid];
+        rot[tid] = x * inv_norm * signs[cfg_off + tid];
     }
     tq_wht(rot, head_dim, tid);
     if (tid < head_dim) { rot[tid] *= inv_sqrt_d; }
@@ -172,26 +181,23 @@ kernel void tq_encode_keys(
     // 3. quantize, stash the residual in `rot`, reduce its squared norm.
     float r = 0.0f;
     if (tid < head_dim) {
-        uint qi = tq_quantize(rot[tid], params);
+        uint qi = tq_quantize(rot[tid], signs, cfg_off + TQ_CFG_K_BOUND_OFF, n_bounds);
         idxs[tid] = qi;
-        r = rot[tid] - tq_centroid(qi, params);
+        r = rot[tid] - signs[cfg_off + TQ_CFG_K_CENT_OFF + qi];
     }
     red[tid] = r * r;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Safe to overwrite `rot`: every lane has read its own slot, and the residual
-    // is only read again after the reduction's barriers.
     if (tid < head_dim) { rot[tid] = r; }
     const float residual_norm = sqrt(tq_reduce_sum(red, tid));
-    const bool no_residual = residual_norm < TQ_EPS;
-    const float inv_rnorm = 1.0f / select(residual_norm, 1.0f, no_residual);
+    const bool no_residual = !isfinite(residual_norm) || residual_norm <= TQ_EPS;
+    const bool use_qjl = (params.qjl != 0u) && !is_zero && !no_residual;
+    const float inv_rnorm = 1.0f / select(residual_norm, 1.0f, !use_qjl);
 
-    tq_pack_polar(idxs, out, slot * polar_words, polar_words, tid, is_zero);
+    tq_pack_polar(idxs, out, slot * polar_words, polar_words, polar_bits, tid, is_zero);
 
-    // 4. QJL: normalize the residual, second RHT, pack sign bits. The
-    // 1/sqrt(head_dim) normalization is skipped — a positive scalar, and only the
-    // sign of each component survives into the packed bits.
+    // 4. QJL: normalize the residual, second RHT, pack sign bits (only when enabled).
     if (tid < head_dim) {
-        rot[tid] = rot[tid] * inv_rnorm * signs[params.sign_off + head_dim + tid];
+        rot[tid] = rot[tid] * inv_rnorm * signs[cfg_off + TQ_CFG_JL_OFF + tid];
     }
     tq_wht(rot, head_dim, tid);
     if (tid < jl_words) {
@@ -199,12 +205,14 @@ kernel void tq_encode_keys(
         for (uint k = 0u; k < 32u; ++k) {
             if (rot[tid * 32u + k] >= 0.0f) { w |= 1u << k; }
         }
-        out[jl_off + slot * jl_words + tid] = select(w, 0u, is_zero || no_residual);
+        out[jl_off + slot * jl_words + tid] = select(w, 0u, !use_qjl);
     }
 
     if (tid == 0u) {
-        uint packed = uint(as_type<ushort>(half(norm)))
-                    | (uint(as_type<ushort>(half(residual_norm))) << 16);
+        const float stored_norm = min(norm, TQ_F16_MAX);
+        const float stored_rnorm = use_qjl ? min(residual_norm, TQ_F16_MAX) : 0.0f;
+        uint packed = uint(as_type<ushort>(half(stored_norm)))
+                    | (uint(as_type<ushort>(half(stored_rnorm))) << 16);
         out[norm_off + slot] = select(packed, 0u, is_zero);
     }
 }
@@ -223,49 +231,43 @@ kernel void tq_encode_values(
 
     const uint head_dim = params.head_dim;
     const uint n_kv_heads = params.n_heads;
+    const uint polar_bits = params.polar_bits;
     if (gid >= params.n_tokens * n_kv_heads) { return; }
     const uint j = gid / n_kv_heads;
     const uint h = gid % n_kv_heads;
     const uint t = params.dst_pos + j;
 
-    const uint polar_words = head_dim / 16u;
+    const uint polar_words = (head_dim * polar_bits) / 32u;
+    const uint n_bounds = (1u << polar_bits) - 1u;
     const uint norm_off = n_kv_heads * params.max_seq_len * polar_words;
     const uint slot = h * params.max_seq_len + t;
     const uint src_base = j * params.src_stride + h * head_dim;
     const float inv_sqrt_d = 1.0f / sqrt(float(head_dim));
+    const uint cfg_off = params.cfg_off;
 
     float x = tid < head_dim ? src[src_base + tid] : 0.0f;
     red[tid] = x * x;
     const float norm = sqrt(tq_reduce_sum(red, tid));
-    const bool is_zero = norm < TQ_EPS;
+    const bool is_zero = !isfinite(norm) || norm < TQ_EPS;
     const float inv_norm = 1.0f / select(norm, 1.0f, is_zero);
 
     if (tid < head_dim) {
-        rot[tid] = x * inv_norm * signs[params.sign_off + tid];
+        rot[tid] = x * inv_norm * signs[cfg_off + tid];
     }
     tq_wht(rot, head_dim, tid);
     if (tid < head_dim) {
-        idxs[tid] = tq_quantize(rot[tid] * inv_sqrt_d, params);
+        idxs[tid] = tq_quantize(rot[tid] * inv_sqrt_d, signs, cfg_off + TQ_CFG_V_BOUND_OFF, n_bounds);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    tq_pack_polar(idxs, out, slot * polar_words, polar_words, tid, is_zero);
+    tq_pack_polar(idxs, out, slot * polar_words, polar_words, polar_bits, tid, is_zero);
     if (tid == 0u) {
-        uint packed = uint(as_type<ushort>(half(norm)));
+        const float stored_norm = min(norm, TQ_F16_MAX);
+        uint packed = uint(as_type<ushort>(half(stored_norm)));
         out[norm_off + slot] = select(packed, 0u, is_zero);
     }
 }
 
-// Mirrors `turboquant::rotate_queries`: q_rot = RHT_polar(q), q_jl =
-// RHT_jl(q_rot) (the residual lives in rotated space, so JL is applied to the
-// already-rotated query), plus the per-head sum of q_jl the score correction
-// needs. The query is NOT normalized — the estimator is linear in q.
-//
-// Output regions in `out` (f32 values bit-cast to uint):
-//   q_rot: (j * n_heads + h) * head_dim + d
-//   q_jl:  region     + same
-//   sums:  2 * region + j * n_heads + h
-// where region = q_cap * n_heads * head_dim.
 kernel void tq_rotate_q(
     device const float* src    [[buffer(0)]],
     device uint*        out    [[buffer(1)]],
@@ -286,10 +288,11 @@ kernel void tq_rotate_q(
     const uint region = params.q_cap * n_heads * head_dim;
     const uint out_base = (j * n_heads + h) * head_dim;
     const float inv_sqrt_d = 1.0f / sqrt(float(head_dim));
+    const uint cfg_off = params.cfg_off;
 
     if (tid < head_dim) {
         rot[tid] = src[j * params.src_stride + h * head_dim + tid]
-                 * signs[params.sign_off + tid];
+                 * signs[cfg_off + tid];
     }
     tq_wht(rot, head_dim, tid);
     float q_rot_d = 0.0f;
@@ -301,7 +304,7 @@ kernel void tq_rotate_q(
 
     // Second RHT, applied to the rotated query.
     if (tid < head_dim) {
-        rot[tid] = q_rot_d * signs[params.sign_off + head_dim + tid];
+        rot[tid] = q_rot_d * signs[cfg_off + TQ_CFG_JL_OFF + tid];
     }
     tq_wht(rot, head_dim, tid);
     float q_jl_d = 0.0f;

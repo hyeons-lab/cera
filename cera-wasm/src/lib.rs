@@ -1474,13 +1474,18 @@ impl SessionConfig {
             // an f16 knob yet, so it reads back as "no TurboQuant" (None). A
             // dedicated wasm f16 API is a follow-up.
             cera::kv_cache::KvCompression::None | cera::kv_cache::KvCompression::F16 => None,
-            cera::kv_cache::KvCompression::TurboQuant { seed, keys, values } => {
-                Some(TurboQuantConfig {
-                    seed: *seed,
-                    keys: *keys,
-                    values: *values,
-                })
-            }
+            cera::kv_cache::KvCompression::TurboQuant {
+                // wasm does not expose mixed-precision tier tables yet, so
+                // `tiers` reads back stripped (matching the F16 arm above).
+                seed,
+                keys,
+                values,
+                ..
+            } => Some(TurboQuantConfig {
+                seed: *seed,
+                keys: *keys,
+                values: *values,
+            }),
         }
     }
     #[wasm_bindgen(setter, js_name = kvCompression)]
@@ -1502,6 +1507,7 @@ fn to_kv_compression(v: Option<&TurboQuantConfig>) -> cera::kv_cache::KvCompress
             seed: tqc.seed,
             keys: tqc.keys,
             values: tqc.values,
+            tiers: None,
         },
     }
 }

@@ -1315,3 +1315,413 @@ fn a_banned_dsp_pick_falls_back_to_the_masked_logits() {
     assert_eq!(pick(u32::MAX, &[]), 1);
     assert_eq!(pick(row.len() as u32, &[]), 1);
 }
+
+#[test]
+fn hexagon_tq_request_resolves_modes_and_tiers() {
+    use crate::kv_cache::KvCompression;
+    use crate::model::BlockType;
+    use crate::turboquant::{TqLayerTiers, TqTier};
+
+    let mut config = tiny_config();
+    config.head_dim = 64;
+    config.n_layers = 3;
+    config.block_types = vec![
+        BlockType::GatedConv,
+        BlockType::Attention,
+        BlockType::Attention,
+    ];
+    config.kv_heads_per_layer = vec![0, 2, 2];
+
+    // Gate off: nothing is served.
+    let uniform = KvCompression::turboquant(7);
+    assert!(super::hexagon_tq_request(&uniform, &config, false).is_none());
+
+    // Uniform tq3: the production tiers on every layer.
+    let (mode, tiers) = super::hexagon_tq_request(&uniform, &config, true).unwrap();
+    assert_eq!(mode.seed, 7);
+    assert!(tiers.iter().all(|t| *t == TqLayerTiers::default()));
+
+    // Mixed tiers inside the DSP bit set ride through, indexed absolutely.
+    let mixed = KvCompression::turboquant_mixed(
+        7,
+        vec![
+            TqLayerTiers::default(),
+            TqLayerTiers {
+                keys: TqTier {
+                    polar_bits: 4,
+                    qjl: true,
+                },
+                values: TqTier {
+                    polar_bits: 4,
+                    qjl: false,
+                },
+            },
+        ],
+    );
+    let (_, tiers) = super::hexagon_tq_request(&mixed, &config, true).unwrap();
+    assert_eq!(tiers[1].keys.polar_bits, 4);
+    assert_eq!(
+        tiers[2],
+        TqLayerTiers::default(),
+        "past-the-end layers default"
+    );
+
+    // A 3-bit tier on an attention layer is outside the kernels' set...
+    let three_bit_attn = KvCompression::turboquant_mixed(
+        7,
+        vec![
+            TqLayerTiers::default(),
+            TqLayerTiers {
+                keys: TqTier {
+                    polar_bits: 3,
+                    qjl: true,
+                },
+                ..Default::default()
+            },
+        ],
+    );
+    assert!(super::hexagon_tq_request(&three_bit_attn, &config, true).is_none());
+    // Invalid value polar_bits = 3 on an attention layer is also rejected.
+    let three_bit_val = KvCompression::turboquant_mixed(
+        7,
+        vec![
+            TqLayerTiers::default(),
+            TqLayerTiers {
+                keys: TqTier::KEYS_DEFAULT,
+                values: TqTier {
+                    polar_bits: 3,
+                    qjl: false,
+                },
+            },
+        ],
+    );
+    assert!(super::hexagon_tq_request(&three_bit_val, &config, true).is_none());
+    // ...but the same tier on the conv layer (never dispatched or written) is ignored.
+    let three_bit_conv = KvCompression::turboquant_mixed(
+        7,
+        vec![TqLayerTiers {
+            keys: TqTier {
+                polar_bits: 3,
+                qjl: true,
+            },
+            ..Default::default()
+        }],
+    );
+    assert!(super::hexagon_tq_request(&three_bit_conv, &config, true).is_some());
+
+    // Single-sided compression (keys-only or values-only) is not servable on DSP.
+    let keys_only = KvCompression::TurboQuant {
+        seed: 7,
+        keys: true,
+        values: false,
+        tiers: None,
+    };
+    let values_only = KvCompression::TurboQuant {
+        seed: 7,
+        keys: false,
+        values: true,
+        tiers: None,
+    };
+    assert!(super::hexagon_tq_request(&keys_only, &config, true).is_none());
+    assert!(super::hexagon_tq_request(&values_only, &config, true).is_none());
+    assert!(super::hexagon_tq_request(&KvCompression::None, &config, true).is_none());
+    assert!(super::hexagon_tq_request(&KvCompression::F16, &config, true).is_none());
+
+    // Non-causal model and unsupported head_dim are rejected.
+    let mut non_causal = config.clone();
+    non_causal.is_causal = false;
+    assert!(super::hexagon_tq_request(&uniform, &non_causal, true).is_none());
+    let mut odd_hd = config.clone();
+    odd_hd.head_dim = 96;
+    assert!(super::hexagon_tq_request(&uniform, &odd_hd, true).is_none());
+
+    // 1-bit tier is accepted and preserved with full TqLayerTiers equality.
+    let one_bit = TqLayerTiers {
+        keys: TqTier {
+            polar_bits: 1,
+            qjl: true,
+        },
+        values: TqTier {
+            polar_bits: 1,
+            qjl: false,
+        },
+    };
+    let one_bit_req = KvCompression::turboquant_mixed(9, vec![TqLayerTiers::default(), one_bit]);
+    let (_, resolved_tiers) = super::hexagon_tq_request(&one_bit_req, &config, true).unwrap();
+    assert_eq!(resolved_tiers[1], one_bit);
+
+    // Short/empty kv_heads_per_layer falls back to config.n_kv_heads (not 0);
+    // verify an invalid tier on layer 1 is caught rather than skipped by n_kv == 0.
+    let mut short_kvh = config.clone();
+    short_kvh.kv_heads_per_layer = vec![0];
+    let bad_layer1 = KvCompression::turboquant_mixed(
+        7,
+        vec![
+            TqLayerTiers::default(),
+            TqLayerTiers {
+                keys: TqTier {
+                    polar_bits: 3,
+                    qjl: true,
+                },
+                values: TqTier::VALUES_DEFAULT,
+            },
+        ],
+    );
+    assert!(super::hexagon_tq_request(&mixed, &short_kvh, true).is_some());
+    assert!(super::hexagon_tq_request(&bad_layer1, &short_kvh, true).is_none());
+    for bad_hd in [16usize, 256usize] {
+        let mut c = config.clone();
+        c.head_dim = bad_hd;
+        assert!(super::hexagon_tq_request(&uniform, &c, true).is_none());
+    }
+    for bad_bits in [0u8, 8u8] {
+        let req = KvCompression::turboquant_mixed(
+            7,
+            vec![
+                TqLayerTiers::default(),
+                TqLayerTiers {
+                    keys: TqTier {
+                        polar_bits: bad_bits,
+                        qjl: true,
+                    },
+                    values: TqTier::VALUES_DEFAULT,
+                },
+            ],
+        );
+        assert!(super::hexagon_tq_request(&req, &config, true).is_none());
+    }
+
+    // Env opt-in parsing matches HexagonKnobs::from_lookup.
+    assert!(!super::tq_env_enabled_value(None));
+    assert!(!super::tq_env_enabled_value(Some("")));
+    assert!(!super::tq_env_enabled_value(Some("0")));
+    assert!(!super::tq_env_enabled_value(Some("false")));
+    assert!(super::tq_env_enabled_value(Some("1")));
+    assert!(super::tq_env_enabled_value(Some(" 1 ")));
+    assert!(super::tq_env_enabled_value(Some("true")));
+    assert!(super::tq_env_enabled_value(Some("TRUE")));
+
+    // Wire-up test through HexagonKnobs::from_lookup (#32).
+    assert!(!super::HexagonKnobs::from_lookup(|_| None).tq_enabled);
+    assert!(
+        !super::HexagonKnobs::from_lookup(|k| (k == "CERA_HEXAGON_TQ").then(|| "0".into()))
+            .tq_enabled
+    );
+    assert!(
+        !super::HexagonKnobs::from_lookup(|k| (k == "CERA_HEXAGON_TQ").then(|| "false".into()))
+            .tq_enabled
+    );
+    assert!(
+        !super::HexagonKnobs::from_lookup(|k| (k == "CERA_HEXAGON_TQ").then(|| "yes".into()))
+            .tq_enabled
+    );
+    assert!(
+        super::HexagonKnobs::from_lookup(|k| (k == "CERA_HEXAGON_TQ").then(|| "1".into()))
+            .tq_enabled
+    );
+    assert!(
+        super::HexagonKnobs::from_lookup(|k| (k == "CERA_HEXAGON_TQ").then(|| "true".into()))
+            .tq_enabled
+    );
+}
+
+#[test]
+fn encode_tq_config_layer_and_write_tq_config_layout() {
+    use crate::backend::hexagon::rpcmem::RpcmemBuffer;
+    use crate::model::BlockType;
+    use crate::turboquant::{
+        RotationState, TQ_CONFIG_LAYER_BYTES, TQ_CONFIG_LAYER_FLOATS, TqLayerTiers, TqTier,
+    };
+
+    for head_dim in [32usize, 64, 128] {
+        let rot = RotationState::try_from_seed(13, head_dim).unwrap();
+        let tiers = TqLayerTiers {
+            keys: TqTier {
+                polar_bits: 1,
+                qjl: true,
+            },
+            values: TqTier {
+                polar_bits: 4,
+                qjl: false,
+            },
+        };
+        let floats = super::encode_tq_config_layer(head_dim, &rot, tiers).unwrap();
+        assert_eq!(floats.len(), TQ_CONFIG_LAYER_FLOATS);
+        assert_eq!(&floats[..head_dim], &rot.polar_signs[..]);
+        assert!(floats[head_dim..128].iter().all(|&v| v == 0.0));
+        assert_eq!(&floats[128..128 + head_dim], &rot.jl_signs[..]);
+        assert!(floats[128 + head_dim..256].iter().all(|&v| v == 0.0));
+        // 1-bit key has 2 centroids and 1 boundary; trailing slots zeroed.
+        assert!(floats[258..272].iter().all(|&v| v == 0.0));
+        assert!(floats[273..288].iter().all(|&v| v == 0.0));
+        // 4-bit value has 16 centroids and 15 boundaries.
+        assert_ne!(floats[288 + 15], 0.0);
+        assert_eq!(floats[304 + 15], 0.0);
+    }
+
+    // write_tq_config skips conv layers (n_kv == 0, leaves 0xA5 sentinel untouched) and rejects undersized buf.
+    let mut cfg = tiny_config();
+    cfg.head_dim = 64;
+    cfg.n_layers = 2;
+    cfg.block_types = vec![BlockType::GatedConv, BlockType::Attention];
+    cfg.kv_heads_per_layer = vec![0, cfg.n_kv_heads];
+    let driver = crate::backend::hexagon::sys::fake::driver();
+    let mut buf = RpcmemBuffer::alloc(driver.clone(), 2 * TQ_CONFIG_LAYER_BYTES, false).unwrap();
+    unsafe {
+        std::ptr::write_bytes(buf.as_mut_ptr(), 0xA5, buf.size());
+    }
+    let tiers = vec![TqLayerTiers::default(); 2];
+    super::write_tq_config(&mut buf, &cfg, super::TqMode { seed: 5 }, &tiers).unwrap();
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.size()) };
+    assert!(bytes[..TQ_CONFIG_LAYER_BYTES].iter().all(|&b| b == 0xA5));
+    assert!(bytes[TQ_CONFIG_LAYER_BYTES..].iter().any(|&b| b != 0xA5));
+
+    let mut tiny = RpcmemBuffer::alloc(driver, TQ_CONFIG_LAYER_BYTES, false).unwrap();
+    assert!(super::write_tq_config(&mut tiny, &cfg, super::TqMode { seed: 5 }, &tiers).is_err());
+
+    // values.qjl == true must be rejected.
+    let rot = RotationState::try_from_seed(5, 64).unwrap();
+    assert!(
+        super::encode_tq_config_layer(
+            64,
+            &rot,
+            TqLayerTiers {
+                keys: TqTier::KEYS_DEFAULT,
+                values: TqTier {
+                    polar_bits: 2,
+                    qjl: true
+                },
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn dispatch_tq_validates_spans_and_params_without_partial_batch() {
+    use crate::backend::hexagon::rpcmem::RpcmemBuffer;
+    use crate::backend::hexagon::sys::fake;
+    use crate::backend::hexagon::turboquant_op_params;
+    use crate::turboquant::{TQ_CONFIG_LAYER_BYTES, TqLayout};
+
+    let driver = fake::driver();
+    let mut device = crate::backend::hexagon::probe_device(&driver, None).unwrap();
+    let head_dim = 32usize;
+    let n_heads = 2usize;
+    let n_kv_heads = 1usize;
+    let max_seq_len = 8usize;
+    let rows = 2usize;
+    let kv_dim = n_kv_heads * head_dim;
+    let q_dim = n_heads * head_dim;
+    let layout = TqLayout::with_bits(head_dim, 2, 2);
+    let vecs = n_kv_heads * max_seq_len;
+    let k_bytes = layout.key_words(vecs).unwrap() * 4;
+    let v_bytes = layout.value_words(vecs).unwrap() * 4;
+
+    let k_src = RpcmemBuffer::alloc(driver.clone(), rows * kv_dim * 4, true).unwrap();
+    let v_src = RpcmemBuffer::alloc(driver.clone(), rows * kv_dim * 4, true).unwrap();
+    let q_buf = RpcmemBuffer::alloc(driver.clone(), rows * q_dim * 4, true).unwrap();
+    let dst = RpcmemBuffer::alloc(driver.clone(), rows * q_dim * 4, true).unwrap();
+    let cfg = RpcmemBuffer::alloc(driver.clone(), TQ_CONFIG_LAYER_BYTES, true).unwrap();
+    let k_cache = RpcmemBuffer::alloc(driver.clone(), k_bytes, true).unwrap();
+    let v_cache = RpcmemBuffer::alloc(driver.clone(), v_bytes, true).unwrap();
+    let valid = turboquant_op_params(
+        0.125,
+        0.0,
+        0,
+        rows,
+        head_dim,
+        n_heads,
+        n_kv_heads,
+        max_seq_len,
+        0,
+        0,
+        1,
+        2,
+        2,
+        true,
+    )
+    .unwrap();
+    let session = device.queue_session_mut();
+
+    // High-bit params[3]/params[9] must not sign-extend negatively; rejected cleanly
+    // with zero pending batch bytes/ops left behind.
+    let mut bad_rows = valid;
+    bad_rows[3] = u32::MAX as i32;
+    assert!(
+        super::HexagonLfmModel::dispatch_tq_encode_kv(
+            session, &k_src, 0, &v_src, 0, &cfg, 0, &k_cache, 0, &v_cache, 0, kv_dim, rows,
+            k_bytes, v_bytes, bad_rows,
+        )
+        .is_err()
+    );
+    assert_eq!(session.pending_bytes(), 0);
+    assert_eq!(session.ops_len(), 0);
+    // Unaligned offset, zero rows, mismatched kv_dim, short k/v cache, short cfg,
+    // invalid float params, invalid tier bits/qjl, and start_pos + rows > max_seq_len.
+    let mut bad_scale = valid;
+    bad_scale[0] = f32::NAN.to_bits() as i32;
+    let mut bad_softcap = valid;
+    bad_softcap[1] = (-1.0f32).to_bits() as i32;
+    let mut bad_tier = valid;
+    bad_tier[12] = 3;
+    let mut bad_qjl = valid;
+    bad_qjl[14] = 2;
+    let mut bad_pos = valid;
+    bad_pos[2] = max_seq_len as i32;
+    for (k_off, k_cap, v_cap, dim, cfg_layer, p) in [
+        (2, k_bytes, v_bytes, kv_dim, 0, valid),
+        (0, k_bytes, v_bytes, kv_dim + 4, 0, valid),
+        (0, k_bytes - 4, v_bytes, kv_dim, 0, valid),
+        (0, k_bytes, v_bytes - 4, kv_dim, 0, valid),
+        (0, k_bytes, v_bytes, kv_dim, 1, valid),
+        (0, k_bytes, v_bytes, kv_dim, 0, bad_scale),
+        (0, k_bytes, v_bytes, kv_dim, 0, bad_softcap),
+        (0, k_bytes, v_bytes, kv_dim, 0, bad_tier),
+        (0, k_bytes, v_bytes, kv_dim, 0, bad_qjl),
+        (0, k_bytes, v_bytes, kv_dim, 0, bad_pos),
+    ] {
+        assert!(
+            super::HexagonLfmModel::dispatch_tq_encode_kv(
+                session, &k_src, k_off, &v_src, 0, &cfg, cfg_layer, &k_cache, 0, &v_cache, 0, dim,
+                rows, k_cap, v_cap, p,
+            )
+            .is_err()
+        );
+        assert_eq!(session.pending_bytes(), 0);
+        assert_eq!(session.ops_len(), 0);
+    }
+    // Zero rows / mismatched q_dim / bad floats rejected on flash_attn too.
+    for (dim, r, p) in [
+        (q_dim, 0, valid),
+        (q_dim + 4, rows, valid),
+        (q_dim, rows, bad_scale),
+        (q_dim, rows, bad_softcap),
+    ] {
+        assert!(
+            super::HexagonLfmModel::dispatch_tq_flash_attn(
+                session, &q_buf, 0, &k_cache, 0, &v_cache, 0, &cfg, 0, &dst, 0, dim, r, k_bytes,
+                v_bytes, p,
+            )
+            .is_err()
+        );
+        assert_eq!(session.pending_bytes(), 0);
+        assert_eq!(session.ops_len(), 0);
+    }
+    assert!(
+        super::HexagonLfmModel::dispatch_tq_flash_attn(
+            session, &q_buf, 0, &k_cache, 0, &v_cache, 0, &cfg, 0, &dst, 0, q_dim, rows, k_bytes,
+            v_bytes, valid,
+        )
+        .is_ok()
+    );
+    assert!(
+        super::HexagonLfmModel::dispatch_tq_encode_kv(
+            session, &k_src, 0, &v_src, 0, &cfg, 0, &k_cache, 0, &v_cache, 0, kv_dim, rows,
+            k_bytes, v_bytes, valid,
+        )
+        .is_ok()
+    );
+    session.drop_pending_batch();
+    session.release_dsp_references([&k_src, &v_src, &q_buf, &dst, &cfg, &k_cache, &v_cache]);
+}

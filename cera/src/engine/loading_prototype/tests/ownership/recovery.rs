@@ -76,6 +76,7 @@ fn recovery_compressed_rejection_preserves_context_and_cancelled_append_resets()
                 seed: 7,
                 keys,
                 values,
+                tiers: None,
             },
             1,
             8,

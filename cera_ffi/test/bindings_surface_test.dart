@@ -155,6 +155,7 @@ void main() {
           seed: 42,
           keys: true,
           values: true,
+          tiers: null,
         ),
       );
       expect(cfg.ubatchSize, 256);
@@ -162,6 +163,68 @@ void main() {
       expect(cfg.kvCompression, isA<KvCompressionTurboQuant>());
     },
   );
+
+  test('KvCompressionTurboQuant accepts explicit per-layer TqLayerTiers', () {
+    const tier = TqLayerTiers(
+      keys: TqTier(polarBits: 2, qjl: true),
+      values: TqTier(polarBits: 4, qjl: false),
+    );
+    const tq = KvCompressionTurboQuant(
+      seed: 7,
+      keys: true,
+      values: true,
+      tiers: [tier],
+    );
+    expect(tq.tiers, [tier]);
+    expect(tq.tiers!.single.keys.polarBits, 2);
+    expect(tq.tiers!.single.keys.qjl, isTrue);
+    expect(tq.tiers!.single.values.polarBits, 4);
+    expect(tq.tiers!.single.values.qjl, isFalse);
+
+    // Default `tiers` parameter honors `#[uniffi(default = None)]`.
+    const tqDefault = KvCompressionTurboQuant(
+      seed: 7,
+      keys: true,
+      values: true,
+    );
+    expect(tqDefault.tiers, isNull);
+
+    // Structural value equality and hashCode across distinct List instances.
+    final tqA = KvCompressionTurboQuant(
+      seed: 7,
+      keys: true,
+      values: true,
+      tiers: [tier],
+    );
+    final tqB = KvCompressionTurboQuant(
+      seed: 7,
+      keys: true,
+      values: true,
+      tiers: [
+        const TqLayerTiers(
+          keys: TqTier(polarBits: 2, qjl: true),
+          values: TqTier(polarBits: 4, qjl: false),
+        ),
+      ],
+    );
+    expect(tqA, equals(tqB));
+    expect(tqA.hashCode, equals(tqB.hashCode));
+    expect(tqA, isNot(equals(tqDefault)));
+
+    // EngineConfig exposes optional hexagonTurboquant defaulting to null.
+    const cfgDefault = EngineConfig(backend: BackendPreference.hexagon);
+    expect(cfgDefault.hexagonTurboquant, isNull);
+    const cfgOn = EngineConfig(
+      backend: BackendPreference.hexagon,
+      hexagonTurboquant: true,
+    );
+    expect(cfgOn.hexagonTurboquant, isTrue);
+    const cfgOff = EngineConfig(
+      backend: BackendPreference.hexagon,
+      hexagonTurboquant: false,
+    );
+    expect(cfgOff.hexagonTurboquant, isFalse);
+  });
 
   test('the RustBuffer-returning methods are declared on CeraEngine', () {
     // The guard is `_surfaceGuard` below, which is resolved at compile time.

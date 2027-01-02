@@ -4468,12 +4468,18 @@ impl LfmModel {
             None => cpu::rope(q, k, pos, cfg.n_heads, n_kv_heads, head_dim, cfg.rope_theta),
         }
 
+        // KV sensitivity probe capture: stash the final post-RoPE query
+        // for this token when enabled.
+        if let Some(slot) = state.q_capture.as_mut().and_then(|cap| cap.get_mut(layer)) {
+            slot.extend_from_slice(&q[..q_dim]);
+        }
+
         // Grab per-model TurboQuant state once (None when disabled)
         // TurboQuant rotation state lives on InferenceState now (since PR #12
         // refactor). A single KvCompression::TurboQuant { seed, ... } config
         // on the state is enough — no separate model-side enable needed.
         let tq_rotation = state.tq_rotations.get(layer).and_then(|r| r.as_ref());
-        let tq_config = state.tq_config.as_ref();
+        let tq_config = state.tq_configs.get(layer).and_then(|c| c.as_ref());
 
         // f16 KV: append converts to half + the naive read path widens on read.
         // Mutually exclusive with TurboQuant (a distinct KvCompression variant),
@@ -4501,19 +4507,22 @@ impl LfmModel {
                         n_kv_heads,
                         head_dim,
                         tq_rotation.unwrap(),
-                        tq_config.unwrap(),
+                        &tq_config.unwrap().keys,
                         k_cache_tq,
                         state.tq_encode_scratch.as_mut().unwrap(),
                     );
                 }
-                _ if use_f16 => {
+                (false, Some(_)) => panic!(
+                    "layer {layer}: compressed key cache present without TurboQuant rotation/config/scratch"
+                ),
+                (_, None) if use_f16 => {
                     key_cache_f16.extend(
                         state.scratch.k[..kv_dim]
                             .iter()
                             .map(|&x| crate::quant::f32_to_f16(x)),
                     );
                 }
-                _ => {
+                (_, None) => {
                     key_cache.extend_from_slice(&state.scratch.k[..kv_dim]);
                 }
             }
@@ -4524,19 +4533,22 @@ impl LfmModel {
                         n_kv_heads,
                         head_dim,
                         tq_rotation.unwrap(),
-                        tq_config.unwrap(),
+                        &tq_config.unwrap().values,
                         v_cache_tq,
                         state.tq_encode_scratch.as_mut().unwrap(),
                     );
                 }
-                _ if use_f16 => {
+                (false, Some(_)) => panic!(
+                    "layer {layer}: compressed value cache present without TurboQuant rotation/config/scratch"
+                ),
+                (_, None) if use_f16 => {
                     value_cache_f16.extend(
                         state.scratch.v[..kv_dim]
                             .iter()
                             .map(|&x| crate::quant::f32_to_f16(x)),
                     );
                 }
-                _ => {
+                (_, None) => {
                     value_cache.extend_from_slice(&state.scratch.v[..kv_dim]);
                 }
             }
@@ -4570,6 +4582,10 @@ impl LfmModel {
             // side of the attention read path uses TurboQuant.
             let tq_prereq =
                 tq_rotation.is_some() && tq_config.is_some() && state.tq_query_scratch.is_some();
+            assert!(
+                tq_prereq || (ck.is_none() && cv.is_none()),
+                "layer {layer}: compressed cache present without TurboQuant rotation/config/query scratch"
+            );
             let use_tq_keys = tq_prereq && ck.is_some();
             let use_tq_values = tq_prereq && cv.is_some();
 
@@ -4603,6 +4619,11 @@ impl LfmModel {
                     let group_start = kv_h * group_size;
                     let kv_h_offset = kv_h * head_dim;
 
+                    let first_pos = lfm3_attn
+                        .and_then(|a| a.window)
+                        .filter(|&w| w > 0)
+                        .map_or(0, |w| seq_len.saturating_sub(w));
+
                     // Scores: TurboQuant or f32.
                     if use_tq_keys {
                         turboquant::attn_scores_turboquant_gqa(
@@ -4614,7 +4635,8 @@ impl LfmModel {
                             head_dim,
                             scale,
                             seq_len,
-                            cfg_tq,
+                            first_pos,
+                            &cfg_tq.keys,
                             qr_scratch,
                         );
                     } else {
@@ -4632,6 +4654,9 @@ impl LfmModel {
                                 scale,
                                 seq_len,
                             );
+                            if first_pos > 0 {
+                                head_scores[..first_pos].fill(f32::NEG_INFINITY);
+                            }
                         }
                     }
 
@@ -4653,7 +4678,7 @@ impl LfmModel {
                             head_dim,
                             seq_len,
                             rotation,
-                            cfg_tq,
+                            &cfg_tq.values,
                         );
                     } else {
                         for g in 0..group_size {
@@ -4862,7 +4887,7 @@ impl LfmModel {
             }
             let (tq_rotation, tq_config, mut tq_enc_scratch, kv_f16, layer_state) = (
                 state.tq_rotations.get(layer).and_then(|r| r.as_ref()),
-                state.tq_config.as_ref(),
+                state.tq_configs.get(layer).and_then(|c| c.as_ref()),
                 state.tq_encode_scratch.as_mut(),
                 state.kv_f16,
                 &mut state.layers[layer],
@@ -4885,15 +4910,18 @@ impl LfmModel {
                             n_kv_heads,
                             head_dim,
                             tq_rotation.unwrap(),
-                            tq_config.unwrap(),
+                            &tq_config.unwrap().keys,
                             k_cache_tq,
                             tq_enc_scratch.as_deref_mut().unwrap(),
                         );
                     }
-                    _ if kv_f16 => {
+                    (false, Some(_)) => panic!(
+                        "layer {layer}: compressed key cache present without TurboQuant rotation/config/scratch"
+                    ),
+                    (_, None) if kv_f16 => {
                         key_cache_f16.extend(k.iter().map(|&x| crate::quant::f32_to_f16(x)));
                     }
-                    _ => {
+                    (_, None) => {
                         key_cache.extend_from_slice(k);
                     }
                 }
@@ -4904,15 +4932,18 @@ impl LfmModel {
                             n_kv_heads,
                             head_dim,
                             tq_rotation.unwrap(),
-                            tq_config.unwrap(),
+                            &tq_config.unwrap().values,
                             v_cache_tq,
                             tq_enc_scratch.unwrap(),
                         );
                     }
-                    _ if kv_f16 => {
+                    (false, Some(_)) => panic!(
+                        "layer {layer}: compressed value cache present without TurboQuant rotation/config/scratch"
+                    ),
+                    (_, None) if kv_f16 => {
                         value_cache_f16.extend(v.iter().map(|&x| crate::quant::f32_to_f16(x)));
                     }
-                    _ => {
+                    (_, None) => {
                         value_cache.extend_from_slice(v);
                     }
                 }
@@ -4920,7 +4951,7 @@ impl LfmModel {
         }
 
         let tq_rotation = state.tq_rotations.get(layer).and_then(|r| r.as_ref());
-        let tq_config = state.tq_config.as_ref();
+        let tq_config = state.tq_configs.get(layer).and_then(|c| c.as_ref());
         let tq_prereq =
             tq_rotation.is_some() && tq_config.is_some() && state.tq_query_scratch.is_some();
         let (use_tq_keys, use_tq_values, k_cache_vec, v_cache_vec) = match &state.layers[layer] {
@@ -4931,6 +4962,10 @@ impl LfmModel {
                 compressed_values,
                 ..
             } => {
+                assert!(
+                    tq_prereq || (compressed_keys.is_none() && compressed_values.is_none()),
+                    "layer {layer}: compressed cache present without TurboQuant rotation/config/query scratch"
+                );
                 let use_tq_k = tq_prereq && compressed_keys.is_some();
                 let use_tq_v = tq_prereq && compressed_values.is_some();
                 if state.kv_f16 && !use_tq_k && !use_tq_v {
@@ -5008,7 +5043,8 @@ impl LfmModel {
                             head_dim,
                             scale,
                             seq_len,
-                            cfg_tq,
+                            0,
+                            &cfg_tq.keys,
                             qr_scratch,
                         );
                     } else {
@@ -5043,7 +5079,7 @@ impl LfmModel {
                             head_dim,
                             seq_len,
                             rotation,
-                            cfg_tq,
+                            &cfg_tq.values,
                         );
                     } else {
                         for g in 0..group_size {
@@ -5798,8 +5834,8 @@ impl LfmModel {
                     let gate_ok = lfm3_attn
                         .is_none_or(|a| transformer::batched_gemm_supports(a.gate.dtype, a.gate.k));
                     let dims_ok = cfg.n_heads * cfg.head_dim == hs;
-                    let tq_sliding_ok =
-                        lfm3_attn.and_then(|a| a.window).is_none() || state.tq_config.is_none();
+                    let tq_sliding_ok = lfm3_attn.and_then(|a| a.window).is_none()
+                        || state.tq_configs.iter().all(|c| c.is_none());
                     if blas_ok
                         && gate_ok
                         && dims_ok
@@ -6836,7 +6872,7 @@ impl LfmModel {
 
                         // Phase 2: Per-token attention (QK norm, RoPE, KV cache, scores)
                         let tq_rotation = state.tq_rotations.get(layer).and_then(|r| r.as_ref());
-                        let tq_config = state.tq_config.as_ref();
+                        let tq_config = state.tq_configs.get(layer).and_then(|c| c.as_ref());
                         let will_compress_kv = tq_rotation.is_some()
                             && tq_config.is_some()
                             && state.tq_encode_scratch.is_some();
@@ -7041,7 +7077,7 @@ impl LfmModel {
                                                 n_kv_heads,
                                                 head_dim,
                                                 tq_rotation.unwrap(),
-                                                tq_config.unwrap(),
+                                                &tq_config.unwrap().keys,
                                                 k_cache_tq,
                                                 state.tq_encode_scratch.as_mut().unwrap(),
                                             );
@@ -7063,7 +7099,7 @@ impl LfmModel {
                                                 n_kv_heads,
                                                 head_dim,
                                                 tq_rotation.unwrap(),
-                                                tq_config.unwrap(),
+                                                &tq_config.unwrap().values,
                                                 v_cache_tq,
                                                 state.tq_encode_scratch.as_mut().unwrap(),
                                             );
@@ -7285,8 +7321,9 @@ impl LfmModel {
                                     } else {
                                         (eff_start_pos + n).min(k_cache.len() / kv_dim)
                                     };
-                                    let win_start =
-                                        sliding_window.map_or(0, |w| seq_len.saturating_sub(w));
+                                    let win_start = sliding_window
+                                        .filter(|&w| w > 0)
+                                        .map_or(0, |w| seq_len.saturating_sub(w));
                                     let win_len = seq_len - win_start;
                                     let k_win = &k_cache[win_start * kv_dim..seq_len * kv_dim];
                                     let v_win = &v_cache[win_start * kv_dim..seq_len * kv_dim];
@@ -7380,6 +7417,10 @@ impl LfmModel {
                                     let group_start = kv_h * group_size;
                                     let kv_h_offset = kv_h * head_dim;
 
+                                    let first_pos = sliding_window
+                                        .filter(|&w| w > 0)
+                                        .map_or(0, |w| seq_len.saturating_sub(w));
+
                                     if use_tq_keys {
                                         turboquant::attn_scores_turboquant_gqa(
                                             ck.unwrap(),
@@ -7390,7 +7431,8 @@ impl LfmModel {
                                             head_dim,
                                             scale,
                                             seq_len,
-                                            cfg_tq,
+                                            first_pos,
+                                            &cfg_tq.keys,
                                             qr_scratch,
                                         );
                                     } else {
@@ -7409,6 +7451,9 @@ impl LfmModel {
                                                 scale,
                                                 seq_len,
                                             );
+                                            if first_pos > 0 {
+                                                head_scores[..first_pos].fill(f32::NEG_INFINITY);
+                                            }
                                         }
                                     }
 
@@ -7429,7 +7474,7 @@ impl LfmModel {
                                             head_dim,
                                             seq_len,
                                             rotation,
-                                            cfg_tq,
+                                            &cfg_tq.values,
                                         );
                                     } else {
                                         for g in 0..group_size {
@@ -7474,8 +7519,9 @@ impl LfmModel {
                                 } else {
                                     (eff_start_pos + n).min(k_cache.len() / kv_dim)
                                 };
-                                let win_start =
-                                    sliding_window.map_or(0, |w| seq_len.saturating_sub(w));
+                                let win_start = sliding_window
+                                    .filter(|&w| w > 0)
+                                    .map_or(0, |w| seq_len.saturating_sub(w));
                                 let win_len = seq_len - win_start;
                                 let k_win = &k_cache[win_start * kv_dim..seq_len * kv_dim];
                                 let v_win = &v_cache[win_start * kv_dim..seq_len * kv_dim];
@@ -8897,8 +8943,12 @@ impl Model for LfmModel {
         &self,
         compression: &KvCompression,
     ) -> Result<(), crate::CeraError> {
-        // A request the model cannot serve (lfm3, or an incompatible `head_dim`) resolves to the
-        // uncompressed cache here, and `Session::new` warns about it, so this stays a no-op.
+        // Validate tier bit-widths and key-only QJL constraints before locking
+        // or latching `kv_cache_tag`, so a malformed request never poisons a
+        // healthy model instance.
+        compression.validate()?;
+        // A request the model cannot serve (non-causal, or an incompatible `head_dim`) resolves to
+        // the uncompressed cache here, and `Session::new` warns about it, so this stays a no-op.
         let resolved = compression.resolved_for(&self.config).cache_tag();
 
         // Cache lock outside, tag lock inside, so the tag and the cache's namespace
@@ -8996,9 +9046,18 @@ impl Model for LfmModel {
         &self.config
     }
 
-    /// Not `lfm3`: the TurboQuant attention read has no sliding-window mask.
+    /// Causal `lfm3` included: the compressed read masks sliding-window
+    /// layers (`first_pos`). Bidirectional `d1` files stay excluded.
     fn turboquant_supported(&self) -> bool {
         crate::kv_cache::turboquant_capable(&self.config)
+    }
+
+    fn turboquant_mixed_supported(&self) -> bool {
+        self.turboquant_supported()
+    }
+
+    fn turboquant_single_sided_supported(&self) -> bool {
+        self.turboquant_supported()
     }
 
     fn supports_kv_shift(&self) -> bool {
@@ -12924,5 +12983,46 @@ mod padded_vocab_tests {
             );
         }));
         assert!(bad_len.is_err());
+    }
+
+    #[test]
+    fn configure_kv_compression_invalid_tier_does_not_poison_model() {
+        let model = LfmModel::from_gguf(super::release_tests::synthetic_lfm2_gguf(), 64).unwrap();
+        assert!(model.config().is_causal);
+        assert!(model.turboquant_supported());
+        let bad_bits = KvCompression::TurboQuant {
+            seed: 7,
+            keys: true,
+            values: true,
+            tiers: Some(vec![crate::turboquant::TqLayerTiers {
+                keys: crate::turboquant::TqTier {
+                    polar_bits: 3,
+                    qjl: true,
+                },
+                values: crate::turboquant::TqTier::VALUES_DEFAULT,
+            }]),
+        };
+        let bad_val_qjl = KvCompression::TurboQuant {
+            seed: 7,
+            keys: true,
+            values: true,
+            tiers: Some(vec![crate::turboquant::TqLayerTiers {
+                keys: crate::turboquant::TqTier::KEYS_DEFAULT,
+                values: crate::turboquant::TqTier {
+                    polar_bits: 2,
+                    qjl: true,
+                },
+            }]),
+        };
+        assert!(model.configure_kv_compression(&bad_bits).is_err());
+        assert!(model.configure_kv_compression(&bad_val_qjl).is_err());
+        assert!(
+            model.kv_cache_tag.lock().unwrap().is_none(),
+            "rejected invalid tier must leave kv_cache_tag unlatched"
+        );
+        // Healthy causal model must still accept a real TurboQuant mode afterward.
+        model
+            .configure_kv_compression(&KvCompression::turboquant(42))
+            .expect("rejected invalid tier must not latch kv_cache_tag");
     }
 }

@@ -8,8 +8,10 @@ use crate::CeraError;
 use crate::model::{BlockType, ModelConfig};
 use crate::turboquant::{
     CompressedKeyCache, CompressedValueCache, EncodeScratch, QueryRotationScratch, RotationState,
-    TurboQuantConfig,
+    TqLayerConfig,
 };
+
+pub use crate::turboquant::{TqLayerTiers, TqTier};
 
 mod rewind;
 pub use rewind::KvRewindError;
@@ -120,28 +122,32 @@ fn deltanet_conv_dim(ssm: &crate::model::SsmConfig) -> Result<usize, CeraError> 
 /// caches, and the scratch buffers. **No separate `enable_turboquant` call on
 /// the model is required.**
 ///
-/// TurboQuant is honored by the CPU backend (`LfmModel`) and by both GPU
-/// backends (`GpuLfmModel` and `MetalLfmModel`). The GPU paths additionally
-/// need [`crate::model::Model::configure_kv_compression`] — which `Session`
-/// calls — to build their GPU-resident compressed caches, and they only
-/// implement the both-sides mode: a single-sided (debug) request, or a
-/// `head_dim` their kernels can't handle, warns and falls back to the backend's
-/// uncompressed KV (f32 on wgpu, f16 on Metal).
+/// TurboQuant is honored by the CPU backend (`LfmModel`, `LlamaModel`), by
+/// both GPU backends (`GpuLfmModel` and `MetalLfmModel`), and by the Hexagon
+/// NPU backend when opted in (`EngineConfig::hexagon_turboquant = Some(true)`
+/// or `CERA_HEXAGON_TQ=1`). The GPU paths additionally
+/// need [`crate::model::Model::configure_kv_compression`] (which `Session`
+/// calls) to build their GPU-resident compressed caches, and support both
+/// uniform 2-bit and per-layer mixed-precision tiers on both sides: a
+/// single-sided (debug) request or a `head_dim` their kernels can't handle
+/// warns and falls back to the backend's uncompressed KV (packed-f16 on
+/// wgpu, f16 on Metal).
 ///
-/// An `lfm3` model (its sliding-window layers are not masked on the compressed
-/// read) and any `head_dim` that is not a power of two resolve to the plain cache
-/// on every backend; `Session::new` logs the downgrade (see
+/// A causal `lfm3` model is honored on CPU, wgpu, Metal, and opt-in Hexagon
+/// (sliding-window layers are masked on the compressed read); a bidirectional
+/// model or a `head_dim` that is not a power of two resolves to the plain
+/// cache on every backend. `Session::new` logs the downgrade (see
 /// [`KvCompression::is_downgraded_for`]).
 #[derive(Clone, Debug, Default)]
 pub enum KvCompression {
-    /// No compression — the backend's uncompressed KV: f32 on CPU and wgpu,
-    /// f16 on native Metal, whose cache has always been half precision.
+    /// No compression: the backend's uncompressed KV (f32 on CPU, packed-f16
+    /// on wgpu, f16 on native Metal).
     #[default]
     None,
-    /// f16 KV cache — keys and values stored as IEEE-754 half precision
+    /// f16 KV cache: keys and values stored as IEEE-754 half precision
     /// (2 bytes/elem instead of 4), halving the KV bytes streamed per decode
     /// token. Near-lossless (f16 has 10 mantissa bits; attention is robust to
-    /// it — this is what llama.cpp uses by default). CPU LFM2 and dense
+    /// it; this is what llama.cpp uses by default). CPU LFM2 and dense
     /// transformer paths; accumulation stays f32 for softmax stability.
     F16,
     /// TurboQuant compression. Keys and values can be toggled independently
@@ -152,20 +158,31 @@ pub enum KvCompression {
     /// - Keys: 2-bit PolarQuant + 1-bit QJL residual (3 bits/elem + f16 norms).
     /// - Values: 2-bit PolarQuant only (2 bits/elem + f16 norms).
     ///
-    /// `seed` drives the per-layer randomized Hadamard rotations — the same
+    /// `seed` drives the per-layer randomized Hadamard rotations: the same
     /// seed reproduces the same rotations deterministically.
-    TurboQuant { seed: u64, keys: bool, values: bool },
+    ///
+    /// `tiers`, when present, assigns a per-(layer, side) precision tier
+    /// (mixed precision); layers past the end of the vec use the production
+    /// defaults. Mixed tiers are honored by CPU (`LfmModel`, `LlamaModel`),
+    /// Metal (`MetalLfmModel`), wgpu (`GpuLfmModel`), and opt-in Hexagon
+    /// (`EngineConfig::hexagon_turboquant = Some(true)` or `CERA_HEXAGON_TQ=1`).
+    TurboQuant {
+        seed: u64,
+        keys: bool,
+        values: bool,
+        tiers: Option<Vec<TqLayerTiers>>,
+    },
 }
 
-/// Whether a state built from `config` can hold a TurboQuant cache: the Walsh-Hadamard
-/// transform needs a power-of-two `head_dim`, attention must be causal (the compressed read
-/// path only supports causal autoregressive masking), and `lfm3` is excluded because its
-/// sliding-window layers are not masked on the compressed read path (a compressed cache
-/// would attend outside the window and return plausible, wrong text). The allocator and
-/// [`KvCompression::resolved_for`] both ask this, so no entry point can build a
-/// compressed state for a model that cannot read one.
+/// Whether a model with `config` can hold a TurboQuant cache: the
+/// Walsh-Hadamard transform needs a power-of-two `head_dim >= 8` (matching
+/// `CompressedKeyCache` / `CompressedValueCache`, which pack 8 elements per
+/// QJL byte), and attention must be causal (bidirectional files such as `lfm3`
+/// d1 stay excluded). Causal `lfm3` IS supported across CPU, wgpu, Metal, and
+/// opt-in Hexagon because its sliding-window layers are masked on the
+/// compressed read.
 pub(crate) fn turboquant_capable(config: &ModelConfig) -> bool {
-    config.is_causal && config.head_dim.is_power_of_two() && config.architecture != "lfm3"
+    config.is_causal && config.head_dim >= 8 && config.head_dim.is_power_of_two()
 }
 
 impl KvCompression {
@@ -175,7 +192,35 @@ impl KvCompression {
             seed,
             keys: true,
             values: true,
+            tiers: None,
         }
+    }
+
+    /// Mixed-precision TurboQuant: per-(layer, side) tiers over both sides.
+    pub fn turboquant_mixed(seed: u64, tiers: Vec<TqLayerTiers>) -> Self {
+        Self::TurboQuant {
+            seed,
+            keys: true,
+            values: true,
+            tiers: Some(tiers),
+        }
+    }
+
+    /// The tier assigned to `layer`, or the production defaults when this
+    /// mode carries no (or a shorter) tier table.
+    pub fn tier_for(&self, layer: usize) -> TqLayerTiers {
+        match self {
+            Self::TurboQuant { tiers, .. } => tiers
+                .as_ref()
+                .and_then(|t| t.get(layer).copied())
+                .unwrap_or_default(),
+            _ => TqLayerTiers::default(),
+        }
+    }
+
+    /// Whether this mode carries a mixed-precision tier table.
+    pub fn has_tiers(&self) -> bool {
+        matches!(self, Self::TurboQuant { tiers: Some(_), .. })
     }
 
     /// Returns `(compress_keys, compress_values)` for the current mode.
@@ -194,12 +239,35 @@ impl KvCompression {
         matches!(self, Self::F16)
     }
 
+    /// Validate tier bounds and key-only QJL constraints before mutating model
+    /// state or latching a prefix-cache namespace tag.
+    pub fn validate(&self) -> Result<(), CeraError> {
+        if let Self::TurboQuant {
+            tiers: Some(ts), ..
+        } = self
+        {
+            if ts.len() > crate::turboquant::MAX_TIER_TABLE_LAYERS {
+                return Err(CeraError::Backend(format!(
+                    "TurboQuant tier table length {} exceeds maximum ({})",
+                    ts.len(),
+                    crate::turboquant::MAX_TIER_TABLE_LAYERS
+                )));
+            }
+            for (layer, tier) in ts.iter().enumerate() {
+                tier.validate().map_err(|e| {
+                    CeraError::Backend(format!("invalid TurboQuant tier at layer {layer}: {e}"))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// The mode a state built from `config` will *actually* use.
     ///
     /// `from_config_capped` silently downgrades TurboQuant to plain f32 when
-    /// `head_dim` isn't a power of two (the Walsh-Hadamard transform needs it) or the
-    /// architecture is `lfm3` (see `turboquant_capable`), so
-    /// anything deriving identity from the mode — the prefix-cache tag especially —
+    /// `head_dim` isn't a power of two (the Walsh-Hadamard transform needs it) or
+    /// the model is bidirectional (see `turboquant_capable`), so
+    /// anything deriving identity from the mode, the prefix-cache tag especially,
     /// has to ask what was resolved, not what was requested. Keeping that rule here
     /// beside the allocator that applies it stops the two from drifting.
     pub fn resolved_for(&self, config: &ModelConfig) -> Self {
@@ -254,8 +322,36 @@ impl KvCompression {
         match self {
             Self::None => String::new(),
             Self::F16 => "f16:".to_string(),
-            Self::TurboQuant { seed, keys, values } => match (keys, values) {
+            Self::TurboQuant {
+                seed,
+                keys,
+                values,
+                tiers,
+            } => match (keys, values) {
                 (false, false) => String::new(),
+                _ if tiers.is_some() => {
+                    // Encode the active sides and tier table compactly: per
+                    // layer `K<bits><j|.>V<bits>`, e.g. `K3jV2`. Two caches
+                    // with different sides or tables must never share a
+                    // namespace, since restore validates layout compatibility.
+                    let sides = match (keys, values) {
+                        (true, true) => "kv",
+                        (true, false) => "k",
+                        (false, true) => "v",
+                        (false, false) => unreachable!(),
+                    };
+                    let mut tag = format!("tqm-{sides}-s{seed}-");
+                    for t in tiers.as_ref().unwrap() {
+                        tag.push_str(&format!(
+                            "K{}{}V{}",
+                            t.keys.bits_per_elem(true) as u32,
+                            if t.keys.qjl { "j" } else { "." },
+                            t.values.polar_bits,
+                        ));
+                    }
+                    tag.push(':');
+                    tag
+                }
                 (true, true) => format!("tq3kv-s{seed}:"),
                 (true, false) => format!("tq3k-s{seed}:"),
                 (false, true) => format!("tq3v-s{seed}:"),
@@ -987,8 +1083,15 @@ pub struct InferenceState {
     /// compression is disabled). Constructed from the `seed` in `KvCompression`
     /// at `from_config_with_compression` time.
     pub tq_rotations: Vec<Option<RotationState>>,
-    /// Shared TurboQuant config (Lloyd-Max centroids, derived from head_dim).
-    pub tq_config: Option<TurboQuantConfig>,
+    /// Per-layer TurboQuant configs (Lloyd-Max centroids per side, derived
+    /// from head_dim and the layer's tier). Parallel to `tq_rotations`.
+    pub tq_configs: Vec<Option<TqLayerConfig>>,
+    /// Optional per-layer query capture for the KV sensitivity probe
+    /// (`cera::kv_probe`): when enabled via [`Self::enable_q_capture`], the
+    /// CPU decode paths append each token's post-RoPE query vector
+    /// (`[n_heads * head_dim]` per token) per layer. Off by default and
+    /// untouched by production inference.
+    pub q_capture: Option<Vec<Vec<f32>>>,
     /// Whether the attention KV caches are stored in f16 (`KvCompression::F16`).
     /// Set once at construction; the CPU forward paths read it to choose the
     /// f16 append + f16-widening attention kernels over the f32 path. Reliable
@@ -1046,7 +1149,8 @@ impl InferenceState {
             tq_encode_scratch: None,
             tq_query_scratch: None,
             tq_rotations: Vec::new(),
-            tq_config: None,
+            tq_configs: Vec::new(),
+            q_capture: None,
             prefill_scratch: PrefillScratch::default(),
             lora: None,
             kv_f16: false,
@@ -1079,6 +1183,11 @@ impl InferenceState {
     /// are resized on demand by the forward pass.
     pub fn clear_for_reuse(&mut self) {
         self.seq_len = 0;
+        if let Some(cap) = self.q_capture.as_mut() {
+            for slot in cap {
+                slot.clear();
+            }
+        }
         for layer in &mut self.layers {
             match layer {
                 LayerState::Attention {
@@ -1154,6 +1263,7 @@ impl InferenceState {
         compression: &KvCompression,
         capacity: usize,
     ) -> Result<Self, CeraError> {
+        compression.validate()?;
         let kernel_size = config.conv_kernel_size.unwrap_or(3);
         assert!(
             kernel_size >= 2,
@@ -1182,8 +1292,8 @@ impl InferenceState {
         // (half the bytes). Independent of the TurboQuant `compress_*` axis.
         let use_f16 = compression.is_f16();
 
-        // TurboQuant needs a power-of-2 head_dim for the Walsh-Hadamard Transform, and an
-        // architecture whose attention read it can serve (see `turboquant_capable`).
+        // TurboQuant needs a power-of-2 head_dim for the Walsh-Hadamard Transform, and causal
+        // attention (see `turboquant_capable`).
         // If the requirement isn't met, silently fall back to uncompressed f32.
         let tq_enabled = (compress_keys || compress_values) && turboquant_capable(config);
         let (compress_keys, compress_values) = if tq_enabled {
@@ -1192,15 +1302,16 @@ impl InferenceState {
             (false, false)
         };
 
-        let (tq_rotations, tq_config) = if tq_enabled {
+        let (tq_rotations, tq_configs) = if tq_enabled {
             let seed = match compression {
                 KvCompression::TurboQuant { seed, .. } => *seed,
                 KvCompression::None | KvCompression::F16 => 0,
             };
-            // Reserve the outer Vec fallibly too (layer-count-scaled), so no
+            // Reserve the outer Vecs fallibly too (layer-count-scaled), so no
             // allocation on this path can abort — each RotationState is already
             // built via the fallible try_from_seed.
             let mut rotations = try_alloc::<Option<RotationState>>(config.block_types.len())?;
+            let mut configs = try_alloc::<Option<TqLayerConfig>>(config.block_types.len())?;
             for (layer_idx, bt) in config.block_types.iter().enumerate() {
                 rotations.push(match bt {
                     BlockType::Attention | BlockType::ParallelAttentionMamba2 => Some(
@@ -1208,10 +1319,16 @@ impl InferenceState {
                     ),
                     BlockType::GatedConv | BlockType::Mamba2 | BlockType::DeltaNet => None,
                 });
+                configs.push(match bt {
+                    BlockType::Attention | BlockType::ParallelAttentionMamba2 => Some(
+                        TqLayerConfig::try_for_tiers(head_dim, compression.tier_for(layer_idx))?,
+                    ),
+                    BlockType::GatedConv | BlockType::Mamba2 | BlockType::DeltaNet => None,
+                });
             }
-            (rotations, Some(TurboQuantConfig::for_head_dim(head_dim)))
+            (rotations, configs)
         } else {
-            (Vec::new(), None)
+            (Vec::new(), Vec::new())
         };
         // Reserve the outer Vec<LayerState> fallibly (layer-count-scaled), then
         // push each layer, so every allocation on this path is recoverable.
@@ -1231,19 +1348,21 @@ impl InferenceState {
                         let kv_dim = checked_elems::<f32>(n_kv_heads, head_dim)?;
                         let kv_capacity = checked_elems::<f32>(capacity, kv_dim)?;
                         let compressed_keys = if compress_keys && n_kv_heads > 0 {
-                            Some(CompressedKeyCache::try_new(
+                            Some(CompressedKeyCache::try_new_with_bits(
                                 n_kv_heads,
                                 head_dim,
                                 initial_capacity,
+                                compression.tier_for(layer_idx).keys.polar_bits,
                             )?)
                         } else {
                             None
                         };
                         let compressed_values = if compress_values && n_kv_heads > 0 {
-                            Some(CompressedValueCache::try_new(
+                            Some(CompressedValueCache::try_new_with_bits(
                                 n_kv_heads,
                                 head_dim,
                                 initial_capacity,
+                                compression.tier_for(layer_idx).values.polar_bits,
                             )?)
                         } else {
                             None
@@ -1333,19 +1452,21 @@ impl InferenceState {
                         let kv_dim = checked_elems::<f32>(n_kv_heads, head_dim)?;
                         let kv_capacity = checked_elems::<f32>(capacity, kv_dim)?;
                         let compressed_keys = if compress_keys && n_kv_heads > 0 {
-                            Some(CompressedKeyCache::try_new(
+                            Some(CompressedKeyCache::try_new_with_bits(
                                 n_kv_heads,
                                 head_dim,
                                 initial_capacity,
+                                compression.tier_for(layer_idx).keys.polar_bits,
                             )?)
                         } else {
                             None
                         };
                         let compressed_values = if compress_values && n_kv_heads > 0 {
-                            Some(CompressedValueCache::try_new(
+                            Some(CompressedValueCache::try_new_with_bits(
                                 n_kv_heads,
                                 head_dim,
                                 initial_capacity,
+                                compression.tier_for(layer_idx).values.polar_bits,
                             )?)
                         } else {
                             None
@@ -1487,7 +1608,8 @@ impl InferenceState {
                 None
             },
             tq_rotations,
-            tq_config,
+            tq_configs,
+            q_capture: None,
             prefill_scratch: PrefillScratch::default(),
             lora: None,
             kv_f16: use_f16,
@@ -1596,6 +1718,50 @@ impl InferenceState {
         }
     }
 
+    /// The TurboQuant quantizer configs for `layer` (one per side), or
+    /// `None` for conv layers and uncompressed states.
+    pub fn tq_config_for(&self, layer: usize) -> Option<&TqLayerConfig> {
+        self.tq_configs.get(layer).and_then(|c| c.as_ref())
+    }
+
+    /// Enable per-layer query capture for the KV sensitivity probe. The
+    /// CPU decode paths append each token's post-RoPE queries per layer
+    /// while this is set.
+    pub fn enable_q_capture(&mut self) -> Result<(), CeraError> {
+        let mut slots = try_alloc::<Vec<f32>>(self.layers.len())?;
+        slots.resize_with(self.layers.len(), Vec::new);
+        self.q_capture = Some(slots);
+        Ok(())
+    }
+
+    /// Clear all captured query buffers while keeping capture enabled.
+    pub fn clear_q_capture(&mut self) {
+        if let Some(cap) = self.q_capture.as_mut() {
+            for slot in cap {
+                slot.clear();
+            }
+        }
+    }
+
+    /// Disable per-layer query capture and drop captured buffers.
+    pub fn disable_q_capture(&mut self) {
+        self.q_capture = None;
+    }
+
+    /// Captured post-RoPE queries for `layer`, flat `[tokens][n_heads * head_dim]`.
+    pub fn captured_queries(&self, layer: usize) -> Option<&[f32]> {
+        self.q_capture
+            .as_ref()?
+            .get(layer)
+            .map(|v| v.as_slice())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// Whether any layer carries TurboQuant configs.
+    pub fn has_tq_configs(&self) -> bool {
+        self.tq_configs.iter().any(|c| c.is_some())
+    }
+
     /// Borrow the compressed key cache for an attention layer, if present.
     pub fn compressed_keys(&self, layer: usize) -> Option<&CompressedKeyCache> {
         match &self.layers[layer] {
@@ -1605,6 +1771,19 @@ impl InferenceState {
             | LayerState::ParallelAttentionMamba2 {
                 compressed_keys, ..
             } => compressed_keys.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Borrow the compressed value cache for an attention layer, if present.
+    pub fn compressed_values(&self, layer: usize) -> Option<&CompressedValueCache> {
+        match &self.layers[layer] {
+            LayerState::Attention {
+                compressed_values, ..
+            }
+            | LayerState::ParallelAttentionMamba2 {
+                compressed_values, ..
+            } => compressed_values.as_ref(),
             _ => None,
         }
     }
@@ -1873,6 +2052,7 @@ impl InferenceState {
         kv_f16: bool,
         compressed_keys: Option<&CompressedKeyCache>,
         compressed_values: Option<&CompressedValueCache>,
+        tq_config: Option<&TqLayerConfig>,
         expected_seq_len: usize,
         snap: &LayerSnapshot,
     ) -> Result<(), String> {
@@ -1924,30 +2104,38 @@ impl InferenceState {
                         "layer {idx}: compressed snapshot provided but state is configured for f16"
                     ));
                 }
-                let (kh, kd, k_seq) = crate::turboquant::validate_compressed_keys_header(keys)
-                    .ok_or_else(|| {
-                        format!(
-                            "layer {idx}: invalid TQK1/TQV1 compressed blob in snapshot \
-                             (invalid TQK1 compressed keys blob in snapshot)"
-                        )
-                    })?;
-                let (vh, vd, v_seq) = crate::turboquant::validate_compressed_values_header(values)
-                    .ok_or_else(|| {
-                        format!(
-                            "layer {idx}: invalid TQK1/TQV1 compressed blob in snapshot \
-                             (invalid TQV1 compressed values blob in snapshot)"
-                        )
-                    })?;
+                let (kh, kd, k_seq, k_bits) =
+                    crate::turboquant::validate_compressed_keys_header_with_bits(keys).ok_or_else(
+                        || {
+                            format!(
+                                "layer {idx}: invalid TQK1/TQV1 compressed blob in snapshot \
+                                 (invalid TQK1 compressed keys blob in snapshot)"
+                            )
+                        },
+                    )?;
+                let (vh, vd, v_seq, v_bits) =
+                    crate::turboquant::validate_compressed_values_header_with_bits(values)
+                        .ok_or_else(|| {
+                            format!(
+                                "layer {idx}: invalid TQK1/TQV1 compressed blob in snapshot \
+                                 (invalid TQV1 compressed values blob in snapshot)"
+                            )
+                        })?;
                 if k_seq != expected_seq_len
                     || v_seq != expected_seq_len
                     || kh != live_k.n_kv_heads
                     || kd != live_k.head_dim
                     || vh != live_v.n_kv_heads
                     || vd != live_v.head_dim
+                    || k_bits != live_k.polar_bits
+                    || v_bits != live_v.polar_bits
+                    || tq_config.is_some_and(|c| {
+                        c.keys.polar_bits != k_bits || c.values.polar_bits != v_bits
+                    })
                 {
                     return Err(format!(
                         "layer {idx}: invalid TQK1/TQV1 compressed blob in snapshot \
-                         (compressed dimensions/seq_len do not match state)"
+                         (compressed dimensions/seq_len do not match state, or polar_bits mismatch)"
                     ));
                 }
             }
@@ -1987,6 +2175,7 @@ impl InferenceState {
                     kv_f16,
                     compressed_keys.as_ref(),
                     compressed_values.as_ref(),
+                    self.tq_configs.get(idx).and_then(|c| c.as_ref()),
                     expected_seq_len,
                     snap,
                 )?,
@@ -2055,6 +2244,7 @@ impl InferenceState {
                         kv_f16,
                         compressed_keys.as_ref(),
                         compressed_values.as_ref(),
+                        self.tq_configs.get(idx).and_then(|c| c.as_ref()),
                         expected_seq_len,
                         snap,
                     )?;
@@ -2288,6 +2478,7 @@ impl InferenceState {
             }
         }
         self.seq_len = snapshot.seq_len;
+        self.clear_q_capture();
     }
 
     /// Truncate the KV cache to its first `len` positions, dropping the tail
@@ -2434,6 +2625,7 @@ impl InferenceState {
             }
         }
         self.seq_len = safe_len;
+        self.clear_q_capture();
     }
 
     /// Drop KV cells `[n_keep .. n_keep + shift)` from every attention
@@ -2710,6 +2902,7 @@ impl InferenceState {
         }
 
         self.seq_len = new_seq_len;
+        self.clear_q_capture();
     }
 }
 
@@ -2730,12 +2923,14 @@ mod cache_tag_tests {
             seed: 42,
             keys: true,
             values: false,
+            tiers: None,
         }
         .cache_tag();
         let values_only = KvCompression::TurboQuant {
             seed: 42,
             keys: false,
             values: true,
+            tiers: None,
         }
         .cache_tag();
         // A different seed means different rotations, and restore validates only
@@ -2769,6 +2964,7 @@ mod cache_tag_tests {
                 seed: 42,
                 keys: false,
                 values: false,
+                tiers: None,
             }
             .cache_tag(),
             KvCompression::None.cache_tag()
@@ -4068,13 +4264,73 @@ mod tests {
         }
     }
 
-    /// `lfm3` is never TurboQuant-capable (its sliding-window layers are not masked on the
-    /// compressed read), whatever its `head_dim`; the request resolves to the plain cache
-    /// and the allocator builds no compressed buffers, so no entry point (a model's
-    /// `configure_kv_compression`, `Session`, or a direct state build) can disagree. A
-    /// power-of-two `lfm2` stays capable, and a non-power-of-two one is not.
     #[test]
-    fn turboquant_is_not_offered_to_lfm3_or_odd_head_dims() {
+    fn mixed_tiers_build_per_layer_caches_and_configs() {
+        let cfg = tiny_config(4, 256); // head_dim 64; attention layers 0 and 2
+        let mut tiers = vec![TqLayerTiers::default(); 4];
+        tiers[0] = TqLayerTiers {
+            keys: TqTier {
+                polar_bits: 1,
+                qjl: false,
+            },
+            values: TqTier {
+                polar_bits: 4,
+                qjl: false,
+            },
+        };
+        let mixed = KvCompression::turboquant_mixed(3, tiers);
+        let state = InferenceState::from_config_with_compression(&cfg, &mixed).unwrap();
+        let k0 = state.compressed_keys(0).expect("layer 0 keys");
+        let v0 = state.compressed_values(0).expect("layer 0 values");
+        assert_eq!(k0.polar_bits, 1);
+        assert_eq!(k0.polar_bytes_per_key(), 8); // 64 dims * 1 bit
+        assert_eq!(v0.polar_bits, 4);
+        assert_eq!(v0.polar_bytes_per_value(), 32); // 64 dims * 4 bits
+        let k2 = state.compressed_keys(2).expect("layer 2 keys");
+        assert_eq!(k2.polar_bits, 2, "layer 2 keeps the production tier");
+        let cfg0 = state.tq_config_for(0).expect("layer 0 config");
+        assert_eq!(cfg0.keys.polar_bits, 1);
+        assert!(!cfg0.keys.qjl);
+        assert_eq!(cfg0.values.polar_bits, 4);
+        // Distinct tier tables and active sides get distinct prefix-cache tags.
+        let tag_a = mixed.cache_tag();
+        let tag_b =
+            KvCompression::turboquant_mixed(3, vec![TqLayerTiers::default(); 4]).cache_tag();
+        assert_ne!(tag_a, tag_b);
+        assert_ne!(tag_a, KvCompression::turboquant(3).cache_tag());
+        assert!(mixed.has_tiers());
+        assert!(!KvCompression::turboquant(3).has_tiers());
+        let mut k_only = mixed.clone();
+        let mut v_only = mixed.clone();
+        if let KvCompression::TurboQuant { values, .. } = &mut k_only {
+            *values = false;
+        }
+        if let KvCompression::TurboQuant { keys, .. } = &mut v_only {
+            *keys = false;
+        }
+        assert_ne!(tag_a, k_only.cache_tag());
+        assert_ne!(tag_a, v_only.cache_tag());
+        assert_ne!(k_only.cache_tag(), v_only.cache_tag());
+        let mut qjl_flip = vec![TqLayerTiers::default(); 4];
+        qjl_flip[0].keys.qjl = false;
+        assert_ne!(
+            tag_b,
+            KvCompression::turboquant_mixed(3, qjl_flip).cache_tag()
+        );
+
+        // q_capture clears on clear_for_reuse.
+        let mut st = state;
+        st.enable_q_capture().unwrap();
+        st.q_capture.as_mut().unwrap()[0].push(1.0);
+        st.clear_for_reuse();
+        assert!(st.captured_queries(0).is_none());
+    }
+
+    /// A causal `lfm3` IS TurboQuant-capable on CPU, wgpu, and Metal
+    /// (sliding-window layers are masked on the compressed read). A
+    /// bidirectional model and a non-power-of-two `head_dim` are never capable.
+    #[test]
+    fn turboquant_excludes_bidirectional_and_odd_head_dims() {
         let tq = KvCompression::turboquant(1);
         let compressed = |cfg: &ModelConfig| -> bool {
             InferenceState::from_config_with_compression(cfg, &tq)
@@ -4101,13 +4357,18 @@ mod tests {
         assert!(compressed(&cfg));
 
         cfg.architecture = "lfm3".into();
-        assert!(!turboquant_capable(&cfg));
-        assert_eq!(tq.resolved_for(&cfg).cache_tag(), "");
-        assert_ne!(tq.cache_tag(), "");
         assert!(
-            !compressed(&cfg),
-            "an lfm3 state must hold no TurboQuant cache"
+            turboquant_capable(&cfg),
+            "causal lfm3 is supported across CPU, wgpu, Metal, and opt-in Hexagon"
         );
+        assert_eq!(tq.resolved_for(&cfg).cache_tag(), tq.cache_tag());
+        assert!(
+            compressed(&cfg),
+            "a causal lfm3 state must hold TurboQuant caches"
+        );
+        cfg.is_causal = false;
+        assert!(!turboquant_capable(&cfg), "bidirectional stays excluded");
+        assert!(!compressed(&cfg));
 
         let odd = tiny_config(2, 96); // head_dim 24, not a power of two
         assert!(!turboquant_capable(&odd));
@@ -5303,7 +5564,7 @@ mod tests {
 
     #[test]
     fn test_validate_snapshot_rejects_corrupt_compressed_blobs() {
-        let mut cfg = tiny_config(1, 16);
+        let mut cfg = tiny_config(1, 32);
         cfg.architecture = "llama".into();
         cfg.block_types = vec![BlockType::Attention; 1];
         cfg.kv_heads_per_layer = vec![2; 1];
@@ -5323,11 +5584,96 @@ mod tests {
 
         let err = state.validate_snapshot(&invalid_snapshot).unwrap_err();
         assert!(err.contains("invalid TQK1 compressed keys blob in snapshot"));
+
+        // Valid TQK2/TQV2 blobs whose polar_bits disagree with live 2-bit state
+        // must be rejected (both key-side and value-side).
+        let rot = crate::turboquant::RotationState::try_from_seed(42, 8).unwrap();
+        let mut sc = crate::turboquant::EncodeScratch::new(8);
+        let vec8 = vec![0.25f32; 2 * 8];
+        let kcfg4 = crate::turboquant::TurboQuantConfig::for_head_dim_bits(8, 4);
+        let vcfg4 = crate::turboquant::TurboQuantConfig::for_head_dim_bits(8, 4);
+        let kcfg2 = crate::turboquant::TurboQuantConfig::for_head_dim_bits(8, 2);
+        let vcfg2 = crate::turboquant::TurboQuantConfig::for_head_dim_bits(8, 2);
+        let mut kc4 = crate::turboquant::CompressedKeyCache::try_new_with_bits(2, 8, 1, 4).unwrap();
+        let mut vc4 =
+            crate::turboquant::CompressedValueCache::try_new_with_bits(2, 8, 1, 4).unwrap();
+        let mut kc2 = crate::turboquant::CompressedKeyCache::try_new_with_bits(2, 8, 1, 2).unwrap();
+        let mut vc2 =
+            crate::turboquant::CompressedValueCache::try_new_with_bits(2, 8, 1, 2).unwrap();
+        crate::turboquant::compress_and_append_keys(&vec8, 2, 8, &rot, &kcfg4, &mut kc4, &mut sc);
+        crate::turboquant::compress_and_append_values(&vec8, 2, 8, &rot, &vcfg4, &mut vc4, &mut sc);
+        crate::turboquant::compress_and_append_keys(&vec8, 2, 8, &rot, &kcfg2, &mut kc2, &mut sc);
+        crate::turboquant::compress_and_append_values(&vec8, 2, 8, &rot, &vcfg2, &mut vc2, &mut sc);
+        let k_mismatch = StateSnapshot::new(
+            vec![LayerSnapshot::AttentionCompressed {
+                keys: crate::turboquant::encode_compressed_keys(&kc4),
+                values: crate::turboquant::encode_compressed_values(&vc2),
+            }],
+            1,
+        );
+        let err_k = state.validate_snapshot(&k_mismatch).unwrap_err();
+        assert!(err_k.contains("polar_bits mismatch"), "{err_k}");
+        let v_mismatch = StateSnapshot::new(
+            vec![LayerSnapshot::AttentionCompressed {
+                keys: crate::turboquant::encode_compressed_keys(&kc2),
+                values: crate::turboquant::encode_compressed_values(&vc4),
+            }],
+            1,
+        );
+        let err_v = state.validate_snapshot(&v_mismatch).unwrap_err();
+        assert!(err_v.contains("polar_bits mismatch"), "{err_v}");
+
+        // KvCompression::validate rejects invalid polar_bits, values.qjl=true, and oversize tables.
+        assert!(
+            KvCompression::TurboQuant {
+                seed: 1,
+                keys: true,
+                values: true,
+                tiers: Some(vec![TqLayerTiers {
+                    keys: crate::turboquant::TqTier {
+                        polar_bits: 3,
+                        qjl: true
+                    },
+                    values: crate::turboquant::TqTier::VALUES_DEFAULT,
+                }]),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            KvCompression::TurboQuant {
+                seed: 1,
+                keys: true,
+                values: true,
+                tiers: Some(vec![TqLayerTiers {
+                    keys: crate::turboquant::TqTier::KEYS_DEFAULT,
+                    values: crate::turboquant::TqTier {
+                        polar_bits: 2,
+                        qjl: true
+                    },
+                }]),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            KvCompression::TurboQuant {
+                seed: 1,
+                keys: true,
+                values: true,
+                tiers: Some(vec![
+                    TqLayerTiers::default();
+                    crate::turboquant::MAX_TIER_TABLE_LAYERS + 1
+                ]),
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
     fn validate_snapshot_rejects_uncompressed_attention_into_compressed_state() {
-        let cfg = tiny_config(1, 16);
+        let cfg = tiny_config(1, 32);
         let state =
             InferenceState::from_config_with_compression(&cfg, &KvCompression::turboquant(42))
                 .unwrap();
@@ -5374,7 +5720,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "invalid TQK1/TQV1 compressed blob in snapshot")]
     fn restore_corrupt_compressed_blob_panics() {
-        let mut cfg = tiny_config(1, 16);
+        let mut cfg = tiny_config(1, 32);
         cfg.architecture = "llama".into();
         cfg.block_types = vec![BlockType::Attention; 1];
         cfg.kv_heads_per_layer = vec![2; 1];
@@ -6002,6 +6348,7 @@ mod tests {
                 seed: 7,
                 keys: true,
                 values: true,
+                tiers: None,
             },
         )
         .unwrap();
@@ -6028,11 +6375,13 @@ mod tests {
                 seed: 7,
                 keys: true,
                 values: false,
+                tiers: None,
             },
             KvCompression::TurboQuant {
                 seed: 7,
                 keys: false,
                 values: true,
+                tiers: None,
             },
         ] {
             let mut state =
@@ -6201,9 +6550,80 @@ mod tests {
     #[test]
     fn turboquant_capable_requires_causal_attention() {
         let mut cfg = tiny_config(2, 16);
+        cfg.head_dim = 16;
+        assert!(turboquant_capable(&cfg));
+        for small in [0, 1, 2, 4] {
+            cfg.head_dim = small;
+            assert!(
+                !turboquant_capable(&cfg),
+                "head_dim={small} must not be turboquant_capable"
+            );
+        }
+        cfg.head_dim = 8;
         assert!(turboquant_capable(&cfg));
         cfg.is_causal = false;
         assert!(!turboquant_capable(&cfg));
+    }
+
+    #[test]
+    fn from_config_with_compression_validates_tiers() {
+        let cfg = tiny_config(2, 16);
+        let bad_bits = KvCompression::TurboQuant {
+            seed: 1,
+            keys: true,
+            values: true,
+            tiers: Some(vec![crate::turboquant::TqLayerTiers {
+                keys: crate::turboquant::TqTier {
+                    polar_bits: 3,
+                    qjl: false,
+                },
+                values: crate::turboquant::TqTier::VALUES_DEFAULT,
+            }]),
+        };
+        assert!(InferenceState::from_config_with_compression(&cfg, &bad_bits).is_err());
+
+        let bad_qjl = KvCompression::TurboQuant {
+            seed: 1,
+            keys: true,
+            values: true,
+            tiers: Some(vec![crate::turboquant::TqLayerTiers {
+                keys: crate::turboquant::TqTier::KEYS_DEFAULT,
+                values: crate::turboquant::TqTier {
+                    polar_bits: 2,
+                    qjl: true,
+                },
+            }]),
+        };
+        assert!(InferenceState::from_config_with_compression(&cfg, &bad_qjl).is_err());
+
+        let trailing_bad = KvCompression::TurboQuant {
+            seed: 1,
+            keys: true,
+            values: true,
+            tiers: Some(vec![
+                crate::turboquant::TqLayerTiers::default(),
+                crate::turboquant::TqLayerTiers::default(),
+                crate::turboquant::TqLayerTiers {
+                    keys: crate::turboquant::TqTier {
+                        polar_bits: 5,
+                        qjl: false,
+                    },
+                    values: crate::turboquant::TqTier::VALUES_DEFAULT,
+                },
+            ]),
+        };
+        assert!(InferenceState::from_config_with_compression(&cfg, &trailing_bad).is_err());
+
+        let too_many = KvCompression::TurboQuant {
+            seed: 1,
+            keys: true,
+            values: true,
+            tiers: Some(vec![
+                crate::turboquant::TqLayerTiers::default();
+                crate::turboquant::MAX_TIER_TABLE_LAYERS + 1
+            ]),
+        };
+        assert!(InferenceState::from_config_with_compression(&cfg, &too_many).is_err());
     }
 
     #[cfg(feature = "disk-cache")]

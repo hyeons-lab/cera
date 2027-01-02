@@ -163,6 +163,8 @@ pub enum HtpOpCode {
     UnaryHardSigmoid = 94,
     UnaryHardSwish = 95,
     UnaryElu = 96,
+    TqEncodeKv = 97,
+    TqFlashAttn = 98,
 
     Invalid = 0xFFFF_FFFF,
 }
@@ -268,6 +270,8 @@ impl HtpOpCode {
             Self::UnaryHardSigmoid => "UnaryHardSigmoid",
             Self::UnaryHardSwish => "UnaryHardSwish",
             Self::UnaryElu => "UnaryElu",
+            Self::TqEncodeKv => "TqEncodeKv",
+            Self::TqFlashAttn => "TqFlashAttn",
             Self::Invalid => "Invalid",
         }
     }
@@ -372,6 +376,8 @@ impl HtpOpCode {
             94 => Some(Self::UnaryHardSigmoid),
             95 => Some(Self::UnaryHardSwish),
             96 => Some(Self::UnaryElu),
+            97 => Some(Self::TqEncodeKv),
+            98 => Some(Self::TqFlashAttn),
             0xFFFF_FFFF => Some(Self::Invalid),
             _ => None,
         }
@@ -613,8 +619,10 @@ mod tests {
         assert_eq!(HtpOpCode::from_u32(0), Some(HtpOpCode::Mul));
         assert_eq!(HtpOpCode::from_u32(1), Some(HtpOpCode::Add));
         assert_eq!(HtpOpCode::from_u32(96), Some(HtpOpCode::UnaryElu));
+        assert_eq!(HtpOpCode::from_u32(97), Some(HtpOpCode::TqEncodeKv));
+        assert_eq!(HtpOpCode::from_u32(98), Some(HtpOpCode::TqFlashAttn));
         assert_eq!(HtpOpCode::from_u32(0xFFFF_FFFF), Some(HtpOpCode::Invalid));
-        assert_eq!(HtpOpCode::from_u32(97), None);
+        assert_eq!(HtpOpCode::from_u32(99), None);
     }
 
     /// The discriminants are the wire values of `enum htp_op_code` in the bundled skels, so a
@@ -664,6 +672,8 @@ mod tests {
             (HtpOpCode::UnaryHardSigmoid, 94),
             (HtpOpCode::UnaryHardSwish, 95),
             (HtpOpCode::UnaryElu, 96),
+            (HtpOpCode::TqEncodeKv, 97),
+            (HtpOpCode::TqFlashAttn, 98),
         ] {
             assert_eq!(op as u32, want, "{}", op.name());
             assert_eq!(HtpOpCode::from_u32(want), Some(op), "{}", op.name());
