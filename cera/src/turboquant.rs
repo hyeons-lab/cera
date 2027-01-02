@@ -1874,18 +1874,34 @@ pub fn qjl_scale(head_dim: usize) -> f32 {
 #[derive(Clone, Copy)]
 pub struct TqLayout {
     pub head_dim: usize,
-    /// 2-bit PolarQuant indices, 16 per u32.
+    /// Key-side PolarQuant index words per vector at this layout's key
+    /// bit-width (the legacy uniform layout: 2-bit, 16 per u32).
     pub polar_words: usize,
+    /// Key-side PolarQuant index words per vector (`head_dim * key_bits / 32`).
+    pub key_polar_words: usize,
+    /// Value-side PolarQuant index words per vector (`head_dim * value_bits / 32`).
+    pub value_polar_words: usize,
     /// 1-bit QJL signs, 32 per u32.
     pub jl_words: usize,
 }
 
 impl TqLayout {
     pub fn new(head_dim: usize) -> Self {
+        Self::with_bits(head_dim, 2, 2)
+    }
+
+    /// Layout for a mixed-precision layer: key indices at `key_bits`,
+    /// value indices at `value_bits` (each 1, 2, or 4), QJL signs and the
+    /// packed-f16 norm words unchanged. `new` is this at the uniform
+    /// production tiers, so existing callers see identical numbers.
+    pub fn with_bits(head_dim: usize, key_bits: u8, value_bits: u8) -> Self {
         debug_assert!(head_dim_supported(head_dim));
+        debug_assert!(matches!(key_bits, 1 | 2 | 4) && matches!(value_bits, 1 | 2 | 4));
         Self {
             head_dim,
-            polar_words: head_dim / 16,
+            polar_words: head_dim * key_bits as usize / 32,
+            key_polar_words: head_dim * key_bits as usize / 32,
+            value_polar_words: head_dim * value_bits as usize / 32,
             jl_words: head_dim / 32,
         }
     }
@@ -1899,19 +1915,19 @@ impl TqLayout {
     /// Fallible so production and the oracle tests share one formula instead of
     /// keeping a guarded copy next to an unguarded one.
     pub fn key_words(&self, vecs: usize) -> Result<usize, CeraError> {
-        checked_elems::<u32>(vecs, self.polar_words + self.jl_words + 1)
+        checked_elems::<u32>(vecs, self.key_polar_words + self.jl_words + 1)
     }
 
     /// u32 words in a layer's value buffer: `[polar | norms]`. Guarded like
     /// [`Self::key_words`].
     pub fn value_words(&self, vecs: usize) -> Result<usize, CeraError> {
-        checked_elems::<u32>(vecs, self.polar_words + 1)
+        checked_elems::<u32>(vecs, self.value_polar_words + 1)
     }
 
     /// `u32`-word offsets of the key regions (`jl`, `norms`), given `vecs`
     /// slots. Callers scale to bytes themselves.
     pub fn key_regions(&self, vecs: usize) -> (usize, usize) {
-        let jl_off = vecs * self.polar_words;
+        let jl_off = vecs * self.key_polar_words;
         (jl_off, jl_off + vecs * self.jl_words)
     }
 
@@ -1924,7 +1940,7 @@ impl TqLayout {
     /// plausible-but-wrong cache rather than a compile error — so it belongs next
     /// to [`Self::key_regions`], which owns the same arithmetic for keys.
     pub fn value_norm_offset(&self, vecs: usize) -> usize {
-        vecs * self.polar_words
+        vecs * self.value_polar_words
     }
 
     /// A `u32`-word count as a byte count.

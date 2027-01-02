@@ -1177,6 +1177,9 @@ pub fn turboquant_op_params(
     sliding_window: usize,
     layer: usize,
     seed: u64,
+    key_bits: u8,
+    value_bits: u8,
+    qjl: bool,
 ) -> [i32; 16] {
     let mut p = [0i32; 16];
     p[0] = scale.to_bits() as i32;
@@ -1191,9 +1194,9 @@ pub fn turboquant_op_params(
     p[9] = layer as i32;
     p[10] = seed as u32 as i32;
     p[11] = (seed >> 32) as u32 as i32;
-    p[12] = 2;
-    p[13] = 2;
-    p[14] = 1;
+    p[12] = i32::from(key_bits);
+    p[13] = i32::from(value_bits);
+    p[14] = i32::from(qjl);
     p
 }
 
@@ -3991,6 +3994,9 @@ mod tests {
             256,
             3,
             0x0123_4567_89ab_cdef,
+            4,
+            1,
+            false,
         );
         assert_eq!(
             got,
@@ -4007,9 +4013,9 @@ mod tests {
                 3,
                 0x89ab_cdef_u32 as i32,
                 0x0123_4567,
-                2,
-                2,
+                4,
                 1,
+                0,
                 0,
             ]
         );

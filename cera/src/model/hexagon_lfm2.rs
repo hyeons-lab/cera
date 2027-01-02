@@ -30,7 +30,9 @@ use crate::model::session_gate::{ModelSessionGate, ModelSessionLease};
 use crate::model::transformer::{FfnActivation, WeightRef};
 use crate::model::{BlockType, EncoderInput, Model, ModelConfig, record_first_fault, take_fault};
 use crate::session::CeraError;
-use crate::turboquant::{RotationState, TQ_CONFIG_LAYER_BYTES, TqMode, TqTier, TurboQuantConfig};
+use crate::turboquant::{
+    RotationState, TQ_CONFIG_LAYER_BYTES, TqLayerTiers, TqMode, TurboQuantConfig,
+};
 
 /// Type alias exposing the generalized Hexagon NPU model engine.
 pub type HexagonModel = HexagonLfmModel;
@@ -1443,35 +1445,84 @@ struct FlashAttnPatch {
 /// `configure_kv_compression` call wins, including an uncompressed one.
 struct HexagonTqState {
     mode: Option<TqMode>,
+    /// Per-layer precision tiers the mode resolved to (absolute layer
+    /// indices, production defaults where the table is silent). Empty for
+    /// an uncompressed configuration.
+    tiers: Vec<TqLayerTiers>,
     config_buf: Option<RpcmemBuffer>,
 }
 
 /// Whether the experimental Hexagon TurboQuant ops are enabled
-/// (`CERA_HEXAGON_TQ=1`). The compressed DSP ops are new and unvalidated on
-/// a device, so the mode stays off by default: sessions fall back to the
+/// (`CERA_HEXAGON_TQ=1`). The two DSP ops are validated on a device against
+/// the CPU implementation (`device_turboquant_*` in `ops.rs`: bit-identical
+/// encode, cosine-1.0 attention on an S25 Ultra and an SM8975, at the
+/// uniform tiers and at mixed 1/2/4-bit tiers), and end-to-end runs
+/// reproduce the CPU backend's TurboQuant behavior on LFM2.5/LFM3
+/// checkpoints. Uniform tq3 sits below some small checkpoints' quality
+/// cliff; probe-allocated mixed tiers (`tq-mixed:`) are the quality path.
+/// The mode still stays off by default, because which table a model needs
+/// is a per-model quality decision: sessions fall back to the
 /// uncompressed cache with a warning, and only an explicit opt-in serves
 /// (or accepts) a compressed request.
 fn tq_env_enabled() -> bool {
     std::env::var_os("CERA_HEXAGON_TQ").is_some()
 }
 
+/// Resolve a session's compression request to the DSP mode the Hexagon
+/// backend can serve: TurboQuant on both sides (uniform or mixed tiers),
+/// gated by `CERA_HEXAGON_TQ`, on a head_dim the DSP kernels handle, with
+/// every attention layer's tier bit-widths in the kernels' {1, 2, 4} set.
+/// Anything else resolves to `None` (the uncompressed cache).
+fn hexagon_tq_request(
+    resolved: &KvCompression,
+    config: &crate::model::ModelConfig,
+    enabled: bool,
+) -> Option<(TqMode, Vec<TqLayerTiers>)> {
+    if !enabled {
+        return None;
+    }
+    let KvCompression::TurboQuant {
+        seed,
+        keys: true,
+        values: true,
+        ..
+    } = resolved
+    else {
+        return None;
+    };
+    if !crate::turboquant::head_dim_supported(config.head_dim) {
+        return None;
+    }
+    let tiers: Vec<TqLayerTiers> = (0..config.n_layers)
+        .map(|layer| resolved.tier_for(layer))
+        .collect();
+    let bits_ok = |b: u8| matches!(b, 1 | 2 | 4);
+    let supported = tiers.iter().enumerate().all(|(layer, t)| {
+        config.kv_heads_per_layer.get(layer).copied().unwrap_or(0) == 0
+            || (bits_ok(t.keys.polar_bits) && bits_ok(t.values.polar_bits))
+    });
+    supported.then_some((TqMode { seed: *seed }, tiers))
+}
+
 /// Materialize the per-layer TurboQuant config blob the DSP kernels read:
 /// rotation signs for every layer, then the key/value Lloyd-Max centroids
-/// and boundaries of the uniform 2-bit tiers. Built from the same CPU
+/// and boundaries of the layer's precision tiers. Built from the same CPU
 /// configs (`RotationState`, `TurboQuantConfig`) the other backends use, so
 /// the DSP quantizer and score estimator match them bit-for-bit.
 fn write_tq_config(
     buf: &mut RpcmemBuffer,
     config: &crate::model::ModelConfig,
     mode: TqMode,
+    tiers: &[TqLayerTiers],
 ) -> Result<(), CeraError> {
     let head_dim = config.head_dim;
     let bytes = buf.as_mut_slice();
     for layer in 0..config.n_layers {
         let rotation = RotationState::try_from_seed(mode.seed ^ layer as u64, head_dim)
             .map_err(|e| CeraError::Backend(format!("TurboQuant rotation: {e}")))?;
-        let key_cfg = TurboQuantConfig::for_tier(head_dim, TqTier::KEYS_DEFAULT);
-        let val_cfg = TurboQuantConfig::for_tier(head_dim, TqTier::VALUES_DEFAULT);
+        let layer_tiers = tiers.get(layer).copied().unwrap_or_default();
+        let key_cfg = TurboQuantConfig::for_tier(head_dim, layer_tiers.keys);
+        let val_cfg = TurboQuantConfig::for_tier(head_dim, layer_tiers.values);
         let mut floats = [0f32; crate::turboquant::TQ_CONFIG_LAYER_FLOATS];
         floats[..head_dim].copy_from_slice(&rotation.polar_signs);
         floats[128..128 + head_dim].copy_from_slice(&rotation.jl_signs);
@@ -4780,8 +4831,8 @@ impl Model for HexagonLfmModel {
     /// matching the GPU backends' first-call-wins rule.
     fn configure_kv_compression(&self, compression: &KvCompression) -> Result<(), CeraError> {
         let resolved = compression.resolved_for(&self.config);
-        let want =
-            TqMode::from_compression(&resolved, self.config.head_dim).filter(|_| tq_env_enabled());
+        let want = hexagon_tq_request(&resolved, &self.config, tq_env_enabled());
+        let want_mode = want.as_ref().map(|(m, _)| *m);
         if want.is_none()
             && !tq_env_enabled()
             && matches!(resolved, KvCompression::TurboQuant { .. })
@@ -4793,37 +4844,42 @@ impl Model for HexagonLfmModel {
         if want.is_none() && matches!(resolved, KvCompression::TurboQuant { .. }) {
             hexagon_warn!(
                 "TurboQuant requested but not supported for this configuration on \
-                 the Hexagon backend (needs keys+values compression and a \
-                 power-of-two head_dim <= 128 that is a multiple of 32); \
-                 falling back to the uncompressed KV"
+                 the Hexagon backend (needs keys+values compression, tier \
+                 bit-widths of 1, 2, or 4, and a power-of-two head_dim <= 128 \
+                 that is a multiple of 32); falling back to the uncompressed KV"
             );
         }
-        let name = |m: &Option<TqMode>| match m {
-            Some(m) => format!("turboquant(seed={})", m.seed),
+        let name = |m: &Option<TqMode>, tiers: &[TqLayerTiers]| match m {
+            Some(m) if tiers.iter().all(|t| *t == TqLayerTiers::default()) => {
+                format!("turboquant(seed={})", m.seed)
+            }
+            Some(m) => format!("turboquant(seed={}, mixed tiers)", m.seed),
             None => "uncompressed".to_string(),
         };
         let mut guard = self.tq_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = guard.as_ref() {
-            if state.mode != want {
+            let want_tiers: &[TqLayerTiers] = want.as_ref().map_or(&[], |(_, t)| t);
+            if state.mode != want_mode || state.tiers != want_tiers {
                 return Err(CeraError::KvCompressionConflict {
-                    configured: name(&state.mode),
-                    requested: name(&want),
+                    configured: name(&state.mode, &state.tiers),
+                    requested: name(&want_mode, want_tiers),
                 });
             }
             return Ok(());
         }
-        let config_buf = match want {
-            Some(mode) => {
+        let (config_buf, tiers) = match want {
+            Some((mode, tiers)) => {
                 let bytes = self.config.n_layers * TQ_CONFIG_LAYER_BYTES;
                 let mut buf =
                     RpcmemBuffer::alloc(Arc::clone(self.scratch_buf.driver()), bytes, true)?;
-                write_tq_config(&mut buf, &self.config, mode)?;
-                Some(buf)
+                write_tq_config(&mut buf, &self.config, mode, &tiers)?;
+                (Some(buf), tiers)
             }
-            None => None,
+            None => (None, Vec::new()),
         };
         *guard = Some(HexagonTqState {
-            mode: want,
+            mode: want_mode,
+            tiers,
             config_buf,
         });
         Ok(())
@@ -5050,8 +5106,16 @@ impl HexagonLfmModel {
 
     /// Packed `(keys, values)` byte sizes for one attention layer under
     /// TurboQuant: the `TqLayout` regions over the layer's whole KV slab.
-    pub(super) fn tq_cache_bytes(&self, n_kv_heads: usize) -> Result<(usize, usize), CeraError> {
-        let layout = crate::turboquant::TqLayout::new(self.config.head_dim);
+    pub(super) fn tq_cache_bytes(
+        &self,
+        tiers: TqLayerTiers,
+        n_kv_heads: usize,
+    ) -> Result<(usize, usize), CeraError> {
+        let layout = crate::turboquant::TqLayout::with_bits(
+            self.config.head_dim,
+            tiers.keys.polar_bits,
+            tiers.values.polar_bits,
+        );
         let vecs = n_kv_heads * self.config.max_seq_len;
         Ok((layout.key_words(vecs)? * 4, layout.value_words(vecs)? * 4))
     }

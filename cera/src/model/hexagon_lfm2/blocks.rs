@@ -466,6 +466,7 @@ impl HexagonLfmModel {
             .as_ref()
             .filter(|s| s.mode.is_some() && s.config_buf.is_some());
         let tq_params = tq_state.map(|s| {
+            let tiers = s.tiers.get(layer_idx).copied().unwrap_or_default();
             turboquant_op_params(
                 attn_scale,
                 self.attn_logit_softcapping.unwrap_or(0.0),
@@ -482,6 +483,9 @@ impl HexagonLfmModel {
                 },
                 layer_idx,
                 s.mode.unwrap().seed,
+                tiers.keys.polar_bits,
+                tiers.values.polar_bits,
+                tiers.keys.qjl,
             )
         });
 
@@ -787,7 +791,8 @@ impl HexagonLfmModel {
             // vector). Under TurboQuant one encode op compresses the whole
             // chunk into the packed layout inside the KV slabs instead.
             if let (Some(tq), Some(params)) = (tq_state, tq_params) {
-                let (k_bytes, v_bytes) = self.tq_cache_bytes(n_kv_heads)?;
+                let tiers = tq.tiers.get(layer_idx).copied().unwrap_or_default();
+                let (k_bytes, v_bytes) = self.tq_cache_bytes(tiers, n_kv_heads)?;
                 Self::dispatch_tq_encode_kv(
                     session,
                     scratch,
@@ -862,7 +867,8 @@ impl HexagonLfmModel {
         // windowed mask). Under TurboQuant the compressed op attends the
         // packed caches directly and needs neither mask nor KV dtype.
         if let (Some(tq), Some(params)) = (tq_state, tq_params) {
-            let (k_bytes, v_bytes) = self.tq_cache_bytes(n_kv_heads)?;
+            let tiers = tq.tiers.get(layer_idx).copied().unwrap_or_default();
+            let (k_bytes, v_bytes) = self.tq_cache_bytes(tiers, n_kv_heads)?;
             Self::dispatch_tq_flash_attn(
                 session,
                 q_buf,

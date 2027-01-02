@@ -1315,3 +1315,91 @@ fn a_banned_dsp_pick_falls_back_to_the_masked_logits() {
     assert_eq!(pick(u32::MAX, &[]), 1);
     assert_eq!(pick(row.len() as u32, &[]), 1);
 }
+
+#[test]
+fn hexagon_tq_request_resolves_modes_and_tiers() {
+    use crate::kv_cache::KvCompression;
+    use crate::model::BlockType;
+    use crate::turboquant::{TqLayerTiers, TqTier};
+
+    let mut config = tiny_config();
+    config.head_dim = 64;
+    config.n_layers = 3;
+    config.block_types = vec![
+        BlockType::GatedConv,
+        BlockType::Attention,
+        BlockType::Attention,
+    ];
+    config.kv_heads_per_layer = vec![0, 2, 2];
+
+    // Gate off: nothing is served.
+    let uniform = KvCompression::turboquant(7);
+    assert!(super::hexagon_tq_request(&uniform, &config, false).is_none());
+
+    // Uniform tq3: the production tiers on every layer.
+    let (mode, tiers) = super::hexagon_tq_request(&uniform, &config, true).unwrap();
+    assert_eq!(mode.seed, 7);
+    assert!(tiers.iter().all(|t| *t == TqLayerTiers::default()));
+
+    // Mixed tiers inside the DSP bit set ride through, indexed absolutely.
+    let mixed = KvCompression::turboquant_mixed(
+        7,
+        vec![
+            TqLayerTiers::default(),
+            TqLayerTiers {
+                keys: TqTier {
+                    polar_bits: 4,
+                    qjl: true,
+                },
+                values: TqTier {
+                    polar_bits: 4,
+                    qjl: false,
+                },
+            },
+        ],
+    );
+    let (_, tiers) = super::hexagon_tq_request(&mixed, &config, true).unwrap();
+    assert_eq!(tiers[1].keys.polar_bits, 4);
+    assert_eq!(
+        tiers[2],
+        TqLayerTiers::default(),
+        "past-the-end layers default"
+    );
+
+    // A 3-bit tier on an attention layer is outside the kernels' set...
+    let three_bit_attn = KvCompression::turboquant_mixed(
+        7,
+        vec![
+            TqLayerTiers::default(),
+            TqLayerTiers {
+                keys: TqTier {
+                    polar_bits: 3,
+                    qjl: true,
+                },
+                ..Default::default()
+            },
+        ],
+    );
+    assert!(super::hexagon_tq_request(&three_bit_attn, &config, true).is_none());
+    // ...but the same tier on the conv layer (never dispatched) is fine.
+    let three_bit_conv = KvCompression::turboquant_mixed(
+        7,
+        vec![TqLayerTiers {
+            keys: TqTier {
+                polar_bits: 3,
+                qjl: true,
+            },
+            ..Default::default()
+        }],
+    );
+    assert!(super::hexagon_tq_request(&three_bit_conv, &config, true).is_some());
+
+    // Single-sided compression is not servable on the DSP path.
+    let keys_only = KvCompression::TurboQuant {
+        seed: 7,
+        keys: true,
+        values: false,
+        tiers: None,
+    };
+    assert!(super::hexagon_tq_request(&keys_only, &config, true).is_none());
+}

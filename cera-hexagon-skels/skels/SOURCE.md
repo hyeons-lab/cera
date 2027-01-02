@@ -123,7 +123,9 @@ vendoring them.
     `turboquant-ops.c`, read the per-layer rotation signs and Lloyd-Max tables from a host-built
     F32 config blob, and keep first-generation numerics deliberately scalar and easy to audit;
     the host gates the mode to causal models with power-of-two head dimensions of 32, 64 or 128
-    and the uniform 2-bit key/value tiers. No device result is claimed for these ops yet.
+    and per-layer 1/2/4-bit key/value tiers (uniform or probe-allocated mixed tables). The ops
+    are validated on device against the CPU implementation (bit-identical encode, cosine-1.0
+    attention on an S25 Ultra and an SM8975; `device_turboquant_*` in `hexagon_lfm2/ops.rs`).
 
   The series as it was cut onto `87fc32a54` (2026-12-12):
   - `0001` is the quantizer patch below, re-cut onto upstream's reworked quantizers;
