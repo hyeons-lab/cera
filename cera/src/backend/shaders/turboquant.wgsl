@@ -76,6 +76,8 @@
 #include "common_decls.tmpl"
 
 // Mirrors the Rust `TqParams` (single source of truth for this layout).
+// Centroids and boundaries live in the shared per-layer 320-float config slab
+// (`signs`), indexed by `cfg_off = layer * 320`.
 struct TqParams {
     // Rows in this batch: prefill tokens, or 1 for decode.
     n_tokens: u32,
@@ -87,24 +89,18 @@ struct TqParams {
     // Cache timestep the first row of this batch writes (the chunk's start_pos).
     // Unused by tq_rotate_q.
     dst_pos: u32,
-    // Cache capacity in timesteps — the per-head stride of every cache region.
+    // Cache capacity in timesteps (the per-head stride of every cache region).
     max_seq_len: u32,
-    // Offset of this layer's polar signs in `signs`; JL signs follow at
-    // `sign_off + head_dim`.
-    sign_off: u32,
-    // Row capacity of the rotated-query scratch buffer — the per-region stride
-    // for tq_rotate_q. Unused by the encode kernels.
+    // Float offset of this layer's 320-float config block in `signs`.
+    cfg_off: u32,
+    // Row capacity of the rotated-query scratch buffer (tq_rotate_q only).
     q_cap: u32,
-    // Lloyd-Max centroids (ascending) and the 3 decision boundaries between
-    // them. Unused by tq_rotate_q.
-    c0: f32,
-    c1: f32,
-    c2: f32,
-    c3: f32,
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    _pad: u32,
+    // PolarQuant bit-width (1, 2, or 4).
+    polar_bits: u32,
+    // Whether QJL residual coding is enabled (0 or 1, keys only).
+    qjl: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 @group(0) @binding(0) var<storage, read> src: array<f32>;
@@ -116,6 +112,12 @@ const MAX_HEAD_DIM: u32 = 128u;
 const WG: u32 = 128u;
 // Below this a vector is treated as zero (matches the CPU's `1e-12` guard).
 const EPS: f32 = 1e-12;
+const F16_MAX: f32 = 65504.0;
+const F32_MAX_FINITE: f32 = 3.402823e+38;
+const CFG_JL_OFF: u32 = 128u;
+const CFG_K_CENT_OFF: u32 = 256u;
+const CFG_K_BOUND_OFF: u32 = 272u;
+const CFG_V_BOUND_OFF: u32 = 304u;
 
 var<workgroup> rot: array<f32, MAX_HEAD_DIM>;
 var<workgroup> idxs: array<u32, MAX_HEAD_DIM>;
@@ -123,20 +125,20 @@ var<workgroup> red: array<f32, WG>;
 
 // ── Shared helpers ─────────────────────────────────────────────────────────
 
-// Nearest of the 4 Lloyd-Max centroids as a 2-bit index. Mirrors
-// `turboquant::quantize_scalar`'s boundary comparisons exactly.
-fn quantize_scalar(v: f32) -> u32 {
-    if v < params.b1 {
-        if v < params.b0 { return 0u; }
-        return 1u;
+// NaN-safe Lloyd-Max quantizer matching `turboquant::quantize_scalar` and DSP:
+// counts boundaries where `!(v < b)`.
+fn quantize_scalar(v: f32, bound_off: u32, n_bounds: u32) -> u32 {
+    var idx = 0u;
+    for (var i = 0u; i < n_bounds; i += 1u) {
+        if !(v < signs[bound_off + i]) {
+            idx += 1u;
+        }
     }
-    if v < params.b2 { return 2u; }
-    return 3u;
+    return idx;
 }
 
-fn centroid_of(idx: u32) -> f32 {
-    var c: array<f32, 4> = array<f32, 4>(params.c0, params.c1, params.c2, params.c3);
-    return c[idx];
+fn is_non_finite(v: f32) -> bool {
+    return (v != v) || (abs(v) > F32_MAX_FINITE);
 }
 
 // ── tq_encode_keys ─────────────────────────────────────────────────────────
@@ -157,7 +159,10 @@ fn tq_encode_keys(
     let h = idx % n_kv_heads;         // KV head
     let t = params.dst_pos + j;       // absolute cache timestep
 
-    let polar_words = head_dim / 16u;
+    let polar_bits = params.polar_bits;
+    let polar_words = (head_dim * polar_bits) / 32u;
+    let elems_per_word = 32u / polar_bits;
+    let n_bounds = (1u << polar_bits) - 1u;
     let jl_words = head_dim / 32u;
     let vecs = n_kv_heads * params.max_seq_len;
     let jl_off = vecs * polar_words;
@@ -165,10 +170,9 @@ fn tq_encode_keys(
     let slot = h * params.max_seq_len + t;
     let src_base = j * params.src_stride + h * head_dim;
     let inv_sqrt_d = 1.0 / sqrt(f32(head_dim));
+    let cfg_off = params.cfg_off;
 
     // ── 1. norm = ||k_head|| ──
-    // Every lane writes its `red` slot: workgroup memory is not zero-initialized
-    // (pipelines are built with `zero_initialize_workgroup_memory: false`).
     var x = 0.0;
     if tid < head_dim {
         x = src[src_base + tid];
@@ -190,16 +194,12 @@ fn tq_encode_keys(
     if tid < 1u { red[tid] += red[tid + 1u]; }
     workgroupBarrier();
     let norm = sqrt(red[0]);
-    let is_zero = norm < EPS;
-    // Reciprocal-multiply, not divide: the CPU reference computes
-    // `k_head[i] * (1.0 / norm)`, and matching it removes a per-element 1-ulp
-    // divergence from the packed indices. The `select` avoids 1/~0 for a zero
-    // vector; its packed words are forced to 0 at the write sites anyway.
+    let is_zero = is_non_finite(norm) || (norm < EPS);
     let inv_norm = 1.0 / select(norm, 1.0, is_zero);
 
     // ── 2. normalize + PolarQuant RHT ──
     if tid < head_dim {
-        rot[tid] = x * inv_norm * signs[params.sign_off + tid];
+        rot[tid] = x * inv_norm * signs[cfg_off + tid];
     }
     var stride = 1u;
     while stride < head_dim {
@@ -222,14 +222,12 @@ fn tq_encode_keys(
     // ── 3. quantize, stash the residual in `rot`, reduce its squared norm ──
     var r = 0.0;
     if tid < head_dim {
-        let qi = quantize_scalar(rot[tid]);
+        let qi = quantize_scalar(rot[tid], cfg_off + CFG_K_BOUND_OFF, n_bounds);
         idxs[tid] = qi;
-        r = rot[tid] - centroid_of(qi);
+        r = rot[tid] - signs[cfg_off + CFG_K_CENT_OFF + qi];
     }
     red[tid] = r * r;
     workgroupBarrier();
-    // Safe to overwrite `rot` now: every lane has read its own slot above, and
-    // the residual is only read again after the reduction's barriers.
     if tid < head_dim {
         rot[tid] = r;
     }
@@ -248,22 +246,22 @@ fn tq_encode_keys(
     if tid < 1u { red[tid] += red[tid + 1u]; }
     workgroupBarrier();
     let residual_norm = sqrt(red[0]);
-    let no_residual = residual_norm < EPS;
-    // Reciprocal-multiply for the same reason as `inv_norm` above.
-    let inv_rnorm = 1.0 / select(residual_norm, 1.0, no_residual);
+    let no_residual = is_non_finite(residual_norm) || (residual_norm <= EPS);
+    let use_qjl = (params.qjl != 0u) && !is_zero && !no_residual;
+    let inv_rnorm = 1.0 / select(residual_norm, 1.0, !use_qjl);
 
-    // Pack the 2-bit indices: one thread per output word, 16 elements each.
+    // Pack the `polar_bits`-wide indices LSB-first: one thread per output word.
     if tid < polar_words {
         var w = 0u;
-        for (var k = 0u; k < 16u; k += 1u) {
-            w |= idxs[tid * 16u + k] << (2u * k);
+        for (var k = 0u; k < elems_per_word; k += 1u) {
+            w |= idxs[tid * elems_per_word + k] << (polar_bits * k);
         }
         out_words[slot * polar_words + tid] = select(w, 0u, is_zero);
     }
 
     // ── 4. QJL: normalize the residual, second RHT, pack sign bits ──
     if tid < head_dim {
-        rot[tid] = rot[tid] * inv_rnorm * signs[params.sign_off + head_dim + tid];
+        rot[tid] = rot[tid] * inv_rnorm * signs[cfg_off + CFG_JL_OFF + tid];
     }
     var s = 1u;
     while s < head_dim {
@@ -278,9 +276,6 @@ fn tq_encode_keys(
         s = s * 2u;
     }
     workgroupBarrier();
-    // The 1/sqrt(head_dim) normalization is deliberately skipped here: it is a
-    // positive scalar, and only the sign of each component survives into the
-    // packed bits.
     if tid < jl_words {
         var w = 0u;
         for (var k = 0u; k < 32u; k += 1u) {
@@ -288,11 +283,13 @@ fn tq_encode_keys(
                 w |= 1u << k;
             }
         }
-        out_words[jl_off + slot * jl_words + tid] = select(w, 0u, is_zero || no_residual);
+        out_words[jl_off + slot * jl_words + tid] = select(w, 0u, !use_qjl);
     }
 
     if tid == 0u {
-        let packed = pack2x16float(vec2<f32>(norm, residual_norm));
+        let stored_norm = min(norm, F16_MAX);
+        let stored_rnorm = select(0.0, min(residual_norm, F16_MAX), use_qjl);
+        let packed = pack2x16float(vec2<f32>(stored_norm, stored_rnorm));
         out_words[norm_off + slot] = select(packed, 0u, is_zero);
     }
 }
@@ -318,11 +315,15 @@ fn tq_encode_values(
     let h = idx % n_kv_heads;
     let t = params.dst_pos + j;
 
-    let polar_words = head_dim / 16u;
+    let polar_bits = params.polar_bits;
+    let polar_words = (head_dim * polar_bits) / 32u;
+    let elems_per_word = 32u / polar_bits;
+    let n_bounds = (1u << polar_bits) - 1u;
     let norm_off = n_kv_heads * params.max_seq_len * polar_words;
     let slot = h * params.max_seq_len + t;
     let src_base = j * params.src_stride + h * head_dim;
     let inv_sqrt_d = 1.0 / sqrt(f32(head_dim));
+    let cfg_off = params.cfg_off;
 
     var x = 0.0;
     if tid < head_dim {
@@ -345,11 +346,11 @@ fn tq_encode_values(
     if tid < 1u { red[tid] += red[tid + 1u]; }
     workgroupBarrier();
     let norm = sqrt(red[0]);
-    let is_zero = norm < EPS;
+    let is_zero = is_non_finite(norm) || (norm < EPS);
     let inv_norm = 1.0 / select(norm, 1.0, is_zero);
 
     if tid < head_dim {
-        rot[tid] = x * inv_norm * signs[params.sign_off + tid];
+        rot[tid] = x * inv_norm * signs[cfg_off + tid];
     }
     var stride = 1u;
     while stride < head_dim {
@@ -365,19 +366,20 @@ fn tq_encode_values(
     }
     workgroupBarrier();
     if tid < head_dim {
-        idxs[tid] = quantize_scalar(rot[tid] * inv_sqrt_d);
+        idxs[tid] = quantize_scalar(rot[tid] * inv_sqrt_d, cfg_off + CFG_V_BOUND_OFF, n_bounds);
     }
     workgroupBarrier();
 
     if tid < polar_words {
         var w = 0u;
-        for (var k = 0u; k < 16u; k += 1u) {
-            w |= idxs[tid * 16u + k] << (2u * k);
+        for (var k = 0u; k < elems_per_word; k += 1u) {
+            w |= idxs[tid * elems_per_word + k] << (polar_bits * k);
         }
         out_words[slot * polar_words + tid] = select(w, 0u, is_zero);
     }
     if tid == 0u {
-        let packed = pack2x16float(vec2<f32>(norm, 0.0));
+        let stored_norm = min(norm, F16_MAX);
+        let packed = pack2x16float(vec2<f32>(stored_norm, 0.0));
         out_words[norm_off + slot] = select(packed, 0u, is_zero);
     }
 }
@@ -416,10 +418,11 @@ fn tq_rotate_q(
     let region = params.q_cap * n_heads * head_dim;
     let out_base = (j * n_heads + h) * head_dim;
     let inv_sqrt_d = 1.0 / sqrt(f32(head_dim));
+    let cfg_off = params.cfg_off;
 
     if tid < head_dim {
         rot[tid] = src[j * params.src_stride + h * head_dim + tid]
-            * signs[params.sign_off + tid];
+            * signs[cfg_off + tid];
     }
     var stride = 1u;
     while stride < head_dim {
@@ -443,7 +446,7 @@ fn tq_rotate_q(
 
     // Second RHT, applied to the rotated query.
     if tid < head_dim {
-        rot[tid] = q_rot_d * signs[params.sign_off + head_dim + tid];
+        rot[tid] = q_rot_d * signs[cfg_off + CFG_JL_OFF + tid];
     }
     var s = 1u;
     while s < head_dim {

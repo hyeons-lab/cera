@@ -19,7 +19,7 @@ fun main(args: Array<String>) {
     ModelLoader(ModelSource.Path(args[0]), EngineConfig(backend = BackendPreference.CPU)).use { loader ->
         loader.buildGenerative().use { model ->
             val compression =
-                if (args.size == 4) KvCompression.TurboQuant(7uL, true, true) else KvCompression.None
+                if (args.size == 4) KvCompression.TurboQuant(7uL, true, true, null) else KvCompression.None
             val config = SessionConfig(seed = 42uL, ubatchSize = 1u, kvCompression = compression)
             model.createSession(config).use { session ->
                 session.intoChat().use { chat ->

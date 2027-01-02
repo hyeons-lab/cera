@@ -559,6 +559,12 @@ pub struct EngineConfig {
     /// prefills. Other backends ignore it.
     #[uniffi(default = None)]
     pub hexagon_w8a8: Option<bool>,
+    /// Hexagon NPU only: enables (`true`) or disables (`false`) the
+    /// experimental TurboQuant compressed KV cache for this engine, overriding
+    /// `CERA_HEXAGON_TQ`. `None` follows `CERA_HEXAGON_TQ` (default: off).
+    /// Other backends ignore it.
+    #[uniffi(default = None)]
+    pub hexagon_turboquant: Option<bool>,
 }
 
 impl Default for EngineConfig {
@@ -578,6 +584,7 @@ impl Default for EngineConfig {
             draft_model: core.draft_model.map(|p| p.to_string_lossy().to_string()),
             gpu_depthformer: core.gpu_depthformer,
             hexagon_w8a8: core.hexagon_w8a8,
+            hexagon_turboquant: core.hexagon_turboquant,
         }
     }
 }
@@ -614,6 +621,7 @@ impl TryFrom<EngineConfig> for cera::EngineConfig {
             draft_model: c.draft_model.map(std::path::PathBuf::from),
             gpu_depthformer: c.gpu_depthformer,
             hexagon_w8a8: c.hexagon_w8a8,
+            hexagon_turboquant: c.hexagon_turboquant,
             bundle_repo: c.bundle_repo.map(|r| r.inner.clone()),
         })
     }
@@ -1697,19 +1705,78 @@ impl CeraEngine {
 // Session types (PR 3)
 // ---------------------------------------------------------------------------
 
+/// One side's TurboQuant precision tier. Mirrors [`cera::turboquant::TqTier`].
+/// `polar_bits` must be `1`, `2`, or `4`. `qjl` applies only on keys; value
+/// tiers must keep `qjl = false` (requests with `values.qjl = true` are
+/// rejected before mutating model state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct TqTier {
+    pub polar_bits: u8,
+    pub qjl: bool,
+}
+
+impl From<TqTier> for cera::turboquant::TqTier {
+    fn from(t: TqTier) -> Self {
+        Self {
+            polar_bits: t.polar_bits,
+            qjl: t.qjl,
+        }
+    }
+}
+
+impl From<cera::turboquant::TqTier> for TqTier {
+    fn from(t: cera::turboquant::TqTier) -> Self {
+        Self {
+            polar_bits: t.polar_bits,
+            qjl: t.qjl,
+        }
+    }
+}
+
+/// Per-layer mixed-precision TurboQuant assignment. Mirrors
+/// [`cera::kv_cache::TqLayerTiers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct TqLayerTiers {
+    pub keys: TqTier,
+    pub values: TqTier,
+}
+
+impl From<TqLayerTiers> for cera::kv_cache::TqLayerTiers {
+    fn from(t: TqLayerTiers) -> Self {
+        Self {
+            keys: t.keys.into(),
+            values: t.values.into(),
+        }
+    }
+}
+
+impl From<cera::kv_cache::TqLayerTiers> for TqLayerTiers {
+    fn from(t: cera::kv_cache::TqLayerTiers) -> Self {
+        Self {
+            keys: t.keys.into(),
+            values: t.values.into(),
+        }
+    }
+}
+
 /// KV-cache compression mode. Mirrors [`cera::kv_cache::KvCompression`].
-/// `TurboQuant` is honored by the CPU backend and by both GPU backends (wgpu
-/// and native Metal). The GPU paths implement the both-sides mode only: a
-/// single-sided (debug) request, or a `head_dim` their kernels can't handle,
-/// warns and falls back to that backend's uncompressed KV (f32 on wgpu, f16 on
-/// Metal). `F16` is honored by the CPU backend only.
-#[derive(Debug, Clone, Default, uniffi::Enum)]
+/// `TurboQuant` is honored by the CPU backend, by both GPU backends (wgpu and
+/// native Metal), and by the Hexagon NPU backend when opted in
+/// (`EngineConfig::hexagon_turboquant = Some(true)` or `CERA_HEXAGON_TQ=1`).
+/// The GPU and Hexagon paths support both uniform 2-bit and per-layer
+/// mixed-precision `tiers` tables on both sides: a single-sided (debug)
+/// request or a `head_dim` their kernels cannot handle warns and falls back to
+/// that backend's uncompressed KV (packed-f16 on wgpu, f16 on Metal).
+/// Each tier's `polar_bits` must be `1`, `2`, or `4`, and `values.qjl` must be
+/// `false`.
+/// `F16` is honored by the CPU backend only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Enum)]
 pub enum KvCompression {
-    /// No compression — the backend's uncompressed KV: f32 on CPU and wgpu,
-    /// f16 on native Metal, whose cache has always been half precision.
+    /// No compression: the backend's uncompressed KV (f32 on CPU, packed-f16
+    /// on wgpu, f16 on native Metal).
     #[default]
     None,
-    /// f16 KV cache — half-precision keys + values (2 bytes/elem), ~2× less KV
+    /// f16 KV cache: half-precision keys + values (2 bytes/elem), ~2x less KV
     /// bandwidth at decode-at-depth. Near-lossless. CPU LFM2 and
     /// dense-transformer paths.
     F16,
@@ -1717,7 +1784,15 @@ pub enum KvCompression {
     /// production configuration; toggling them individually is
     /// primarily for debugging the drift contribution of each side.
     /// `seed` drives the per-layer randomized Hadamard rotations.
-    TurboQuant { seed: u64, keys: bool, values: bool },
+    /// `tiers` optionally supplies per-layer mixed-precision overrides
+    /// (defaults to `None` for uniform 2-bit TurboQuant).
+    TurboQuant {
+        seed: u64,
+        keys: bool,
+        values: bool,
+        #[uniffi(default = None)]
+        tiers: Option<Vec<TqLayerTiers>>,
+    },
 }
 
 impl From<KvCompression> for cera::kv_cache::KvCompression {
@@ -1725,14 +1800,17 @@ impl From<KvCompression> for cera::kv_cache::KvCompression {
         match c {
             KvCompression::None => cera::kv_cache::KvCompression::None,
             KvCompression::F16 => cera::kv_cache::KvCompression::F16,
-            KvCompression::TurboQuant { seed, keys, values } => {
-                cera::kv_cache::KvCompression::TurboQuant {
-                    seed,
-                    keys,
-                    values,
-                    tiers: None,
-                }
-            }
+            KvCompression::TurboQuant {
+                seed,
+                keys,
+                values,
+                tiers,
+            } => cera::kv_cache::KvCompression::TurboQuant {
+                seed,
+                keys,
+                values,
+                tiers: tiers.map(|v| v.into_iter().map(Into::into).collect()),
+            },
         }
     }
 }
@@ -1743,8 +1821,16 @@ impl From<cera::kv_cache::KvCompression> for KvCompression {
             cera::kv_cache::KvCompression::None => KvCompression::None,
             cera::kv_cache::KvCompression::F16 => KvCompression::F16,
             cera::kv_cache::KvCompression::TurboQuant {
-                seed, keys, values, ..
-            } => KvCompression::TurboQuant { seed, keys, values },
+                seed,
+                keys,
+                values,
+                tiers,
+            } => KvCompression::TurboQuant {
+                seed,
+                keys,
+                values,
+                tiers: tiers.map(|v| v.into_iter().map(Into::into).collect()),
+            },
         }
     }
 }
@@ -4951,6 +5037,7 @@ mod tests {
             draft_model: None,
             gpu_depthformer: false,
             hexagon_w8a8: None,
+            hexagon_turboquant: None,
         };
         let core: cera::EngineConfig = ffi.try_into().unwrap();
         let core_repo = core.bundle_repo.expect("bundle_repo must be Some");
@@ -5008,6 +5095,7 @@ mod tests {
             draft_model: None,
             gpu_depthformer: false,
             hexagon_w8a8: None,
+            hexagon_turboquant: None,
         };
         let core: cera::EngineConfig = ffi.try_into().unwrap();
         assert_eq!(core.context_size, usize::MAX);
@@ -5027,6 +5115,19 @@ mod tests {
     }
 
     #[test]
+    fn engine_config_carries_hexagon_turboquant_through_try_from() {
+        for want in [None, Some(true), Some(false)] {
+            let ffi = EngineConfig {
+                hexagon_turboquant: want,
+                ..EngineConfig::default()
+            };
+            let core: cera::EngineConfig = ffi.try_into().unwrap();
+            assert_eq!(core.hexagon_turboquant, want);
+        }
+        assert_eq!(EngineConfig::default().hexagon_turboquant, None);
+    }
+
+    #[test]
     fn engine_config_oversize_context_errors_on_32bit_targets() {
         // On 32-bit targets, `u64::MAX` exceeds `usize::MAX` and the
         // checked conversion must surface an error rather than
@@ -5041,6 +5142,7 @@ mod tests {
             draft_model: None,
             gpu_depthformer: false,
             hexagon_w8a8: None,
+            hexagon_turboquant: None,
         };
         let result: Result<cera::EngineConfig, FfiError> = ffi.try_into();
         #[cfg(target_pointer_width = "32")]
@@ -5320,16 +5422,106 @@ mod tests {
             tiers: None,
         };
         let core: cera::kv_cache::KvCompression = ffi.into();
-        match core {
+        match core.clone() {
             cera::kv_cache::KvCompression::TurboQuant {
-                seed, keys, values, ..
+                seed,
+                keys,
+                values,
+                tiers,
             } => {
                 assert_eq!(seed, 42);
                 assert!(keys);
                 assert!(!values);
+                assert!(tiers.is_none());
             }
             _ => panic!("expected TurboQuant variant"),
         }
+        let back: KvCompression = core.into();
+        assert_eq!(
+            back,
+            KvCompression::TurboQuant {
+                seed: 42,
+                keys: true,
+                values: false,
+                tiers: None,
+            }
+        );
+
+        let mixed_tiers = vec![TqLayerTiers {
+            keys: TqTier {
+                polar_bits: 4,
+                qjl: true,
+            },
+            values: TqTier {
+                polar_bits: 1,
+                qjl: false,
+            },
+        }];
+        let mixed_ffi = KvCompression::TurboQuant {
+            seed: 9,
+            keys: true,
+            values: false,
+            tiers: Some(mixed_tiers.clone()),
+        };
+        let mixed_core: cera::kv_cache::KvCompression = mixed_ffi.clone().into();
+        match &mixed_core {
+            cera::kv_cache::KvCompression::TurboQuant {
+                seed,
+                keys,
+                values,
+                tiers,
+            } => {
+                assert_eq!(*seed, 9);
+                assert!(*keys);
+                assert!(!*values);
+                let ts = tiers.as_ref().expect("tiers preserved");
+                assert_eq!(ts.len(), 1);
+                assert_eq!(ts[0].keys.polar_bits, 4);
+                assert!(ts[0].keys.qjl);
+                assert_eq!(ts[0].values.polar_bits, 1);
+                assert!(!ts[0].values.qjl);
+            }
+            _ => panic!("expected TurboQuant variant"),
+        }
+        let mixed_back: KvCompression = mixed_core.into();
+        assert_eq!(mixed_back, mixed_ffi);
+
+        // Invalid polar_bits or values.qjl=true must be rejected by core validate()
+        // before latching model state.
+        let bad_bits: cera::kv_cache::KvCompression = KvCompression::TurboQuant {
+            seed: 9,
+            keys: true,
+            values: true,
+            tiers: Some(vec![TqLayerTiers {
+                keys: TqTier {
+                    polar_bits: 3,
+                    qjl: true,
+                },
+                values: TqTier {
+                    polar_bits: 2,
+                    qjl: false,
+                },
+            }]),
+        }
+        .into();
+        assert!(bad_bits.validate().is_err());
+        let bad_val_qjl: cera::kv_cache::KvCompression = KvCompression::TurboQuant {
+            seed: 9,
+            keys: true,
+            values: true,
+            tiers: Some(vec![TqLayerTiers {
+                keys: TqTier {
+                    polar_bits: 2,
+                    qjl: true,
+                },
+                values: TqTier {
+                    polar_bits: 2,
+                    qjl: true,
+                },
+            }]),
+        }
+        .into();
+        assert!(bad_val_qjl.validate().is_err());
     }
 
     #[test]

@@ -461,33 +461,35 @@ impl HexagonLfmModel {
         // packed caches live inside the KV slabs the uncompressed plan
         // allocated. Decode templates never record under TQ (they cannot
         // patch the compressed ops), so `patches` is always `None` here.
-        let tq_guard = self.tq_state.lock().unwrap_or_else(|e| e.into_inner());
+        let tq_guard = self.tq_state.lock_or_recover();
         let tq_state = tq_guard
             .as_ref()
             .filter(|s| s.mode.is_some() && s.config_buf.is_some());
-        let tq_params = tq_state.map(|s| {
-            let tiers = s.tiers.get(layer_idx).copied().unwrap_or_default();
-            turboquant_op_params(
-                attn_scale,
-                self.attn_logit_softcapping.unwrap_or(0.0),
-                first_pos,
-                rows,
-                head_dim,
-                n_heads,
-                n_kv_heads,
-                max_seq_len,
-                if attn.swa {
-                    self.dense.swa_window.unwrap_or(0)
-                } else {
-                    0
-                },
-                layer_idx,
-                s.mode.unwrap().seed,
-                tiers.keys.polar_bits,
-                tiers.values.polar_bits,
-                tiers.keys.qjl,
-            )
-        });
+        let tq_params = tq_state
+            .map(|s| {
+                let tiers = s.tiers.get(layer_idx).copied().unwrap_or_default();
+                turboquant_op_params(
+                    attn_scale,
+                    self.attn_logit_softcapping.unwrap_or(0.0),
+                    first_pos,
+                    rows,
+                    head_dim,
+                    n_heads,
+                    n_kv_heads,
+                    max_seq_len,
+                    if attn.swa {
+                        self.dense.swa_window.unwrap_or(0)
+                    } else {
+                        0
+                    },
+                    layer_idx,
+                    s.mode.unwrap().seed,
+                    tiers.keys.polar_bits,
+                    tiers.values.polar_bits,
+                    tiers.keys.qjl,
+                )
+            })
+            .transpose()?;
 
         // `lfm3`'s per-head gate values, computed with the front of the layer and read by its back;
         // a layer-outer encoder pass splits the two, and its blocker refuses a gated layer

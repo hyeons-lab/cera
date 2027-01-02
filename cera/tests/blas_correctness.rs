@@ -92,6 +92,7 @@ fn blas_prefill_matches_aarch64_reference() {
             draft_model: None,
             gpu_depthformer: false,
             hexagon_w8a8: None,
+            hexagon_turboquant: None,
             bundle_repo: Some(repo),
         },
     )

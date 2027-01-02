@@ -15,7 +15,7 @@ struct IngestionRecoveryExample {
     let session = try model.createSession(
       config: SessionConfig(
         kvCompression: args.count == 4
-          ? .turboQuant(seed: 7, keys: true, values: true) : KvCompression.none,
+          ? .turboQuant(seed: 7, keys: true, values: true, tiers: nil) : KvCompression.none,
         seed: 42, ubatchSize: 1))
     var chat = try session.intoChat()
 
@@ -58,7 +58,7 @@ struct IngestionRecoveryExample {
       let freshSession = try model.createSession(
         config: SessionConfig(
           kvCompression: args.count == 4
-            ? .turboQuant(seed: 7, keys: true, values: true) : KvCompression.none,
+            ? .turboQuant(seed: 7, keys: true, values: true, tiers: nil) : KvCompression.none,
           seed: 42, ubatchSize: 1))
       chat = try freshSession.intoChat()
       let assistantMsg = Message(role: .assistant, content: turn1Result.text)

@@ -52,7 +52,7 @@ cera = { path = "../cera", version = "0.7.6", features = ["metal", "blas"] }
 
 # `dlopen`/`dlsym` for the runtime-resolved NDK thermal API (src/thermal.rs).
 # Already in the dependency graph via cera's affinity pinning on these targets.
-[target.'cfg(target_os = "android")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

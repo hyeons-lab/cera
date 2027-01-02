@@ -3142,6 +3142,22 @@ fn decode_attention_split_keys(
     }
 }
 
+/// Apply optional logit softcapping and softmax strictly over the unmasked
+/// sliding-window suffix `[first_pos..]` so `-inf` masked prefix entries are
+/// never turned into finite `-cap` weights by `cap * tanh(-inf / cap)`.
+pub(crate) fn apply_tq_softcap_and_softmax(
+    head_scores: &mut [f32],
+    first_pos: usize,
+    cap: Option<f32>,
+) {
+    head_scores[..first_pos].fill(0.0);
+    let active = &mut head_scores[first_pos..];
+    if let Some(cap) = cap {
+        cpu::softcap_inplace(active, cap);
+    }
+    cpu::softmax_inplace(active);
+}
+
 /// Run one attention block for a single token. Writes the post-output-projection
 /// result into `state.scratch.out[..hidden_size]`. The pre-normed hidden state
 /// `hidden` is expected to already be RMSNorm'd by the caller (and, on aarch64,
@@ -3510,14 +3526,19 @@ pub(crate) fn forward_attn_block(
                     state.tq_encode_scratch.as_mut().unwrap(),
                 );
             }
-            _ if use_f16 => {
+            (false, Some(_)) => {
+                panic!(
+                    "layer {layer}: compressed key cache present without TurboQuant metadata or encode scratch"
+                );
+            }
+            (_, None) if use_f16 => {
                 key_cache_f16.extend(
                     state.scratch.k[..kv_dim]
                         .iter()
                         .map(|&x| crate::quant::f32_to_f16(x)),
                 );
             }
-            _ => {
+            (_, None) => {
                 key_cache.extend_from_slice(&state.scratch.k[..kv_dim]);
             }
         }
@@ -3533,14 +3554,19 @@ pub(crate) fn forward_attn_block(
                     state.tq_encode_scratch.as_mut().unwrap(),
                 );
             }
-            _ if use_f16 => {
+            (false, Some(_)) => {
+                panic!(
+                    "layer {layer}: compressed value cache present without TurboQuant metadata or encode scratch"
+                );
+            }
+            (_, None) if use_f16 => {
                 value_cache_f16.extend(
                     state.scratch.v[..kv_dim]
                         .iter()
                         .map(|&x| crate::quant::f32_to_f16(x)),
                 );
             }
-            _ => {
+            (_, None) => {
                 value_cache.extend_from_slice(&state.scratch.v[..kv_dim]);
             }
         }
@@ -3589,6 +3615,10 @@ pub(crate) fn forward_attn_block(
         let tq_config = state.tq_configs.get(layer).and_then(|c| c.as_ref());
         let tq_prereq =
             tq_rotation.is_some() && tq_config.is_some() && state.tq_query_scratch.is_some();
+        assert!(
+            tq_prereq || (ck.is_none() && cv.is_none()),
+            "layer {layer}: compressed cache present without TurboQuant rotation/config/query scratch"
+        );
         let use_tq_keys = tq_prereq && ck.is_some();
         let use_tq_values = tq_prereq && cv.is_some();
         let seq_len = if use_tq_keys {
@@ -3617,7 +3647,10 @@ pub(crate) fn forward_attn_block(
             if use_tq_keys {
                 crate::turboquant::rotate_queries(q, n_heads, head_dim, rotation, qr_scratch);
             }
-            let first_pos = dims.sliding_window.map_or(0, |w| seq_len.saturating_sub(w));
+            let first_pos = dims
+                .sliding_window
+                .filter(|&w| w > 0)
+                .map_or(0, |w| seq_len.saturating_sub(w));
             scores.resize(seq_len * group_size, 0.0);
             for kv_h in 0..n_kv_heads {
                 let group_start = kv_h * group_size;
@@ -3656,10 +3689,11 @@ pub(crate) fn forward_attn_block(
                 }
                 for g in 0..group_size {
                     let head_scores = &mut scores[g * seq_len..(g + 1) * seq_len];
-                    if let Some(cap) = dims.attn_logit_softcapping {
-                        cpu::softcap_inplace(head_scores, cap);
-                    }
-                    cpu::softmax_inplace(head_scores);
+                    apply_tq_softcap_and_softmax(
+                        head_scores,
+                        first_pos,
+                        dims.attn_logit_softcapping,
+                    );
                 }
                 if use_tq_values {
                     crate::turboquant::attn_values_turboquant_gqa(
@@ -5610,5 +5644,345 @@ mod repack_flag_tests {
         );
         assert_eq!(st_stale.scratch.out[..hs], clean_out);
         assert!(st_stale.scratch.q8_scales.len() >= hs / 32);
+    }
+
+    #[test]
+    fn tq_softcap_and_softmax_keeps_masked_prefix_zero() {
+        let mut s = vec![
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            -2.0,
+            0.0,
+            3.0,
+        ];
+        apply_tq_softcap_and_softmax(&mut s, 3, Some(5.0));
+        assert_eq!(
+            &s[..3],
+            &[0.0, 0.0, 0.0],
+            "masked prefix must have strictly zero probability weight after softcap+softmax: {s:?}"
+        );
+        let active_sum: f32 = s[3..].iter().sum();
+        assert!((active_sum - 1.0).abs() < 1e-6, "active sum={active_sum}");
+        let mut want = vec![-2.0f32, 0.0, 3.0];
+        cpu::softcap_inplace(&mut want, 5.0);
+        cpu::softmax_inplace(&mut want);
+        for (a, b) in s[3..].iter().zip(want.iter()) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+
+        // All-masked window stays zero everywhere.
+        let mut all_masked = vec![f32::NEG_INFINITY; 4];
+        apply_tq_softcap_and_softmax(&mut all_masked, 4, Some(5.0));
+        assert_eq!(all_masked, vec![0.0; 4]);
+    }
+
+    #[test]
+    fn forward_attn_block_tq_sliding_window_softcap_and_single_sided() {
+        use crate::gguf::GgufBuilder;
+        use crate::kv_cache::{InferenceState, KvCompression};
+        use crate::model::{BlockType, ModelConfig, ScalarMultipliers};
+        use crate::turboquant::{
+            attn_scores_turboquant_gqa, attn_values_turboquant_gqa, rotate_queries,
+        };
+
+        let hs = 16usize;
+        let n_heads = 2usize;
+        let n_kv_heads = 1usize;
+        let head_dim = 8usize;
+        let kv_dim = n_kv_heads * head_dim;
+        let q_dim = n_heads * head_dim;
+        let seq_len = 5usize;
+        let window = 2usize;
+        let cap = 3.5f32;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+
+        // Build deterministic F32 weights (Q/K/V/O) so output depends on all timesteps.
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32 / (1u64 << 31) as f32) * 0.6 - 0.3
+        };
+        let wq: Vec<f32> = (0..q_dim * hs).map(|_| next()).collect();
+        let wk: Vec<f32> = (0..kv_dim * hs).map(|_| next()).collect();
+        let wv: Vec<f32> = (0..kv_dim * hs).map(|_| next()).collect();
+        // Amplify early tokens' V projection rows through distinct hidden inputs below.
+        let wo: Vec<f32> = (0..hs * q_dim).map(|_| next()).collect();
+
+        let gguf = GgufBuilder::new()
+            .kv_str("general.architecture", "llama")
+            .tensor_f32("q", &[hs, q_dim], &wq)
+            .tensor_f32("k", &[hs, kv_dim], &wk)
+            .tensor_f32("v", &[hs, kv_dim], &wv)
+            .tensor_f32("o", &[q_dim, hs], &wo)
+            .build();
+        let w_q = resolve_weight(&gguf, "q").unwrap();
+        let w_k = resolve_weight(&gguf, "k").unwrap();
+        let w_v = resolve_weight(&gguf, "v").unwrap();
+        let w_o = resolve_weight(&gguf, "o").unwrap();
+        let weights = AttnWeights {
+            attn_q: &w_q,
+            attn_k: &w_k,
+            attn_v: &w_v,
+            attn_output: &w_o,
+        };
+        let extras = AttnExtras::default();
+        let dims = AttnDims {
+            hidden_size: hs,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            rope_type: cpu::RopeType::Neox,
+            attn_scale: None,
+            rope_freqs: None,
+            attn_logit_softcapping: Some(cap),
+            sliding_window: Some(window),
+            yarn: None,
+            attn_temp_scale: None,
+        };
+        let cfg = ModelConfig {
+            architecture: "llama".into(),
+            n_layers: 1,
+            hidden_size: hs,
+            intermediate_size: hs,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            vocab_size: 8,
+            max_seq_len: 16,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            block_types: vec![BlockType::Attention],
+            conv_kernel_size: None,
+            ssm: None,
+            kv_heads_per_layer: vec![n_kv_heads],
+            scalars: ScalarMultipliers::default(),
+            moe: None,
+            is_causal: true,
+            class_labels: Vec::new(),
+        };
+
+        // Token 0..2 get huge hidden vectors so leaking past sliding_window blows up output.
+        let inputs: Vec<Vec<f32>> = (0..seq_len)
+            .map(|t| {
+                let mag = if t < seq_len - window { 80.0 } else { 1.0 };
+                (0..hs)
+                    .map(|d| mag * (((t * 7 + d * 3 + 1) as f32) * 0.25).sin())
+                    .collect()
+            })
+            .collect();
+
+        for (label, comp) in [
+            ("both", KvCompression::turboquant(42)),
+            (
+                "keys_only",
+                KvCompression::TurboQuant {
+                    seed: 42,
+                    keys: true,
+                    values: false,
+                    tiers: None,
+                },
+            ),
+            (
+                "values_only",
+                KvCompression::TurboQuant {
+                    seed: 42,
+                    keys: false,
+                    values: true,
+                    tiers: None,
+                },
+            ),
+        ] {
+            let mut state = InferenceState::from_config_with_compression(&cfg, &comp).unwrap();
+            for (pos, h) in inputs.iter().enumerate() {
+                forward_attn_block(&gguf, 0, &weights, &extras, dims, h, pos, &mut state);
+            }
+            let got = state.scratch.out[..hs].to_vec();
+            assert!(
+                got.iter().all(|x| x.is_finite()),
+                "{label}: non-finite output"
+            );
+
+            // Recompute expected output for the final token directly from the populated cache.
+            let q = state.scratch.q[..q_dim].to_vec();
+            let first_pos = seq_len.saturating_sub(window);
+            let group_size = n_heads / n_kv_heads;
+            let rot = state.tq_rotations[0].as_ref().unwrap().clone();
+            let tq_cfg = state.tq_configs[0].as_ref().unwrap();
+            let (ck, cv, k_plain, v_plain) = match &state.layers[0] {
+                crate::kv_cache::LayerState::Attention {
+                    compressed_keys,
+                    compressed_values,
+                    key_cache,
+                    value_cache,
+                    ..
+                } => (
+                    compressed_keys.as_ref(),
+                    compressed_values.as_ref(),
+                    key_cache.as_slice(),
+                    value_cache.as_slice(),
+                ),
+                _ => panic!("expected attention layer"),
+            };
+            let mut qr =
+                crate::turboquant::QueryRotationScratch::try_new(n_heads, head_dim).unwrap();
+            if ck.is_some() {
+                rotate_queries(&q, n_heads, head_dim, &rot, &mut qr);
+            }
+            let mut scores = vec![0.0f32; group_size * seq_len];
+            if let Some(ck_ref) = ck {
+                attn_scores_turboquant_gqa(
+                    ck_ref,
+                    0,
+                    0,
+                    group_size,
+                    &mut scores,
+                    head_dim,
+                    scale,
+                    seq_len,
+                    first_pos,
+                    &tq_cfg.keys,
+                    &mut qr,
+                );
+            } else {
+                for g in 0..group_size {
+                    let row = &mut scores[g * seq_len..(g + 1) * seq_len];
+                    cpu::attn_scores(
+                        &q[g * head_dim..(g + 1) * head_dim],
+                        k_plain,
+                        row,
+                        kv_dim,
+                        0,
+                        head_dim,
+                        scale,
+                        seq_len,
+                    );
+                    row[..first_pos].fill(f32::NEG_INFINITY);
+                }
+            }
+            for g in 0..group_size {
+                let row = &mut scores[g * seq_len..(g + 1) * seq_len];
+                // Reference softcap+softmax strictly over the active window.
+                row[..first_pos].fill(0.0);
+                let active = &mut row[first_pos..];
+                cpu::softcap_inplace(active, cap);
+                cpu::softmax_inplace(active);
+            }
+            let mut attn_ref = vec![0.0f32; q_dim];
+            if let Some(cv_ref) = cv {
+                attn_values_turboquant_gqa(
+                    cv_ref,
+                    0,
+                    0,
+                    group_size,
+                    &scores,
+                    &mut attn_ref,
+                    head_dim,
+                    seq_len,
+                    &rot,
+                    &tq_cfg.values,
+                );
+            } else {
+                for g in 0..group_size {
+                    cpu::attn_values(
+                        &scores[g * seq_len..(g + 1) * seq_len],
+                        v_plain,
+                        &mut attn_ref[g * head_dim..(g + 1) * head_dim],
+                        kv_dim,
+                        0,
+                        head_dim,
+                        seq_len,
+                    );
+                }
+            }
+            let mut want = vec![0.0f32; hs];
+            gemv(&gguf, &w_o, &attn_ref, &mut want);
+            for d in 0..hs {
+                assert!(
+                    (got[d] - want[d]).abs() < 1e-4,
+                    "{label}: dim {d} mismatch got={} want={}",
+                    got[d],
+                    want[d]
+                );
+            }
+
+            // Positive control: leaking the huge prefix tokens (first_pos=0) must differ sharply.
+            let mut leaked_scores = vec![0.0f32; group_size * seq_len];
+            if let Some(ck_ref) = ck {
+                attn_scores_turboquant_gqa(
+                    ck_ref,
+                    0,
+                    0,
+                    group_size,
+                    &mut leaked_scores,
+                    head_dim,
+                    scale,
+                    seq_len,
+                    0,
+                    &tq_cfg.keys,
+                    &mut qr,
+                );
+            } else {
+                for g in 0..group_size {
+                    cpu::attn_scores(
+                        &q[g * head_dim..(g + 1) * head_dim],
+                        k_plain,
+                        &mut leaked_scores[g * seq_len..(g + 1) * seq_len],
+                        kv_dim,
+                        0,
+                        head_dim,
+                        scale,
+                        seq_len,
+                    );
+                }
+            }
+            for g in 0..group_size {
+                let row = &mut leaked_scores[g * seq_len..(g + 1) * seq_len];
+                cpu::softcap_inplace(row, cap);
+                cpu::softmax_inplace(row);
+            }
+            let mut leaked_attn = vec![0.0f32; q_dim];
+            if let Some(cv_ref) = cv {
+                attn_values_turboquant_gqa(
+                    cv_ref,
+                    0,
+                    0,
+                    group_size,
+                    &leaked_scores,
+                    &mut leaked_attn,
+                    head_dim,
+                    seq_len,
+                    &rot,
+                    &tq_cfg.values,
+                );
+            } else {
+                for g in 0..group_size {
+                    cpu::attn_values(
+                        &leaked_scores[g * seq_len..(g + 1) * seq_len],
+                        v_plain,
+                        &mut leaked_attn[g * head_dim..(g + 1) * head_dim],
+                        kv_dim,
+                        0,
+                        head_dim,
+                        seq_len,
+                    );
+                }
+            }
+            let mut leaked_out = vec![0.0f32; hs];
+            gemv(&gguf, &w_o, &leaked_attn, &mut leaked_out);
+            let leak_diff = got
+                .iter()
+                .zip(leaked_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                leak_diff > 0.1,
+                "{label}: sliding window mask had no observable effect (leak_diff={leak_diff})"
+            );
+        }
     }
 }

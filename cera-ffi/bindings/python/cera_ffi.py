@@ -5292,7 +5292,7 @@ class EngineConfig:
     Per-engine configuration at load time. Mirrors [`cera::EngineConfig`]
     with `u64` fields (UniFFI doesn't marshal `usize`).
 """
-    def __init__(self, *, context_size:int = 4096, backend:BackendPreference, bundle_repo:typing.Optional[BundleRepo] = _DEFAULT, draft_model:typing.Optional[str] = _DEFAULT, gpu_depthformer:bool = False, hexagon_w8a8:typing.Optional[bool] = _DEFAULT):
+    def __init__(self, *, context_size:int = 4096, backend:BackendPreference, bundle_repo:typing.Optional[BundleRepo] = _DEFAULT, draft_model:typing.Optional[str] = _DEFAULT, gpu_depthformer:bool = False, hexagon_w8a8:typing.Optional[bool] = _DEFAULT, hexagon_turboquant:typing.Optional[bool] = _DEFAULT):
         self.context_size = context_size
         self.backend = backend
         if bundle_repo is _DEFAULT:
@@ -5308,12 +5308,16 @@ class EngineConfig:
             self.hexagon_w8a8 = None
         else:
             self.hexagon_w8a8 = hexagon_w8a8
+        if hexagon_turboquant is _DEFAULT:
+            self.hexagon_turboquant = None
+        else:
+            self.hexagon_turboquant = hexagon_turboquant
         
         
 
     
     def __str__(self):
-        return "EngineConfig(context_size={}, backend={}, bundle_repo={}, draft_model={}, gpu_depthformer={}, hexagon_w8a8={})".format(self.context_size, self.backend, self.bundle_repo, self.draft_model, self.gpu_depthformer, self.hexagon_w8a8)
+        return "EngineConfig(context_size={}, backend={}, bundle_repo={}, draft_model={}, gpu_depthformer={}, hexagon_w8a8={}, hexagon_turboquant={})".format(self.context_size, self.backend, self.bundle_repo, self.draft_model, self.gpu_depthformer, self.hexagon_w8a8, self.hexagon_turboquant)
     def __eq__(self, other):
         if self.context_size != other.context_size:
             return False
@@ -5327,6 +5331,8 @@ class EngineConfig:
             return False
         if self.hexagon_w8a8 != other.hexagon_w8a8:
             return False
+        if self.hexagon_turboquant != other.hexagon_turboquant:
+            return False
         return True
 
 class _UniffiFfiConverterTypeEngineConfig(_UniffiConverterRustBuffer):
@@ -5339,6 +5345,7 @@ class _UniffiFfiConverterTypeEngineConfig(_UniffiConverterRustBuffer):
             draft_model=_UniffiFfiConverterOptionalString.read(buf),
             gpu_depthformer=_UniffiFfiConverterBoolean.read(buf),
             hexagon_w8a8=_UniffiFfiConverterOptionalBoolean.read(buf),
+            hexagon_turboquant=_UniffiFfiConverterOptionalBoolean.read(buf),
         )
 
     @staticmethod
@@ -5349,6 +5356,7 @@ class _UniffiFfiConverterTypeEngineConfig(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.draft_model)
         _UniffiFfiConverterBoolean.check_lower(value.gpu_depthformer)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.hexagon_w8a8)
+        _UniffiFfiConverterOptionalBoolean.check_lower(value.hexagon_turboquant)
 
     @staticmethod
     def write(value, buf):
@@ -5358,6 +5366,7 @@ class _UniffiFfiConverterTypeEngineConfig(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.draft_model, buf)
         _UniffiFfiConverterBoolean.write(value.gpu_depthformer, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.hexagon_w8a8, buf)
+        _UniffiFfiConverterOptionalBoolean.write(value.hexagon_turboquant, buf)
 
 class _UniffiFfiConverterOptionalUInt32(_UniffiConverterRustBuffer):
     @classmethod
@@ -8265,6 +8274,149 @@ class _UniffiFfiConverterTypeModelParts(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.chat_template, buf)
         _UniffiFfiConverterOptionalTypeGenerationDefaults.write(value.generation_defaults, buf)
 
+class _UniffiFfiConverterUInt8(_UniffiConverterPrimitiveInt):
+    CLASS_NAME = "u8"
+    VALUE_MIN = 0
+    VALUE_MAX = 2**8
+
+    @staticmethod
+    def read(buf):
+        return buf.read_u8()
+
+    @staticmethod
+    def write(value, buf):
+        buf.write_u8(value)
+
+@dataclass
+class TqTier:
+    """
+    One side's TurboQuant precision tier. Mirrors [`cera::turboquant::TqTier`].
+    `polar_bits` must be `1`, `2`, or `4`. `qjl` applies only on keys; value
+    tiers must keep `qjl = false` (requests with `values.qjl = true` are
+    rejected before mutating model state).
+"""
+    def __init__(self, *, polar_bits:int, qjl:bool):
+        self.polar_bits = polar_bits
+        self.qjl = qjl
+        
+        
+
+    
+    def __str__(self):
+        return "TqTier(polar_bits={}, qjl={})".format(self.polar_bits, self.qjl)
+    def __eq__(self, other):
+        if self.polar_bits != other.polar_bits:
+            return False
+        if self.qjl != other.qjl:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeTqTier(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return TqTier(
+            polar_bits=_UniffiFfiConverterUInt8.read(buf),
+            qjl=_UniffiFfiConverterBoolean.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterUInt8.check_lower(value.polar_bits)
+        _UniffiFfiConverterBoolean.check_lower(value.qjl)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterUInt8.write(value.polar_bits, buf)
+        _UniffiFfiConverterBoolean.write(value.qjl, buf)
+
+@dataclass
+class TqLayerTiers:
+    """
+    Per-layer mixed-precision TurboQuant assignment. Mirrors
+    [`cera::kv_cache::TqLayerTiers`].
+"""
+    def __init__(self, *, keys:TqTier, values:TqTier):
+        self.keys = keys
+        self.values = values
+        
+        
+
+    
+    def __str__(self):
+        return "TqLayerTiers(keys={}, values={})".format(self.keys, self.values)
+    def __eq__(self, other):
+        if self.keys != other.keys:
+            return False
+        if self.values != other.values:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeTqLayerTiers(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return TqLayerTiers(
+            keys=_UniffiFfiConverterTypeTqTier.read(buf),
+            values=_UniffiFfiConverterTypeTqTier.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterTypeTqTier.check_lower(value.keys)
+        _UniffiFfiConverterTypeTqTier.check_lower(value.values)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterTypeTqTier.write(value.keys, buf)
+        _UniffiFfiConverterTypeTqTier.write(value.values, buf)
+
+class _UniffiFfiConverterSequenceTypeTqLayerTiers(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        for item in value:
+            _UniffiFfiConverterTypeTqLayerTiers.check_lower(item)
+
+    @classmethod
+    def write(cls, value, buf):
+        items = len(value)
+        buf.write_i32(items)
+        for item in value:
+            _UniffiFfiConverterTypeTqLayerTiers.write(item, buf)
+
+    @classmethod
+    def read(cls, buf):
+        count = buf.read_i32()
+        if count < 0:
+            raise InternalError("Unexpected negative sequence length")
+
+        return [
+            _UniffiFfiConverterTypeTqLayerTiers.read(buf) for i in range(count)
+        ]
+
+class _UniffiFfiConverterOptionalSequenceTypeTqLayerTiers(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterSequenceTypeTqLayerTiers.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterSequenceTypeTqLayerTiers.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterSequenceTypeTqLayerTiers.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 
 
 
@@ -8273,11 +8425,16 @@ class _UniffiFfiConverterTypeModelParts(_UniffiConverterRustBuffer):
 class KvCompression:
     """
     KV-cache compression mode. Mirrors [`cera::kv_cache::KvCompression`].
-    `TurboQuant` is honored by the CPU backend and by both GPU backends (wgpu
-    and native Metal). The GPU paths implement the both-sides mode only: a
-    single-sided (debug) request, or a `head_dim` their kernels can't handle,
-    warns and falls back to that backend's uncompressed KV (f32 on wgpu, f16 on
-    Metal). `F16` is honored by the CPU backend only.
+    `TurboQuant` is honored by the CPU backend, by both GPU backends (wgpu and
+    native Metal), and by the Hexagon NPU backend when opted in
+    (`EngineConfig::hexagon_turboquant = Some(true)` or `CERA_HEXAGON_TQ=1`).
+    The GPU and Hexagon paths support both uniform 2-bit and per-layer
+    mixed-precision `tiers` tables on both sides: a single-sided (debug)
+    request or a `head_dim` their kernels cannot handle warns and falls back to
+    that backend's uncompressed KV (packed-f16 on wgpu, f16 on Metal).
+    Each tier's `polar_bits` must be `1`, `2`, or `4`, and `values.qjl` must be
+    `false`.
+    `F16` is honored by the CPU backend only.
 """
     def __init__(self):
         raise RuntimeError("KvCompression cannot be instantiated directly")
@@ -8286,8 +8443,8 @@ class KvCompression:
     @dataclass
     class NONE:
         """
-        No compression — the backend's uncompressed KV: f32 on CPU and wgpu,
-        f16 on native Metal, whose cache has always been half precision.
+        No compression: the backend's uncompressed KV (f32 on CPU, packed-f16
+        on wgpu, f16 on native Metal).
 """
         
         def __init__(self, ):
@@ -8309,7 +8466,7 @@ class KvCompression:
     @dataclass
     class F16:
         """
-        f16 KV cache — half-precision keys + values (2 bytes/elem), ~2× less KV
+        f16 KV cache: half-precision keys + values (2 bytes/elem), ~2x less KV
         bandwidth at decode-at-depth. Near-lossless. CPU LFM2 and
         dense-transformer paths.
 """
@@ -8337,9 +8494,11 @@ class KvCompression:
         production configuration; toggling them individually is
         primarily for debugging the drift contribution of each side.
         `seed` drives the per-layer randomized Hadamard rotations.
+        `tiers` optionally supplies per-layer mixed-precision overrides
+        (defaults to `None` for uniform 2-bit TurboQuant).
 """
         
-        def __init__(self, seed:int, keys:bool, values:bool):
+        def __init__(self, seed:int, keys:bool, values:bool, tiers:typing.Optional[typing.List[TqLayerTiers]] = _DEFAULT):
             self.seed = seed
             
             
@@ -8349,6 +8508,12 @@ class KvCompression:
             self.values = values
             
             
+            if tiers is _DEFAULT:
+                self.tiers = None
+            else:
+                self.tiers = tiers
+            
+            
             pass
 
     
@@ -8356,7 +8521,7 @@ class KvCompression:
             
     
         def __str__(self):
-            return "KvCompression.TURBO_QUANT(seed={}, keys={}, values={})".format(self.seed, self.keys, self.values)
+            return "KvCompression.TURBO_QUANT(seed={}, keys={}, values={}, tiers={})".format(self.seed, self.keys, self.values, self.tiers)
         def __eq__(self, other):
             if not isinstance(other, KvCompression):
                 return NotImplemented
@@ -8367,6 +8532,8 @@ class KvCompression:
             if self.keys != other.keys:
                 return False
             if self.values != other.values:
+                return False
+            if self.tiers != other.tiers:
                 return False
             return True
 
@@ -8413,6 +8580,7 @@ class _UniffiFfiConverterTypeKvCompression(_UniffiConverterRustBuffer):
                 _UniffiFfiConverterUInt64.read(buf),
                 _UniffiFfiConverterBoolean.read(buf),
                 _UniffiFfiConverterBoolean.read(buf),
+                _UniffiFfiConverterOptionalSequenceTypeTqLayerTiers.read(buf),
             )
         raise InternalError("Raw enum value doesn't match any cases")
 
@@ -8426,6 +8594,7 @@ class _UniffiFfiConverterTypeKvCompression(_UniffiConverterRustBuffer):
             _UniffiFfiConverterUInt64.check_lower(value.seed)
             _UniffiFfiConverterBoolean.check_lower(value.keys)
             _UniffiFfiConverterBoolean.check_lower(value.values)
+            _UniffiFfiConverterOptionalSequenceTypeTqLayerTiers.check_lower(value.tiers)
             return
         raise ValueError(value)
 
@@ -8440,6 +8609,7 @@ class _UniffiFfiConverterTypeKvCompression(_UniffiConverterRustBuffer):
             _UniffiFfiConverterUInt64.write(value.seed, buf)
             _UniffiFfiConverterBoolean.write(value.keys, buf)
             _UniffiFfiConverterBoolean.write(value.values, buf)
+            _UniffiFfiConverterOptionalSequenceTypeTqLayerTiers.write(value.tiers, buf)
 
 
 
@@ -17600,6 +17770,8 @@ __all__ = [
     "ModelMetadata",
     "SamplingDefaults",
     "ModelParts",
+    "TqTier",
+    "TqLayerTiers",
     "SessionConfig",
     "SessionRecoveryStatus",
     "ToolCall",

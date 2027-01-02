@@ -130,6 +130,7 @@ fn run_shift_through_real_model(backend: BackendPreference) {
             draft_model: None,
             gpu_depthformer: false,
             hexagon_w8a8: None,
+            hexagon_turboquant: None,
             bundle_repo: Some(repo),
         },
     )

@@ -2020,20 +2020,35 @@ fn lfm3_decode_norms_into_one_qkv_and_gate_op() {
     assert_eq!(count(&decode, "UnarySigmoid"), 2, "the gate still applies");
 }
 
-/// Serializes the two tests that observe `CERA_HEXAGON_TQ`: one asserts the
-/// gated-off refusal, the other opts in and asserts op emission. The
-/// variable is process-global, so they must not run concurrently.
-static TQ_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Guard that sets the thread-local `CERA_HEXAGON_TQ` test override and
+/// restores its previous value on drop (even on unwind), making tests
+/// hermetic regardless of the caller's environment.
+struct TqEnvOverrideGuard(Option<bool>);
 
-/// TurboQuant resolution is backend-agnostic: a causal lfm3 config now
-/// resolves the request as TurboQuant (the CPU backend serves it). The
+impl TqEnvOverrideGuard {
+    fn set(enabled: bool) -> Self {
+        let prev = super::TQ_ENV_TEST_OVERRIDE.with(|c| {
+            let old = c.get();
+            c.set(Some(enabled));
+            old
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for TqEnvOverrideGuard {
+    fn drop(&mut self) {
+        super::TQ_ENV_TEST_OVERRIDE.with(|c| c.set(self.0));
+    }
+}
+
 /// Hexagon model still refuses a compressed reset while the compressed DSP
-/// ops are gated off (`CERA_HEXAGON_TQ` unset, as in this test); sessions
-/// never reach that refusal because `turboquant_supported` is false and
-/// `Session::new` downgrades with a warning first.
+/// ops are gated off; sessions never reach that refusal because
+/// `turboquant_supported` is false and `Session::new` downgrades with a
+/// warning first.
 #[test]
 fn hexagon_refuses_turboquant_requests_while_gated_off() {
-    let _lock = TQ_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = TqEnvOverrideGuard::set(false);
     let tq = KvCompression::turboquant(1);
     let lfm3 = HexagonLfmModel::from_gguf_on(backend(), lfm3_gguf(), 64).unwrap();
     assert!(matches!(
@@ -2050,6 +2065,16 @@ fn hexagon_refuses_turboquant_requests_while_gated_off() {
     let err = lfm2.try_reset_kv(&mut state, &tq, 64).unwrap_err();
     assert!(err.to_string().contains("TurboQuant"), "{err}");
 
+    // Latch `tq_state` to `mode: None` via an uncompressed reset, then confirm
+    // a subsequent gated-off TurboQuant request is STILL refused (#1 / #33).
+    lfm2.try_reset_kv(&mut state, &KvCompression::None, 64)
+        .unwrap();
+    let err_latched = lfm2.try_reset_kv(&mut state, &tq, 64).unwrap_err();
+    assert!(
+        err_latched.to_string().contains("TurboQuant"),
+        "latched mode=None must still refuse gated-off TQ: {err_latched}"
+    );
+
     let err_f16 = lfm2
         .try_reset_kv(&mut state, &KvCompression::F16, 64)
         .unwrap_err();
@@ -2065,32 +2090,29 @@ fn hexagon_refuses_turboquant_requests_while_gated_off() {
 /// contract on the fake driver; the DSP numerics need a device.
 #[test]
 fn hexagon_turboquant_emits_compressed_ops_when_opted_in() {
-    let _lock = TQ_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: serialized by TQ_ENV_LOCK; restored before any assertion.
-    unsafe { std::env::set_var("CERA_HEXAGON_TQ", "1") };
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let tq = KvCompression::turboquant(1);
-        let model = HexagonLfmModel::from_gguf_on(backend(), lfm2_gguf(false), 64).unwrap();
-        assert!(model.turboquant_supported());
-        let n_attn = model
-            .config
-            .block_types
-            .iter()
-            .filter(|b| **b == BlockType::Attention)
-            .count();
-        model.configure_kv_compression(&tq).unwrap();
-        let mut state = InferenceState::from_config_capped(&model.config, &tq, 64).unwrap();
-        model.try_reset_kv(&mut state, &tq, 64).unwrap();
-        let _ = op_capture::take();
-        model
-            .try_forward_input(DecodeInput::Token(3), DecodeOutput::Logits, 0, &mut state)
-            .unwrap();
-        (op_capture::take(), n_attn)
-    }));
-    // SAFETY: same lock; the gate must be off again for every other test.
-    unsafe { std::env::remove_var("CERA_HEXAGON_TQ") };
-    let (batches, n_attn) = outcome.expect("opted-in TurboQuant forward");
-    let text = batches.join("");
+    let _guard = TqEnvOverrideGuard::set(true);
+    let tq = KvCompression::turboquant(1);
+    let model = HexagonLfmModel::from_gguf_on(backend(), lfm2_gguf(false), 64).unwrap();
+    assert!(model.turboquant_supported());
+    assert!(model.turboquant_mixed_supported());
+    let n_attn = model
+        .config
+        .block_types
+        .iter()
+        .filter(|b| **b == BlockType::Attention)
+        .count();
+    assert!(
+        n_attn > 0,
+        "fixture must contain at least one attention layer"
+    );
+    model.configure_kv_compression(&tq).unwrap();
+    let mut state = InferenceState::from_config_capped(&model.config, &tq, 64).unwrap();
+    model.try_reset_kv(&mut state, &tq, 64).unwrap();
+    let _ = op_capture::take();
+    model
+        .try_forward_input(DecodeInput::Token(3), DecodeOutput::Logits, 0, &mut state)
+        .unwrap();
+    let text = op_capture::take().join("");
     assert_eq!(
         text.matches("TqEncodeKv").count(),
         n_attn,
@@ -2106,6 +2128,191 @@ fn hexagon_turboquant_emits_compressed_ops_when_opted_in() {
         0,
         "no uncompressed attention under TurboQuant:\n{text}"
     );
+    assert_eq!(
+        text.matches("SetRows").count(),
+        0,
+        "no uncompressed SetRows under TurboQuant:\n{text}"
+    );
+
+    // Mixed-tier reset and forward must succeed with distinct non-default tiers,
+    // idempotent reconfigure succeeds, and conflicting reconfigure errors.
+    let k4v1 = crate::turboquant::TqLayerTiers {
+        keys: crate::turboquant::TqTier {
+            polar_bits: 4,
+            qjl: false,
+        },
+        values: crate::turboquant::TqTier {
+            polar_bits: 1,
+            qjl: false,
+        },
+    };
+    let k1jv4 = crate::turboquant::TqLayerTiers {
+        keys: crate::turboquant::TqTier {
+            polar_bits: 1,
+            qjl: true,
+        },
+        values: crate::turboquant::TqTier {
+            polar_bits: 4,
+            qjl: false,
+        },
+    };
+    // Mixed-tier test on a multi-attention-layer model (`lfm3_gguf` has 2 attn layers)
+    // so both distinct tier entries are actually dispatched and verified in op params.
+    let m2_cfg_gguf = lfm3_gguf();
+    let m2 = HexagonLfmModel::from_gguf_on(backend(), m2_cfg_gguf, 64).unwrap();
+    let attn_indices: Vec<usize> = m2
+        .config
+        .block_types
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| (*b == BlockType::Attention).then_some(i))
+        .collect();
+    assert!(
+        attn_indices.len() >= 2,
+        "mixed-tier fixture must have at least 2 attention layers"
+    );
+    let mut mixed_tiers = vec![crate::turboquant::TqLayerTiers::default(); m2.config.n_layers];
+    mixed_tiers[attn_indices[0]] = k4v1;
+    mixed_tiers[attn_indices[1]] = k1jv4;
+    let mixed = KvCompression::turboquant_mixed(1, mixed_tiers);
+    m2.configure_kv_compression(&mixed).unwrap();
+    m2.configure_kv_compression(&mixed)
+        .expect("idempotent reconfigure must succeed");
+    assert!(matches!(
+        m2.configure_kv_compression(&KvCompression::None),
+        Err(CeraError::KvCompressionConflict { .. })
+    ));
+    let mut s2 = InferenceState::from_config_capped(&m2.config, &mixed, 64).unwrap();
+    m2.try_reset_kv(&mut s2, &mixed, 64).unwrap();
+    let _ = op_capture::take();
+    m2.try_forward_input(DecodeInput::Token(3), DecodeOutput::Logits, 0, &mut s2)
+        .unwrap();
+    let mixed_text = op_capture::take().join("");
+    assert_eq!(mixed_text.matches("TqEncodeKv").count(), attn_indices.len());
+    assert_eq!(
+        mixed_text.matches("TqFlashAttn").count(),
+        attn_indices.len()
+    );
+    assert_eq!(mixed_text.matches("FlashAttnExt").count(), 0);
+    assert_eq!(mixed_text.matches("SetRows").count(), 0);
+    // Verify captured op_params carry key_bits, value_bits, qjl for both distinct tiers.
+    let mut saw_k4v1 = false;
+    let mut saw_k1jv4 = false;
+    for line in mixed_text.lines().filter(|l| l.contains("TqEncodeKv")) {
+        if line.contains(", 4, 1, 0, 0]") {
+            saw_k4v1 = true;
+        }
+        if line.contains(", 1, 4, 1, 0]") {
+            saw_k1jv4 = true;
+        }
+    }
+    assert!(
+        saw_k4v1 && saw_k1jv4,
+        "mixed-tier op params missing expected (4,1,0) / (1,4,1) entries:\n{mixed_text}"
+    );
+    // Reject invalid values.qjl=true before latching tq_state.
+    let m3 = HexagonLfmModel::from_gguf_on(backend(), lfm2_gguf(false), 64).unwrap();
+    let bad_qjl = KvCompression::turboquant_mixed(
+        1,
+        vec![crate::turboquant::TqLayerTiers {
+            keys: crate::turboquant::TqTier::KEYS_DEFAULT,
+            values: crate::turboquant::TqTier {
+                polar_bits: 2,
+                qjl: true,
+            },
+        }],
+    );
+    assert!(m3.configure_kv_compression(&bad_qjl).is_err());
+    m3.configure_kv_compression(&tq)
+        .expect("rejected invalid config must not poison model");
+
+    // Dropping a TQ-configured model must emit fake::Event::Release for cfg_buf's fd
+    // strictly before unmapping it (distinct fds, munmap_needs_release, drained prior events).
+    use crate::backend::hexagon::sys::fake;
+    struct FakeFlagGuard;
+    impl Drop for FakeFlagGuard {
+        fn drop(&mut self) {
+            fake::with(|s| {
+                s.munmap_needs_release = false;
+                s.distinct_fds = false;
+            });
+        }
+    }
+    fake::with(|s| {
+        s.distinct_fds = true;
+        s.munmap_needs_release = true;
+    });
+    let _guard = FakeFlagGuard;
+    let m4 = HexagonLfmModel::from_gguf_on(backend(), lfm2_gguf(false), 64).unwrap();
+    m4.configure_kv_compression(&tq).unwrap();
+    let cfg_fd = m4
+        .tq_state
+        .lock_or_recover()
+        .as_ref()
+        .and_then(|s| s.config_buf.as_ref())
+        .map(|b| b.fd())
+        .expect("configured model must hold cfg_buf");
+    fake::with(|s| s.events.clear());
+    drop(m4);
+    let events = fake::with(|s| std::mem::take(&mut s.events));
+    let released_at = events
+        .iter()
+        .position(|e| matches!(*e, fake::Event::Release(fd) if fd == cfg_fd))
+        .expect("HexagonLfmModel::drop must release cfg_buf fd");
+    let unmapped_at = events
+        .iter()
+        .position(|e| matches!(*e, fake::Event::Unmap(fd) if fd == cfg_fd))
+        .expect("HexagonLfmModel::drop must unmap cfg_buf fd");
+    assert!(
+        released_at < unmapped_at,
+        "cfg_buf fd {cfg_fd} unmapped ({unmapped_at}) before release ({released_at})"
+    );
+}
+
+#[test]
+fn hexagon_set_turboquant_overrides_knobs_until_latched() {
+    let prev = super::TQ_ENV_TEST_OVERRIDE.with(|c| c.replace(None));
+    struct ClearGuard(Option<bool>);
+    impl Drop for ClearGuard {
+        fn drop(&mut self) {
+            super::TQ_ENV_TEST_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _clear = ClearGuard(prev);
+
+    let (driver_off, device_off) = op_capture::fresh_device();
+    let off_knobs = HexagonKnobs::from_lookup(|_| None);
+    let m_off = HexagonLfmModel::from_gguf_on(
+        Backend::with_device(driver_off, device_off, off_knobs),
+        lfm2_gguf(false),
+        64,
+    )
+    .unwrap();
+    assert!(!m_off.turboquant_supported());
+    assert!(m_off.set_hexagon_turboquant(true));
+    assert!(m_off.turboquant_supported());
+    assert!(m_off.turboquant_mixed_supported());
+
+    // Once KV compression is latched, toggling the gate returns false and leaves it unchanged.
+    let tq = KvCompression::turboquant(1);
+    m_off.configure_kv_compression(&tq).unwrap();
+    assert!(!m_off.set_hexagon_turboquant(false));
+    assert!(m_off.turboquant_supported());
+
+    let (driver_on, device_on) = op_capture::fresh_device();
+    let on_knobs = HexagonKnobs::from_lookup(|k| (k == "CERA_HEXAGON_TQ").then(|| "1".to_string()));
+    let m_on = HexagonLfmModel::from_gguf_on(
+        Backend::with_device(driver_on, device_on, on_knobs),
+        lfm2_gguf(false),
+        64,
+    )
+    .unwrap();
+    assert!(m_on.turboquant_supported());
+    assert!(m_on.set_hexagon_turboquant(false));
+    assert!(!m_on.turboquant_supported());
+    m_on.configure_kv_compression(&KvCompression::None).unwrap();
+    assert!(!m_on.set_hexagon_turboquant(true));
+    assert!(!m_on.turboquant_supported());
 }
 
 /// The host-RoPE route (`CERA_HEXAGON_CPU_ROPE=1`) rotates lfm3's global layer with the

@@ -57,7 +57,7 @@ new file mode 100644
 index 000000000..3a5c5302e
 --- /dev/null
 +++ b/ggml/src/ggml-hexagon/htp/turboquant-ops.c
-@@ -0,0 +1,568 @@
+@@ -0,0 +1,649 @@
 +#include <HAP_farf.h>
 +#include <hexagon_types.h>
 +#include <math.h>
@@ -136,12 +136,86 @@ index 000000000..3a5c5302e
 +        (p->value_bits != 1 && p->value_bits != 2 && p->value_bits != 4) || p->qjl > 1) {
 +        return false;
 +    }
++    if (!isfinite(p->scale)) {
++        return false;
++    }
++    if (!isfinite(p->softcap) || p->softcap < 0.0f) {
++        return false;
++    }
++    // Check all 32-bit slab/row products in 64-bit arithmetic.
++    const uint64_t d            = p->head_dim;
++    const uint64_t kpolar_words = d * p->key_bits / 32u;
++    const uint64_t vpolar_words = d * p->value_bits / 32u;
++    const uint64_t jl_words     = d / 32u;
++    const uint64_t vecs         = (uint64_t) p->n_kv_heads * p->max_seq_len;
++    const uint64_t k_words      = vecs * (kpolar_words + jl_words + 1u);
++    const uint64_t v_words      = vecs * (vpolar_words + 1u);
++    const uint64_t q_bytes      = (uint64_t) p->rows * p->n_heads * d * sizeof(float);
++    const uint64_t kv_bytes     = (uint64_t) p->rows * p->n_kv_heads * d * sizeof(float);
++    if (vecs > UINT32_MAX || k_words > UINT32_MAX / sizeof(uint32_t) ||
++        v_words > UINT32_MAX / sizeof(uint32_t) || q_bytes > UINT32_MAX ||
++        kv_bytes > UINT32_MAX) {
++        return false;
++    }
 +    return true;
 +}
 +
 +static const float * tq_layer_config(const struct htp_tensor * cfg, const struct tq_params * p) {
-+    (void) p;  // the host registers cfg at this layer's slice already
++    // cfg is pre-sliced by the host to this layer's TQ_CONFIG_FLOATS_PER_LAYER
++    // slab; op_params[9] (p->layer) is carried for provenance/validation only.
++    (void) p;
 +    return (const float *) (uintptr_t) cfg->data;
++}
++
++static bool tq_check_tensor_bytes(const struct htp_tensor * t,
++                                  uint32_t                  expected_type,
++                                  uint64_t                  min_bytes,
++                                  const char *              op_name,
++                                  const char *              slot_name) {
++    if (!t || t->data == 0) {
++        FARF(ERROR, "%s: null tensor or data pointer for %s", op_name, slot_name);
++        return false;
++    }
++    if (t->type != expected_type) {
++        FARF(ERROR, "%s: unexpected dtype %u for %s (want %u)", op_name, t->type, slot_name, expected_type);
++        return false;
++    }
++    if ((t->data & 3u) != 0) {
++        FARF(ERROR, "%s: unaligned data pointer for %s", op_name, slot_name);
++        return false;
++    }
++    const uint64_t elem_size = 4u;
++    uint64_t n_elems = 1u;
++    for (int dim_i = 0; dim_i < 4; dim_i++) {
++        const uint64_t extent = (dim_i == 0) ? (uint64_t) t->ne[0] : (t->ne[dim_i] ? (uint64_t) t->ne[dim_i] : 1u);
++        if (extent == 0 || extent > UINT64_MAX / n_elems) {
++            FARF(ERROR, "%s: tensor extent overflow for %s", op_name, slot_name);
++            return false;
++        }
++        n_elems *= extent;
++    }
++    if (n_elems > UINT64_MAX / elem_size) {
++        FARF(ERROR, "%s: tensor byte size overflow for %s", op_name, slot_name);
++        return false;
++    }
++    const uint64_t span = n_elems * elem_size;
++    uint64_t expected_stride = elem_size;
++    for (int dim_i = 0; dim_i < 4; dim_i++) {
++        if (t->nb[dim_i] != expected_stride) {
++            FARF(ERROR, "%s: non-contiguous stride nb[%d]=%u for %s (want %llu)",
++                 op_name, dim_i, t->nb[dim_i], slot_name, (unsigned long long) expected_stride);
++            return false;
++        }
++        const uint64_t extent = (dim_i == 0) ? (uint64_t) t->ne[0] : (t->ne[dim_i] ? (uint64_t) t->ne[dim_i] : 1u);
++        expected_stride *= extent;
++    }
++    if (span < min_bytes || span > (uint64_t) t->size ||
++        span > (uint64_t) (UINTPTR_MAX - (uintptr_t) t->data)) {
++        FARF(ERROR, "%s: invalid tensor extent/stride for %s (span=%llu min=%llu size=%u nb0=%u)",
++             op_name, slot_name, (unsigned long long) span, (unsigned long long) min_bytes, t->size, t->nb[0]);
++        return false;
++    }
++    return true;
 +}
 +
 +static uint16_t tq_f32_to_f16(float x) {
@@ -260,7 +334,7 @@ index 000000000..3a5c5302e
 +static uint8_t tq_quantize(float v, const float * boundaries, uint32_t n_bounds) {
 +    uint8_t idx = 0;
 +    for (uint32_t i = 0; i < n_bounds; i++) {
-+        if (v >= boundaries[i]) {
++        if (!(v < boundaries[i])) {
 +            idx++;
 +        }
 +    }
@@ -327,7 +401,7 @@ index 000000000..3a5c5302e
 +            norm_sq += k_vec[i] * k_vec[i];
 +        }
 +        const float norm = sqrtf(norm_sq);
-+        if (!(norm == norm) || norm < 1e-12f) {
++        if (!isfinite(norm) || norm < 1e-12f) {
 +            for (uint32_t w = 0; w < kpolar_words; w++) {
 +                k_out[(size_t) slot * kpolar_words + w] = 0;
 +            }
@@ -357,42 +431,32 @@ index 000000000..3a5c5302e
 +                k_out[(size_t) slot * kpolar_words + base / k_per_word] = packed;
 +            }
 +            const float residual_norm = sqrtf(residual_sq);
-+            if (p->qjl != 0 && residual_norm == residual_norm && residual_norm > 1e-12f) {
++            const bool  use_qjl       = (p->qjl != 0 && isfinite(residual_norm) && residual_norm > 1e-12f);
++            if (use_qjl) {
 +                const float inv_rnorm = 1.0f / residual_norm;
 +                for (uint32_t i = 0; i < d; i++) {
 +                    rot[i] *= inv_rnorm;
 +                }
 +                tq_rht_forward(rot, cfg + 128, d);
-+                for (uint32_t base = 0; base < d; base += 8) {
++                // Pack 32 sign bits into a local word with a single full-word store.
++                for (uint32_t w = 0; w < jl_words; w++) {
 +                    uint32_t packed = 0;
-+                    for (uint32_t j = 0; j < 8; j++) {
-+                        if (rot[base + j] >= 0.0f) {
-+                            packed |= 1u << (j * 4);
-+                        }
-+                    }
-+                    // The loop above walks coordinates in groups of eight;
-+                    // pack the sign of each coordinate into its own bit.
-+                    packed = 0;
-+                    for (uint32_t j = 0; j < 8; j++) {
++                    const uint32_t base = w * 32;
++                    for (uint32_t j = 0; j < 32; j++) {
 +                        if (rot[base + j] >= 0.0f) {
 +                            packed |= 1u << j;
 +                        }
 +                    }
-+                    // jl_words counts u32 words; each holds 32 signs.
-+                    const uint32_t word = base / 32;
-+                    const uint32_t shift = (base % 32) / 8;
-+                    uint32_t cur = k_out[jl_off + (size_t) slot * jl_words + word];
-+                    cur &= ~(0xffu << (shift * 8));
-+                    cur |= packed << (shift * 8);
-+                    k_out[jl_off + (size_t) slot * jl_words + word] = cur;
++                    k_out[jl_off + (size_t) slot * jl_words + w] = packed;
 +                }
 +            } else {
 +                for (uint32_t w = 0; w < jl_words; w++) {
 +                    k_out[jl_off + (size_t) slot * jl_words + w] = 0;
 +                }
 +            }
-+            const float stored_rnorm = p->qjl != 0 ? residual_norm : 0.0f;
-+            const uint32_t norm_word = (uint32_t) tq_f32_to_f16(norm) |
++            const float stored_norm  = norm > 65504.0f ? 65504.0f : norm;
++            const float stored_rnorm = use_qjl ? (residual_norm > 65504.0f ? 65504.0f : residual_norm) : 0.0f;
++            const uint32_t norm_word = (uint32_t) tq_f32_to_f16(stored_norm) |
 +                                       ((uint32_t) tq_f32_to_f16(stored_rnorm) << 16);
 +            k_out[norm_off + slot] = norm_word;
 +        }
@@ -403,7 +467,7 @@ index 000000000..3a5c5302e
 +            v_norm_sq += v_vec[i] * v_vec[i];
 +        }
 +        const float v_norm = sqrtf(v_norm_sq);
-+        if (!(v_norm == v_norm) || v_norm < 1e-12f) {
++        if (!isfinite(v_norm) || v_norm < 1e-12f) {
 +            for (uint32_t w = 0; w < vpolar_words; w++) {
 +                v_out[(size_t) slot * vpolar_words + w] = 0;
 +            }
@@ -424,7 +488,8 @@ index 000000000..3a5c5302e
 +                }
 +                v_out[(size_t) slot * vpolar_words + base / v_per_word] = packed;
 +            }
-+            v_out[v_norm_off + slot] = (uint32_t) tq_f32_to_f16(v_norm);
++            const float stored_vnorm = v_norm > 65504.0f ? 65504.0f : v_norm;
++            v_out[v_norm_off + slot] = (uint32_t) tq_f32_to_f16(stored_vnorm);
 +        }
 +    }
 +}
@@ -435,12 +500,17 @@ index 000000000..3a5c5302e
 +        FARF(ERROR, "op_tq_encode_kv: unsupported TurboQuant geometry");
 +        return HTP_STATUS_NO_SUPPORT;
 +    }
-+    if (!octx->src[0] || !octx->src[1] || !octx->src[2] || !octx->dsts[0] || !octx->dsts[1]) {
++    const uint64_t vecs         = (uint64_t) p.n_kv_heads * p.max_seq_len;
++    const uint64_t kv_bytes     = (uint64_t) p.rows * p.n_kv_heads * p.head_dim * sizeof(float);
++    const uint64_t cfg_bytes    = (uint64_t) TQ_CONFIG_FLOATS_PER_LAYER * sizeof(float);
++    const uint64_t k_cache_min  = vecs * ((uint64_t) p.head_dim * p.key_bits / 32u + p.head_dim / 32u + 1u) * sizeof(uint32_t);
++    const uint64_t v_cache_min  = vecs * ((uint64_t) p.head_dim * p.value_bits / 32u + 1u) * sizeof(uint32_t);
++    if (!tq_check_tensor_bytes(octx->src[0], HTP_TYPE_F32, kv_bytes, "op_tq_encode_kv", "k_src") ||
++        !tq_check_tensor_bytes(octx->src[1], HTP_TYPE_F32, kv_bytes, "op_tq_encode_kv", "v_src") ||
++        !tq_check_tensor_bytes(octx->src[2], HTP_TYPE_F32, cfg_bytes, "op_tq_encode_kv", "cfg") ||
++        !tq_check_tensor_bytes(octx->dsts[0], HTP_TYPE_I32, k_cache_min, "op_tq_encode_kv", "k_cache") ||
++        !tq_check_tensor_bytes(octx->dsts[1], HTP_TYPE_I32, v_cache_min, "op_tq_encode_kv", "v_cache")) {
 +        return HTP_STATUS_INVAL_PARAMS;
-+    }
-+    if (octx->src[0]->type != HTP_TYPE_F32 || octx->src[1]->type != HTP_TYPE_F32 ||
-+        octx->src[2]->type != HTP_TYPE_F32) {
-+        return HTP_STATUS_NO_SUPPORT;
 +    }
 +
 +    struct tq_encode_ctx c = { octx, p };
@@ -475,8 +545,11 @@ index 000000000..3a5c5302e
 +    const uint32_t norm_word = k_cache[norm_off + slot];
 +    const float    norm      = tq_f16_to_f32((uint16_t) norm_word);
 +    const float    rnorm     = tq_f16_to_f32((uint16_t) (norm_word >> 16));
-+    if (!(norm == norm) || norm == 0.0f) {
++    if (!isfinite(norm) || !isfinite(rnorm)) {
 +        return -INFINITY;
++    }
++    if (norm == 0.0f) {
++        return 0.0f;
 +    }
 +
 +    float polar_dot = 0.0f;
@@ -497,7 +570,7 @@ index 000000000..3a5c5302e
 +    const float qjl_scale  = sqrtf(1.5707963267948966f) / (float) d;
 +    const float correction = norm * rnorm * qjl_scale * signed_sum;
 +    float score            = (polar_dot + correction) * p->scale;
-+    if (p->softcap == p->softcap && p->softcap > 0.0f) {
++    if (isfinite(p->softcap) && p->softcap > 0.0f) {
 +        score = p->softcap * tanhf(score / p->softcap);
 +    }
 +    return score;
@@ -594,6 +667,9 @@ index 000000000..3a5c5302e
 +            }
 +            const uint32_t slot = kvh * p->max_seq_len + t;
 +            const float v_norm = tq_f16_to_f32((uint16_t) v_cache[v_norm_off + slot]);
++            if (!isfinite(v_norm) || v_norm == 0.0f) {
++                continue;
++            }
 +            const float vw = w * v_norm;
 +            for (uint32_t i = 0; i < d; i++) {
 +                const uint8_t idx =
@@ -611,12 +687,17 @@ index 000000000..3a5c5302e
 +        FARF(ERROR, "op_tq_flash_attn: unsupported TurboQuant geometry");
 +        return HTP_STATUS_NO_SUPPORT;
 +    }
-+    if (!octx->src[0] || !octx->src[1] || !octx->src[2] || !octx->src[3] || !octx->dst) {
++    const uint64_t vecs         = (uint64_t) p.n_kv_heads * p.max_seq_len;
++    const uint64_t q_bytes      = (uint64_t) p.rows * p.n_heads * p.head_dim * sizeof(float);
++    const uint64_t cfg_bytes    = (uint64_t) TQ_CONFIG_FLOATS_PER_LAYER * sizeof(float);
++    const uint64_t k_cache_min  = vecs * ((uint64_t) p.head_dim * p.key_bits / 32u + p.head_dim / 32u + 1u) * sizeof(uint32_t);
++    const uint64_t v_cache_min  = vecs * ((uint64_t) p.head_dim * p.value_bits / 32u + 1u) * sizeof(uint32_t);
++    if (!tq_check_tensor_bytes(octx->src[0], HTP_TYPE_F32, q_bytes, "op_tq_flash_attn", "q") ||
++        !tq_check_tensor_bytes(octx->src[1], HTP_TYPE_I32, k_cache_min, "op_tq_flash_attn", "k_cache") ||
++        !tq_check_tensor_bytes(octx->src[2], HTP_TYPE_I32, v_cache_min, "op_tq_flash_attn", "v_cache") ||
++        !tq_check_tensor_bytes(octx->src[3], HTP_TYPE_F32, cfg_bytes, "op_tq_flash_attn", "cfg") ||
++        !tq_check_tensor_bytes(octx->dst, HTP_TYPE_F32, q_bytes, "op_tq_flash_attn", "dst")) {
 +        return HTP_STATUS_INVAL_PARAMS;
-+    }
-+    if (octx->src[0]->type != HTP_TYPE_F32 || octx->src[3]->type != HTP_TYPE_F32 ||
-+        octx->dst->type != HTP_TYPE_F32) {
-+        return HTP_STATUS_NO_SUPPORT;
 +    }
 +
 +    struct tq_attn_ctx c = { octx, p };

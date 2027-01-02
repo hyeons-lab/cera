@@ -124,6 +124,11 @@ pub struct EngineConfig {
     /// W8A8 quantizes the activations to 8 bits, so it changes the numerics; it is faster on
     /// long prefills. Other backends ignore it.
     pub hexagon_w8a8: Option<bool>,
+    /// Hexagon NPU only: enables (`Some(true)`) or disables (`Some(false)`) the
+    /// experimental TurboQuant compressed KV cache for this engine, whatever the
+    /// process says. `None` follows `CERA_HEXAGON_TQ` (default: off). Other
+    /// backends ignore it.
+    pub hexagon_turboquant: Option<bool>,
     /// Optional repository used to resolve `http(s)://` URLs found in a
     /// manifest's `files` entries. When `None`, remote URLs fail with a
     /// clear error asking the caller to either set this field or
@@ -140,6 +145,7 @@ impl Default for EngineConfig {
             draft_model: None,
             gpu_depthformer: false,
             hexagon_w8a8: None,
+            hexagon_turboquant: None,
             #[cfg(feature = "remote")]
             bundle_repo: None,
         }
@@ -1399,20 +1405,22 @@ impl CeraEngine {
     /// on a mobile CPU), so callers on a UI thread should run it in the
     /// background. Returns the tiers and whether they came from the cache.
     ///
-    /// Errors when TurboQuant is unsupported on this model/backend or the
-    /// probe captures nothing; callers typically warn and run with
-    /// uncompressed KV.
+    /// Errors when mixed-precision TurboQuant is unsupported on this
+    /// model/backend, parameters are invalid, or the probe captures nothing;
+    /// callers typically warn and run with uncompressed KV.
+    #[cfg(feature = "mmap")]
     pub fn tq_tier_table(
         &self,
         model_path: &Path,
         cache_dir: &Path,
         params: &crate::kv_probe::TierTableParams,
     ) -> Result<(Vec<crate::kv_cache::TqLayerTiers>, bool), CeraError> {
-        if !self.model.turboquant_supported() {
+        if !self.model.turboquant_mixed_supported() {
             return Err(CeraError::Backend(
-                "TurboQuant not supported by this model/backend".to_string(),
+                "mixed-precision TurboQuant not supported by this model/backend".to_string(),
             ));
         }
+        params.validate()?;
         crate::kv_probe::tier_table_cached_loaded(
             model_path,
             cache_dir,
@@ -2605,14 +2613,23 @@ fn load_text_model(
     Ok(model)
 }
 
-/// Hands a freshly loaded model the engine's per-model options: [`EngineConfig::hexagon_w8a8`],
-/// when set. A backend without W8A8 kernels ignores it and says so on stderr too, since `cera-ffi`
-/// installs no tracing subscriber.
+/// Hands a freshly loaded model the engine's per-model options: [`EngineConfig::hexagon_w8a8`]
+/// and [`EngineConfig::hexagon_turboquant`], when set. Backends that do not act on an option
+/// ignore it and say so on stderr too, since `cera-ffi` installs no tracing subscriber.
 fn apply_model_options(model: &dyn Model, cfg: &EngineConfig) {
     if let Some(on) = cfg.hexagon_w8a8
         && !model.set_hexagon_w8a8(on)
     {
         let msg = format!("hexagon_w8a8 = {on} ignored: this backend has no W8A8 kernels");
+        tracing::warn!("cera::engine: {msg}");
+        eprintln!("cera: {msg}");
+    }
+    if let Some(on) = cfg.hexagon_turboquant
+        && !model.set_hexagon_turboquant(on)
+    {
+        let msg = format!(
+            "hexagon_turboquant = {on} ignored: this backend does not use the Hexagon TurboQuant gate"
+        );
         tracing::warn!("cera::engine: {msg}");
         eprintln!("cera: {msg}");
     }
@@ -2977,6 +2994,69 @@ mod tests {
             };
             let engine_cfg = super::EngineConfig {
                 hexagon_w8a8: option,
+                ..super::EngineConfig::default()
+            };
+            super::apply_model_options(&model, &engine_cfg);
+            assert_eq!(*model.calls.lock().unwrap(), want, "{option:?}");
+        }
+    }
+
+    #[test]
+    fn the_engine_hands_hexagon_turboquant_to_the_model() {
+        use crate::kv_cache::InferenceState;
+        use crate::model::{BlockType, Model, ModelConfig, ScalarMultipliers};
+        use std::sync::Mutex;
+        struct Recorder {
+            cfg: ModelConfig,
+            calls: Mutex<Vec<bool>>,
+            accepts: bool,
+        }
+        impl Model for Recorder {
+            fn config(&self) -> &ModelConfig {
+                &self.cfg
+            }
+            fn forward(&self, _: &[u32], _: usize, _: &mut InferenceState) -> Vec<f32> {
+                Vec::new()
+            }
+            fn set_hexagon_turboquant(&self, on: bool) -> bool {
+                self.calls.lock().unwrap().push(on);
+                self.accepts
+            }
+        }
+        let cfg = ModelConfig {
+            architecture: "llama".to_string(),
+            n_layers: 1,
+            hidden_size: 16,
+            intermediate_size: 32,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 8,
+            vocab_size: 16,
+            max_seq_len: 16,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            block_types: vec![BlockType::Attention],
+            conv_kernel_size: None,
+            ssm: None,
+            kv_heads_per_layer: vec![2],
+            scalars: ScalarMultipliers::default(),
+            moe: None,
+            is_causal: true,
+            class_labels: Vec::new(),
+        };
+        for (option, accepts, want) in [
+            (Some(true), true, vec![true]),
+            (Some(false), true, vec![false]),
+            (Some(true), false, vec![true]),
+            (None, true, vec![]),
+        ] {
+            let model = Recorder {
+                cfg: cfg.clone(),
+                calls: Mutex::new(Vec::new()),
+                accepts,
+            };
+            let engine_cfg = super::EngineConfig {
+                hexagon_turboquant: option,
                 ..super::EngineConfig::default()
             };
             super::apply_model_options(&model, &engine_cfg);

@@ -42,6 +42,7 @@
         "tokenizer": "pub fn tokenizer(&self) -> &BpeTokenizer",
         "tokenizer_arc": "pub fn tokenizer_arc(&self) -> Arc<BpeTokenizer>",
         "transcribe": "pub fn transcribe(&self, pcm: &[f32], sample_rate: u32) -> Result<String, CeraError>",
+        "tq_tier_table": "pub fn tq_tier_table( &self, model_path: &Path, cache_dir: &Path, params: &crate::kv_probe::TierTableParams, ) -> Result<(Vec<crate::kv_cache::TqLayerTiers>, bool), CeraError>",
         "vision_backend_name": "pub fn vision_backend_name(&self) -> Option<&'static str>",
         "vision_encoder": "pub fn vision_encoder(&self) -> Option<&Arc<VisionEncoderWeights>>",
         "vision_encoder_gguf": "pub fn vision_encoder_gguf(&self) -> Option<&Arc<GgufFile>>"
@@ -86,7 +87,7 @@
       "kind": "record",
       "owner": "EngineConfig",
       "retained_home": "Rust core; retain existing engine and raw helpers",
-      "expected": "pub struct EngineConfig { pub context_size: usize, pub backend: BackendPreference, pub draft_model: Option<PathBuf>, pub gpu_depthformer: bool, pub hexagon_w8a8: Option<bool>, #[cfg(feature = \"remote\")] pub bundle_repo: Option<crate::bundle::BundleRepo>, }"
+      "expected": "pub struct EngineConfig { pub context_size: usize, pub backend: BackendPreference, pub draft_model: Option<PathBuf>, pub gpu_depthformer: bool, pub hexagon_w8a8: Option<bool>, pub hexagon_turboquant: Option<bool>, #[cfg(feature = \"remote\")] pub bundle_repo: Option<crate::bundle::BundleRepo>, }"
     },
     {
       "source": "cera/src/engine.rs",
@@ -369,7 +370,7 @@
       "kind": "record",
       "owner": "EngineConfig",
       "retained_home": "Existing UniFFI Swift/Kotlin/Python/Dart API",
-      "expected": "pub struct EngineConfig { #[uniffi(default = 4096)] pub context_size: u64, pub backend: BackendPreference, #[uniffi(default = None)] pub bundle_repo: Option<Arc<BundleRepo>>, #[uniffi(default = None)] pub draft_model: Option<String>, #[uniffi(default = false)] pub gpu_depthformer: bool, #[uniffi(default = None)] pub hexagon_w8a8: Option<bool>, }"
+      "expected": "pub struct EngineConfig { #[uniffi(default = 4096)] pub context_size: u64, pub backend: BackendPreference, #[uniffi(default = None)] pub bundle_repo: Option<Arc<BundleRepo>>, #[uniffi(default = None)] pub draft_model: Option<String>, #[uniffi(default = false)] pub gpu_depthformer: bool, #[uniffi(default = None)] pub hexagon_w8a8: Option<bool>, #[uniffi(default = None)] pub hexagon_turboquant: Option<bool>, }"
     },
     {
       "source": "cera-ffi/src/lib.rs",
@@ -432,7 +433,7 @@
       "kind": "record",
       "owner": "KvCompression",
       "retained_home": "Existing UniFFI Swift/Kotlin/Python/Dart API",
-      "expected": "pub enum KvCompression { #[default] None, F16, TurboQuant { seed: u64, keys: bool, values: bool }, }"
+      "expected": "pub enum KvCompression { #[default] None, F16, TurboQuant { seed: u64, keys: bool, values: bool, #[uniffi(default = None)] tiers: Option<Vec<TqLayerTiers>>, }, }"
     },
     {
       "source": "cera-ffi/src/lib.rs",

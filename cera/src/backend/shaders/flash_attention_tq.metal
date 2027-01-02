@@ -42,13 +42,10 @@ using namespace metal;
 constant constexpr uint TQA_TILE = 256;
 constant constexpr uint TQA_MAX_HEAD_DIM = 128;
 constant constexpr float TQA_NEG_INF = -3.402823e+38f;
+constant constexpr uint TQA_CFG_K_CENT_OFF = 256u;
+constant constexpr uint TQA_CFG_V_CENT_OFF = 288u;
 
 // Mirror of `TqAttnParams` in `backend/metal/params.rs`. Keep field-identical.
-//
-// `max_seq` is the causal clamp (start_pos + n_queries); `cache_cap` is the
-// cache's allocated timestep capacity, the per-head stride of every compressed
-// region. The two are NOT interchangeable — the f32/f16 kernels get away with one
-// value because their KV rows are addressed by `kv_dim` alone.
 struct TqAttnParams {
     uint  n_heads;
     uint  n_kv_heads;
@@ -59,14 +56,13 @@ struct TqAttnParams {
     uint  q_cap;
     uint  out_stride;
     float qjl_scale;
-    uint  sign_off;
-    float c0;
-    float c1;
-    float c2;
-    float c3;
+    uint  cfg_off;
     uint  q_base;
     uint  cache_cap;
     uint  window;
+    uint  key_bits;
+    uint  value_bits;
+    uint  qjl;
 };
 
 kernel void flash_attention_tq(
@@ -83,11 +79,10 @@ kernel void flash_attention_tq(
 ) {
     threadgroup float q_rot_shared[TQA_MAX_HEAD_DIM];
     threadgroup float q_jl_shared[TQA_MAX_HEAD_DIM];
+    threadgroup float k_cent[16];
+    threadgroup float v_cent[16];
     threadgroup float acc[TQA_MAX_HEAD_DIM];   // rotated-space accumulator
     threadgroup float tile_scores[TQA_TILE];
-    // This tile's per-timestep value norms, staged by the thread that scored the
-    // timestep — otherwise every accumulator thread re-reads the same norm word
-    // for every timestep in the tile.
     threadgroup float tile_vnorm[TQA_TILE];
     threadgroup float red[TQA_TILE];
     // [0]=running max, [1]=running sum, [2]=this tile's new max, [3]=correction.
@@ -99,18 +94,19 @@ kernel void flash_attention_tq(
     const uint n_heads = params.n_heads;
     const uint n_kv_heads = params.n_kv_heads;
     const uint head_dim = params.head_dim;
-    const float centroids[4] = {params.c0, params.c1, params.c2, params.c3};
+    const uint cfg_off = params.cfg_off;
+    const uint key_bits = params.key_bits;
+    const uint value_bits = params.value_bits;
+    const bool use_qjl = params.qjl != 0u;
 
     const uint q_global = params.q_base + q_idx;
-    // Per-query causal window over [0..pos_q], clamped so inconsistent params can
-    // only truncate the window, never read out of bounds.
     const uint pos_q = params.start_pos + q_global;
     const uint seq_len = min(pos_q + 1u, params.max_seq);
 
-    // Sliding-window layers (lfm3): positions before the window start get
-    // no weight (their score stays TQA_NEG_INF through the online softmax).
-    const uint win_start = (params.window > 0u && params.window < pos_q + 1u)
-        ? (pos_q + 1u - params.window) : 0u;
+    // Clamp window against seq_len (not pos_q + 1) so inconsistent max_seq never
+    // shifts win_start past seq_len.
+    const uint win_start = (params.window > 0u && seq_len > params.window)
+        ? (seq_len - params.window) : 0u;
 
     const uint group_size = n_heads / n_kv_heads;
     const uint kv_head = head / group_size;
@@ -120,18 +116,20 @@ kernel void flash_attention_tq(
     const uint q_offset = (q_global * n_heads + head) * head_dim;
     const float q_jl_sum = qrot[2u * q_region + q_global * n_heads + head];
 
-    const uint polar_words = head_dim / 16u;
+    const uint k_polar_words = (head_dim * key_bits) / 32u;
+    const uint k_per_word = 32u / key_bits;
+    const uint k_mask = (1u << key_bits) - 1u;
+    const uint v_polar_words = (head_dim * value_bits) / 32u;
+    const uint v_per_word = 32u / value_bits;
+    const uint v_mask = (1u << value_bits) - 1u;
     const uint jl_words = head_dim / 32u;
     const uint vecs = n_kv_heads * params.cache_cap;
-    const uint k_jl_off = vecs * polar_words;
+    const uint k_jl_off = vecs * k_polar_words;
     const uint k_norm_off = k_jl_off + vecs * jl_words;
-    const uint v_norm_off = vecs * polar_words;
+    const uint v_norm_off = vecs * v_polar_words;
     const uint kv_slot_base = kv_head * params.cache_cap;
 
-    // seq_len == 0 would divide by st[1] == 0 → NaN. `seq_len` depends only on
-    // params and the (threadgroup-uniform) grid position, so every thread takes
-    // this branch together and no barrier is stranded.
-    if (seq_len == 0u) {
+    if (seq_len <= win_start) {
         if (tid < head_dim) { out[out_offset + tid] = 0.0f; }
         return;
     }
@@ -141,47 +139,50 @@ kernel void flash_attention_tq(
         q_jl_shared[tid] = qrot[q_region + q_offset + tid];
         acc[tid] = 0.0f;
     }
+    if (tid < 16u) {
+        k_cent[tid] = signs[cfg_off + TQA_CFG_K_CENT_OFF + tid];
+        v_cent[tid] = signs[cfg_off + TQA_CFG_V_CENT_OFF + tid];
+    }
     if (tid == 0u) {
         st[0] = TQA_NEG_INF;
         st[1] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint base = 0u; base < seq_len; base += TQA_TILE) {
-        // ── score for timestep t = base + tid (one per thread) ──
+    for (uint base = (win_start / TQA_TILE) * TQA_TILE; base < seq_len; base += TQA_TILE) {
         const uint t = base + tid;
         float score = TQA_NEG_INF;
+        tile_vnorm[tid] = 0.0f;
         if (t < seq_len && t >= win_start) {
             const uint slot = kv_slot_base + t;
             const uint nw = k_cache[k_norm_off + slot];
             const float norm = float(as_type<half>(ushort(nw & 0xFFFFu)));
             const float residual_norm = float(as_type<half>(ushort(nw >> 16)));
 
-            // PolarQuant: dot the rotated query against the centroid each 2-bit
-            // index selects, 16 elements per packed word.
             float polar_dot = 0.0f;
-            const uint polar_base = slot * polar_words;
-            for (uint w = 0u; w < polar_words; ++w) {
+            const uint polar_base = slot * k_polar_words;
+            for (uint w = 0u; w < k_polar_words; ++w) {
                 const uint word = k_cache[polar_base + w];
-                const uint d0 = w * 16u;
-                for (uint k = 0u; k < 16u; ++k) {
-                    polar_dot += q_rot_shared[d0 + k] * centroids[(word >> (2u * k)) & 3u];
+                const uint d0 = w * k_per_word;
+                for (uint k = 0u; k < k_per_word; ++k) {
+                    polar_dot += q_rot_shared[d0 + k] * k_cent[(word >> (key_bits * k)) & k_mask];
                 }
             }
 
-            // QJL: sum the JL-projected query over the set sign bits, then turn
-            // that positive-only sum into the signed one via the precomputed total.
-            float pos_sum = 0.0f;
-            const uint jl_base = k_jl_off + slot * jl_words;
-            for (uint w = 0u; w < jl_words; ++w) {
-                const uint word = k_cache[jl_base + w];
-                const uint d0 = w * 32u;
-                for (uint k = 0u; k < 32u; ++k) {
-                    pos_sum += q_jl_shared[d0 + k] * float((word >> k) & 1u);
+            float correction = 0.0f;
+            if (use_qjl && residual_norm != 0.0f) {
+                float pos_sum = 0.0f;
+                const uint jl_base = k_jl_off + slot * jl_words;
+                for (uint w = 0u; w < jl_words; ++w) {
+                    const uint word = k_cache[jl_base + w];
+                    const uint d0 = w * 32u;
+                    for (uint k = 0u; k < 32u; ++k) {
+                        pos_sum += q_jl_shared[d0 + k] * float((word >> k) & 1u);
+                    }
                 }
+                const float signed_sum = 2.0f * pos_sum - q_jl_sum;
+                correction = norm * residual_norm * params.qjl_scale * signed_sum;
             }
-            const float signed_sum = 2.0f * pos_sum - q_jl_sum;
-            const float correction = norm * residual_norm * params.qjl_scale * signed_sum;
             score = (polar_dot * norm + correction) * params.scale;
 
             tile_vnorm[tid] = float(as_type<half>(ushort(v_cache[v_norm_off + slot] & 0xFFFFu)));
@@ -200,15 +201,14 @@ kernel void flash_attention_tq(
         if (tid == 0u) {
             const float nm = max(st[0], tmax);
             st[2] = nm;
-            st[3] = exp(st[0] - nm); // first tile: exp(-inf) = 0
+            st[3] = exp(st[0] - nm);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float nm = st[2];
         const float corr = st[3];
 
-        // p = exp(score - nm); reuse tile_scores to hold the exponentials.
         float p = 0.0f;
-        if (t < seq_len) { p = exp(tile_scores[tid] - nm); }
+        if (t < seq_len && t >= win_start) { p = exp(tile_scores[tid] - nm); }
         tile_scores[tid] = p;
 
         // ── tile sum ──
@@ -220,18 +220,19 @@ kernel void flash_attention_tq(
         }
         const float tsum = red[0];
 
-        // Rescale the accumulator and add this tile's values — still rotated.
-        // Thread `tid` owns rotated dim `tid`, so it needs one 2-bit field out of
-        // each timestep's packed value vector.
         if (tid < head_dim) {
             float a = acc[tid] * corr;
-            const uint vw = tid / 16u;
-            const uint vshift = (tid % 16u) * 2u;
+            const uint vw = tid / v_per_word;
+            const uint vshift = (tid % v_per_word) * value_bits;
             for (uint jj = 0u; jj < TQA_TILE; ++jj) {
                 const uint tt = base + jj;
-                if (tt < seq_len) {
-                    const uint word = v_cache[(kv_slot_base + tt) * polar_words + vw];
-                    a += tile_scores[jj] * tile_vnorm[jj] * centroids[(word >> vshift) & 3u];
+                if (tt < seq_len && tt >= win_start) {
+                    const float ps = tile_scores[jj];
+                    const float vn = tile_vnorm[jj];
+                    if (ps != 0.0f && vn != 0.0f) {
+                        const uint word = v_cache[(kv_slot_base + tt) * v_polar_words + vw];
+                        a += ps * vn * v_cent[(word >> vshift) & v_mask];
+                    }
                 }
             }
             acc[tid] = a;
@@ -240,13 +241,9 @@ kernel void flash_attention_tq(
             st[1] = st[1] * corr + tsum;
             st[0] = nm;
         }
-        // Barrier before the next tile reuses tile_scores/red and reads acc/st.
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // ── Epilogue: normalize, then one inverse RHT back to the original basis ──
-    // `rht_inverse` is: scale by 1/sqrt(head_dim), Walsh-Hadamard (self-inverse),
-    // undo the sign flip. Folding the softmax denominator in here is free.
     const float inv_sqrt_d = 1.0f / sqrt(float(head_dim));
     if (tid < head_dim) {
         acc[tid] = acc[tid] / st[1] * inv_sqrt_d;
@@ -263,6 +260,6 @@ kernel void flash_attention_tq(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < head_dim) {
-        out[out_offset + tid] = acc[tid] * signs[params.sign_off + tid];
+        out[out_offset + tid] = acc[tid] * signs[cfg_off + tid];
     }
 }

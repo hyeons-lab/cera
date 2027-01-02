@@ -442,9 +442,20 @@ impl Model for ModeProbe {
     fn f16_kv_supported(&self) -> bool {
         self.f16
     }
+    fn turboquant_supported(&self) -> bool {
+        true
+    }
     fn configure_kv_compression(&self, c: &KvCompression) -> Result<(), CeraError> {
         self.seen.lock().unwrap().push(c.clone());
         Ok(())
+    }
+}
+
+fn tq_config() -> ModelConfig {
+    ModelConfig {
+        hidden_size: 8,
+        head_dim: 8,
+        ..config()
     }
 }
 
@@ -455,7 +466,7 @@ impl Model for ModeProbe {
 fn default_f16_applies_only_to_models_that_honor_it() {
     let session = |f16: bool, kv: Option<KvCompression>| {
         let model = Arc::new(ModeProbe {
-            inner: SharedModel(config()),
+            inner: SharedModel(tq_config()),
             f16,
             seen: Default::default(),
         });
@@ -510,11 +521,11 @@ impl Model for NonTqProbe {
 }
 
 #[test]
-fn session_new_normalizes_unsupported_turboquant_after_model_configure_hook() {
-    let model = Arc::new(NonTqProbe(SharedModel(config()), Default::default()));
+fn session_new_normalizes_unsupported_turboquant_before_model_configure_hook() {
+    let model = Arc::new(NonTqProbe(SharedModel(tq_config()), Default::default()));
     let mut cfg = SessionConfig::default();
     let req_tq = KvCompression::turboquant(7);
-    cfg.kv_compression = req_tq.clone();
+    cfg.kv_compression = req_tq;
     let session = Session::new(
         model.clone(),
         Arc::new(BpeTokenizer::empty_for_test()),
@@ -529,10 +540,10 @@ fn session_new_normalizes_unsupported_turboquant_after_model_configure_hook() {
         .iter()
         .map(KvCompression::cache_tag)
         .collect();
-    assert_eq!(seen_tags, [req_tq.cache_tag()]);
+    assert_eq!(seen_tags, [KvCompression::None.cache_tag()]);
     assert!(
         matches!(session.config.kv_compression, KvCompression::None)
             && !session.state.is_compressed(),
-        "session must normalize unsupported TurboQuant to KvCompression::None after configuring model"
+        "session must normalize unsupported TurboQuant to KvCompression::None before configuring model"
     );
 }

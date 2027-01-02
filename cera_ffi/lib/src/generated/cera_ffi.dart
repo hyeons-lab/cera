@@ -95,6 +95,40 @@ const int _rustFuturePollWake = 1;
 
 const _sentinel = Object();
 
+bool _uniffiDeepEquals(Object? a, Object? b) {
+  if (identical(a, b)) return true;
+  if (a is List && b is List) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!_uniffiDeepEquals(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      if (!b.containsKey(entry.key)) return false;
+      if (!_uniffiDeepEquals(entry.value, b[entry.key])) return false;
+    }
+    return true;
+  }
+  return a == b;
+}
+
+int _uniffiDeepHash(Object? value) {
+  if (value is List) {
+    return Object.hashAll(value.map(_uniffiDeepHash));
+  }
+  if (value is Map) {
+    return Object.hashAllUnordered(
+      value.entries.map(
+        (e) => Object.hash(_uniffiDeepHash(e.key), _uniffiDeepHash(e.value)),
+      ),
+    );
+  }
+  return value.hashCode;
+}
+
 /// PCM audio input buffer.
 class AudioInput {
   const AudioInput({
@@ -137,10 +171,10 @@ class AudioInput {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is AudioInput && pcm == other.pcm && sampleRate == other.sampleRate;
+      other is AudioInput && _uniffiDeepEquals(pcm, other.pcm) && sampleRate == other.sampleRate;
 
   @override
-  int get hashCode => Object.hash(pcm, sampleRate);
+  int get hashCode => Object.hash(_uniffiDeepHash(pcm), sampleRate);
 }
 
 /// What an audio model needs to be told to speak. Mirrors [`cera::AudioProfile`].
@@ -213,10 +247,10 @@ class AudioProfile {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is AudioProfile && ttsSystemPrompt == other.ttsSystemPrompt && interleavedSystemPrompt == other.interleavedSystemPrompt && voices == other.voices && sampleTexts == other.sampleTexts;
+      other is AudioProfile && ttsSystemPrompt == other.ttsSystemPrompt && interleavedSystemPrompt == other.interleavedSystemPrompt && _uniffiDeepEquals(voices, other.voices) && _uniffiDeepEquals(sampleTexts, other.sampleTexts);
 
   @override
-  int get hashCode => Object.hash(ttsSystemPrompt, interleavedSystemPrompt, voices, sampleTexts);
+  int get hashCode => Object.hash(ttsSystemPrompt, interleavedSystemPrompt, _uniffiDeepHash(voices), _uniffiDeepHash(sampleTexts));
 }
 
 /// One message in a chat-template conversation. Mirrors
@@ -309,6 +343,11 @@ class EngineConfig {
     /// quantizes the activations to 8 bits, so it changes the numerics; it is faster on long
     /// prefills. Other backends ignore it.
     this.hexagonW8a8 = null,
+    /// Hexagon NPU only: enables (`true`) or disables (`false`) the
+    /// experimental TurboQuant compressed KV cache for this engine, overriding
+    /// `CERA_HEXAGON_TQ`. `None` follows `CERA_HEXAGON_TQ` (default: off).
+    /// Other backends ignore it.
+    this.hexagonTurboquant = null,
   });
 
   /// KV-cache capacity in tokens. Capped by the model's own
@@ -336,6 +375,11 @@ class EngineConfig {
   /// quantizes the activations to 8 bits, so it changes the numerics; it is faster on long
   /// prefills. Other backends ignore it.
   final bool? hexagonW8a8;
+  /// Hexagon NPU only: enables (`true`) or disables (`false`) the
+  /// experimental TurboQuant compressed KV cache for this engine, overriding
+  /// `CERA_HEXAGON_TQ`. `None` follows `CERA_HEXAGON_TQ` (default: off).
+  /// Other backends ignore it.
+  final bool? hexagonTurboquant;
 
   Map<String, dynamic> toJson() {
     return {
@@ -345,6 +389,7 @@ class EngineConfig {
       'draftModel': this.draftModel,
       'gpuDepthformer': this.gpuDepthformer,
       'hexagonW8a8': this.hexagonW8a8,
+      'hexagonTurboquant': this.hexagonTurboquant,
     };
   }
 
@@ -356,6 +401,7 @@ class EngineConfig {
       draftModel: json.containsKey('draftModel') ? json['draftModel'] == null ? null : json['draftModel'] as String : null,
       gpuDepthformer: json.containsKey('gpuDepthformer') ? json['gpuDepthformer'] as bool : false,
       hexagonW8a8: json.containsKey('hexagonW8a8') ? json['hexagonW8a8'] == null ? null : json['hexagonW8a8'] as bool : null,
+      hexagonTurboquant: json.containsKey('hexagonTurboquant') ? json['hexagonTurboquant'] == null ? null : json['hexagonTurboquant'] as bool : null,
     );
   }
 
@@ -366,6 +412,7 @@ class EngineConfig {
     Object? draftModel = _sentinel,
     bool? gpuDepthformer,
     Object? hexagonW8a8 = _sentinel,
+    Object? hexagonTurboquant = _sentinel,
   }) {
     return EngineConfig(
       contextSize: contextSize ?? this.contextSize,
@@ -374,21 +421,22 @@ class EngineConfig {
       draftModel: draftModel == _sentinel ? this.draftModel : draftModel as String?,
       gpuDepthformer: gpuDepthformer ?? this.gpuDepthformer,
       hexagonW8a8: hexagonW8a8 == _sentinel ? this.hexagonW8a8 : hexagonW8a8 as bool?,
+      hexagonTurboquant: hexagonTurboquant == _sentinel ? this.hexagonTurboquant : hexagonTurboquant as bool?,
     );
   }
 
   @override
   String toString() {
-    return 'EngineConfig(contextSize: $contextSize, backend: $backend, bundleRepo: $bundleRepo, draftModel: $draftModel, gpuDepthformer: $gpuDepthformer, hexagonW8a8: $hexagonW8a8)';
+    return 'EngineConfig(contextSize: $contextSize, backend: $backend, bundleRepo: $bundleRepo, draftModel: $draftModel, gpuDepthformer: $gpuDepthformer, hexagonW8a8: $hexagonW8a8, hexagonTurboquant: $hexagonTurboquant)';
   }
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is EngineConfig && contextSize == other.contextSize && backend == other.backend && bundleRepo == other.bundleRepo && draftModel == other.draftModel && gpuDepthformer == other.gpuDepthformer && hexagonW8a8 == other.hexagonW8a8;
+      other is EngineConfig && contextSize == other.contextSize && backend == other.backend && bundleRepo == other.bundleRepo && draftModel == other.draftModel && gpuDepthformer == other.gpuDepthformer && hexagonW8a8 == other.hexagonW8a8 && hexagonTurboquant == other.hexagonTurboquant;
 
   @override
-  int get hashCode => Object.hash(contextSize, backend, bundleRepo, draftModel, gpuDepthformer, hexagonW8a8);
+  int get hashCode => Object.hash(contextSize, backend, bundleRepo, draftModel, gpuDepthformer, hexagonW8a8, hexagonTurboquant);
 }
 
 /// An identified PII entity span in source text.
@@ -1107,10 +1155,10 @@ class GenerateOpts {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is GenerateOpts && maxTokens == other.maxTokens && seed == other.seed && temperature == other.temperature && topP == other.topP && topK == other.topK && minP == other.minP && repetitionPenalty == other.repetitionPenalty && stopTokens == other.stopTokens && ignoreEos == other.ignoreEos && grammar == other.grammar && grammarTriggerTokens == other.grammarTriggerTokens && flushEveryTokens == other.flushEveryTokens && flushEveryMs == other.flushEveryMs && spec == other.spec && noSpec == other.noSpec && audioMode == other.audioMode;
+      other is GenerateOpts && maxTokens == other.maxTokens && seed == other.seed && temperature == other.temperature && topP == other.topP && topK == other.topK && minP == other.minP && repetitionPenalty == other.repetitionPenalty && _uniffiDeepEquals(stopTokens, other.stopTokens) && ignoreEos == other.ignoreEos && grammar == other.grammar && _uniffiDeepEquals(grammarTriggerTokens, other.grammarTriggerTokens) && flushEveryTokens == other.flushEveryTokens && flushEveryMs == other.flushEveryMs && spec == other.spec && noSpec == other.noSpec && audioMode == other.audioMode;
 
   @override
-  int get hashCode => Object.hash(maxTokens, seed, temperature, topP, topK, minP, repetitionPenalty, stopTokens, ignoreEos, grammar, grammarTriggerTokens, flushEveryTokens, flushEveryMs, spec, noSpec, audioMode);
+  int get hashCode => Object.hash(maxTokens, seed, temperature, topP, topK, minP, repetitionPenalty, _uniffiDeepHash(stopTokens), ignoreEos, grammar, _uniffiDeepHash(grammarTriggerTokens), flushEveryTokens, flushEveryMs, spec, noSpec, audioMode);
 }
 
 /// Bundle of everything a synchronous `generate` call produces:
@@ -1166,10 +1214,10 @@ class GenerateOutput {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is GenerateOutput && text == other.text && tokens == other.tokens && summary == other.summary;
+      other is GenerateOutput && text == other.text && _uniffiDeepEquals(tokens, other.tokens) && summary == other.summary;
 
   @override
-  int get hashCode => Object.hash(text, tokens, summary);
+  int get hashCode => Object.hash(text, _uniffiDeepHash(tokens), summary);
 }
 
 /// Decode-run metadata. Mirrors [`cera::GenerateSummary`].
@@ -1373,10 +1421,10 @@ class LeapBundleEntry {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is LeapBundleEntry && name == other.name && quants == other.quants;
+      other is LeapBundleEntry && name == other.name && _uniffiDeepEquals(quants, other.quants);
 
   @override
-  int get hashCode => Object.hash(name, quants);
+  int get hashCode => Object.hash(name, _uniffiDeepHash(quants));
 }
 
 /// One entry of a [`Session::set_lora_adapters`] stack: the adapter plus its
@@ -1891,6 +1939,106 @@ class ToolDef {
   int get hashCode => Object.hash(name, description, parametersJson, deferLoading);
 }
 
+/// Per-layer mixed-precision TurboQuant assignment. Mirrors
+/// [`cera::kv_cache::TqLayerTiers`].
+class TqLayerTiers {
+  const TqLayerTiers({
+    required this.keys,
+    required this.values,
+  });
+
+  final TqTier keys;
+  final TqTier values;
+
+  Map<String, dynamic> toJson() {
+    return {
+      'keys': this.keys.toJson(),
+      'values': this.values.toJson(),
+    };
+  }
+
+  factory TqLayerTiers.fromJson(Map<String, dynamic> json) {
+    return TqLayerTiers(
+      keys: TqTier.fromJson(json['keys'] as Map<String, dynamic>),
+      values: TqTier.fromJson(json['values'] as Map<String, dynamic>),
+    );
+  }
+
+  TqLayerTiers copyWith({
+    TqTier? keys,
+    TqTier? values,
+  }) {
+    return TqLayerTiers(
+      keys: keys ?? this.keys,
+      values: values ?? this.values,
+    );
+  }
+
+  @override
+  String toString() {
+    return 'TqLayerTiers(keys: $keys, values: $values)';
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TqLayerTiers && keys == other.keys && values == other.values;
+
+  @override
+  int get hashCode => Object.hash(keys, values);
+}
+
+/// One side's TurboQuant precision tier. Mirrors [`cera::turboquant::TqTier`].
+/// `polar_bits` must be `1`, `2`, or `4`. `qjl` applies only on keys; value
+/// tiers must keep `qjl = false` (requests with `values.qjl = true` are
+/// rejected before mutating model state).
+class TqTier {
+  const TqTier({
+    required this.polarBits,
+    required this.qjl,
+  });
+
+  final int polarBits;
+  final bool qjl;
+
+  Map<String, dynamic> toJson() {
+    return {
+      'polarBits': this.polarBits,
+      'qjl': this.qjl,
+    };
+  }
+
+  factory TqTier.fromJson(Map<String, dynamic> json) {
+    return TqTier(
+      polarBits: (json['polarBits'] as num).toInt(),
+      qjl: json['qjl'] as bool,
+    );
+  }
+
+  TqTier copyWith({
+    int? polarBits,
+    bool? qjl,
+  }) {
+    return TqTier(
+      polarBits: polarBits ?? this.polarBits,
+      qjl: qjl ?? this.qjl,
+    );
+  }
+
+  @override
+  String toString() {
+    return 'TqTier(polarBits: $polarBits, qjl: $qjl)';
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TqTier && polarBits == other.polarBits && qjl == other.qjl;
+
+  @override
+  int get hashCode => Object.hash(polarBits, qjl);
+}
+
 /// One speaker an audio model understands. Mirrors [`cera::TtsVoice`].
 ///
 /// `prompt` is the phrase that selects the voice and doubles as its stable
@@ -2004,10 +2152,10 @@ class UserMessage {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is UserMessage && text == other.text && images == other.images && audio == other.audio;
+      other is UserMessage && text == other.text && _uniffiDeepEquals(images, other.images) && audio == other.audio;
 
   @override
-  int get hashCode => Object.hash(text, images, audio);
+  int get hashCode => Object.hash(text, _uniffiDeepHash(images), audio);
 }
 
 /// Configuration options for the unified audio pipeline.
@@ -2242,10 +2390,10 @@ class Message {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is Message && role == other.role && content == other.content && imageBytes == other.imageBytes && audioPcm == other.audioPcm && audioSampleRate == other.audioSampleRate;
+      other is Message && role == other.role && content == other.content && imageBytes == other.imageBytes && _uniffiDeepEquals(audioPcm, other.audioPcm) && audioSampleRate == other.audioSampleRate;
 
   @override
-  int get hashCode => Object.hash(role, content, imageBytes, audioPcm, audioSampleRate);
+  int get hashCode => Object.hash(role, content, imageBytes, _uniffiDeepHash(audioPcm), audioSampleRate);
 }
 
 /// Result of a completed chat turn.
@@ -2310,10 +2458,10 @@ class TurnResult {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is TurnResult && text == other.text && tokens == other.tokens && summary == other.summary && toolCalls == other.toolCalls;
+      other is TurnResult && text == other.text && _uniffiDeepEquals(tokens, other.tokens) && summary == other.summary && _uniffiDeepEquals(toolCalls, other.toolCalls);
 
   @override
-  int get hashCode => Object.hash(text, tokens, summary, toolCalls);
+  int get hashCode => Object.hash(text, _uniffiDeepHash(tokens), summary, _uniffiDeepHash(toolCalls));
 }
 
 class ModelFiles {
@@ -2393,10 +2541,10 @@ class ModelFiles {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is ModelFiles && model == other.model && multimodalProjector == other.multimodalProjector && audioDecoder == other.audioDecoder && audioTokenizer == other.audioTokenizer && draftModel == other.draftModel && extras == other.extras && inferenceType == other.inferenceType && chatTemplate == other.chatTemplate;
+      other is ModelFiles && model == other.model && multimodalProjector == other.multimodalProjector && audioDecoder == other.audioDecoder && audioTokenizer == other.audioTokenizer && draftModel == other.draftModel && _uniffiDeepEquals(extras, other.extras) && inferenceType == other.inferenceType && chatTemplate == other.chatTemplate;
 
   @override
-  int get hashCode => Object.hash(model, multimodalProjector, audioDecoder, audioTokenizer, draftModel, extras, inferenceType, chatTemplate);
+  int get hashCode => Object.hash(model, multimodalProjector, audioDecoder, audioTokenizer, draftModel, _uniffiDeepHash(extras), inferenceType, chatTemplate);
 }
 
 class ModelParts {
@@ -3291,17 +3439,22 @@ final class FinishReasonError extends FinishReason {
 }
 
 /// KV-cache compression mode. Mirrors [`cera::kv_cache::KvCompression`].
-/// `TurboQuant` is honored by the CPU backend and by both GPU backends (wgpu
-/// and native Metal). The GPU paths implement the both-sides mode only: a
-/// single-sided (debug) request, or a `head_dim` their kernels can't handle,
-/// warns and falls back to that backend's uncompressed KV (f32 on wgpu, f16 on
-/// Metal). `F16` is honored by the CPU backend only.
+/// `TurboQuant` is honored by the CPU backend, by both GPU backends (wgpu and
+/// native Metal), and by the Hexagon NPU backend when opted in
+/// (`EngineConfig::hexagon_turboquant = Some(true)` or `CERA_HEXAGON_TQ=1`).
+/// The GPU and Hexagon paths support both uniform 2-bit and per-layer
+/// mixed-precision `tiers` tables on both sides: a single-sided (debug)
+/// request or a `head_dim` their kernels cannot handle warns and falls back to
+/// that backend's uncompressed KV (packed-f16 on wgpu, f16 on Metal).
+/// Each tier's `polar_bits` must be `1`, `2`, or `4`, and `values.qjl` must be
+/// `false`.
+/// `F16` is honored by the CPU backend only.
 sealed class KvCompression {
   const KvCompression();
 }
 
-/// No compression — the backend's uncompressed KV: f32 on CPU and wgpu,
-/// f16 on native Metal, whose cache has always been half precision.
+/// No compression: the backend's uncompressed KV (f32 on CPU, packed-f16
+/// on wgpu, f16 on native Metal).
 final class KvCompressionNone extends KvCompression {
   const KvCompressionNone();
 
@@ -3319,7 +3472,7 @@ final class KvCompressionNone extends KvCompression {
   int get hashCode => runtimeType.hashCode;
 }
 
-/// f16 KV cache — half-precision keys + values (2 bytes/elem), ~2× less KV
+/// f16 KV cache: half-precision keys + values (2 bytes/elem), ~2x less KV
 /// bandwidth at decode-at-depth. Near-lossless. CPU LFM2 and
 /// dense-transformer paths.
 final class KvCompressionF16 extends KvCompression {
@@ -3343,28 +3496,32 @@ final class KvCompressionF16 extends KvCompression {
 /// production configuration; toggling them individually is
 /// primarily for debugging the drift contribution of each side.
 /// `seed` drives the per-layer randomized Hadamard rotations.
+/// `tiers` optionally supplies per-layer mixed-precision overrides
+/// (defaults to `None` for uniform 2-bit TurboQuant).
 final class KvCompressionTurboQuant extends KvCompression {
   const KvCompressionTurboQuant({
     required this.seed,
     required this.keys,
     required this.values,
+    this.tiers = null,
   });
   final int seed;
   final bool keys;
   final bool values;
+  final List<TqLayerTiers>? tiers;
 
   @override
   String toString() {
-    return 'KvCompressionTurboQuant(seed: $seed, keys: $keys, values: $values)';
+    return 'KvCompressionTurboQuant(seed: $seed, keys: $keys, values: $values, tiers: $tiers)';
   }
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is KvCompressionTurboQuant && seed == other.seed && keys == other.keys && values == other.values;
+      other is KvCompressionTurboQuant && seed == other.seed && keys == other.keys && values == other.values && _uniffiDeepEquals(tiers, other.tiers);
 
   @override
-  int get hashCode => Object.hash(seed, keys, values);
+  int get hashCode => Object.hash(seed, keys, values, _uniffiDeepHash(tiers));
 }
 
 /// Supported pixel layouts for uncompressed raw image buffers.
@@ -5270,6 +5427,7 @@ String _encodeKvCompression(KvCompression value) {
       'seed': value.seed,
       'keys': value.keys,
       'values': value.values,
+      'tiers': value.tiers == null ? null : (() { final __tmp = value.tiers!; return __tmp.map((item) => item.toJson()).toList(); })(),
     });
   }
   throw StateError('Unknown KvCompression variant instance: $value');
@@ -5290,6 +5448,7 @@ KvCompression _decodeKvCompression(String raw) {
         seed: (map['seed'] as num).toInt(),
         keys: map['keys'] as bool,
         values: map['values'] as bool,
+        tiers: map['tiers'] == null ? null : (() { final __tmp = map['tiers']; return (__tmp as List).map((item) => TqLayerTiers.fromJson(item as Map<String, dynamic>)).toList(); })(),
       );
     default:
       throw StateError('Unknown KvCompression variant tag: $tag');
@@ -7335,6 +7494,60 @@ ToolDef _uniffiDecodeToolDef(Uint8List bytes) {
   return value;
 }
 
+void _uniffiWriteTqLayerTiers(TqLayerTiers value, _UniFfiBinaryWriter writer) {
+  _uniffiWriteTqTier(value.keys, writer);
+  _uniffiWriteTqTier(value.values, writer);
+}
+
+Uint8List _uniffiEncodeTqLayerTiers(TqLayerTiers value) {
+  final writer = _UniFfiBinaryWriter();
+  _uniffiWriteTqLayerTiers(value, writer);
+  return writer.toBytes();
+}
+
+TqLayerTiers _uniffiReadTqLayerTiers(_UniFfiBinaryReader reader) {
+  return TqLayerTiers(
+    keys: _uniffiReadTqTier(reader),
+    values: _uniffiReadTqTier(reader),
+  );
+}
+
+TqLayerTiers _uniffiDecodeTqLayerTiers(Uint8List bytes) {
+  final reader = _UniFfiBinaryReader(bytes);
+  final value = _uniffiReadTqLayerTiers(reader);
+  if (!reader.isDone) {
+    throw StateError('extra bytes remaining while decoding TqLayerTiers');
+  }
+  return value;
+}
+
+void _uniffiWriteTqTier(TqTier value, _UniFfiBinaryWriter writer) {
+  writer.writeU8(value.polarBits);
+  writer.writeBool(value.qjl);
+}
+
+Uint8List _uniffiEncodeTqTier(TqTier value) {
+  final writer = _UniFfiBinaryWriter();
+  _uniffiWriteTqTier(value, writer);
+  return writer.toBytes();
+}
+
+TqTier _uniffiReadTqTier(_UniFfiBinaryReader reader) {
+  return TqTier(
+    polarBits: reader.readU8(),
+    qjl: reader.readBool(),
+  );
+}
+
+TqTier _uniffiDecodeTqTier(Uint8List bytes) {
+  final reader = _UniFfiBinaryReader(bytes);
+  final value = _uniffiReadTqTier(reader);
+  if (!reader.isDone) {
+    throw StateError('extra bytes remaining while decoding TqTier');
+  }
+  return value;
+}
+
 void _uniffiWriteTtsVoice(TtsVoice value, _UniFfiBinaryWriter writer) {
   writer.writeString(value.label);
   writer.writeString(value.prompt);
@@ -8254,6 +8467,15 @@ void _uniffiWriteKvCompression(KvCompression value, _UniFfiBinaryWriter writer) 
     writer.writeU64(value.seed);
     writer.writeBool(value.keys);
     writer.writeBool(value.values);
+    if (value.tiers == null) {
+      writer.writeI8(0);
+    } else {
+      writer.writeI8(1);
+      writer.writeI32(value.tiers!.length);
+      for (final item in value.tiers!) {
+        _uniffiWriteTqLayerTiers(item, writer);
+      }
+    }
   }
   else {
     throw StateError('Unknown KvCompression variant instance: $value');
@@ -8278,6 +8500,7 @@ KvCompression _uniffiReadKvCompression(_UniFfiBinaryReader reader) {
         seed: reader.readU64(),
         keys: reader.readBool(),
         values: reader.readBool(),
+        tiers: (() { final int __tag = reader.readI8(); if (__tag == 0) return null; if (__tag != 1) throw StateError('invalid optional tag: $__tag'); return (() { final int __len = reader.readI32(); final out = <TqLayerTiers>[]; for (var i = 0; i < __len; i++) { out.add(_uniffiReadTqLayerTiers(reader)); } return out; })(); })(),
       );
     default:
       throw StateError('Unknown KvCompression variant tag: $tag');

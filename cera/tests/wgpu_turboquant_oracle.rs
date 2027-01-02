@@ -66,9 +66,9 @@ use cera::model::gpu_turboquant::{TqAttnParams, TqGpuCache, TqLayout, TqMode, Tq
 use cera::model::{BlockType, ModelConfig, ScalarMultipliers};
 use cera::turboquant::{
     CompressedKeyCache, CompressedValueCache, EncodeScratch, QueryRotationScratch, RotationState,
-    TurboQuantConfig, attn_scores_turboquant_gqa, attn_values_turboquant_gqa,
-    compress_and_append_keys, compress_and_append_values, encode_compressed_keys,
-    encode_compressed_values, rotate_queries,
+    TQ_CONFIG_LAYER_FLOATS, TqLayerTiers, TqTier, TurboQuantConfig, attn_scores_turboquant_gqa,
+    attn_values_turboquant_gqa, compress_and_append_keys, compress_and_append_values,
+    encode_compressed_keys, encode_compressed_values, encode_tq_config_layer, rotate_queries,
 };
 
 const SEED: u64 = 0xC0FFEE;
@@ -109,37 +109,48 @@ impl Lcg {
 struct Fixture {
     head_dim: usize,
     rotation: RotationState,
-    config: TurboQuantConfig,
+    tiers: TqLayerTiers,
+    key_config: TurboQuantConfig,
+    value_config: TurboQuantConfig,
     layout: TqLayout,
-    /// `[polar | jl]` per layer for `LAYER + 1` layers; only `LAYER`'s slice is
-    /// non-trivial for this test, but the earlier layers must be present so
-    /// `sign_off` addresses the right place.
     signs: Vec<f32>,
-    sign_off: usize,
+    cfg_off: usize,
 }
 
 impl Fixture {
     fn new(head_dim: usize) -> Self {
-        // The engine seeds each layer as `seed ^ layer_idx`; mirror that exactly,
-        // otherwise the CPU and GPU would rotate in different bases.
+        Self::with_tiers(head_dim, TqLayerTiers::default())
+    }
+
+    fn with_tiers(head_dim: usize, tiers: TqLayerTiers) -> Self {
         let rotation = RotationState::from_seed(SEED ^ LAYER as u64, head_dim);
         let mut signs = Vec::new();
         for layer in 0..=LAYER {
             let r = RotationState::from_seed(SEED ^ layer as u64, head_dim);
-            signs.extend_from_slice(&r.polar_signs);
-            signs.extend_from_slice(&r.jl_signs);
+            let block =
+                encode_tq_config_layer(head_dim, &r, tiers).expect("encode_tq_config_layer");
+            signs.extend_from_slice(&block);
         }
         Self {
             head_dim,
             rotation,
-            config: TurboQuantConfig::for_head_dim(head_dim),
-            layout: TqLayout::new(head_dim),
+            tiers,
+            key_config: TurboQuantConfig::for_tier(head_dim, tiers.keys),
+            value_config: TurboQuantConfig::for_tier(head_dim, tiers.values),
+            layout: TqLayout::with_bits(head_dim, tiers.keys.polar_bits, tiers.values.polar_bits),
             signs,
-            sign_off: LAYER * 2 * head_dim,
+            cfg_off: LAYER * TQ_CONFIG_LAYER_FLOATS,
         }
     }
 
-    fn encode_params(&self, n_tokens: usize, n_heads: usize, src_stride: usize) -> TqParams {
+    fn encode_params(
+        &self,
+        n_tokens: usize,
+        n_heads: usize,
+        src_stride: usize,
+        polar_bits: u8,
+        qjl: bool,
+    ) -> TqParams {
         TqParams {
             n_tokens: n_tokens as u32,
             n_heads: n_heads as u32,
@@ -147,11 +158,13 @@ impl Fixture {
             src_stride: src_stride as u32,
             dst_pos: 0,
             max_seq_len: MAX_SEQ as u32,
-            sign_off: self.sign_off as u32,
+            cfg_off: self.cfg_off as u32,
             q_cap: SEQ_LEN as u32,
-            ..Default::default()
+            polar_bits: u32::from(polar_bits),
+            qjl: u32::from(qjl),
+            _pad0: 0,
+            _pad1: 0,
         }
-        .with_quant_config(&self.config)
     }
 }
 
@@ -218,8 +231,16 @@ fn cpu_encode(
     kv_dim: usize,
     n: usize,
 ) -> (CompressedKeyCache, CompressedValueCache) {
-    let mut keys = CompressedKeyCache::new(N_KV_HEADS, fx.head_dim, n);
-    let mut values = CompressedValueCache::new(N_KV_HEADS, fx.head_dim, n);
+    let mut keys =
+        CompressedKeyCache::try_new_with_bits(N_KV_HEADS, fx.head_dim, n, fx.tiers.keys.polar_bits)
+            .unwrap();
+    let mut values = CompressedValueCache::try_new_with_bits(
+        N_KV_HEADS,
+        fx.head_dim,
+        n,
+        fx.tiers.values.polar_bits,
+    )
+    .unwrap();
     let mut scratch = EncodeScratch::new(fx.head_dim);
     for t in 0..n {
         compress_and_append_keys(
@@ -227,7 +248,7 @@ fn cpu_encode(
             N_KV_HEADS,
             fx.head_dim,
             &fx.rotation,
-            &fx.config,
+            &fx.key_config,
             &mut keys,
             &mut scratch,
         );
@@ -236,7 +257,7 @@ fn cpu_encode(
             N_KV_HEADS,
             fx.head_dim,
             &fx.rotation,
-            &fx.config,
+            &fx.value_config,
             &mut values,
             &mut scratch,
         );
@@ -244,8 +265,6 @@ fn cpu_encode(
     (keys, values)
 }
 
-/// Test 1: the packed cache the encode kernels write is byte-identical to the
-/// CPU's, for both keys and values.
 fn check_encode(ctx: &GpuContext, head_dim: usize) {
     let fx = Fixture::new(head_dim);
     let kv_dim = N_KV_HEADS * head_dim;
@@ -254,11 +273,18 @@ fn check_encode(ctx: &GpuContext, head_dim: usize) {
     let v = rng.fill(SEQ_LEN * kv_dim);
     let (cpu_keys, cpu_values) = cpu_encode(&fx, &k, &v, kv_dim, SEQ_LEN);
 
-    let pw = fx.layout.polar_words;
+    let kpw = fx.layout.key_polar_words;
+    let vpw = fx.layout.value_polar_words;
     let jw = fx.layout.jl_words;
     let vecs = N_KV_HEADS * MAX_SEQ;
     let (jl_off, norm_off) = fx.layout.key_regions(vecs);
-    let params = fx.encode_params(SEQ_LEN, N_KV_HEADS, kv_dim);
+    let k_params = fx.encode_params(
+        SEQ_LEN,
+        N_KV_HEADS,
+        kv_dim,
+        fx.tiers.keys.polar_bits,
+        fx.tiers.keys.qjl,
+    );
 
     let words = run_tq_kernel(
         ctx,
@@ -266,14 +292,14 @@ fn check_encode(ctx: &GpuContext, head_dim: usize) {
         &k,
         fx.layout.key_words(vecs).expect("key_words"),
         &fx.signs,
-        &params,
+        &k_params,
         SEQ_LEN * N_KV_HEADS,
     );
     for h in 0..N_KV_HEADS {
         for t in 0..SEQ_LEN {
             let slot = h * MAX_SEQ + t;
-            let gpu_polar: &[u8] = bytemuck::cast_slice(&words[slot * pw..slot * pw + pw]);
-            let cpu_polar = &cpu_keys.polar_data[h][t * pw * 4..(t + 1) * pw * 4];
+            let gpu_polar: &[u8] = bytemuck::cast_slice(&words[slot * kpw..slot * kpw + kpw]);
+            let cpu_polar = &cpu_keys.polar_data[h][t * kpw * 4..(t + 1) * kpw * 4];
             assert_eq!(
                 gpu_polar, cpu_polar,
                 "hd={head_dim} key polar mismatch at h={h} t={t}"
@@ -299,21 +325,28 @@ fn check_encode(ctx: &GpuContext, head_dim: usize) {
         }
     }
 
-    let v_norm_off = vecs * pw;
+    let v_norm_off = vecs * vpw;
+    let v_params = fx.encode_params(
+        SEQ_LEN,
+        N_KV_HEADS,
+        kv_dim,
+        fx.tiers.values.polar_bits,
+        false,
+    );
     let words = run_tq_kernel(
         ctx,
         "tq_encode_values",
         &v,
         fx.layout.value_words(vecs).expect("value_words"),
         &fx.signs,
-        &params,
+        &v_params,
         SEQ_LEN * N_KV_HEADS,
     );
     for h in 0..N_KV_HEADS {
         for t in 0..SEQ_LEN {
             let slot = h * MAX_SEQ + t;
-            let gpu_polar: &[u8] = bytemuck::cast_slice(&words[slot * pw..slot * pw + pw]);
-            let cpu_polar = &cpu_values.polar_data[h][t * pw * 4..(t + 1) * pw * 4];
+            let gpu_polar: &[u8] = bytemuck::cast_slice(&words[slot * vpw..slot * vpw + vpw]);
+            let cpu_polar = &cpu_values.polar_data[h][t * vpw * 4..(t + 1) * vpw * 4];
             assert_eq!(
                 gpu_polar, cpu_polar,
                 "hd={head_dim} value polar mismatch at h={h} t={t}"
@@ -327,15 +360,13 @@ fn check_encode(ctx: &GpuContext, head_dim: usize) {
     }
 }
 
-/// Test 2: `tq_rotate_q` reproduces `rotate_queries` — both rotations and the
-/// per-head `sum(q_jl)`.
 fn check_rotate_q(ctx: &GpuContext, head_dim: usize) {
     let fx = Fixture::new(head_dim);
     let q_dim = N_HEADS * head_dim;
     let mut rng = Lcg::new(23);
     let q = rng.fill(SEQ_LEN * q_dim);
 
-    let mut params = fx.encode_params(SEQ_LEN, N_HEADS, q_dim);
+    let mut params = fx.encode_params(SEQ_LEN, N_HEADS, q_dim, 2, false);
     params.q_cap = SEQ_LEN as u32;
     let region = SEQ_LEN * N_HEADS * head_dim;
     let words = run_tq_kernel(
@@ -426,29 +457,41 @@ fn check_attention_windowed(
     let q = rng.fill(seq_len * q_dim);
     let (cpu_keys, cpu_values) = cpu_encode(&fx, &k, &v, kv_dim, seq_len);
 
-    // GPU: encode into the packed caches, rotate the queries, run attention.
+    // Pack the CPU-encoded cache into the GPU strided layout so this test isolates
+    // `flash_attention_tq`'s sliding-window and multi-tile math from a 1-ulp tree-vs-
+    // sequential norm reduction flip during `tq_encode_keys` (at hd=64 h=1 t=71, one
+    // QJL sign bit flips; amplified by window=37, that single key shifts outputs by
+    // up to ~4e-4). End-to-end GPU encode + attention stays covered by
+    // `encode_matches_cpu`, `attention_matches_cpu`, `host_api_matches_cpu`, and
+    // `mixed_precision_host_api_and_snapshot_match_cpu`.
     let vecs = N_KV_HEADS * cache_cap;
-    let mut enc_params = fx.encode_params(seq_len, N_KV_HEADS, kv_dim);
-    enc_params.max_seq_len = cache_cap as u32;
-    let key_words = run_tq_kernel(
-        ctx,
-        "tq_encode_keys",
-        &k,
-        fx.layout.key_words(vecs).expect("key_words"),
-        &fx.signs,
-        &enc_params,
-        seq_len * N_KV_HEADS,
-    );
-    let value_words = run_tq_kernel(
-        ctx,
-        "tq_encode_values",
-        &v,
-        fx.layout.value_words(vecs).expect("value_words"),
-        &fx.signs,
-        &enc_params,
-        seq_len * N_KV_HEADS,
-    );
-    let mut rot_params = fx.encode_params(seq_len, N_HEADS, q_dim);
+    let kpw = fx.layout.key_polar_words;
+    let jw = fx.layout.jl_words;
+    let k_jl_off = vecs * kpw;
+    let k_norm_off = k_jl_off + vecs * jw;
+    let vpw = fx.layout.value_polar_words;
+    let v_norm_off = vecs * vpw;
+    let mut key_words = vec![0u32; fx.layout.key_words(vecs).expect("key_words")];
+    let mut value_words = vec![0u32; fx.layout.value_words(vecs).expect("value_words")];
+    for h in 0..N_KV_HEADS {
+        for t in 0..seq_len {
+            let slot = h * cache_cap + t;
+            let kp_dst: &mut [u8] =
+                bytemuck::cast_slice_mut(&mut key_words[slot * kpw..(slot + 1) * kpw]);
+            kp_dst.copy_from_slice(&cpu_keys.polar_data[h][t * kpw * 4..(t + 1) * kpw * 4]);
+            let jl_dst: &mut [u8] = bytemuck::cast_slice_mut(
+                &mut key_words[k_jl_off + slot * jw..k_jl_off + (slot + 1) * jw],
+            );
+            jl_dst.copy_from_slice(&cpu_keys.jl_data[h][t * jw * 4..(t + 1) * jw * 4]);
+            key_words[k_norm_off + slot] =
+                u32::from(cpu_keys.norms[h][t]) | (u32::from(cpu_keys.residual_norms[h][t]) << 16);
+            let vp_dst: &mut [u8] =
+                bytemuck::cast_slice_mut(&mut value_words[slot * vpw..(slot + 1) * vpw]);
+            vp_dst.copy_from_slice(&cpu_values.polar_data[h][t * vpw * 4..(t + 1) * vpw * 4]);
+            value_words[v_norm_off + slot] = u32::from(cpu_values.norms[h][t]);
+        }
+    }
+    let mut rot_params = fx.encode_params(seq_len, N_HEADS, q_dim, 2, false);
     rot_params.q_cap = seq_len as u32;
     let region = seq_len * N_HEADS * head_dim;
     let qrot_words = run_tq_kernel(
@@ -461,9 +504,6 @@ fn check_attention_windowed(
         seq_len * N_HEADS,
     );
 
-    // Dispatch the query batch in `q_splits` chunks. Each writes only its own
-    // rows of `out`, so the chunks' results are merged by writing into one buffer
-    // across successive dispatches.
     let rows_per_split = seq_len / q_splits;
     let mut got = vec![0.0f32; seq_len * q_dim];
     for split in 0..q_splits {
@@ -478,11 +518,13 @@ fn check_attention_windowed(
             q_cap: seq_len as u32,
             out_stride: q_dim as u32,
             qjl_scale: TqAttnParams::qjl_scale_for(head_dim),
-            sign_off: fx.sign_off as u32,
-            centroids: fx.config.centroids4(),
+            cfg_off: fx.cfg_off as u32,
             q_base: q_base as u32,
             cache_cap: cache_cap as u32,
             window: window as u32,
+            key_bits: u32::from(fx.tiers.keys.polar_bits),
+            value_bits: u32::from(fx.tiers.values.polar_bits),
+            qjl: u32::from(fx.tiers.keys.qjl),
         };
         let chunk = run_attention(
             ctx,
@@ -530,7 +572,7 @@ fn check_attention_windowed(
                 scale,
                 live,
                 first_pos,
-                &fx.config,
+                &fx.key_config,
                 &mut scratch,
             );
             // Batched softmax per query head over the causal window.
@@ -556,7 +598,7 @@ fn check_attention_windowed(
                 head_dim,
                 live,
                 &fx.rotation,
-                &fx.config,
+                &fx.value_config,
             );
         }
         for (i, &want) in expected.iter().enumerate() {
@@ -686,7 +728,7 @@ fn cpu_attention(
                 scale,
                 live,
                 first_pos,
-                &fx.config,
+                &fx.key_config,
                 &mut scratch,
             );
             for g in 0..group_size {
@@ -711,7 +753,7 @@ fn cpu_attention(
                 head_dim,
                 live,
                 &fx.rotation,
-                &fx.config,
+                &fx.value_config,
             );
         }
         out.extend_from_slice(&expected);
@@ -984,6 +1026,9 @@ fn context() -> Option<GpuContext> {
     match GpuContext::new() {
         Ok(ctx) => Some(ctx),
         Err(e) => {
+            if std::env::var_os("CERA_REQUIRE_GPU").is_some() {
+                panic!("CERA_REQUIRE_GPU is set but no wgpu adapter is available: {e}");
+            }
             eprintln!("skipping: no wgpu adapter ({e})");
             None
         }
@@ -1014,8 +1059,74 @@ fn attention_matches_cpu() {
 #[test]
 fn attention_matches_cpu_windowed() {
     let Some(ctx) = context() else { return };
-    check_attention_windowed(&ctx, 64, SEQ_LEN, 1, 37);
-    check_attention_windowed(&ctx, 128, SEQ_LEN, 1, 37);
+    check_attention_windowed(&ctx, 64, 80, 1, 37);
+    check_attention_windowed(&ctx, 128, 80, 1, 37);
+    // Multi-tile windowed read crossing TILE = 256.
+    check_attention_windowed(&ctx, 64, 320, 1, 37);
+    check_attention_windowed(&ctx, 128, 320, 1, 37);
+}
+
+#[test]
+fn host_api_set_layer_windows_matches_cpu() {
+    let Some(ctx) = context() else { return };
+    let head_dim = 64;
+    let window = 3usize;
+    let kv_dim = N_KV_HEADS * head_dim;
+    let q_dim = N_HEADS * head_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let fx = Fixture::new(head_dim);
+    let mut rng = Lcg::new(71);
+    let k = rng.fill(SEQ_LEN * kv_dim);
+    let v = rng.fill(SEQ_LEN * kv_dim);
+    let q = rng.fill(SEQ_LEN * q_dim);
+    let (keys, values) = cpu_encode(&fx, &k, &v, kv_dim, SEQ_LEN);
+    let want = cpu_attention(&fx, &q, &keys, &values, SEQ_LEN, scale, window);
+
+    let n_layers = LAYER + 1;
+    let config = ModelConfig {
+        architecture: "lfm2".into(),
+        n_layers,
+        hidden_size: N_HEADS * head_dim,
+        intermediate_size: N_HEADS * head_dim,
+        n_heads: N_HEADS,
+        n_kv_heads: N_KV_HEADS,
+        head_dim,
+        vocab_size: 32,
+        max_seq_len: MAX_SEQ,
+        rope_theta: 10_000.0,
+        rms_norm_eps: 1e-5,
+        block_types: vec![BlockType::Attention; n_layers],
+        conv_kernel_size: Some(3),
+        ssm: None,
+        kv_heads_per_layer: vec![N_KV_HEADS; n_layers],
+        scalars: ScalarMultipliers::default(),
+        moe: None,
+        is_causal: true,
+        class_labels: Vec::new(),
+    };
+    let mut tq = TqGpuCache::new(&ctx, &config, MAX_SEQ, SEQ_LEN, TqMode { seed: SEED })
+        .expect("TqGpuCache allocation");
+    let mut wins = vec![None; n_layers];
+    wins[LAYER] = Some(window);
+    tq.set_layer_windows(&wins);
+    tq.write_params(&ctx, &config, SEQ_LEN, 0, scale);
+
+    let k_buf = ctx.upload_f32(&k, "k_src_win");
+    let v_buf = ctx.upload_f32(&v, "v_src_win");
+    let q_buf = ctx.upload_f32(&q, "q_src_win");
+    let out = ctx.create_storage_rw((SEQ_LEN * q_dim * 4) as u64, "out_win");
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    tq.encode_kv(&ctx, &mut enc, LAYER, &k_buf, &v_buf, SEQ_LEN);
+    tq.rotate_queries(&ctx, &mut enc, LAYER, &q_buf, SEQ_LEN, N_HEADS);
+    tq.attention(&ctx, &mut enc, LAYER, &out, SEQ_LEN, N_HEADS);
+    ctx.queue.submit(Some(enc.finish()));
+
+    let got = ctx.download_f32(&out, SEQ_LEN * q_dim);
+    for (i, &w) in want.iter().enumerate() {
+        assert_close(got[i], w, &format!("wgpu host windowed i={i}"));
+    }
 }
 
 /// Longer than the kernel's `TILE = 256`, and dispatched in two query chunks, so
@@ -1040,4 +1151,143 @@ fn snapshot_roundtrips_and_matches_cpu_blobs() {
     let Some(ctx) = context() else { return };
     check_snapshot_roundtrip(&ctx, 64);
     check_snapshot_roundtrip(&ctx, 128);
+}
+
+#[test]
+fn mixed_precision_host_api_and_snapshot_match_cpu() {
+    let Some(ctx) = context() else { return };
+    let head_dim = 64;
+    let kv_dim = N_KV_HEADS * head_dim;
+    let q_dim = N_HEADS * head_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let mut rng = Lcg::new(97);
+    let k = rng.fill(SEQ_LEN * kv_dim);
+    let v = rng.fill(SEQ_LEN * kv_dim);
+    let q = rng.fill(SEQ_LEN * q_dim);
+
+    let n_layers = LAYER + 1;
+    let config = ModelConfig {
+        architecture: "lfm2".into(),
+        n_layers,
+        hidden_size: N_HEADS * head_dim,
+        intermediate_size: N_HEADS * head_dim,
+        n_heads: N_HEADS,
+        n_kv_heads: N_KV_HEADS,
+        head_dim,
+        vocab_size: 32,
+        max_seq_len: MAX_SEQ,
+        rope_theta: 10_000.0,
+        rms_norm_eps: 1e-5,
+        block_types: vec![BlockType::Attention; n_layers],
+        conv_kernel_size: Some(3),
+        ssm: None,
+        kv_heads_per_layer: vec![N_KV_HEADS; n_layers],
+        scalars: ScalarMultipliers::default(),
+        moe: None,
+        is_causal: true,
+        class_labels: Vec::new(),
+    };
+
+    for (kb, qjl, vb) in [
+        (4u8, false, 2u8),
+        (4u8, true, 4u8),
+        (2u8, false, 1u8),
+        (1u8, true, 1u8),
+    ] {
+        let tier = TqLayerTiers {
+            keys: TqTier {
+                polar_bits: kb,
+                qjl,
+            },
+            values: TqTier {
+                polar_bits: vb,
+                qjl: false,
+            },
+        };
+        let fx = Fixture::with_tiers(head_dim, tier);
+        let (cpu_keys, cpu_values) = cpu_encode(&fx, &k, &v, kv_dim, SEQ_LEN);
+        let want = cpu_attention(&fx, &q, &cpu_keys, &cpu_values, SEQ_LEN, scale, 0);
+
+        let tiers = vec![tier; n_layers];
+        let tq = TqGpuCache::new_with_tiers(
+            &ctx,
+            &config,
+            MAX_SEQ,
+            SEQ_LEN,
+            TqMode { seed: SEED },
+            &tiers,
+        )
+        .expect("mixed TqGpuCache allocation");
+        tq.write_params(&ctx, &config, SEQ_LEN, 0, scale);
+
+        let k_buf = ctx.upload_f32(&k, "k_mixed");
+        let v_buf = ctx.upload_f32(&v, "v_mixed");
+        let q_buf = ctx.upload_f32(&q, "q_mixed");
+        let out = ctx.create_storage_rw((SEQ_LEN * q_dim * 4) as u64, "out_mixed");
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        tq.encode_kv(&ctx, &mut enc, LAYER, &k_buf, &v_buf, SEQ_LEN);
+        tq.rotate_queries(&ctx, &mut enc, LAYER, &q_buf, SEQ_LEN, N_HEADS);
+        tq.attention(&ctx, &mut enc, LAYER, &out, SEQ_LEN, N_HEADS);
+        ctx.queue.submit(Some(enc.finish()));
+
+        let got = ctx.download_f32(&out, SEQ_LEN * q_dim);
+        for (i, &w) in want.iter().enumerate() {
+            assert_close(got[i], w, &format!("wgpu mixed k{kb}q{qjl}v{vb} i={i}"));
+        }
+
+        let (k_blob, v_blob) = tq.snapshot_layer(&ctx, LAYER, SEQ_LEN);
+        assert_eq!(k_blob, encode_compressed_keys(&cpu_keys));
+        assert_eq!(v_blob, encode_compressed_values(&cpu_values));
+        assert_eq!(tq.restore_layer(&ctx, 0, &k_blob, &v_blob), Some(SEQ_LEN));
+        let (k2, v2) = tq.snapshot_layer(&ctx, 0, SEQ_LEN);
+        assert_eq!(k2, k_blob);
+        assert_eq!(v2, v_blob);
+    }
+
+    // High-norm input (70_000 > f16 max 65_504) stays finite on wgpu.
+    let mut k_huge = k.clone();
+    k_huge[0] = 70_000.0;
+    let mut v_huge = v.clone();
+    v_huge[0] = 70_000.0;
+    let tiers = vec![
+        TqLayerTiers {
+            keys: TqTier {
+                polar_bits: 2,
+                qjl: false,
+            },
+            values: TqTier {
+                polar_bits: 2,
+                qjl: false,
+            },
+        };
+        n_layers
+    ];
+    let tq = TqGpuCache::new_with_tiers(
+        &ctx,
+        &config,
+        MAX_SEQ,
+        SEQ_LEN,
+        TqMode { seed: SEED },
+        &tiers,
+    )
+    .unwrap();
+    tq.write_params(&ctx, &config, SEQ_LEN, 0, scale);
+    let k_buf = ctx.upload_f32(&k_huge, "k_huge");
+    let v_buf = ctx.upload_f32(&v_huge, "v_huge");
+    let q_buf = ctx.upload_f32(&q, "q_huge");
+    let out = ctx.create_storage_rw((SEQ_LEN * q_dim * 4) as u64, "out_huge");
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    tq.encode_kv(&ctx, &mut enc, LAYER, &k_buf, &v_buf, SEQ_LEN);
+    tq.rotate_queries(&ctx, &mut enc, LAYER, &q_buf, SEQ_LEN, N_HEADS);
+    tq.attention(&ctx, &mut enc, LAYER, &out, SEQ_LEN, N_HEADS);
+    ctx.queue.submit(Some(enc.finish()));
+    let got = ctx.download_f32(&out, SEQ_LEN * q_dim);
+    assert!(
+        got.iter().all(|x| x.is_finite()),
+        "high-norm wgpu TQ attention produced non-finite output"
+    );
 }

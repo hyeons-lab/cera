@@ -225,6 +225,7 @@ KvCompression _kvCompressionOf(
     seed: 0,
     keys: true,
     values: true,
+    tiers: null,
   ),
 };
 

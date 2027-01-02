@@ -498,7 +498,8 @@ pub fn solve_binary(
             return None;
         }
     } else {
-        if s0.is_permuted() || d.is_permuted() || !can_repeat(&s1, &s0) {
+        // permuted src0/dst are fine as long as the rows are contiguous (checked in binary_strides_safe); the kernels address rows through nb[1..3]
+        if !can_repeat(&s1, &s0) {
             return None;
         }
         if !s1.is_contiguous_rows(es1) && !s1.is_permuted() {
@@ -621,10 +622,10 @@ pub fn solve_binary(
 
     let src0_contig_dim1 = s0.nb[2] == s0.ne[1].wrapping_mul(s0.nb[1]);
     let src1_contig_dim1 = s1.nb[2] == s1.ne[1].wrapping_mul(s1.nb[1]);
-    let dst_contig_dim1 = d.nb[2] == s0.ne[1].wrapping_mul(d.nb[1]);
-    let src0_contig_dim2 = s0.nb[3] == s0.ne[2].wrapping_mul(s0.nb[2]);
-    let src1_contig_dim2 = s1.nb[3] == s1.ne[2].wrapping_mul(s1.nb[2]);
-    let dst_contig_dim2 = d.nb[3] == s0.ne[2].wrapping_mul(d.nb[2]);
+    let dst_contig_dim1 = d.nb[2] == d.ne[1].wrapping_mul(d.nb[1]);
+    let src0_contig_dim2 = s0.nb[3] == s0.ne[2].wrapping_mul(s0.ne[1]).wrapping_mul(s0.nb[1]);
+    let src1_contig_dim2 = s1.nb[3] == s1.ne[2].wrapping_mul(s1.ne[1]).wrapping_mul(s1.nb[1]);
+    let dst_contig_dim2 = d.nb[3] == d.ne[2].wrapping_mul(d.ne[1]).wrapping_mul(d.nb[1]);
 
     if s0.ne[2] > 1 {
         let split = match kernel_type {
@@ -1920,9 +1921,62 @@ mod tests {
     }
 
     #[test]
+    fn binary_allows_permuted_src0_dst_and_checks_dim2_contiguity() {
+        let f32_t = HtpDataType::F32 as u32;
+        // {128, 7, 20, 1} permuted to {128, 20, 7, 1} with contiguous rows:
+        // nb[0]=4, nb[1]=512*7=3584, nb[2]=512, nb[3]=3584*7=25088.
+        let s0_perm = CopyTensor {
+            dtype: f32_t,
+            ne: [128, 20, 7, 1],
+            nb: [4, 128 * 4 * 7, 128 * 4, 128 * 4 * 7 * 20],
+        };
+        let s1_bias = CopyTensor {
+            dtype: f32_t,
+            ne: [128, 20, 1, 1],
+            nb: [4, 128 * 4, 128 * 4 * 20, 128 * 4 * 20],
+        };
+        let got_perm = solve_binary(
+            HtpOpCode::Add as u32,
+            &s0_perm,
+            &s1_bias,
+            None,
+            &s0_perm,
+            6,
+            8 << 20,
+        )
+        .expect("permuted src0/dst with contiguous rows should solve");
+        assert_eq!(binary_kernel_type(&got_perm), HTP_BINARY_KERNEL_SAME_SHAPE);
+        let flags_of = |w: &[i32; 32]| w[0].to_le_bytes()[1];
+        assert_ne!(flags_of(&got_perm) & BINARY_FLAG_SPLIT_NE01, 0);
+
+        // Non-uniform dim2 stride: ne = [64, 3, 5, 4], nb[1] = 256, nb[2] = 1024 (!= 3*256),
+        // nb[3] = 5 * 1024 = 5120 (== ne[2] * nb[2], but != ne[2] * ne[1] * nb[1] = 3840).
+        let s0_dim2 = CopyTensor {
+            dtype: f32_t,
+            ne: [64, 3, 5, 4],
+            nb: [4, 256, 1024, 5120],
+        };
+        let got_dim2 = solve_binary(
+            HtpOpCode::Add as u32,
+            &s0_dim2,
+            &s0_dim2,
+            None,
+            &s0_dim2,
+            6,
+            8 << 20,
+        )
+        .expect("same-shape non-uniform dim2 tensor should solve");
+        assert_ne!(
+            flags_of(&got_dim2) & BINARY_FLAG_SPLIT_NE02,
+            0,
+            "dim2 contiguity must check ne[2] * ne[1] * nb[1], not ne[2] * nb[2]"
+        );
+    }
+
+    #[test]
     fn binary_kernel_params_match_the_llama_cpp_host_code() {
         let golden = include_str!("testdata/binary_golden.txt");
-        let (mut cases, mut unsupported) = (0usize, 0usize);
+        let (mut cases, mut unsupported, mut deviations) = (0usize, 0usize, 0usize);
         let mut kernels = [0usize; 9];
         for (inputs, want) in golden_lines(golden) {
             let mut sides = inputs.split('|');
@@ -1937,6 +1991,20 @@ mod tests {
             let vtcm: usize = run.next().unwrap().parse().unwrap();
             let got = solve_binary(opcode, &s0, &s1, s2.as_ref(), &d, threads, vtcm);
             let line = format!("{inputs}=>{want}");
+            if [&s0, &s1, &d]
+                .into_iter()
+                .chain(s2.as_ref())
+                .any(|t| Gg::from(t).is_empty())
+            {
+                // Deliberate deviation: Cera refuses empty binary operands (pinned in
+                // solvers_handle_zero_threads_empty_rows_and_enormous_rows), whereas upstream
+                // b66ba09334 stopped rejecting them via ggml_is_permuted.
+                assert_eq!(got, None, "empty binary operand should be refused: {line}");
+                deviations += 1;
+                unsupported += 1;
+                cases += 1;
+                continue;
+            }
             assert_eq!(got, words(want), "{line}");
             match got {
                 None => unsupported += 1,
@@ -1944,6 +2012,10 @@ mod tests {
             }
             cases += 1;
         }
+        assert_eq!(
+            deviations, 4,
+            "expected only the 4 empty-operand golden cases to deviate"
+        );
         assert!(
             cases > 7000
                 && unsupported > 1000

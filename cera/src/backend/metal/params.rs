@@ -296,9 +296,11 @@ impl MetalParams for FlashAttnParams {}
 ///
 /// Layout-identical to the WGSL `TqParams` in `turboquant.wgsl` and to the wgpu
 /// host mirror in `model::gpu_turboquant`, so the three backends share one
-/// definition of the packed cache. Field meanings are documented there.
+/// definition of the packed cache. Centroids and decision boundaries live in
+/// the shared per-layer 320-float config slab (`TQ_CONFIG_LAYER_FLOATS`),
+/// indexed by `cfg_off = layer * 320`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TqParams {
     pub n_tokens: u32,
     /// KV heads for the encode kernels, query heads for `tq_rotate_q`.
@@ -306,26 +308,26 @@ pub struct TqParams {
     pub head_dim: u32,
     pub src_stride: u32,
     pub dst_pos: u32,
-    /// Cache capacity in timesteps — the per-head stride of every region.
+    /// Cache capacity in timesteps (the per-head stride of every region).
     pub max_seq_len: u32,
-    pub sign_off: u32,
+    /// Float offset of this layer's 320-float config block in `signs`.
+    pub cfg_off: u32,
     pub q_cap: u32,
-    pub c0: f32,
-    pub c1: f32,
-    pub c2: f32,
-    pub c3: f32,
-    pub b0: f32,
-    pub b1: f32,
-    pub b2: f32,
-    pub _pad: u32,
+    /// PolarQuant bit-width for this dispatch (1, 2, or 4).
+    pub polar_bits: u32,
+    /// Whether QJL residual coding is enabled (`0` or `1`, keys only).
+    pub qjl: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
 }
-const _: () = assert!(size_of::<TqParams>() == 64);
+const _: () = assert!(size_of::<TqParams>() == 48);
 impl MetalParams for TqParams {}
 
 /// Mirror of `TqAttnParams` in `shaders/flash_attention_tq.metal`.
 ///
 /// `max_seq` is the causal clamp (`start_pos + n_queries`); `cache_cap` is the
-/// per-head region stride. Both are needed — see the shader header.
+/// per-head region stride. Centroids live in the shared per-layer 320-float
+/// config slab indexed by `cfg_off = layer * 320`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TqAttnParams {
@@ -339,17 +341,20 @@ pub struct TqAttnParams {
     pub out_stride: u32,
     /// QJL inner-product estimator scale, `sqrt(pi/2) / head_dim`.
     pub qjl_scale: f32,
-    pub sign_off: u32,
-    pub c0: f32,
-    pub c1: f32,
-    pub c2: f32,
-    pub c3: f32,
+    /// Float offset of this layer's 320-float config block in `signs`.
+    pub cfg_off: u32,
     pub q_base: u32,
     pub cache_cap: u32,
     /// Sliding-window size in positions (`0` = no window; lfm3 layers).
     pub window: u32,
+    /// Key PolarQuant bit-width (1, 2, or 4).
+    pub key_bits: u32,
+    /// Value PolarQuant bit-width (1, 2, or 4).
+    pub value_bits: u32,
+    /// Whether key QJL residual correction is enabled (`0` or `1`).
+    pub qjl: u32,
 }
-const _: () = assert!(size_of::<TqAttnParams>() == 68);
+const _: () = assert!(size_of::<TqAttnParams>() == 64);
 impl MetalParams for TqAttnParams {}
 
 /// Mirror of `SplitParams` in `shaders/attention_splitk.metal`.

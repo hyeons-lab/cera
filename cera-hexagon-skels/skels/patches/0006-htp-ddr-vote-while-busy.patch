@@ -342,14 +342,27 @@ index 05f3c93..a083eac 100644
  }
  
  static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
-@@ -1570,6 +1696,7 @@ static void htp_main_thread(void * context) {
+@@ -1570,18 +1696,20 @@ static void htp_main_thread(void * context) {
+         int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
          if (err == 0) {
+             n_err = 0;
              process_ops(ctx);
-         } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED) {
+         } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED || err == QURT_ETIMEDOUT) {
 +            ddr_vote_idle(ctx);
              continue;
          } else {
-             FARF(ERROR, "dspqueue_peek failed: 0x%08x", (unsigned) err);
+             ++n_err;
+             if (err == AEE_EBADSTATE || err == AEE_EBADITEM || err == AEE_EBADPARM || n_err > 1000) {
+                 FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), exiting", (unsigned) err, n_err);
+                 break;
+             }
+             // Retry transient dspqueue_peek errors so the host queue stays drained
+             if (n_err <= 8 || (n_err % 100) == 0) {
+                 FARF(ERROR, "dspqueue_peek failed: 0x%08x (%u in a row), retrying", (unsigned) err, n_err);
+             }
++            ddr_vote_idle(ctx);
+             qurt_sleep(1000);
+         }
 diff --git a/ggml/src/ggml-hexagon/stub/htp-drv-stub.cpp b/ggml/src/ggml-hexagon/stub/htp-drv-stub.cpp
 index aef89a4..1258772 100644
 --- a/ggml/src/ggml-hexagon/stub/htp-drv-stub.cpp

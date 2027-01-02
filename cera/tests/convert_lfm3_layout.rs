@@ -533,11 +533,11 @@ fn converted_models_load_and_run() {
         assert_eq!(logits.len(), VOCAB_SIZE);
         assert!(logits.iter().all(|v| v.is_finite()), "{quant:?}");
         // what lfm3 cannot honour, pinned here without python (the oracle test that also
-        // checks it skips in CI): LoRA and the n_keep shift are refused, TurboQuant falls back
+        // checks it skips in CI): LoRA and the n_keep shift are refused, while causal lfm3
+        // supports TurboQuant (sliding-window layers are masked on the compressed read).
         assert!(!model.supports_lora(), "{quant:?}");
         assert!(!model.supports_kv_shift(), "{quant:?}");
-        assert!(!model.turboquant_supported(), "{quant:?}");
-        // the request itself is served (with the plain cache) rather than failing the session
+        assert!(model.turboquant_supported(), "{quant:?}");
         model
             .configure_kv_compression(&KvCompression::turboquant(1))
             .unwrap_or_else(|e| panic!("{quant:?}: a TurboQuant request failed: {e}"));

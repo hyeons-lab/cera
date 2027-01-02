@@ -486,9 +486,10 @@ enum Command {
 
         /// Cache root, shared between KV prefix cache files
         /// (under `<dir>/kv/`, enables disk caching for prompt
-        /// reuse) AND the `BundleRepo` download store when
-        /// `--bundle-id` is set (downloads under
-        /// `<dir>/huggingface.co/...`). Default: `$HOME/.cache/cera`.
+        /// reuse), `tq-auto` tier tables (under `<dir>/tq-tables/`),
+        /// AND the `BundleRepo` download store when `--bundle-id` is set
+        /// (downloads under `<dir>/huggingface.co/...`).
+        /// Default: `$HOME/.cache/cera`.
         #[arg(long)]
         cache_dir: Option<String>,
 
@@ -505,9 +506,15 @@ enum Command {
         no_cache: bool,
 
         /// KV cache mode: auto (default: f16 where the model honors it, else the backend's own),
-        /// f32, f16 (half-precision), or tq3 (TurboQuant 3-bit).
+        /// f32, f16 (half-precision), tq3 (TurboQuant 3-bit), tq3-keys, tq3-values,
+        /// tq-mixed:<file>, or tq-auto[:<bits>].
         #[arg(long, default_value = "auto")]
         kv_cache_keys: String,
+
+        /// Hexagon NPU only: enable the experimental TurboQuant compressed KV
+        /// cache for this engine without setting `CERA_HEXAGON_TQ=1`.
+        #[arg(long)]
+        hexagon_turboquant: bool,
 
         /// Prefill chunk size (ubatch). Long prompts split into chunks of
         /// this many tokens so `cancel()` can interrupt within one chunk.
@@ -524,9 +531,9 @@ enum Command {
         /// `--n-keep` >= `--context-size` is a no-op) and (b) the prompt
         /// itself fits (overflow still occurs if the raw prompt is
         /// larger than the window). Not supported with any TurboQuant
-        /// KV-cache mode (`tq3`, `tq3-keys`, `tq3-values`) — shifting a
-        /// compressed cache is not implemented, and the gate trips when
-        /// either side is compressed.
+        /// KV-cache mode (`tq3`, `tq3-keys`, `tq3-values`, `tq-mixed:<file>`,
+        /// `tq-auto[:<bits>]`) - shifting a compressed cache is not
+        /// implemented, and the gate trips when either side is compressed.
         #[arg(long, default_value_t = 0)]
         n_keep: u32,
 
@@ -596,16 +603,16 @@ enum Command {
         model: String,
 
         /// Target average stored bits per element across both sides.
-        #[arg(long, default_value_t = 2.5)]
+        #[arg(long, default_value_t = cera::kv_probe::DEFAULT_TARGET_BITS)]
         target_bits: f32,
 
         /// Minimum effective bits for key tiers (mixed-precision v2:
         /// needle evidence says sub-3-bit keys break multi-key retrieval).
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = cera::kv_probe::DEFAULT_KEY_FLOOR)]
         key_floor: f32,
 
         /// Max K/V vectors measured per (layer, side).
-        #[arg(long, default_value_t = 256)]
+        #[arg(long, default_value_t = cera::kv_probe::DEFAULT_MAX_VECTORS)]
         max_vectors: usize,
 
         /// File with one calibration prompt per line (defaults to a small
@@ -1131,13 +1138,10 @@ enum Command {
         #[arg(long, requires = "remote_source")]
         quant_strategy: Option<String>,
 
-        /// Cache root for `--bundle-id` and `--hf` downloads. Default:
-        /// `$HOME/.cache/cera`. Used only for model/bundle download
-        /// caching; bench's KV prefix cache is the engine default
-        /// (warm-only, in-memory) regardless of this flag —
-        /// `cera run --cache-dir <d>` is the right entrypoint
-        /// for KV-cache-aware benchmarks. No-op when `--model`
-        /// is used.
+        /// Cache root for `--bundle-id`, `--hf` downloads, and `tq-auto`
+        /// tier-table caching (`<cache_dir>/tq-tables`). Default:
+        /// `$HOME/.cache/cera`. Bench's KV prefix cache remains warm-only,
+        /// in-memory regardless of this flag.
         #[arg(long)]
         cache_dir: Option<String>,
 
@@ -1174,9 +1178,15 @@ enum Command {
         no_cache: bool,
 
         /// KV cache mode: auto (default: f16 where the model honors it, else the backend's own),
-        /// f32, f16 (half-precision), or tq3 (TurboQuant 3-bit).
+        /// f32, f16 (half-precision), tq3 (TurboQuant 3-bit), tq3-keys, tq3-values,
+        /// tq-mixed:<file>, or tq-auto[:<bits>].
         #[arg(long, default_value = "auto")]
         kv_cache_keys: String,
+
+        /// Hexagon NPU only: enable the experimental TurboQuant compressed KV
+        /// cache for this engine without setting `CERA_HEXAGON_TQ=1`.
+        #[arg(long)]
+        hexagon_turboquant: bool,
 
         /// Prefill chunk size (ubatch). Lower = more cancel-responsive
         /// but slower prefill. 0 disables chunking (monolithic).
@@ -1975,6 +1985,7 @@ fn resolve_engine(
     cache_dir: Option<&str>,
     device: &str,
     context_size: usize,
+    hexagon_turboquant: Option<bool>,
 ) -> Result<CeraEngine> {
     let cache = || {
         cache_dir
@@ -1993,6 +2004,7 @@ fn resolve_engine(
             draft_path,
             device,
             context_size,
+            hexagon_turboquant,
         ),
         (None, Some(id), None, Some(q)) => {
             let normalized = normalize_bundle_id(id);
@@ -2005,6 +2017,7 @@ fn resolve_engine(
                 draft_path,
                 device,
                 context_size,
+                hexagon_turboquant,
             )
         }
         (None, None, Some(spec), q) => load_engine_from_spec(
@@ -2017,6 +2030,7 @@ fn resolve_engine(
             draft_path,
             device,
             context_size,
+            hexagon_turboquant,
         ),
         (None, Some(_), None, None) => {
             anyhow::bail!(
@@ -2120,6 +2134,7 @@ fn load_engine_from_spec(
     draft_model: Option<&Path>,
     device: &str,
     context_size: usize,
+    hexagon_turboquant: Option<bool>,
 ) -> Result<CeraEngine> {
     let backend = BackendPreference::parse_str(device).map_err(|e| anyhow::anyhow!("{e}"))?;
     let draft_buf = draft_model.map(PathBuf::from);
@@ -2134,6 +2149,7 @@ fn load_engine_from_spec(
                     draft_model: draft_buf,
                     gpu_depthformer: false,
                     hexagon_w8a8: None,
+                    hexagon_turboquant,
                     bundle_repo: Some(repo),
                 },
             )?
@@ -2164,6 +2180,7 @@ fn load_engine_from_spec(
                     draft_model: draft_buf,
                     gpu_depthformer: false,
                     hexagon_w8a8: None,
+                    hexagon_turboquant,
                     bundle_repo: Some(repo),
                 },
             )?;
@@ -2198,6 +2215,7 @@ fn load_engine_from_spec(
                     draft_model: draft_buf,
                     gpu_depthformer: false,
                     hexagon_w8a8: None,
+                    hexagon_turboquant,
                     bundle_repo: Some(repo),
                 },
             )?;
@@ -3447,6 +3465,7 @@ fn resolve_asr_model(
                 draft_model: None,
                 gpu_depthformer: false,
                 hexagon_w8a8: None,
+                hexagon_turboquant: None,
                 bundle_repo: Some(repo.clone()),
             },
         )?;
@@ -3612,31 +3631,212 @@ fn write_wav(path: &str, samples: &[f32], sample_rate: u32) -> Result<()> {
     Ok(())
 }
 
-/// Parse a CLI KV-cache-compression flag value into a `KvCompression`.
-///
-/// Modes:
-/// - `auto` (default): `f16` when the model honors it (CPU LFM2 and dense
-///   transformers, as llama.cpp's default cache type), otherwise the backend's own
-///   uncompressed KV. Quiet: it only reports when it picks f16.
-/// - `f32` / `none`: uncompressed
-/// - `f16`: half-precision KV cache (2 bytes/elem, ~2× less KV bandwidth at
-///   decode). CPU LFM2 and dense-transformer paths; a model that doesn't
-///   implement it falls back to the backend's uncompressed KV.
-/// - `tq3` / `turboquant`: TurboQuant on both keys (3-bit) and values (2-bit)
-/// - `tq3-keys`: TurboQuant keys only (values stay f32) — debugging, CPU only
-/// - `tq3-values`: TurboQuant values only (keys stay f32) — debugging, CPU only
-/// - `tq-mixed:<file>`: mixed-precision TurboQuant from a `kv-probe` tier
-///   table (JSON) — CPU and Hexagon (gated) backends; GPU backends use
-///   their uncompressed KV
-/// - `tq-auto[:<bits>]`: mixed-precision TurboQuant with the tier table
-///   probed from the loaded model at startup at the given target
-///   bits/elem (default 4.0) and cached per model — same backends as
-///   `tq-mixed:<file>`
-///
-/// The single-sided modes exist to isolate how much drift each side contributes.
-/// The GPU backends implement only the both-sides mode and fall back to their
-/// uncompressed KV for the other two — f32 on wgpu, f16 on native Metal (with a
-/// warning from the backend) — so use `--device cpu` when bisecting drift.
+const MAX_CLI_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TIER_TABLE_LAYERS: usize = cera::turboquant::MAX_TIER_TABLE_LAYERS;
+
+/// Read a bounded regular file into UTF-8 text (rejects directories, FIFOs,
+/// and symlinks on Unix).
+fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "path is not a regular file: {}",
+        path.display()
+    );
+    anyhow::ensure!(
+        meta.len() <= max_bytes,
+        "file exceeds size cap ({} > {max_bytes} bytes): {}",
+        meta.len(),
+        path.display()
+    );
+    let mut text = String::new();
+    file.take(max_bytes + 1)
+        .read_to_string(&mut text)
+        .with_context(|| format!("reading {}", path.display()))?;
+    anyhow::ensure!(
+        text.len() as u64 <= max_bytes,
+        "file grew past size cap ({max_bytes} bytes): {}",
+        path.display()
+    );
+    Ok(text)
+}
+
+/// Write bytes atomically via a unique sibling temp file (`create_new`,
+/// `O_NOFOLLOW` on Unix, `sync_all`, rename, and cleanup only after open
+/// succeeds so `AlreadyExists` never unlinks a pre-existing unowned file).
+fn write_atomic_output(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    // Refuse to replace non-regular special files (devices, FIFOs, sockets, dirs).
+    // Regular files and symlinks remain replaceable atomically via rename(2).
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if !ft.is_file() && !ft.is_symlink() {
+                anyhow::bail!("refusing to overwrite non-regular file {}", path.display());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting {}", path.display()));
+        }
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| std::borrow::Cow::Borrowed("out"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let (mut f, tmp_path) = {
+        let mut opened = None;
+        let mut last_err = None;
+        for _ in 0..16 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+            match opts.open(&candidate) {
+                Ok(f) => {
+                    opened = Some((f, candidate));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("writing {}", path.display()));
+                }
+            }
+        }
+        match opened {
+            Some(pair) => pair,
+            None => {
+                let err = last_err.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "exhausted temp file attempts",
+                    )
+                });
+                return Err(err).with_context(|| format!("writing {}", path.display()));
+            }
+        }
+    };
+
+    struct TempCleanup<'a> {
+        path: &'a Path,
+        armed: bool,
+    }
+    impl Drop for TempCleanup<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
+    }
+    let mut cleanup = TempCleanup {
+        path: &tmp_path,
+        armed: true,
+    };
+    let res = (|| -> std::io::Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
+    cleanup.armed = false;
+    Ok(())
+}
+
+/// Load and validate a `kv-probe` JSON tier table, returning `(seed, tiers)`.
+fn load_tier_table(path: &Path) -> Result<(u64, Vec<cera::kv_cache::TqLayerTiers>)> {
+    let text = read_bounded_file(path, MAX_CLI_INPUT_BYTES)
+        .with_context(|| format!("reading KV tier table {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("parsing KV tier table {}", path.display()))?;
+    let seed = match value.get("seed") {
+        Some(v) => v.as_u64().ok_or_else(|| {
+            anyhow::anyhow!(
+                "KV tier table {} has invalid non-u64 `seed` field",
+                path.display()
+            )
+        })?,
+        None => cera::kv_probe::DEFAULT_SEED,
+    };
+    let tiers: Vec<cera::kv_cache::TqLayerTiers> = serde_json::from_value(value["tiers"].clone())
+        .with_context(|| {
+        format!(
+            "KV tier table {} has no valid `tiers` array",
+            path.display()
+        )
+    })?;
+    anyhow::ensure!(
+        !tiers.is_empty(),
+        "KV tier table {} has an empty `tiers` array",
+        path.display()
+    );
+    anyhow::ensure!(
+        tiers.len() <= MAX_TIER_TABLE_LAYERS,
+        "KV tier table {} exceeds max layer count ({})",
+        path.display(),
+        MAX_TIER_TABLE_LAYERS
+    );
+    for (i, t) in tiers.iter().enumerate() {
+        t.keys
+            .validate()
+            .with_context(|| format!("KV tier table {} layer {i} keys", path.display()))?;
+        t.values
+            .validate()
+            .with_context(|| format!("KV tier table {} layer {i} values", path.display()))?;
+        anyhow::ensure!(
+            !t.values.qjl,
+            "KV tier table {} layer {i} values must have qjl=false",
+            path.display()
+        );
+    }
+    Ok((seed, tiers))
+}
+
+fn parse_tq_auto_target_bits(kv_cache_mode: &str) -> Result<f32> {
+    let bits: f32 = match kv_cache_mode.strip_prefix("tq-auto:") {
+        Some(raw) => raw
+            .parse()
+            .with_context(|| format!("parsing tq-auto target bits in '{kv_cache_mode}'"))?,
+        None => cera::kv_probe::DEFAULT_TARGET_BITS,
+    };
+    anyhow::ensure!(
+        bits.is_finite() && bits > 0.0,
+        "tq-auto target bits must be finite and > 0 (got {bits})"
+    );
+    Ok(bits)
+}
+
 /// One needle-retrieval test case for `kv-needle`.
 struct NeedleCase {
     name: &'static str,
@@ -3713,48 +3913,86 @@ fn needle_generate(
     prompt_tokens: &[u32],
     gen_tokens: usize,
 ) -> Result<String> {
+    anyhow::ensure!(
+        !prompt_tokens.is_empty(),
+        "kv-needle prompt tokenized to nothing"
+    );
+    let total_needed = prompt_tokens
+        .len()
+        .checked_add(gen_tokens)
+        .context("kv-needle context length overflow")?;
+    anyhow::ensure!(
+        total_needed <= config.max_seq_len,
+        "kv-needle prompt ({}) + gen_tokens ({gen_tokens}) exceeds max_seq_len ({})",
+        prompt_tokens.len(),
+        config.max_seq_len
+    );
     let mut state =
         cera::kv_cache::InferenceState::from_config_with_compression(config, compression)?;
+    let _ = model.take_decode_error();
     let mut logits: Vec<f32> = Vec::new();
     for (pos, tok) in prompt_tokens.iter().enumerate() {
         logits = model.forward(&[*tok], pos, &mut state);
+        if let Some(err) = model.take_decode_error() {
+            anyhow::bail!("kv-needle forward failed at pos {pos}: {err}");
+        }
     }
     let mut out: Vec<u32> = Vec::new();
-    for pos in (prompt_tokens.len()..).take(gen_tokens) {
+    for step in 0..gen_tokens {
+        anyhow::ensure!(
+            logits.iter().all(|v| v.is_finite()),
+            "kv-needle encountered non-finite logits at step {step}"
+        );
         let next = logits
             .iter()
             .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .max_by(|a, b| a.1.total_cmp(b.1))
             .map(|(i, _)| i as u32)
-            .unwrap_or(0);
+            .context("kv-needle received empty logits")?;
         out.push(next);
-        logits = model.forward(&[next], pos, &mut state);
+        if step + 1 < gen_tokens {
+            logits = model.forward(&[next], prompt_tokens.len() + step, &mut state);
+            if let Some(err) = model.take_decode_error() {
+                anyhow::bail!(
+                    "kv-needle decode failed at pos {}: {err}",
+                    prompt_tokens.len() + step
+                );
+            }
+        }
     }
     Ok(tokenizer.decode(&out))
 }
 
 /// `kv-needle` implementation: score each KV mode on the needle case set
-/// and print pass rates. A case passes when the generated text contains
-/// the expected passcode.
+/// and print pass rates. Exits non-zero if `f32` baseline passes 0 cases or
+/// any compressed mode passes fewer cases than `f32`.
 fn run_kv_needle(model_path: &str, table: Option<&Path>, gen_tokens: usize) -> Result<()> {
     use cera::kv_cache::KvCompression;
     let gguf = cera::gguf::GgufFile::open(Path::new(model_path))?;
     let tokenizer = BpeTokenizer::from_gguf(&gguf)?;
     let model = cera::model::load_model(gguf, Some(Path::new(model_path)), 4096)?;
     let config = model.config().clone();
+    anyhow::ensure!(
+        config.is_causal,
+        "kv-needle requires a causal model (got bidirectional `{}`)",
+        config.architecture
+    );
+    anyhow::ensure!(
+        config.max_seq_len > 0,
+        "kv-needle requires max_seq_len > 0 (got 0 for `{}`)",
+        config.architecture
+    );
 
     let mut modes: Vec<(&str, KvCompression)> = vec![
         ("f32", KvCompression::None),
-        ("tq3", KvCompression::turboquant(42)),
+        (
+            "tq3",
+            KvCompression::turboquant(cera::kv_probe::DEFAULT_SEED),
+        ),
     ];
     if let Some(p) = table {
-        let text = std::fs::read_to_string(p)
-            .with_context(|| format!("reading KV tier table {}", p.display()))?;
-        let value: serde_json::Value = serde_json::from_str(&text)?;
-        let tiers: Vec<cera::kv_cache::TqLayerTiers> =
-            serde_json::from_value(value["tiers"].clone())
-                .context("KV tier table has no usable `tiers` array")?;
-        modes.push(("mixed", KvCompression::turboquant_mixed(42, tiers)));
+        let (seed, tiers) = load_tier_table(p)?;
+        modes.push(("mixed", KvCompression::turboquant_mixed(seed, tiers)));
     }
 
     let cases = needle_cases();
@@ -3763,6 +4001,8 @@ fn run_kv_needle(model_path: &str, table: Option<&Path>, gen_tokens: usize) -> R
         eprintln!("case {}: {} prompt tokens", case.name, toks.len());
     }
 
+    let mut baseline_passed = 0usize;
+    let mut gate_failures: Vec<String> = Vec::new();
     for (mode_name, compression) in &modes {
         let mut passed = 0usize;
         for (case, toks) in cases.iter().zip(case_tokens.iter()) {
@@ -3786,6 +4026,24 @@ fn run_kv_needle(model_path: &str, table: Option<&Path>, gen_tokens: usize) -> R
             );
         }
         println!("[{mode_name}] {passed}/{} cases passed", cases.len());
+        if *mode_name == "f32" {
+            baseline_passed = passed;
+            if passed == 0 {
+                gate_failures.push("f32 baseline passed 0 cases".to_string());
+            }
+        } else if passed < baseline_passed {
+            gate_failures.push(format!(
+                "{mode_name} passed {passed}/{} (below f32 baseline {baseline_passed}/{})",
+                cases.len(),
+                cases.len()
+            ));
+        }
+    }
+    if !gate_failures.is_empty() {
+        anyhow::bail!(
+            "kv-needle quality gate failed: {}",
+            gate_failures.join("; ")
+        );
     }
     Ok(())
 }
@@ -3797,16 +4055,38 @@ fn run_kv_spectral(model_path: &str, out: Option<&Path>) -> Result<()> {
     let tokenizer = BpeTokenizer::from_gguf(&gguf)?;
     let model = cera::model::load_model(gguf, Some(Path::new(model_path)), 4096)?;
     let config = model.config().clone();
+    anyhow::ensure!(
+        config.is_causal,
+        "kv-spectral requires a causal model (got bidirectional `{}`)",
+        config.architecture
+    );
+    anyhow::ensure!(
+        config.max_seq_len > 0,
+        "kv-spectral requires max_seq_len > 0 (got 0 for `{}`)",
+        config.architecture
+    );
     let mut tokens: Vec<u32> = Vec::new();
     for text in cera::kv_probe::DEFAULT_CALIBRATION_PROMPTS {
         tokens.extend(tokenizer.encode(text));
     }
+    if tokens.len() > config.max_seq_len {
+        eprintln!(
+            "warning: kv-spectral truncating calibration tokens from {} to max_seq_len {}",
+            tokens.len(),
+            config.max_seq_len
+        );
+        tokens.truncate(config.max_seq_len);
+    }
     let mut state = cera::kv_cache::InferenceState::from_config(&config)?;
-    state.enable_q_capture(config.n_layers);
+    state.enable_q_capture()?;
+    let _ = model.take_decode_error();
     for (pos, tok) in tokens.iter().enumerate() {
         let _ = model.forward(&[*tok], pos, &mut state);
+        if let Some(err) = model.take_decode_error() {
+            anyhow::bail!("kv-spectral forward failed at pos {pos}: {err}");
+        }
     }
-    let report = cera::kv_probe::spectral_report(&state, &config, 42);
+    let report = cera::kv_probe::spectral_report(&state, &config, cera::kv_probe::DEFAULT_SEED);
     if report.is_empty() {
         anyhow::bail!("spectral experiment captured no attention layers");
     }
@@ -3837,7 +4117,7 @@ fn run_kv_spectral(model_path: &str, out: Option<&Path>) -> Result<()> {
     let text = serde_json::to_string_pretty(&payload)?;
     match out {
         Some(p) => {
-            std::fs::write(p, &text)
+            write_atomic_output(p, text.as_bytes())
                 .with_context(|| format!("writing spectral report {}", p.display()))?;
             eprintln!("kv-spectral: wrote {}", p.display());
         }
@@ -3857,16 +4137,33 @@ fn run_kv_probe(
     prompts_file: Option<&Path>,
     out: Option<&Path>,
 ) -> Result<()> {
+    let params = cera::kv_probe::TierTableParams {
+        target_bits,
+        key_floor,
+        max_vectors,
+        seed: cera::kv_probe::DEFAULT_SEED,
+    };
+    params.validate()?;
     // Load the CPU model directly (not via CeraEngine): the probe drives
-    // `forward` itself over an uncompressed state it owns, and the mixed
-    // tiers it emits are a CPU-backend feature.
+    // `forward` itself over an uncompressed state it owns; the mixed tiers
+    // it emits are supported by CPU and gated Hexagon backends.
     let gguf = cera::gguf::GgufFile::open(Path::new(model_path))?;
     let tokenizer = BpeTokenizer::from_gguf(&gguf)?;
     let model = cera::model::load_model(gguf, Some(Path::new(model_path)), 4096)?;
     let config = model.config().clone();
+    anyhow::ensure!(
+        config.is_causal,
+        "kv-probe requires a causal model (got bidirectional `{}`)",
+        config.architecture
+    );
+    anyhow::ensure!(
+        config.max_seq_len > 0,
+        "kv-probe requires max_seq_len > 0 (got 0 for `{}`)",
+        config.architecture
+    );
 
     let prompt_texts: Vec<String> = match prompts_file {
-        Some(p) => std::fs::read_to_string(p)
+        Some(p) => read_bounded_file(p, MAX_CLI_INPUT_BYTES)
             .with_context(|| format!("reading calibration prompts {}", p.display()))?
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -3887,20 +4184,33 @@ fn run_kv_probe(
     if tokens.is_empty() {
         anyhow::bail!("calibration prompts tokenized to nothing");
     }
-
-    let mut state = cera::kv_cache::InferenceState::from_config(&config)?;
-    state.enable_q_capture(config.n_layers);
-    // Single-token decode steps: each appends one position to every
-    // layer's KV cache, which is what the probe then measures.
-    for (pos, tok) in tokens.iter().enumerate() {
-        let _ = model.forward(&[*tok], pos, &mut state);
+    if tokens.len() > config.max_seq_len {
+        eprintln!(
+            "warning: kv-probe truncating calibration tokens from {} to max_seq_len {}",
+            tokens.len(),
+            config.max_seq_len
+        );
+        tokens.truncate(config.max_seq_len);
     }
 
-    let report = cera::kv_probe::probe_state(&state, &config, 42, max_vectors);
+    let mut state = cera::kv_cache::InferenceState::from_config(&config)?;
+    state.enable_q_capture()?;
+    // Single-token decode steps: each appends one position to every
+    // layer's KV cache, which is what the probe then measures.
+    let _ = model.take_decode_error();
+    for (pos, tok) in tokens.iter().enumerate() {
+        let _ = model.forward(&[*tok], pos, &mut state);
+        if let Some(err) = model.take_decode_error() {
+            anyhow::bail!("kv-probe forward failed at pos {pos}: {err}");
+        }
+    }
+
+    let report =
+        cera::kv_probe::probe_state(&state, &config, cera::kv_probe::DEFAULT_SEED, max_vectors);
     if report.layers.is_empty() {
         anyhow::bail!("probe captured no attention-layer KV (unsupported model?)");
     }
-    let tiers = cera::kv_probe::allocate_with_key_floor(&report, target_bits, key_floor);
+    let tiers = cera::kv_probe::try_allocate_with_key_floor(&report, target_bits, key_floor)?;
 
     let mut weighted_bits = 0.0f64;
     let mut weight = 0.0f64;
@@ -3916,7 +4226,7 @@ fn run_kv_probe(
         0.0
     };
     eprintln!(
-        "kv-probe: {} attention layers, {} calibration tokens, target {target_bits:.2} bits/elem, allocated {achieved:.2} bits/elem",
+        "kv-probe: {} attention layers, {} calibration tokens, target {target_bits:.2} bits/elem, key_floor {key_floor:.2}, allocated {achieved:.2} bits/elem",
         report.layers.len(),
         tokens.len(),
     );
@@ -3942,8 +4252,9 @@ fn run_kv_probe(
     }
 
     let payload = serde_json::json!({
-        "seed": 42,
+        "seed": cera::kv_probe::DEFAULT_SEED,
         "target_avg_bits": target_bits,
+        "key_floor": key_floor,
         "achieved_avg_bits": achieved,
         "report": report,
         "tiers": tiers,
@@ -3951,7 +4262,7 @@ fn run_kv_probe(
     let text = serde_json::to_string_pretty(&payload)?;
     match out {
         Some(p) => {
-            std::fs::write(p, &text)
+            write_atomic_output(p, text.as_bytes())
                 .with_context(|| format!("writing probe report {}", p.display()))?;
             eprintln!("kv-probe: wrote {}", p.display());
         }
@@ -3960,24 +4271,64 @@ fn run_kv_probe(
     Ok(())
 }
 
-/// Where on-the-fly tier tables are cached: the run's `--cache-dir` when
-/// given, else `CERA_TQ_TABLE_CACHE`, else the per-user cache dir.
-fn tq_table_cache_dir(cache_root: Option<&Path>) -> PathBuf {
+fn tq_table_cache_dir_from(
+    cache_root: Option<&Path>,
+    env_lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> PathBuf {
     if let Some(root) = cache_root {
         return root.join("tq-tables");
     }
-    if let Some(dir) = std::env::var_os("CERA_TQ_TABLE_CACHE") {
+    if let Some(dir) = env_lookup("CERA_TQ_TABLE_CACHE").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".cache")
-            .join("cera")
-            .join("tq-tables");
-    }
-    PathBuf::from(".cera-tq-tables")
+    default_cache_dir().join("tq-tables")
 }
 
+/// Where on-the-fly tier tables are cached: the run's `--cache-dir` when
+/// given, else `CERA_TQ_TABLE_CACHE`, else the per-user cache dir.
+fn tq_table_cache_dir(cache_root: Option<&Path>) -> PathBuf {
+    tq_table_cache_dir_from(cache_root, |k| std::env::var_os(k))
+}
+
+/// Resolve the GGUF weights path backing `engine`, preferring the manifest's
+/// model file when it exists as a regular `.gguf` file.
+fn resolve_weights_path<'a>(
+    engine: &'a cera::CeraEngine,
+    raw_model_path: Option<&'a Path>,
+) -> Option<&'a Path> {
+    let manifest_model = Path::new(&engine.manifest().files.model);
+    if !manifest_model.as_os_str().is_empty() && manifest_model.is_file() {
+        return Some(manifest_model);
+    }
+    raw_model_path.filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("gguf"))
+}
+
+/// Parse a CLI KV-cache-compression flag value into a `KvCompression`.
+///
+/// Modes:
+/// - `auto` (default): `f16` when the model honors it (CPU LFM2 and dense
+///   transformers, as llama.cpp's default cache type), otherwise the backend's own
+///   uncompressed KV. Quiet: it only reports when it picks f16.
+/// - `f32` / `none`: uncompressed
+/// - `f16`: half-precision KV cache (2 bytes/elem, ~2x less KV bandwidth at
+///   decode). CPU LFM2 and dense-transformer paths; a model that doesn't
+///   implement it falls back to the backend's uncompressed KV.
+/// - `tq3` / `turboquant`: TurboQuant on both keys (3-bit) and values (2-bit)
+/// - `tq3-keys`: TurboQuant keys only (values stay f32): debugging, CPU only
+/// - `tq3-values`: TurboQuant values only (keys stay f32): debugging, CPU only
+/// - `tq-mixed:<file>`: mixed-precision TurboQuant from a `kv-probe` tier
+///   table (JSON): CPU, Metal, wgpu, and opt-in Hexagon
+///   (`--hexagon-turboquant` / `CERA_HEXAGON_TQ=1`) backends
+/// - `tq-auto[:<bits>]`: mixed-precision TurboQuant with the tier table
+///   probed from the loaded model at startup at the given target
+///   bits/elem (default 4.0) and cached per model: same backends as
+///   `tq-mixed:<file>`
+///
+/// The single-sided modes exist to isolate how much drift each side contributes.
+/// The GPU and Hexagon backends require both sides compressed and fall back to
+/// their uncompressed KV for single-sided modes (packed-f16 on wgpu, f16 on
+/// native Metal, with a warning from the backend), so use `--device cpu` when
+/// bisecting drift.
 fn setup_kv_compression(
     engine: &cera::CeraEngine,
     kv_cache_mode: &str,
@@ -3985,25 +4336,22 @@ fn setup_kv_compression(
     cache_root: Option<&Path>,
 ) -> Result<cera::kv_cache::KvCompression> {
     use cera::kv_cache::KvCompression;
-    let seed: u64 = 42; // deterministic default seed
+    let seed: u64 = cera::kv_probe::DEFAULT_SEED; // deterministic default seed
 
     if kv_cache_mode == "tq-auto" || kv_cache_mode.starts_with("tq-auto:") {
-        if !engine.model().turboquant_supported() {
+        // Validate syntax before the backend-support early return so malformed
+        // flags like `tq-auto:NaN` or `tq-auto:abc` error everywhere.
+        let target_bits = parse_tq_auto_target_bits(kv_cache_mode)?;
+        if !engine.model().turboquant_mixed_supported() {
             eprintln!(
-                "warning: TurboQuant not supported by this model/backend; \
+                "warning: mixed-precision TurboQuant not supported by this model/backend; \
                  falling back to uncompressed KV"
             );
             return Ok(KvCompression::None);
         }
-        let target_bits: f32 = match kv_cache_mode.strip_prefix("tq-auto:") {
-            Some(bits) => bits
-                .parse()
-                .with_context(|| format!("parsing tq-auto target bits in '{kv_cache_mode}'"))?,
-            None => 4.0,
-        };
-        let Some(path) = model_path else {
+        let Some(path) = resolve_weights_path(engine, model_path) else {
             anyhow::bail!(
-                "tq-auto needs a local --model file to probe (bundle downloads are not supported yet)"
+                "tq-auto needs a local GGUF model file to probe (manifests/bundle downloads without a local .gguf are not supported)"
             );
         };
         let params = cera::kv_probe::TierTableParams {
@@ -4036,25 +4384,26 @@ fn setup_kv_compression(
     }
 
     if let Some(table_path) = kv_cache_mode.strip_prefix("tq-mixed:") {
-        if !engine.model().turboquant_supported() {
+        anyhow::ensure!(
+            !table_path.is_empty(),
+            "tq-mixed: requires a path to a tier-table JSON file"
+        );
+        // Validate and load the tier table before backend capability gating so
+        // missing/corrupt files always report an error rather than silently
+        // warning "not supported".
+        let (table_seed, tiers) = load_tier_table(Path::new(table_path))?;
+        if !engine.model().turboquant_mixed_supported() {
             eprintln!(
-                "warning: TurboQuant not supported by this model/backend; \
+                "warning: mixed-precision TurboQuant not supported by this model/backend; \
                  falling back to uncompressed KV"
             );
             return Ok(KvCompression::None);
         }
-        let text = std::fs::read_to_string(table_path)
-            .with_context(|| format!("reading KV tier table {table_path}"))?;
-        let value: serde_json::Value = serde_json::from_str(&text)
-            .with_context(|| format!("parsing KV tier table {table_path}"))?;
-        let tiers: Vec<cera::kv_cache::TqLayerTiers> =
-            serde_json::from_value(value["tiers"].clone())
-                .context("KV tier table has no usable `tiers` array")?;
         eprintln!(
             "mixed-precision TurboQuant KV enabled ({} layer tiers from {table_path})",
             tiers.len()
         );
-        return Ok(KvCompression::turboquant_mixed(seed, tiers));
+        return Ok(KvCompression::turboquant_mixed(table_seed, tiers));
     }
 
     let (keys, values) = match kv_cache_mode {
@@ -4336,6 +4685,7 @@ fn main() -> Result<()> {
             cache_disk_gb,
             no_cache,
             kv_cache_keys,
+            hexagon_turboquant,
             ubatch_size,
             n_keep,
             lora,
@@ -4435,6 +4785,7 @@ fn main() -> Result<()> {
                 cache_dir.as_deref(),
                 &device,
                 context_size,
+                hexagon_turboquant.then_some(true),
             )?;
             let tokenizer = engine.tokenizer();
             let add_bos = engine.metadata().add_bos_token;
@@ -5341,6 +5692,7 @@ fn main() -> Result<()> {
                 cache_dir.as_deref(),
                 &device,
                 context_size,
+                None,
             )?;
 
             // Fail clearly before prefill if the resolved backend can't extract
@@ -5455,6 +5807,7 @@ fn main() -> Result<()> {
                 cache_dir.as_deref(),
                 &device,
                 context_size,
+                None,
             )?;
             let mut session = engine.new_session(cera::SessionConfig::default())?;
 
@@ -6362,6 +6715,7 @@ fn main() -> Result<()> {
                 cache_dir.as_deref(),
                 &device,
                 context_size,
+                None,
             )?;
             let tokenizer = engine.tokenizer();
 
@@ -7156,6 +7510,7 @@ fn main() -> Result<()> {
             context_size,
             no_cache,
             kv_cache_keys,
+            hexagon_turboquant,
             ubatch_size,
             gpu_io,
             spec,
@@ -7190,6 +7545,7 @@ fn main() -> Result<()> {
                 cache_dir.as_deref(),
                 &device,
                 context_size,
+                hexagon_turboquant.then_some(true),
             )?;
             let tokenizer = engine.tokenizer();
             let add_bos = engine.metadata().add_bos_token;
@@ -8463,7 +8819,7 @@ mod tests {
     /// being optional means clap accepts the empty case).
     #[test]
     fn resolve_engine_rejects_no_source() {
-        let r = resolve_engine(None, None, None, None, None, None, None, "cpu", 1024);
+        let r = resolve_engine(None, None, None, None, None, None, None, "cpu", 1024, None);
         let err = match r {
             Ok(_) => panic!("expected an error when no source flags are set"),
             Err(e) => e,
@@ -8491,6 +8847,7 @@ mod tests {
             None,
             "cpu",
             1024,
+            None,
         );
         assert!(
             r.is_err(),
@@ -8506,6 +8863,7 @@ mod tests {
             None,
             "cpu",
             1024,
+            None,
         );
         assert!(
             r.is_err(),
@@ -8525,6 +8883,7 @@ mod tests {
             None,
             "cpu",
             1024,
+            None,
         );
         assert!(
             r.is_err(),
@@ -8541,6 +8900,7 @@ mod tests {
             None,
             "cpu",
             1024,
+            None,
         );
         assert!(r.is_err(), "expected conflict error between model and hf");
     }
@@ -10434,5 +10794,118 @@ mod tests {
             AudioMode::Sequential,
             "Perform TTS."
         ));
+    }
+
+    #[test]
+    fn tq_auto_target_bits_rejects_non_finite_and_non_positive() {
+        assert!((super::parse_tq_auto_target_bits("tq-auto").unwrap() - 4.0).abs() < 1e-6);
+        assert!((super::parse_tq_auto_target_bits("tq-auto:3.5").unwrap() - 3.5).abs() < 1e-6);
+        for bad in [
+            "tq-auto:NaN",
+            "tq-auto:inf",
+            "tq-auto:-inf",
+            "tq-auto:0",
+            "tq-auto:-1.0",
+            "tq-auto:abc",
+        ] {
+            assert!(
+                super::parse_tq_auto_target_bits(bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_tier_table_validates_seed_non_empty_and_polar_bits() {
+        let dir = std::env::temp_dir().join(format!("cera-cli-table-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good = dir.join("good.json");
+        std::fs::write(
+            &good,
+            r#"{"seed": 17, "tiers": [{"keys": {"polar_bits": 4, "qjl": true}, "values": {"polar_bits": 2, "qjl": false}}]}"#,
+        )
+        .unwrap();
+        let (seed, tiers) = super::load_tier_table(&good).unwrap();
+        assert_eq!(seed, 17);
+        assert_eq!(tiers.len(), 1);
+
+        let empty = dir.join("empty.json");
+        std::fs::write(&empty, r#"{"tiers": []}"#).unwrap();
+        assert!(super::load_tier_table(&empty).is_err());
+
+        let bad_bits = dir.join("bad_bits.json");
+        std::fs::write(
+            &bad_bits,
+            r#"{"tiers": [{"keys": {"polar_bits": 3, "qjl": true}, "values": {"polar_bits": 2, "qjl": false}}]}"#,
+        )
+        .unwrap();
+        assert!(super::load_tier_table(&bad_bits).is_err());
+
+        let bad_val_qjl = dir.join("bad_val_qjl.json");
+        std::fs::write(
+            &bad_val_qjl,
+            r#"{"tiers": [{"keys": {"polar_bits": 2, "qjl": true}, "values": {"polar_bits": 2, "qjl": true}}]}"#,
+        )
+        .unwrap();
+        assert!(super::load_tier_table(&bad_val_qjl).is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tq_table_cache_dir_ignores_empty_env_override() {
+        assert_eq!(
+            super::tq_table_cache_dir_from(Some(std::path::Path::new("/tmp/x")), |_| {
+                Some(std::ffi::OsString::from("/ignored"))
+            }),
+            std::path::PathBuf::from("/tmp/x/tq-tables")
+        );
+        assert_eq!(
+            super::tq_table_cache_dir_from(None, |_| Some(std::ffi::OsString::from("/custom"))),
+            std::path::PathBuf::from("/custom")
+        );
+        let fallback_empty =
+            super::tq_table_cache_dir_from(None, |_| Some(std::ffi::OsString::new()));
+        let fallback_unset = super::tq_table_cache_dir_from(None, |_| None);
+        assert_eq!(fallback_empty, fallback_unset);
+        assert_eq!(fallback_empty, super::default_cache_dir().join("tq-tables"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_file_rejects_fifo_and_write_atomic_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("cera-cli-io-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let err = super::read_bounded_file(&fifo, 1024).unwrap_err();
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "unexpected fifo error: {err}"
+        );
+        let err_out = super::write_atomic_output(&fifo, b"nope").unwrap_err();
+        assert!(
+            err_out.to_string().contains("non-regular file"),
+            "unexpected write_atomic_output fifo error: {err_out}"
+        );
+        let out = dir.join("out.json");
+        super::write_atomic_output(&out, b"hello").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"hello");
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&out, &link).unwrap();
+        super::write_atomic_output(&link, b"replaced").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(std::fs::read(&link).unwrap(), b"replaced");
+        assert_eq!(std::fs::read(&out).unwrap(), b"hello");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

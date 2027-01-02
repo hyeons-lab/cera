@@ -31,7 +31,7 @@ use crate::model::metal_turboquant::{TqMetalCache, TqMode, head_dim_supported};
 use crate::model::transformer::WeightRef;
 use crate::model::{BlockType, Model, ModelConfig, ScalarMultipliers};
 use crate::tensor::DType;
-use crate::turboquant::describe_kv_mode;
+use crate::turboquant::{TqLayerTiers, describe_kv_mode, resolve_gpu_tq_request};
 
 /// Minimum batch size (n) for using the GEMM kernel (simdgroup matrix ops).
 /// Below this, batch GEMV is used. GEMM tiles are 64×32 output; at n<16 the
@@ -586,7 +586,7 @@ pub struct MetalLfmModel {
     /// every mode rather than only for TurboQuant. All of
     /// `configure_kv_compression` holds `infer_lock`, so the ordering is that
     /// mutex's, not this cell's.
-    kv_mode: std::sync::OnceLock<Option<TqMode>>,
+    kv_mode: std::sync::OnceLock<Option<(TqMode, Vec<TqLayerTiers>)>>,
     /// The prefix-cache namespace tag for `kv_mode` (`""` for f16). Part of the
     /// namespace because a compressed snapshot and an f16 one have different
     /// layouts and share the disk tier — see [`Self::cache_namespace`].
@@ -3561,7 +3561,9 @@ impl MetalLfmModel {
             .scalars
             .attn
             .unwrap_or_else(|| 1.0f32 / (head_dim as f32).sqrt());
-        let min_pos = sliding_window.map_or(0, |w| (seq_len as usize).saturating_sub(w) as u32);
+        let min_pos = sliding_window
+            .filter(|&w| w > 0)
+            .map_or(0, |w| (seq_len as usize).saturating_sub(w) as u32);
         // `attention.metal` and `flash_attention.metal` declare the identical `Params`.
         let params = FlashAttnParams {
             n_heads,
@@ -3691,7 +3693,9 @@ impl MetalLfmModel {
             .scalars
             .attn
             .unwrap_or_else(|| 1.0f32 / (head_dim as f32).sqrt());
-        let min_pos = sliding_window.map_or(0, |w| (seq_len as usize).saturating_sub(w) as u32);
+        let min_pos = sliding_window
+            .filter(|&w| w > 0)
+            .map_or(0, |w| (seq_len as usize).saturating_sub(w) as u32);
         let params = FlashAttnParams {
             n_heads,
             n_kv_heads,
@@ -4436,28 +4440,38 @@ impl Model for MetalLfmModel {
     }
 
     fn turboquant_supported(&self) -> bool {
-        // Gated on `turboquant_capable_cpu` (causal LFM3 included: the
-        // compressed attention kernel masks sliding-window layers through
-        // the `window` param; bidirectional files stay excluded through
-        // `is_causal`) plus `head_dim`: the compressed kernels need a
-        // power-of-two `head_dim` that is <= 128 and a multiple of 32.
-        // Reporting the real capability here lets the CLI warn and fall back
-        // to f16 up front rather than have `configure_kv_compression`
-        // silently ignore the request.
-        crate::kv_cache::turboquant_capable_cpu(&self.config)
+        crate::kv_cache::turboquant_capable(&self.config)
             && head_dim_supported(self.config.head_dim)
     }
 
+    fn turboquant_mixed_supported(&self) -> bool {
+        self.turboquant_supported()
+    }
+
     fn configure_kv_compression(&self, compression: &KvCompression) -> Result<(), CeraError> {
+        compression.validate()?;
         let _guard = self.infer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let resolved = compression.resolved_for(&self.config);
-        let want = TqMode::from_compression(&resolved, self.config.head_dim);
+        let want = resolve_gpu_tq_request(&resolved, &self.config);
 
-        // The per-phase profiling paths (`CERA_PROFILE=timing` / `=gpu`) have no
-        // compressed variant and assert against one. Reject here, at setup, rather
-        // than let the run start and abort partway through the first token — by then
-        // prefill has already written the compressed cache and returned logits, so
-        // the panic looks like an inference bug instead of a configuration one.
+        // First call wins. Check conflict/idempotency BEFORE emitting any
+        // downgrade warning so repeat `Session::new` / `Session::reset` calls
+        // and conflict errors never print misleading fallback diagnostics.
+        if let Some(configured) = self.kv_mode.get() {
+            if configured != &want {
+                return Err(CeraError::KvCompressionConflict {
+                    configured: describe_kv_mode(configured),
+                    requested: describe_kv_mode(&want),
+                });
+            }
+            debug_assert_eq!(
+                self.tq.get().map(|t| (t.mode, t.tiers.clone())),
+                *configured,
+                "kv_mode and the built TurboQuant cache disagree"
+            );
+            return Ok(());
+        }
+
         if want.is_some() && (self.profile_timer.is_some() || self.gpu_timer.is_some()) {
             return Err(CeraError::Backend(
                 "CERA_PROFILE=timing and =gpu do not support TurboQuant-compressed \
@@ -4468,79 +4482,42 @@ impl Model for MetalLfmModel {
             ));
         }
 
-        // Requests the compressed path can't serve fall back to f16 rather than
-        // erroring, matching the CPU's silent fallback for a non-power-of-two
-        // head_dim. Warn so a silently-downgraded request is visible.
         if want.is_none() && matches!(resolved, KvCompression::TurboQuant { .. }) {
+            let msg = "TurboQuant requested but not supported for this configuration on \
+                       the Metal backend (needs keys+values compression and a \
+                       power-of-two head_dim <= 128 that is a multiple of 32); \
+                       falling back to f16 KV";
             tracing::warn!(
                 target: "cera::metal",
                 head_dim = self.config.head_dim,
-                "TurboQuant requested but not supported for this configuration on \
-                 the Metal backend (needs keys+values compression and a \
-                 power-of-two head_dim <= 128 that is a multiple of 32); \
-                 falling back to f16 KV"
+                "{msg}"
             );
+            eprintln!("cera: warning: {msg}");
         }
 
-        // First call wins. The compressed and f16 caches have different layouts
-        // and only the configured one is ever allocated, so a mode change after
-        // the fact can't be honored — reject it instead of handing the kernels a
-        // cache they don't match.
-        if let Some(&configured) = self.kv_mode.get() {
-            if configured != want {
-                return Err(CeraError::KvCompressionConflict {
-                    configured: describe_kv_mode(&configured),
-                    requested: describe_kv_mode(&want),
-                });
-            }
-            // Same mode → no-op (this is the `Session::reset` path). The two
-            // records must agree: `kv_mode` is what we promised, `tq.mode` is what
-            // was actually built.
-            debug_assert_eq!(
-                self.tq.get().map(|t| t.mode),
-                configured,
-                "kv_mode and the built TurboQuant cache disagree"
-            );
-            return Ok(());
-        }
-
-        if let Some(mode) = want {
-            // The rotated-query scratch only has to cover the largest batch the
-            // attention kernel sees, which is one prefill chunk.
+        if let Some((mode, ref tiers)) = want {
             let q_cap = self.state.max_seq_len.min(MAX_PREFILL_TOKENS);
-            let mut cache =
-                TqMetalCache::new(&self.ctx, &self.config, self.state.max_seq_len, q_cap, mode)?;
+            let mut cache = TqMetalCache::new_with_tiers(
+                &self.ctx,
+                &self.config,
+                self.state.max_seq_len,
+                q_cap,
+                mode,
+                tiers,
+            )?;
             let windows: Vec<Option<usize>> =
                 self.layers.iter().map(|lw| lw.sliding_window).collect();
             cache.set_layer_windows(&windows);
-            // `set` can only fail if another thread won the race, which
-            // `infer_lock` rules out.
             assert!(self.tq.set(cache).is_ok(), "tq cache set race");
         }
+        let has_tq = want.is_some();
         let _ = self.kv_mode.set(want);
-        // Tag with the mode the cache will actually hold, not the one requested.
-        // Every downgrade — an unsupported `head_dim` as well as the GPU-only
-        // restrictions (single-sided TurboQuant) — leaves `want` as `None` and
-        // lands on f16 KV here; `resolved_for` is then a no-op, since
-        // `want.is_some()` already implies the `head_dim` it re-checks.
-        //
-        // Note the f16 case takes `KvCompression::None`'s empty tag, not
-        // `F16`'s: this backend's *uncompressed* cache has always been f16, so
-        // the empty tag is what its existing entries carry.
-        let _ = self.kv_cache_tag.set(if want.is_some() {
-            compression.resolved_for(&self.config).cache_tag()
+        let _ = self.kv_cache_tag.set(if has_tq {
+            resolved.cache_tag()
         } else {
             KvCompression::None.cache_tag()
         });
 
-        // Re-namespace the prefix cache now that the mode is known. The engine
-        // calls `configure_cache` at load time, before any session exists, so the
-        // cache it built is tagged for the default (f16) mode; leaving it that way
-        // would let a compressed snapshot land in the f16 disk namespace and
-        // shadow it. Only needed when the tag actually changes — the f16 case is
-        // already correctly namespaced, and rebuilding would discard its warm tier
-        // for nothing. The warm tier is empty here regardless (no forward has run
-        // on this instance yet).
         let tag_changed = self.kv_cache_tag.get().is_some_and(|t| !t.is_empty());
         if tag_changed {
             let id = self.cache_namespace();
@@ -4882,7 +4859,7 @@ impl MetalLfmModel {
     fn validate_snapshot_for_metal_layout(
         cfg: &ModelConfig,
         max_seq_len: usize,
-        has_tq: bool,
+        tq_tiers: Option<&[TqLayerTiers]>,
         conv_byte_len: impl Fn(usize) -> usize,
         snapshot: &crate::kv_cache::StateSnapshot,
     ) -> Result<(), String> {
@@ -4890,6 +4867,7 @@ impl MetalLfmModel {
         if snapshot.layers.len() != cfg.n_layers || snapshot.seq_len > max_seq_len {
             return Err("snapshot layer count or sequence length exceeds Metal state".into());
         }
+        let has_tq = tq_tiers.is_some();
         for (i, layer_snap) in snapshot.layers.iter().enumerate() {
             match (cfg.block_types[i], layer_snap) {
                 (BlockType::Attention, LayerSnapshot::Attention { k_data, v_data }) if !has_tq => {
@@ -4906,22 +4884,17 @@ impl MetalLfmModel {
                 (BlockType::Attention, LayerSnapshot::AttentionCompressed { keys, values })
                     if has_tq =>
                 {
-                    let (k_heads, k_dim, k_seq) =
-                        crate::turboquant::validate_compressed_keys_header(keys)
-                            .ok_or_else(|| format!("layer {i}: invalid compressed keys"))?;
-                    let (v_heads, v_dim, v_seq) =
-                        crate::turboquant::validate_compressed_values_header(values)
-                            .ok_or_else(|| format!("layer {i}: invalid compressed values"))?;
-                    let heads = cfg.kv_heads_per_layer[i];
-                    if k_seq != snapshot.seq_len
-                        || v_seq != snapshot.seq_len
-                        || k_dim != cfg.head_dim
-                        || v_dim != cfg.head_dim
-                        || k_heads != heads
-                        || v_heads != heads
-                    {
-                        return Err(format!("layer {i}: compressed KV dimensions mismatch"));
-                    }
+                    let expected_tiers =
+                        tq_tiers.and_then(|t| t.get(i)).copied().unwrap_or_default();
+                    crate::turboquant::validate_compressed_layer_snapshot(
+                        i,
+                        cfg.kv_heads_per_layer[i],
+                        cfg.head_dim,
+                        snapshot.seq_len,
+                        expected_tiers,
+                        keys,
+                        values,
+                    )?;
                 }
                 (BlockType::GatedConv, LayerSnapshot::Conv { buffer }) => {
                     let expected = conv_byte_len(i);
@@ -4935,8 +4908,6 @@ impl MetalLfmModel {
         Ok(())
     }
 
-    /// Validate a cached snapshot against this Metal model's layer layout and
-    /// f16/TurboQuant buffer sizes before restoring it.
     fn validate_snapshot_for_metal(
         &self,
         snapshot: &crate::kv_cache::StateSnapshot,
@@ -4944,7 +4915,7 @@ impl MetalLfmModel {
         Self::validate_snapshot_for_metal_layout(
             &self.config,
             self.state.max_seq_len,
-            self.tq_cache().is_some(),
+            self.tq_cache().map(|tq| tq.tiers.as_slice()),
             |i| {
                 self.state.conv_buffers[i]
                     .as_ref()
@@ -9694,18 +9665,37 @@ mod r5_g6_device_free_tests {
             ],
             2,
         );
+        use crate::turboquant::TqLayerTiers;
+        let default_tiers = vec![TqLayerTiers::default(); cfg.n_layers];
+        let mixed_4bit = vec![
+            TqLayerTiers::default(),
+            TqLayerTiers {
+                keys: crate::turboquant::TqTier {
+                    polar_bits: 4,
+                    qjl: false,
+                },
+                values: crate::turboquant::TqTier {
+                    polar_bits: 4,
+                    qjl: false,
+                },
+            },
+        ];
+        assert!(
+            MetalLfmModel::validate_snapshot_for_metal_layout(&cfg, 128, None, conv_len, &f16_snap)
+                .is_ok()
+        );
         assert!(
             MetalLfmModel::validate_snapshot_for_metal_layout(
-                &cfg, 128, false, conv_len, &f16_snap
+                &cfg,
+                128,
+                Some(&default_tiers),
+                conv_len,
+                &f16_snap
             )
-            .is_ok()
+            .is_err()
         );
         assert!(
-            MetalLfmModel::validate_snapshot_for_metal_layout(&cfg, 128, true, conv_len, &f16_snap)
-                .is_err()
-        );
-        assert!(
-            MetalLfmModel::validate_snapshot_for_metal_layout(&cfg, 1, false, conv_len, &f16_snap)
+            MetalLfmModel::validate_snapshot_for_metal_layout(&cfg, 1, None, conv_len, &f16_snap)
                 .is_err()
         );
 
@@ -9717,7 +9707,7 @@ mod r5_g6_device_free_tests {
             MetalLfmModel::validate_snapshot_for_metal_layout(
                 &cfg,
                 128,
-                false,
+                None,
                 conv_len,
                 &short_snap
             )
@@ -9732,7 +9722,7 @@ mod r5_g6_device_free_tests {
             MetalLfmModel::validate_snapshot_for_metal_layout(
                 &cfg,
                 128,
-                false,
+                None,
                 conv_len,
                 &wrong_k_snap
             )
@@ -9744,7 +9734,7 @@ mod r5_g6_device_free_tests {
             MetalLfmModel::validate_snapshot_for_metal_layout(
                 &cfg,
                 128,
-                false,
+                None,
                 conv_len,
                 &extra_layer_snap
             )
@@ -9773,11 +9763,17 @@ mod r5_g6_device_free_tests {
             2,
         );
         assert!(
-            MetalLfmModel::validate_snapshot_for_metal_layout(&cfg, 128, true, conv_len, &tq_snap)
-                .is_ok()
+            MetalLfmModel::validate_snapshot_for_metal_layout(
+                &cfg,
+                128,
+                Some(&default_tiers),
+                conv_len,
+                &tq_snap
+            )
+            .is_ok()
         );
         assert!(
-            MetalLfmModel::validate_snapshot_for_metal_layout(&cfg, 128, false, conv_len, &tq_snap)
+            MetalLfmModel::validate_snapshot_for_metal_layout(&cfg, 128, None, conv_len, &tq_snap)
                 .is_err()
         );
 
@@ -9797,7 +9793,7 @@ mod r5_g6_device_free_tests {
             MetalLfmModel::validate_snapshot_for_metal_layout(
                 &cfg,
                 128,
-                true,
+                Some(&default_tiers),
                 conv_len,
                 &bad_tq_dim
             )
@@ -9820,12 +9816,98 @@ mod r5_g6_device_free_tests {
             MetalLfmModel::validate_snapshot_for_metal_layout(
                 &cfg,
                 128,
-                true,
+                Some(&default_tiers),
                 conv_len,
                 &bad_tq_magic
             )
             .is_err()
         );
+
+        let tqk2_4bit = crate::turboquant::encode_compressed_keys(&{
+            let rot = crate::turboquant::RotationState::try_from_seed(1, 32).unwrap();
+            let kcfg = crate::turboquant::TurboQuantConfig::for_head_dim_bits(32, 4);
+            let mut kc =
+                crate::turboquant::CompressedKeyCache::try_new_with_bits(2, 32, 2, 4).unwrap();
+            let mut sc = crate::turboquant::EncodeScratch::new(32);
+            for _ in 0..2 {
+                crate::turboquant::compress_and_append_keys(
+                    &vec![0.1f32; 64],
+                    2,
+                    32,
+                    &rot,
+                    &kcfg,
+                    &mut kc,
+                    &mut sc,
+                );
+            }
+            kc
+        });
+        let tqv2_4bit = crate::turboquant::encode_compressed_values(&{
+            let rot = crate::turboquant::RotationState::try_from_seed(1, 32).unwrap();
+            let vcfg = crate::turboquant::TurboQuantConfig::for_head_dim_bits(32, 4);
+            let mut vc =
+                crate::turboquant::CompressedValueCache::try_new_with_bits(2, 32, 2, 4).unwrap();
+            let mut sc = crate::turboquant::EncodeScratch::new(32);
+            for _ in 0..2 {
+                crate::turboquant::compress_and_append_values(
+                    &vec![0.1f32; 64],
+                    2,
+                    32,
+                    &rot,
+                    &vcfg,
+                    &mut vc,
+                    &mut sc,
+                );
+            }
+            vc
+        });
+        // Mixed 4-bit snapshot accepted when configured tiers match, rejected otherwise.
+        let mixed_snap = StateSnapshot::new(
+            vec![
+                LayerSnapshot::Conv {
+                    buffer: vec![0u8; conv_bytes],
+                },
+                LayerSnapshot::AttentionCompressed {
+                    keys: tqk2_4bit.clone(),
+                    values: tqv2_4bit.clone(),
+                },
+            ],
+            2,
+        );
+        assert!(
+            MetalLfmModel::validate_snapshot_for_metal_layout(
+                &cfg,
+                128,
+                Some(&mixed_4bit),
+                conv_len,
+                &mixed_snap
+            )
+            .is_ok()
+        );
+        for (keys, values) in [
+            (tqk2_4bit, tq_blob(b"TQV1", 2, 32, 2, 10)),
+            (tq_blob(b"TQK1", 2, 32, 2, 16), tqv2_4bit),
+        ] {
+            let bad_bits = StateSnapshot::new(
+                vec![
+                    LayerSnapshot::Conv {
+                        buffer: vec![0u8; conv_bytes],
+                    },
+                    LayerSnapshot::AttentionCompressed { keys, values },
+                ],
+                2,
+            );
+            assert!(
+                MetalLfmModel::validate_snapshot_for_metal_layout(
+                    &cfg,
+                    128,
+                    Some(&default_tiers),
+                    conv_len,
+                    &bad_bits
+                )
+                .is_err()
+            );
+        }
 
         let f16_cpu_snap = StateSnapshot::new(
             vec![
@@ -9843,7 +9925,7 @@ mod r5_g6_device_free_tests {
             MetalLfmModel::validate_snapshot_for_metal_layout(
                 &cfg,
                 128,
-                false,
+                None,
                 conv_len,
                 &f16_cpu_snap
             )

@@ -48,6 +48,7 @@ pub mod gguf;
 pub mod grammar;
 pub mod hotword;
 pub mod kv_cache;
+#[cfg(feature = "mmap")]
 pub mod kv_probe;
 pub mod live_diarizer;
 pub mod lora;
