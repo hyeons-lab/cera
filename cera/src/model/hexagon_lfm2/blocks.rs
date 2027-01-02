@@ -448,9 +448,13 @@ impl HexagonLfmModel {
         let q_dim = attn.q_dim;
         let kv_dim = attn.kv_dim;
         let decode = matches!(pass, AttnPass::Decode { .. });
-        let (first_pos, rows, patches) = match pass {
-            AttnPass::Decode { pos, patches } => (pos, 1, patches),
-            AttnPass::Prefill { start_pos, m } => (start_pos, m, None),
+        let (first_pos, rows, patches, mut tq_patches) = match pass {
+            AttnPass::Decode {
+                pos,
+                patches,
+                tq_patches,
+            } => (pos, 1, patches, tq_patches),
+            AttnPass::Prefill { start_pos, m } => (start_pos, m, None, None),
         };
         let kv_len = route.kv_len.unwrap_or(first_pos + rows);
         let (pos_buf, pos_off) = route.pos.unwrap_or((scratch, so.pos));
@@ -459,8 +463,8 @@ impl HexagonLfmModel {
         // TurboQuant state for this stage, held across the dispatch so the
         // config blob outlives both DSP ops. Under a compressed mode the
         // packed caches live inside the KV slabs the uncompressed plan
-        // allocated. Decode templates never record under TQ (they cannot
-        // patch the compressed ops), so `patches` is always `None` here.
+        // allocated. Decode templates patch `TqEncodeKv` and `TqFlashAttn`
+        // `op_params[2]` (`start_pos`) on every step.
         let tq_guard = self.tq_state.lock_or_recover();
         let tq_state = tq_guard
             .as_ref()
@@ -795,6 +799,7 @@ impl HexagonLfmModel {
             if let (Some(tq), Some(params)) = (tq_state, tq_params) {
                 let tiers = tq.tiers.get(layer_idx).copied().unwrap_or_default();
                 let (k_bytes, v_bytes) = self.tq_cache_bytes(tiers, n_kv_heads)?;
+                let op_idx = session.ops_len();
                 Self::dispatch_tq_encode_kv(
                     session,
                     scratch,
@@ -813,6 +818,9 @@ impl HexagonLfmModel {
                     v_bytes,
                     params,
                 )?;
+                if let Some(tp) = tq_patches.as_deref_mut() {
+                    tp.push(op_idx);
+                }
             }
             for (act, cache_offset) in [(so.k, attn.k_offset), (so.v, attn.v_offset)] {
                 if tq_state.is_some() {
@@ -871,6 +879,7 @@ impl HexagonLfmModel {
         if let (Some(tq), Some(params)) = (tq_state, tq_params) {
             let tiers = tq.tiers.get(layer_idx).copied().unwrap_or_default();
             let (k_bytes, v_bytes) = self.tq_cache_bytes(tiers, n_kv_heads)?;
+            let op_idx = session.ops_len();
             Self::dispatch_tq_flash_attn(
                 session,
                 q_buf,
@@ -889,6 +898,9 @@ impl HexagonLfmModel {
                 v_bytes,
                 params,
             )?;
+            if let Some(tp) = tq_patches {
+                tp.push(op_idx);
+            }
         } else if decode {
             let mask_buf = match (&self.dense.mask_swa, attn.swa) {
                 (Some(swa), true) => swa,

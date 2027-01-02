@@ -147,17 +147,26 @@ vendoring them.
     values: `[polar | f16 norm in low 16 bits, no JL]`), and `TqFlashAttn` (98) computes
     causal or sliding-window attention directly from those packed caches. They live in the new
     `turboquant-ops.c`, read the per-layer rotation signs and Lloyd-Max tables from a host-built
-    F32 config blob, and keep first-generation numerics deliberately scalar and easy to audit;
-    the host gates the mode behind `EngineConfig::hexagon_turboquant = Some(true)` or
+    F32 config blob, and run fully vectorized on HVX + DMA + VTCM (no `<qurt_memory.h>` flush-all
+    cache syncs):
+    - Round 1 replaced scalar code and `tq_dcache_sync()` with HVX RHT butterflies, NaN-safe HVX
+      pack/unpack, integer `0x7c00` f16 Inf/NaN guards before QF32 conversion, 2D/1D DMA double-buffered
+      VTCM tiles, and enabled the static resident decode template for TQ (`tq_op_indices` patching in
+      `hexagon_lfm2.rs` / `blocks.rs`). On SM8975 (`LFM2.5-350M-Q4_0`, `p=512, n=16, tq3`), `TqFlashAttn`
+      dropped from `7,387 ms` (scalar) to `258.6 ms` (28.6x) and `TqEncodeKv` from `21.1 ms` to `5.1 ms`
+      (4.1x).
+    - Round 2A upgraded `op_tq_flash_attn` from 32-lane F32 `vmux` bit-unpacking to
+      `Q6_Vb_vlut32_VbVbI` F16 LUT batch unpacking (1/2/4-bit + QJL, with zero-padded `d == 32` rows),
+      max-abs query/VW normalization before F16 casts, 64-lane `hvx_vec_mpyacc_f32_f16` 2-head x 4-key
+      dot products and V-accumulation, `Bc = 64` double-buffered DMA tiles, and `Q_MAX = 16` query
+      batching. All five vendored `libcera-htp-v{73,75,79,81,85}.so` skels were rebuilt from
+      `1642219b9` with all ten patches on
+      `arm64-android:v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf`
+      with 0 warnings in `turboquant-ops.c` under `-Wall -Werror`.
+    The host gates the mode behind `EngineConfig::hexagon_turboquant = Some(true)` or
     `CERA_HEXAGON_TQ=1` (default off) for causal models with dual-sided (keys+values)
     compression, power-of-two head dimensions of 32, 64 or 128, and per-layer 1/2/4-bit
-    key/value tiers (uniform or probe-allocated mixed tables). The five vendored
-    `libcera-htp-v{73,75,79,81,85}.so` skels were rebuilt from `1642219b9` with all ten
-    patches (including the re-cut `0006`, amended `0008`, and Round 1 through Round 3 `0010`
-    fixes) on `arm64-android:v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf`;
-    on-device validation passed on both v79 (`R5CXC3C2LNT`) and v85 (`cf0c1c36`):
-    `device_turboquant_1..5` passed 5/5 on each with 0/3072 index flips, 0/1536 JL flips,
-    0.00e0 norm error, and 1.000000 cosine vs CPU TQ.
+    key/value tiers (uniform or probe-allocated mixed tables).
 
   The series as it was cut onto `87fc32a54` (2026-12-12):
   - `0001` is the quantizer patch below, re-cut onto upstream's reworked quantizers;
@@ -403,26 +412,54 @@ vendoring them.
   overflow checks, NaN-safe `tq_quantize`, `use_qjl`-gated `stored_rnorm`, and the corrected
   `turboquant-ops.c` hunk count) were built in the image's `linux/amd64` form under emulation on
   an arm64 Mac with 0 compiler warnings on all five targets.
-- Device status of the `1642219b9` skels: checked on host (`finalize.py --check`, ELF `e_flags`
-  0x73 to 0x85, `p_align` 0x1000, `NEEDED` `libc.so` and `libgcc.so`, and all regenerated
+- Device status of the Round 2A `1642219b9` skels: checked on host (`finalize.py --check`, ELF
+  `e_flags` 0x73 to 0x85, `p_align` 0x1000, `NEEDED` `libc.so` and `libgcc.so`, and all regenerated
   `1642219b9` host parameter goldens), and validated on both v79 (Galaxy S25 Ultra, SM8750,
-  `R5CXC3C2LNT`, md5 `2b63a88410fb547c23f80493c3dfcfb9`) and v85 (SM8975, `cf0c1c36`, md5
-  `8a87859170143e32fa4afdf5cd9f137b`):
-  - `device_reports_its_architecture`: passed (`Some(V79)` on `R5CXC3C2LNT`, `Some(V85)` on
-    `cf0c1c36`);
-  - `device_turboquant_1..5`: 5/5 passed on both devices (`0/3072` index flips, `0/1536` JL flips,
-    `0.00e0` norm relative error, `1.000000` cosine vs CPU TQ across uniform, nonzero layer,
-    `K4+qjl V4`, `K1+qjl V2`, and `K4 V4 no-qjl`);
-  - `backend::hexagon::dispatch::tests::device_*`: 13/13 passed on both devices (worst cosine
-    `0.999984`, Q4_1 min `0.999989` on v79 / `0.999988` on v85, SetRows `0.579%`, unary gap views
-    `0e0`/`5.96e-8`);
-  - End-to-end greedy CLI (`cera run --device hexagon`, `--temperature 0 --max-tokens 24
-    --no-cache`): `LFM2.5-350M-Q4_0` baseline `f32` (258.1 tok/s v79, 296.3 tok/s v85), gated-off
-    `tq3` fallback matching baseline identically (255.3 tok/s v79, 296.3 tok/s v85),
-    `--hexagon-turboquant` `tq3` (176.5 tok/s v79, 222.2 tok/s v85), `--hexagon-turboquant`
-    `tq-mixed` (180.5 tok/s v79, 224.3 tok/s v85), and `LFM3-1.7B-Q8_0` `--hexagon-turboquant`
-    `tq3` (28.4 tok/s v79, 36.4 tok/s v85) and `tq-mixed` (30.5 tok/s v79, 36.7 tok/s v85) all
-    exited 0 cleanly.
+  `R5CXC3C2LNT`, md5 `9d030a213b29217886da39f7f8833135`) and v85 (SM8975, `cf0c1c36`, md5
+  `593f5596c57e248b119af7cd7f20b4a3`):
+  - `device_turboquant_1..5`: 5/5 passed on both devices (`0.84s` v79, `1.30s` v85; `0/3072` index
+    flips, `0/1536` JL flips, `0.00e0` norm relative error, `1.000000` cosine vs CPU TQ across
+    uniform, nonzero layer, `K4+qjl V4`, `K1+qjl V2`, and `K4 V4 no-qjl`);
+  - `backend::hexagon::dispatch::tests::device_*`: 13/13 passed on both devices (`1.02s` each);
+  - `CERA_HEXAGON_PROFILE=1` on SM8975 (`LFM2.5-350M-Q4_0`, `p=512, n=16, tq3`): `TqFlashAttn`
+    `69.1 ms` (`677 us/call`, vs `258.6 ms` Round 1 and `7,387 ms` scalar baseline; 3.74x over
+    Round 1, 107x over scalar), `TqEncodeKv` `5.2 ms` (`50 us/call`), prefill `5,234 tok/s`
+    (`98 ms` TTFT, vs `1,978 tok/s` Round 1 and `72 tok/s` scalar), decode `246.2 tok/s`
+    (vs `168.4` Round 1 and `46.0` scalar);
+  - Warmed `cera bench --warmup 1 --runs 3 --no-cache` (`max-tokens=64`, decode p50 / prefill p50):
+    - v85 `LFM2.5-350M-Q4_0`: `p=128` f32 `281.9 / 11,871`, tq3 `280.7 / 7,843`, tq-mixed
+      `284.4 / 8,261`; `p=512` f32 `278.3 / 17,560`, tq3 `262.3 / 5,411`, tq-mixed `264.5 / 6,055`;
+      `p=2048` f32 `245.2 / 16,596`, tq3 `209.2 / 2,001`, tq-mixed `222.2 / 2,352`; `p=4096`
+      (prefill only) f32 `15,200`, tq3 `1,098`, tq-mixed `1,302`.
+    - v85 `LFM3-1.7B-Q8_0`: `p=128` f32 `40.6 / 3,272`, tq3 `40.3 / 2,555`, tq-mixed
+      `40.3 / 2,573`; `p=512` f32 `40.2 / 4,857`, tq3 `39.7 / 2,228`, tq-mixed `39.8 / 2,447`;
+      `p=2048` f32 `39.6 / 4,294`, tq3 `37.9 / 1,114`, tq-mixed `38.1 / 1,228`.
+    - v79 `LFM2.5-350M-Q4_0`: `p=128` f32 `254.0 / 9,041`, tq3 `243.3 / 5,987`, tq-mixed
+      `244.3 / 6,309`; `p=512` f32 `244.3 / 11,794`, tq3 `219.2 / 3,843`, tq-mixed `223.0 / 4,334`;
+      `p=2048` f32 `211.2 / 10,689`, tq3 `158.4 / 1,382`, tq-mixed `171.6 / 1,635`; `p=4096`
+      (prefill only) f32 `9,705`, tq3 `745`, tq-mixed `892`.
+    - v79 `LFM3-1.7B-Q8_0`: `p=128` f32 `35.5 / 2,548`, tq3 `35.0 / 1,841`, tq-mixed
+      `35.1 / 1,962`; `p=512` f32 `34.7 / 3,057`, tq3 `33.6 / 1,566`, tq-mixed `33.8 / 1,723`;
+      `p=2048` f32 `33.8 / 2,509`, tq3 `31.4 / 768`, tq-mixed `31.4 / 851`.
+    - v79 `Llama-3.2-1B-Q4_0` (thermal headroom `0.89-0.90`): `p=128` f32 `71.8 / 2,354`, tq3
+      `68.1 / 1,406`; `p=512` f32 `68.5 / 2,846`, tq3 `59.7 / 786`; `p=2048` f32 `57.1 / 2,590`,
+      tq3 `40.1 / 259`; `p=4096` (prefill only) f32 `2,361`, tq3 `133`.
+  - SM8975 `qpt` paired-delta (`(R=5 - R=1) / 4`) energy per run (`npu` / `dram` rails; idle
+    `soc=0.38W npu=0.11W dram=0.01W cpu=0.05W`):
+    - `LFM2.5-350M-Q4_0`, `p=512, n=256`: f32 `4.21 J` NPU / `1.13 J` DRAM (`16.46 / 4.40 mJ/tok`),
+      tq3 `4.99 J` NPU / `1.03 J` DRAM (`19.50 / 4.03 mJ/tok`, -8.4% DRAM energy).
+    - `LFM2.5-350M-Q4_0`, `p=2048, n=256`: f32 `5.82 J` NPU / `1.27 J` DRAM (`22.72 / 4.95 mJ/tok`),
+      tq3 `11.34 J` NPU / `1.43 J` DRAM (`44.29 / 5.58 mJ/tok`, +94.9% NPU energy from
+      `1,059 ms` vs `133 ms` HVX prefill, pushing thermal headroom to `0.94-0.99`).
+    - `LFM3-1.7B-Q8_0`, `p=512, n=128`: f32 `11.19 J` NPU / `4.30 J` DRAM (`87.43 / 33.59 mJ/tok`),
+      tq3 `12.58 J` NPU / `4.39 J` DRAM (`98.27 / 34.32 mJ/tok`).
+  - Greedy coherence CLI (`cera run --device hexagon --hexagon-turboquant --temperature 0
+    --max-tokens 24 --no-cache`): `LFM2.5-350M-Q4_0` `tq3` (`252.6` v79, `296.3` v85) and `tq-mixed`
+    (`252.6` v79, `272.7` v85), `LFM3-1.7B-Q8_0` `tq3` (`35.7` v79, `40.8` v85) and `tq-mixed`
+    (`34.5` v79, `40.6` v85), and `Llama-3.2-1B-Q4_0` `tq3` (`69.2` v79) all exited 0 cleanly.
+  Prior Round 3 scalar `1642219b9` baseline numbers (before Round 1/2A): `LFM2.5-350M-Q4_0` greedy
+  `f32` `258.1` v79 / `296.3` v85, `tq3` `176.5` v79 / `222.2` v85, `tq-mixed` `180.5` v79 /
+  `224.3` v85; `LFM3-1.7B-Q8_0` `tq3` `28.4` v79 / `36.4` v85, `tq-mixed` `30.5` v79 / `36.7` v85.
   The remaining family probes under Renaming (`hexagon_vit_probe`, `hexagon_whisper_probe`,
   `hexagon_vad_probe`, `hexagon_conformer_probe`, `hexagon_nemotron3_probe`) and
   `hexagon_logit_parity` / `hexagon_decode_probe` still need re-running before release. Earlier
@@ -433,18 +470,23 @@ vendoring them.
 
 ## Integrity (md5)
 
-- v73: 5f3b018c552d6c9bfab6a6f29a901a96
-- v75: 1e506b84202d14ba7dccdde87fe02aff
-- v79: 2b63a88410fb547c23f80493c3dfcfb9
-- v81: ccee20047c4c7b2cb1e27a9dad092dca
-- v85: 8a87859170143e32fa4afdf5cd9f137b
+- v73: 1d4ec6f552263b3c23fb8d0c4f1ea2ec
+- v75: 1576946f8aa1c7bf86cbe8ed0fb5c79b
+- v79: 9d030a213b29217886da39f7f8833135
+- v81: 26f2075c370b7702266fca4ca148b0f1
+- v85: 593f5596c57e248b119af7cd7f20b4a3
 
 These are the md5s of the shipped, renamed files rebuilt from `1642219b9` with
-`0001` through `0010` (re-cut `0006`, amended `0008`, and Round 3 `0010` fixes)
+`0001` through `0010` (Round 2A HVX F16 `vlut32` + `Bc=64` + `Q_MAX=16` `op_tq_flash_attn`)
 on `ghcr.io/snapdragon-toolchain/arm64-android:v0.8@sha256:e39e5e9c0957550a92c0de756b7556d81196c7c7f7328ed80de252bfb4878adf`
-(0 compiler warnings on all five targets; SWIV CRCs updated by
-`scripts/hexagon-skels/finalize.py`: v73 `0xc2a0b43b`, v75 `0x8b6726b2`,
-v79 `0xad496f94`, v81 `0x1111de39`, v85 `0x9f63ce7e`). Earlier `1642219b9`
+(0 compiler warnings in `turboquant-ops.c` on all five targets; SWIV CRCs updated by
+`scripts/hexagon-skels/finalize.py`: v73 `0xbbce5a98`, v75 `0x895f7979`,
+v79 `0xcf8b39fb`, v81 `0x5b849521`, v85 `0xf9661808`). Prior Round 3 scalar `1642219b9`
+builds produced v73 `5f3b018c552d6c9bfab6a6f29a901a96` (CRC `0xc2a0b43b`),
+v75 `1e506b84202d14ba7dccdde87fe02aff` (CRC `0x8b6726b2`),
+v79 `2b63a88410fb547c23f80493c3dfcfb9` (CRC `0xad496f94`),
+v81 `ccee20047c4c7b2cb1e27a9dad092dca` (CRC `0x1111de39`), and
+v85 `8a87859170143e32fa4afdf5cd9f137b` (CRC `0x9f63ce7e`). Earlier `1642219b9`
 builds with pre-Round-3 `0010` produced v73 `2c151cadbeb5bfe4ea01096ab77e7300`
 (CRC `0xab260808`), v75 `5de7e3fe53e3a8e5ddd3dcc2afa5df4a` (CRC `0xcdfedf21`),
 v79 `1d7f6a68eb73a7cba4b9702b8ac67011` (CRC `0x3cd525ed`),

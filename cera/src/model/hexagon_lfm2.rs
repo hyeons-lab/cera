@@ -731,12 +731,14 @@ struct ModelParts {
 
 /// Which pass an attention layer is emitted for.
 enum AttnPass<'a> {
-    /// One token at `pos`. `patches` collects the flash-attention ops the
-    /// recorded decode template re-patches per token (`None` when no template
-    /// is being recorded).
+    /// One token at `pos`. `patches` collects the flash-attention ops and
+    /// `tq_patches` collects the TurboQuant ops (`TqEncodeKv`/`TqFlashAttn`)
+    /// the recorded decode template re-patches per token (`None` when no
+    /// template is being recorded).
     Decode {
         pos: usize,
         patches: Option<&'a mut Vec<FlashAttnPatch>>,
+        tq_patches: Option<&'a mut Vec<usize>>,
     },
     /// `m` prefill rows starting at `start_pos`.
     Prefill { start_pos: usize, m: usize },
@@ -1238,7 +1240,26 @@ struct DecodeTemplate {
     resident_id: u64,
     staged: StagedBatch,
     flash_attn_patches: Vec<FlashAttnPatch>,
+    tq_op_indices: Vec<usize>,
     patch_ranges: Vec<std::ops::Range<usize>>,
+}
+
+/// Re-point every TurboQuant op (`TqEncodeKv` / `TqFlashAttn`) of a resident
+/// decode template at the current token position (`op_params[2] = start_pos`).
+fn apply_tq_patches(
+    staged: &mut StagedBatch,
+    tq_op_indices: &[usize],
+    pos: usize,
+) -> Result<(), CeraError> {
+    if tq_op_indices.is_empty() {
+        return Ok(());
+    }
+    let pos_i32 = i32::try_from(pos)
+        .map_err(|_| CeraError::Backend(format!("TurboQuant decode position overflow: {pos}")))?;
+    for &op_idx in tq_op_indices {
+        staged.update_op(op_idx, |o| o.params[2] = pos_i32);
+    }
+    Ok(())
 }
 
 /// Byte size of one K or V cache slab holding `max_seq_len` rows of `dim`
@@ -4001,7 +4022,6 @@ impl HexagonLfmModel {
 
         let can_use_template = !cap_active
             && !self.has_moe
-            && self.tq_mode().is_none()
             && !self.has_deltanet
             && !self.cpu_rope
             && !self.dense.needs_host_step()
@@ -4034,7 +4054,9 @@ impl HexagonLfmModel {
                     &tpl.flash_attn_patches,
                     pos + 1,
                     &fa_host,
-                ) {
+                )
+                .and_then(|()| apply_tq_patches(&mut tpl.staged, &tpl.tq_op_indices, pos))
+                {
                     // nothing reached the DSP: the template is merely stale, so drop it
                     // and fail the step
                     *guard = None;
@@ -4116,6 +4138,7 @@ impl HexagonLfmModel {
         );
 
         let mut flash_attn_patches = Vec::new();
+        let mut tq_op_indices = Vec::new();
 
         let run_res = (|| -> Result<(), CeraError> {
             let session = &mut *session;
@@ -4160,6 +4183,7 @@ impl HexagonLfmModel {
                             AttnPass::Decode {
                                 pos,
                                 patches: can_use_template.then_some(&mut flash_attn_patches),
+                                tq_patches: can_use_template.then_some(&mut tq_op_indices),
                             },
                         )?;
                     }
@@ -4229,7 +4253,8 @@ impl HexagonLfmModel {
                 };
                 let tensor_sz = std::mem::size_of::<crate::backend::hexagon::HtpTensor>();
                 let op_sz = std::mem::size_of::<crate::backend::hexagon::HtpOpDesc>();
-                let mut patch_ranges = Vec::with_capacity(flash_attn_patches.len() * 4);
+                let mut patch_ranges =
+                    Vec::with_capacity(flash_attn_patches.len() * 4 + tq_op_indices.len());
                 for patch in &flash_attn_patches {
                     let k_off = staged.bufs_bytes + patch.k_ti * tensor_sz;
                     patch_ranges.push(k_off..k_off + tensor_sz);
@@ -4240,11 +4265,16 @@ impl HexagonLfmModel {
                     let op_off = staged.bufs_bytes + staged.tens_bytes + patch.op_idx * op_sz;
                     patch_ranges.push(op_off..op_off + op_sz);
                 }
+                for &op_idx in &tq_op_indices {
+                    let op_off = staged.bufs_bytes + staged.tens_bytes + op_idx * op_sz;
+                    patch_ranges.push(op_off..op_off + op_sz);
+                }
                 let mut guard = template_slot.lock_or_recover();
                 *guard = Some(DecodeTemplate {
                     resident_id,
                     staged,
                     flash_attn_patches,
+                    tq_op_indices,
                     patch_ranges,
                 });
             }
@@ -5251,14 +5281,6 @@ impl HexagonLfmModel {
             config_buf,
         });
         Ok(())
-    }
-
-    /// The configured TurboQuant mode, if a session compressed this model.
-    pub(super) fn tq_mode(&self) -> Option<TqMode> {
-        self.tq_state
-            .lock_or_recover()
-            .as_ref()
-            .and_then(|s| s.mode)
     }
 
     /// Packed `(keys, values)` byte sizes for one attention layer under

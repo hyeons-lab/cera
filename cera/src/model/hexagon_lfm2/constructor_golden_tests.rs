@@ -2587,6 +2587,68 @@ fn lfm3_decode_template_replays_like_fresh_emission() {
     }
 }
 
+/// Under Hexagon TurboQuant the recorded decode template patches `start_pos` on
+/// every `TqEncodeKv` and `TqFlashAttn` op in place, matching fresh emission
+/// byte for byte across positions before, at, and past the sliding window.
+#[test]
+fn tq_decode_template_replays_like_fresh_emission() {
+    use super::forward_golden_tests::staged_text;
+    let step = |model: &HexagonLfmModel, state: &mut InferenceState, pos: usize| {
+        model
+            .try_forward_input(DecodeInput::Token(3), DecodeOutput::Logits, pos, state)
+            .unwrap();
+    };
+    let make = || {
+        let (driver, device) = op_capture::fresh_device();
+        let knobs = HexagonKnobs::from_lookup(|_| None);
+        let model = HexagonLfmModel::from_gguf_on(
+            Backend::with_device(driver, device, knobs),
+            lfm3_gguf(),
+            64,
+        )
+        .unwrap();
+        assert!(model.set_hexagon_turboquant(true));
+        let tq = KvCompression::turboquant(42);
+        model.configure_kv_compression(&tq).unwrap();
+        let state =
+            InferenceState::from_config_capped(&model.config, &tq, model.config.max_seq_len)
+                .unwrap();
+        (model, state)
+    };
+    let (replay, mut rstate) = make();
+    let (fresh, mut fstate) = make();
+    let n_attn = replay
+        .layers
+        .iter()
+        .filter(|l| matches!(l, HexagonLayer::Attention(_)))
+        .count();
+    step(&replay, &mut rstate, 0);
+    step(&fresh, &mut fstate, 0);
+    {
+        let guard = replay.decode_template.lock().unwrap();
+        let tpl = guard.as_ref().expect("TQ decode template recorded");
+        assert_eq!(tpl.tq_op_indices.len(), 2 * n_attn);
+        assert!(tpl.flash_attn_patches.is_empty());
+    }
+    op_capture::take();
+    for pos in 1..=L3_WINDOW + 4 {
+        step(&replay, &mut rstate, pos);
+        assert!(
+            op_capture::take().is_empty(),
+            "pos {pos}: replayed, not re-emitted"
+        );
+        let replayed = {
+            let guard = replay.decode_template.lock().unwrap();
+            staged_text(&replay, &guard.as_ref().expect("template").staged)
+        };
+        *fresh.decode_template.lock().unwrap() = None;
+        step(&fresh, &mut fstate, pos);
+        let mut batches = op_capture::take();
+        assert_eq!(batches.len(), 1, "pos {pos}");
+        assert_eq!(replayed, batches.pop().unwrap(), "pos {pos}");
+    }
+}
+
 /// A hidden-state dump run (`CERA_DUMP_ACT`) issues the unfused FFN, so the dump sees the
 /// same graph as the ops it reports on.
 #[test]
