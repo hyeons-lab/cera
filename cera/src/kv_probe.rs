@@ -1178,6 +1178,299 @@ pub fn spectral_report(
     out
 }
 
+// ---- on-the-fly tier tables: probe once, cache, reuse --------------------
+
+/// Built-in calibration prompts: short, varied text so the captured K/V
+/// cover prose, lists, numbers, and code-like structure. Callers with a
+/// representative workload (agent transcripts, decision prompts) should
+/// pass their own for a better-fitting table.
+pub const DEFAULT_CALIBRATION_PROMPTS: &[&str] = &[
+    "The history of the steam engine begins in the first century AD, but it was not until the industrial revolution that it transformed manufacturing and transport across Europe and North America.",
+    "To make the sauce, melt butter in a pan, add garlic and cook for one minute, then stir in cream, parmesan, salt, and pepper, and simmer until it thickens slightly.",
+    "Item 1: apples, 4 units at 0.50 each. Item 2: flour, 2 units at 1.25 each. Item 3: eggs, 12 units at 0.20 each. The total comes to 6.90 before tax.",
+    "fn quicksort(mut xs: Vec<i64>) -> Vec<i64> { if xs.len() <= 1 { return xs; } let pivot = xs.remove(0); let lo: Vec<i64> = xs.iter().cloned().filter(|x| *x <= pivot).collect(); xs }",
+    "Question: Which planet has the largest ring system? Answer: Saturn. Question: What is the chemical symbol for gold? Answer: Au. Question: How many sides does a hexagon have? Answer: Six.",
+    "In 1969 the Apollo 11 mission landed on the Moon. In 1971 Apollo 15 carried the first lunar rover. By 1972 the Apollo program had ended, and no human has returned to the lunar surface since then.",
+];
+
+/// Knobs for on-the-fly tier-table allocation. The defaults are the
+/// operating point validated on the current LFM checkpoints: a 4.0
+/// bit/elem average with keys never below 3 effective bits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TierTableParams {
+    /// Target average stored bits per element across both sides.
+    pub target_bits: f32,
+    /// Minimum effective bits for key tiers.
+    pub key_floor: f32,
+    /// Max K/V vectors measured per (layer, side).
+    pub max_vectors: usize,
+    /// TurboQuant rotation seed the session will use.
+    pub seed: u64,
+}
+
+impl Default for TierTableParams {
+    fn default() -> Self {
+        Self {
+            target_bits: 4.0,
+            key_floor: 3.0,
+            max_vectors: 256,
+            seed: 42,
+        }
+    }
+}
+
+/// Cache payload version; bump when the allocation or serialization
+/// changes so stale tables are recomputed instead of misread.
+pub const TIER_TABLE_CACHE_VERSION: u32 = 1;
+
+fn fnv1a64(bytes: &[u8], mut hash: u64) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// A cheap model-file fingerprint for tier-table cache keys: file length
+/// plus an FNV-1a hash over the first and last 256 KiB. Not a security
+/// boundary; it only needs to notice a swapped checkpoint.
+pub fn model_fingerprint(path: &std::path::Path) -> Result<String, crate::CeraError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let backend = |e: std::io::Error| {
+        crate::CeraError::Backend(format!("tier-table fingerprint of {}: {e}", path.display()))
+    };
+    let mut file = std::fs::File::open(path).map_err(backend)?;
+    let len = file.metadata().map_err(backend)?.len();
+    let mut hash = fnv1a64(&len.to_le_bytes(), 0xcbf29ce484222325);
+    let mut buf = vec![0u8; 256 * 1024];
+    let head = file.read(&mut buf).map_err(backend)?;
+    hash = fnv1a64(&buf[..head], hash);
+    if len > 256 * 1024 {
+        file.seek(SeekFrom::End(-(256 * 1024))).map_err(backend)?;
+        let mut tail = vec![0u8; 256 * 1024];
+        let n = file.read(&mut tail).map_err(backend)?;
+        hash = fnv1a64(&tail[..n], hash);
+    }
+    Ok(format!("v{TIER_TABLE_CACHE_VERSION}-{len}-{hash:016x}"))
+}
+
+/// Probe a GGUF on the CPU path and allocate a per-layer tier table: load
+/// the model uncompressed, run the calibration prompts through it one
+/// token at a time, measure each attention layer, and waterfill to the
+/// target budget. Costs one short forward pass over the calibration set
+/// (~300 tokens at the default prompts).
+pub fn probe_model_tiers(
+    path: &std::path::Path,
+    prompts: &[String],
+    params: &TierTableParams,
+) -> Result<Vec<TqLayerTiers>, crate::CeraError> {
+    let backend = |e: &dyn std::fmt::Display| {
+        crate::CeraError::Backend(format!("tier-table probe of {}: {e}", path.display()))
+    };
+    let gguf = crate::gguf::GgufFile::open(path).map_err(|e| backend(&e))?;
+    let tokenizer = crate::tokenizer::BpeTokenizer::from_gguf(&gguf).map_err(|e| backend(&e))?;
+    let model = crate::model::load_model(gguf, Some(path), 4096).map_err(|e| backend(&e))?;
+    probe_loaded_model_tiers(model.as_ref(), &tokenizer, prompts, params)
+}
+
+/// Probe an already-loaded model and allocate a per-layer tier table: run
+/// the calibration prompts through it one token at a time on a scratch
+/// `InferenceState`, measure each attention layer, and waterfill to the
+/// target budget. Same measurement as [`probe_model_tiers`], but reuses
+/// the caller's model and tokenizer so engine startup can probe at load
+/// time without loading the weights twice.
+///
+/// The model must populate the CPU `InferenceState` KV caches. CPU-backend
+/// models do; GPU/NPU-backed models keep KV on the device, so the probe
+/// bails out after a few tokens and callers fall back to
+/// [`probe_model_tiers`].
+pub fn probe_loaded_model_tiers(
+    model: &dyn crate::model::Model,
+    tokenizer: &crate::tokenizer::BpeTokenizer,
+    prompts: &[String],
+    params: &TierTableParams,
+) -> Result<Vec<TqLayerTiers>, crate::CeraError> {
+    let backend =
+        |e: &dyn std::fmt::Display| crate::CeraError::Backend(format!("tier-table probe: {e}"));
+    let config = model.config().clone();
+
+    let texts: Vec<String> = if prompts.is_empty() {
+        DEFAULT_CALIBRATION_PROMPTS
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    } else {
+        prompts.to_vec()
+    };
+    let mut tokens: Vec<u32> = Vec::new();
+    for text in &texts {
+        tokens.extend(tokenizer.encode(text));
+    }
+    if tokens.is_empty() {
+        return Err(backend(&"calibration prompts tokenized to nothing"));
+    }
+
+    let mut state = InferenceState::from_config(&config).map_err(|e| backend(&e))?;
+    state.enable_q_capture(config.n_layers);
+    for (pos, tok) in tokens.iter().enumerate() {
+        let _ = model.forward(&[*tok], pos, &mut state);
+        // Device-backed models never populate the CPU KV caches; bail
+        // after a few tokens instead of burning the calibration set.
+        if pos == 31 && !state_has_attention_kv(&state) {
+            return Err(backend(
+                &"loaded model does not populate CPU KV capture (GPU/NPU backend?)",
+            ));
+        }
+    }
+    let report = probe_state(&state, &config, params.seed, params.max_vectors);
+    if report.layers.is_empty() {
+        return Err(backend(
+            &"probe captured no attention-layer KV (unsupported model?)",
+        ));
+    }
+    Ok(allocate_with_key_floor(
+        &report,
+        params.target_bits,
+        params.key_floor,
+    ))
+}
+
+fn state_has_attention_kv(state: &InferenceState) -> bool {
+    state
+        .layers
+        .iter()
+        .any(|ls| matches!(ls, LayerState::Attention { key_cache, .. } if !key_cache.is_empty()))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TierTableCache {
+    version: u32,
+    fingerprint: String,
+    seed: u64,
+    target_bits: f32,
+    key_floor: f32,
+    tiers: Vec<TqLayerTiers>,
+}
+
+fn cache_file_name(fingerprint: &str, params: &TierTableParams) -> String {
+    format!(
+        "tq-table-{fingerprint}-t{:.2}-f{:.2}-s{}.json",
+        params.target_bits, params.key_floor, params.seed
+    )
+}
+
+/// Read a cached tier table for this fingerprint and params, if a valid
+/// one exists. Any mismatch (version, fingerprint, params) is a miss.
+pub fn read_cached_table(
+    cache_dir: &std::path::Path,
+    fingerprint: &str,
+    params: &TierTableParams,
+) -> Option<Vec<TqLayerTiers>> {
+    let text =
+        std::fs::read_to_string(cache_dir.join(cache_file_name(fingerprint, params))).ok()?;
+    let cache: TierTableCache = serde_json::from_str(&text).ok()?;
+    if cache.version != TIER_TABLE_CACHE_VERSION
+        || cache.fingerprint != fingerprint
+        || cache.seed != params.seed
+        || (cache.target_bits - params.target_bits).abs() > f32::EPSILON
+        || (cache.key_floor - params.key_floor).abs() > f32::EPSILON
+        || cache.tiers.is_empty()
+    {
+        return None;
+    }
+    Some(cache.tiers)
+}
+
+/// Persist a tier table for this fingerprint and params (written to a
+/// temp file and renamed, so a concurrent reader never sees a torn file).
+pub fn write_cached_table(
+    cache_dir: &std::path::Path,
+    fingerprint: &str,
+    params: &TierTableParams,
+    tiers: &[TqLayerTiers],
+) -> Result<(), crate::CeraError> {
+    let backend = |e: &dyn std::fmt::Display| {
+        crate::CeraError::Backend(format!(
+            "writing tier-table cache in {}: {e}",
+            cache_dir.display()
+        ))
+    };
+    std::fs::create_dir_all(cache_dir).map_err(|e| backend(&e))?;
+    let cache = TierTableCache {
+        version: TIER_TABLE_CACHE_VERSION,
+        fingerprint: fingerprint.to_string(),
+        seed: params.seed,
+        target_bits: params.target_bits,
+        key_floor: params.key_floor,
+        tiers: tiers.to_vec(),
+    };
+    let text = serde_json::to_string_pretty(&cache).map_err(|e| backend(&e))?;
+    let final_path = cache_dir.join(cache_file_name(fingerprint, params));
+    let tmp_path = final_path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, text).map_err(|e| backend(&e))?;
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| backend(&e))?;
+    Ok(())
+}
+
+/// The tier table for a model, from the cache when a valid entry exists
+/// and probed (then cached) otherwise. Returns the tiers and whether they
+/// came from the cache. This is the `tq-mixed` table without the manual
+/// `kv-probe` step: first run pays one calibration pass, later runs are
+/// instant. Blocking; callers on a UI thread should run it in the
+/// background before creating the session.
+pub fn tier_table_cached(
+    path: &std::path::Path,
+    cache_dir: &std::path::Path,
+    prompts: &[String],
+    params: &TierTableParams,
+) -> Result<(Vec<TqLayerTiers>, bool), crate::CeraError> {
+    let fingerprint = model_fingerprint(path)?;
+    if let Some(tiers) = read_cached_table(cache_dir, &fingerprint, params) {
+        return Ok((tiers, true));
+    }
+    let tiers = probe_model_tiers(path, prompts, params)?;
+    // A failed cache write must not lose the table.
+    let _ = write_cached_table(cache_dir, &fingerprint, params, &tiers);
+    Ok((tiers, false))
+}
+
+/// The tier table for an already-loaded model, from the cache when a
+/// valid entry exists and probed (then cached) otherwise. Returns the
+/// tiers and whether they came from the cache.
+///
+/// Probing runs against the loaded model itself when it feeds the CPU KV
+/// caches (a CPU-backend load probes at load time with no second weight
+/// load); device-backed models fall back to probing a CPU model loaded
+/// from `path`. `path` keys the cache via [`model_fingerprint`], so it
+/// must be the file the loaded weights came from. Blocking; callers on a
+/// UI thread should run it in the background at load time.
+pub fn tier_table_cached_loaded(
+    path: &std::path::Path,
+    cache_dir: &std::path::Path,
+    model: &dyn crate::model::Model,
+    tokenizer: &crate::tokenizer::BpeTokenizer,
+    prompts: &[String],
+    params: &TierTableParams,
+) -> Result<(Vec<TqLayerTiers>, bool), crate::CeraError> {
+    let fingerprint = model_fingerprint(path)?;
+    if let Some(tiers) = read_cached_table(cache_dir, &fingerprint, params) {
+        return Ok((tiers, true));
+    }
+    let tiers = match probe_loaded_model_tiers(model, tokenizer, prompts, params) {
+        Ok(tiers) => tiers,
+        Err(loaded_err) => probe_model_tiers(path, prompts, params).map_err(|e| {
+            crate::CeraError::Backend(format!(
+                "tier-table probe failed on the loaded model ({loaded_err}) \
+                 and from {} ({e})",
+                path.display()
+            ))
+        })?,
+    };
+    // A failed cache write must not lose the table.
+    let _ = write_cached_table(cache_dir, &fingerprint, params, &tiers);
+    Ok((tiers, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1292,5 +1585,48 @@ mod tests {
         let tiers = allocate(&report, 1.0);
         assert_eq!(tiers[0].keys, KEY_TIERS[0]);
         assert_eq!(tiers[0].values, VALUE_TIERS[0]);
+    }
+
+    #[test]
+    fn tier_table_cache_round_trips_and_validates() {
+        let dir = std::env::temp_dir().join(format!("cera-tq-cache-test-{}", std::process::id()));
+        let params = TierTableParams::default();
+        let tiers = vec![TqLayerTiers::default(); 3];
+        assert!(read_cached_table(&dir, "v1-1-abc", &params).is_none());
+        write_cached_table(&dir, "v1-1-abc", &params, &tiers).unwrap();
+        assert_eq!(
+            read_cached_table(&dir, "v1-1-abc", &params),
+            Some(tiers.clone())
+        );
+        // Different params or a different fingerprint: miss.
+        let other = TierTableParams {
+            target_bits: 5.0,
+            ..params
+        };
+        assert!(read_cached_table(&dir, "v1-1-abc", &other).is_none());
+        assert!(read_cached_table(&dir, "v1-2-def", &params).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn model_fingerprint_distinguishes_contents() {
+        let dir = std::env::temp_dir().join(format!("cera-tq-fp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.gguf");
+        let b = dir.join("b.gguf");
+        std::fs::write(&a, vec![7u8; 1024]).unwrap();
+        std::fs::write(&b, vec![9u8; 1024]).unwrap();
+        assert_ne!(
+            model_fingerprint(&a).unwrap(),
+            model_fingerprint(&b).unwrap()
+        );
+        // Same bytes under another name: same fingerprint (content-keyed).
+        std::fs::write(&b, vec![7u8; 1024]).unwrap();
+        assert_eq!(
+            model_fingerprint(&a).unwrap(),
+            model_fingerprint(&b).unwrap()
+        );
+        assert!(model_fingerprint(&dir.join("missing.gguf")).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

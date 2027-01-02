@@ -1389,6 +1389,40 @@ impl CeraEngine {
         Arc::clone(&self.tokenizer)
     }
 
+    /// Mixed-precision TurboQuant tier table for this engine's model: the
+    /// cached table for `model_path` when one exists, probed (then cached)
+    /// otherwise. This is the load-time half of a mixed-precision
+    /// `SessionConfig` compression: call it once when the model loads and
+    /// hand the tiers to session creation, so starting a conversation
+    /// never pays the calibration pass. The first call for a model costs
+    /// one short pass over the calibration prompts (~300 tokens; seconds
+    /// on a mobile CPU), so callers on a UI thread should run it in the
+    /// background. Returns the tiers and whether they came from the cache.
+    ///
+    /// Errors when TurboQuant is unsupported on this model/backend or the
+    /// probe captures nothing; callers typically warn and run with
+    /// uncompressed KV.
+    pub fn tq_tier_table(
+        &self,
+        model_path: &Path,
+        cache_dir: &Path,
+        params: &crate::kv_probe::TierTableParams,
+    ) -> Result<(Vec<crate::kv_cache::TqLayerTiers>, bool), CeraError> {
+        if !self.model.turboquant_supported() {
+            return Err(CeraError::Backend(
+                "TurboQuant not supported by this model/backend".to_string(),
+            ));
+        }
+        crate::kv_probe::tier_table_cached_loaded(
+            model_path,
+            cache_dir,
+            self.model(),
+            self.tokenizer(),
+            &[],
+            params,
+        )
+    }
+
     /// Borrow the parsed manifest.
     pub fn manifest(&self) -> &Manifest {
         &self.manifest

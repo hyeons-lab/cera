@@ -589,7 +589,7 @@ enum Command {
 
     /// Probe per-(layer, side) KV quantization sensitivity on calibration
     /// prompts and emit a mixed-precision TurboQuant tier table (JSON).
-    /// Apply it with `--kv-cache-keys tq-mixed:<file>` on the CPU backend.
+    /// Apply it with `--kv-cache-keys tq-mixed:<file>`.
     KvProbe {
         /// Path to the GGUF model file.
         #[arg(short, long)]
@@ -3626,23 +3626,17 @@ fn write_wav(path: &str, samples: &[f32], sample_rate: u32) -> Result<()> {
 /// - `tq3-keys`: TurboQuant keys only (values stay f32) — debugging, CPU only
 /// - `tq3-values`: TurboQuant values only (keys stay f32) — debugging, CPU only
 /// - `tq-mixed:<file>`: mixed-precision TurboQuant from a `kv-probe` tier
-///   table (JSON) — CPU only; GPU backends use their uncompressed KV
+///   table (JSON) — CPU and Hexagon (gated) backends; GPU backends use
+///   their uncompressed KV
+/// - `tq-auto[:<bits>]`: mixed-precision TurboQuant with the tier table
+///   probed from the loaded model at startup at the given target
+///   bits/elem (default 4.0) and cached per model — same backends as
+///   `tq-mixed:<file>`
 ///
 /// The single-sided modes exist to isolate how much drift each side contributes.
 /// The GPU backends implement only the both-sides mode and fall back to their
 /// uncompressed KV for the other two — f32 on wgpu, f16 on native Metal (with a
 /// warning from the backend) — so use `--device cpu` when bisecting drift.
-/// Built-in calibration prompts for `kv-probe`: short, varied text so the
-/// captured K/V cover prose, lists, numbers, and code-like structure.
-const KV_PROBE_DEFAULT_PROMPTS: &[&str] = &[
-    "The history of the steam engine begins in the first century AD, but it was not until the industrial revolution that it transformed manufacturing and transport across Europe and North America.",
-    "To make the sauce, melt butter in a pan, add garlic and cook for one minute, then stir in cream, parmesan, salt, and pepper, and simmer until it thickens slightly.",
-    "Item 1: apples, 4 units at 0.50 each. Item 2: flour, 2 units at 1.25 each. Item 3: eggs, 12 units at 0.20 each. The total comes to 6.90 before tax.",
-    "fn quicksort(mut xs: Vec<i64>) -> Vec<i64> { if xs.len() <= 1 { return xs; } let pivot = xs.remove(0); let lo: Vec<i64> = xs.iter().cloned().filter(|x| *x <= pivot).collect(); xs }",
-    "Question: Which planet has the largest ring system? Answer: Saturn. Question: What is the chemical symbol for gold? Answer: Au. Question: How many sides does a hexagon have? Answer: Six.",
-    "In 1969 the Apollo 11 mission landed on the Moon. In 1971 Apollo 15 carried the first lunar rover. By 1972 the Apollo program had ended, and no human has returned to the lunar surface since then.",
-];
-
 /// One needle-retrieval test case for `kv-needle`.
 struct NeedleCase {
     name: &'static str,
@@ -3804,7 +3798,7 @@ fn run_kv_spectral(model_path: &str, out: Option<&Path>) -> Result<()> {
     let model = cera::model::load_model(gguf, Some(Path::new(model_path)), 4096)?;
     let config = model.config().clone();
     let mut tokens: Vec<u32> = Vec::new();
-    for text in KV_PROBE_DEFAULT_PROMPTS {
+    for text in cera::kv_probe::DEFAULT_CALIBRATION_PROMPTS {
         tokens.extend(tokenizer.encode(text));
     }
     let mut state = cera::kv_cache::InferenceState::from_config(&config)?;
@@ -3878,7 +3872,7 @@ fn run_kv_probe(
             .filter(|l| !l.trim().is_empty())
             .map(str::to_string)
             .collect(),
-        None => KV_PROBE_DEFAULT_PROMPTS
+        None => cera::kv_probe::DEFAULT_CALIBRATION_PROMPTS
             .iter()
             .map(|s| s.to_string())
             .collect(),
@@ -3966,15 +3960,83 @@ fn run_kv_probe(
     Ok(())
 }
 
+/// Where on-the-fly tier tables are cached: the run's `--cache-dir` when
+/// given, else `CERA_TQ_TABLE_CACHE`, else the per-user cache dir.
+fn tq_table_cache_dir(cache_root: Option<&Path>) -> PathBuf {
+    if let Some(root) = cache_root {
+        return root.join("tq-tables");
+    }
+    if let Some(dir) = std::env::var_os("CERA_TQ_TABLE_CACHE") {
+        return PathBuf::from(dir);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".cache")
+            .join("cera")
+            .join("tq-tables");
+    }
+    PathBuf::from(".cera-tq-tables")
+}
+
 fn setup_kv_compression(
-    model: &dyn cera::model::Model,
+    engine: &cera::CeraEngine,
     kv_cache_mode: &str,
+    model_path: Option<&Path>,
+    cache_root: Option<&Path>,
 ) -> Result<cera::kv_cache::KvCompression> {
     use cera::kv_cache::KvCompression;
     let seed: u64 = 42; // deterministic default seed
 
+    if kv_cache_mode == "tq-auto" || kv_cache_mode.starts_with("tq-auto:") {
+        if !engine.model().turboquant_supported() {
+            eprintln!(
+                "warning: TurboQuant not supported by this model/backend; \
+                 falling back to uncompressed KV"
+            );
+            return Ok(KvCompression::None);
+        }
+        let target_bits: f32 = match kv_cache_mode.strip_prefix("tq-auto:") {
+            Some(bits) => bits
+                .parse()
+                .with_context(|| format!("parsing tq-auto target bits in '{kv_cache_mode}'"))?,
+            None => 4.0,
+        };
+        let Some(path) = model_path else {
+            anyhow::bail!(
+                "tq-auto needs a local --model file to probe (bundle downloads are not supported yet)"
+            );
+        };
+        let params = cera::kv_probe::TierTableParams {
+            target_bits,
+            seed,
+            ..Default::default()
+        };
+        let cache_dir = tq_table_cache_dir(cache_root);
+        match engine.tq_tier_table(path, &cache_dir, &params) {
+            Ok((tiers, from_cache)) => {
+                eprintln!(
+                    "mixed-precision TurboQuant KV enabled ({} layer tiers at {target_bits:.1} bits/elem target, {})",
+                    tiers.len(),
+                    if from_cache {
+                        "cached table"
+                    } else {
+                        "probed on the fly"
+                    },
+                );
+                return Ok(KvCompression::turboquant_mixed(seed, tiers));
+            }
+            Err(e) => {
+                eprintln!(
+                    "warning: on-the-fly TurboQuant probe failed ({e}); \
+                     falling back to uncompressed KV"
+                );
+                return Ok(KvCompression::None);
+            }
+        }
+    }
+
     if let Some(table_path) = kv_cache_mode.strip_prefix("tq-mixed:") {
-        if !model.turboquant_supported() {
+        if !engine.model().turboquant_supported() {
             eprintln!(
                 "warning: TurboQuant not supported by this model/backend; \
                  falling back to uncompressed KV"
@@ -3989,7 +4051,7 @@ fn setup_kv_compression(
             serde_json::from_value(value["tiers"].clone())
                 .context("KV tier table has no usable `tiers` array")?;
         eprintln!(
-            "mixed-precision TurboQuant KV enabled ({} layer tiers from {table_path}; CPU backend)",
+            "mixed-precision TurboQuant KV enabled ({} layer tiers from {table_path})",
             tiers.len()
         );
         return Ok(KvCompression::turboquant_mixed(seed, tiers));
@@ -3998,14 +4060,14 @@ fn setup_kv_compression(
     let (keys, values) = match kv_cache_mode {
         "f32" | "none" => return Ok(KvCompression::None),
         "auto" => {
-            if model.f16_kv_supported() {
+            if engine.model().f16_kv_supported() {
                 eprintln!("f16 KV cache (default; --kv-cache-keys f32 for full precision)");
                 return Ok(KvCompression::F16);
             }
             return Ok(KvCompression::None);
         }
         "f16" => {
-            if model.f16_kv_supported() {
+            if engine.model().f16_kv_supported() {
                 eprintln!("f16 KV cache enabled (half-precision keys + values)");
                 return Ok(KvCompression::F16);
             }
@@ -4019,11 +4081,11 @@ fn setup_kv_compression(
         "tq3-keys" => (true, false),
         "tq3-values" => (false, true),
         other => anyhow::bail!(
-            "unknown --kv-cache-keys mode: {other} (use auto, f32, f16, tq3, tq3-keys, tq3-values, or tq-mixed:<file>)"
+            "unknown --kv-cache-keys mode: {other} (use auto, f32, f16, tq3, tq3-keys, tq3-values, tq-mixed:<file>, or tq-auto[:<bits>])"
         ),
     };
 
-    if model.turboquant_supported() {
+    if engine.model().turboquant_supported() {
         eprintln!(
             "TurboQuant KV compression enabled (keys: {}, values: {})",
             if keys { "3-bit" } else { "f32" },
@@ -4377,7 +4439,12 @@ fn main() -> Result<()> {
             let tokenizer = engine.tokenizer();
             let add_bos = engine.metadata().add_bos_token;
 
-            let kv_compression = setup_kv_compression(engine.model(), &kv_cache_keys)?;
+            let kv_compression = setup_kv_compression(
+                &engine,
+                &kv_cache_keys,
+                model.as_deref().map(Path::new),
+                cache_dir.as_deref().map(Path::new),
+            )?;
 
             // Configure KV prefix cache (shared logic with `Chat`).
             configure_prefix_cache(
@@ -7126,7 +7193,12 @@ fn main() -> Result<()> {
             )?;
             let tokenizer = engine.tokenizer();
             let add_bos = engine.metadata().add_bos_token;
-            let kv_compression = setup_kv_compression(engine.model(), &kv_cache_keys)?;
+            let kv_compression = setup_kv_compression(
+                &engine,
+                &kv_cache_keys,
+                model.as_deref().map(Path::new),
+                cache_dir.as_deref().map(Path::new),
+            )?;
 
             if no_cache {
                 engine.configure_cache(cera::kv_cache::KvCacheConfig {
